@@ -669,10 +669,18 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		}
 		let former = asked.engine;
 		let (is_refused, reason) = (engines::refuses_the_model(&error), PayerLoss::of(&error));
+		let refuses_the_key = error.refuses_the_key();
 		let approved = asked.approved.clone();
 		let (choice, card) = self
-			.go_on(outside, |state, entry, _| {
+			.go_on(outside, |state, entry, now| {
 				let candidates = engines::candidates(state);
+				let paid = candidates
+					.iter()
+					.find(|candidate| candidate.payer == former.payer)
+					.map(|candidate| &candidate.pays);
+				if refuses_the_key && let Some(TurnPayer::Connection { id, .. }) = paid {
+					state.connection_refused(*id, now)?;
+				}
 				let further = candidates
 					.iter()
 					.find(|candidate| candidate.payer == former.payer)
@@ -683,7 +691,11 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 					.find(|candidate| candidate.payer > former.payer)
 					.map(|candidate| (candidate, 0));
 				let Some((candidate, model)) = further.or(next) else {
-					return Ok((None, None));
+					let card = (configurator_takes_keys(state.offering)
+						&& engines::candidates(state).is_empty())
+					.then_some(ActionCard::BootstrapConnection);
+					entry.message.action_cards.extend(card.clone());
+					return Ok((None, card));
 				};
 				if candidate.payer != former.payer && !approved.contains(&candidate.payer) {
 					let card = ActionCard::ApprovePayer {
@@ -956,6 +968,7 @@ fn words(error: &Error) -> String {
 		Error::ProviderUnbound { provider } => {
 			format!("Nothing is connected for {provider} now. Connect it again.")
 		}
+		error if error.refuses_the_key() => "The provider does not accept the key.".into(),
 		error => error.words(),
 	}
 }

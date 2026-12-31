@@ -23,6 +23,13 @@ pub(super) fn fails(error: Error) -> Reply {
 	}
 }
 
+pub(super) fn refuses_the_key() -> Reply {
+	fails(Error::ProviderRejected {
+		status: 401,
+		reason: "upstream rejected the request".into(),
+	})
+}
+
 pub(super) fn throttled(status: u16) -> Reply {
 	fails(Error::Port(Box::new(crate::recovery::ProviderThrottle {
 		status,

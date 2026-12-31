@@ -55,6 +55,10 @@ Workspace members or polluting Workspace `Dreaming` Memory.
      itself. A card names the account that failed and the next one, and the
      turn goes on only after the person approves that payer for the session.
      Each new prompt starts again with the first payer.
+   - A key that its provider does not know marks its Connection as needing
+     reconnection, here and in every Run. It is not sent again until a person
+     gives a new one. If no other account is left, the card that asks for an
+     account comes back.
    - External Agents (Claude Code, Codex, Antigravity) never run the
      Configurator and are not shown as an engine of it. In Tasks and Agent
      creation an External Agent is offered only where the Deployment can run
@@ -120,7 +124,8 @@ Workspace members or polluting Workspace `Dreaming` Memory.
    response or log shows the key.
 5. Let the first payer reach its limit. Verify that no other account is
    called before the person approves it, and that the approval names the
-   payer that was shown.
+   payer that was shown. Let a provider refuse the key and verify that the
+   same Connection takes a new one.
 6. Have the Configurator write a Plugin with an MCP server, repair it after
    a failed test and register it. Verify that a failed draft leaves nothing
    in the Registry.

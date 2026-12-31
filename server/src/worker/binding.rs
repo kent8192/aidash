@@ -5,17 +5,20 @@ use crate::Store;
 use aidash_application::{
 	Error, OutsideTx, Result,
 	coordination::{InferenceRoute, WorkspaceState},
+	model_calls::PlanRetry,
 	plugins::{Caller, PluginRepository},
-	ports::{NoProgress, WorkspaceRepository},
+	ports::{
+		InferenceProgressSink, ModelProvider, NoProgress, TenantRepository, WorkspaceRepository,
+	},
 	provider_access::{Access, Context, CredentialAccess, KeylessAccess, ProviderAccess, Source},
 	registry::{Payer, Subscription, TenantModel},
 };
 use aidash_domain::{
-	AgentEngine, ForbiddenReason, RunKind, TaskRun,
+	AgentEngine, ForbiddenReason, RunKind, TaskRun, TenantId,
 	agent_plugin::{self, AgentPluginRef, LoadedPlugin, PluginFile},
-	ids::{AttemptId, PluginId},
+	ids::{AttemptId, ConnectionId, PluginId},
 	keyless::PermittedOrigins,
-	provider::InputFormat,
+	provider::{InputFormat, ModelRequest, ModelResponse},
 	task::Actor,
 };
 use aidash_harness::{Binding, Invocation, ToolOutcome};
@@ -72,6 +75,60 @@ pub(crate) async fn plugin_package(
 		return Err(denied());
 	}
 	Ok((loaded, files))
+}
+
+/// Tells the Tenant when a provider does not know the key of a Connection. The Runs that need it
+/// then wait until somebody connects it again, and nothing more is sent with the key.
+struct KeyWatch {
+	store: Store,
+	tenant: TenantId,
+	connection: ConnectionId,
+	provider: Arc<dyn ModelProvider>,
+}
+
+#[async_trait]
+impl ModelProvider for KeyWatch {
+	async fn infer(
+		&self,
+		outside: &mut OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+	) -> Result<ModelResponse> {
+		self.infer_attempt(outside, request, progress, &mut PlanRetry::default())
+			.await
+	}
+
+	async fn admit(&self, outside: &mut OutsideTx, retry: &mut PlanRetry) -> Result<()> {
+		self.provider.admit(outside, retry).await
+	}
+
+	async fn infer_attempt(
+		&self,
+		outside: &mut OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut PlanRetry,
+	) -> Result<ModelResponse> {
+		let answer = self
+			.provider
+			.infer_attempt(outside, request, progress, retry)
+			.await;
+		if answer.as_ref().is_err_and(Error::refuses_the_key) {
+			let connection = self.connection;
+			let told = self
+				.store
+				.transact_tenant(outside, self.tenant, |state, now| {
+					state.connection_refused(connection, now)
+				})
+				.await;
+			// The Run has to settle its call all the same.
+			if let Err(error) = told {
+				tracing::warn!(tenant = %self.tenant, %connection, %error,
+					"A refused key could not be marked");
+			}
+		}
+		answer
+	}
 }
 
 /// A distribution supplies its KMS-backed signer and metadata repository at startup.
@@ -357,12 +414,21 @@ impl aidash_harness::Runtime for Runtime {
 				route: route.clone(),
 				keyless: self.keyless.clone(),
 			};
-			aidash_integrations::inference::provider(
+			let provider = aidash_integrations::inference::provider(
 				self.clients.clone(),
 				model.definition.clone(),
 				Arc::new(policy),
 				context,
-			)?
+			)?;
+			match route.connection_id {
+				Some(connection) => Arc::new(KeyWatch {
+					store: self.store.clone(),
+					tenant,
+					connection,
+					provider,
+				}),
+				None => provider,
+			}
 		};
 		Ok(Binding {
 			route,
@@ -392,3 +458,6 @@ impl aidash_harness::Runtime for Runtime {
 		crate::acp::take_turn(&self.store, outside, turn).await
 	}
 }
+
+#[cfg(test)]
+mod tests;

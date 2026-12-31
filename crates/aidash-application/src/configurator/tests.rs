@@ -1073,6 +1073,66 @@ async fn a_connection_that_is_lost_leaves_no_call_of_unknown_cost() {
 	.await;
 }
 
+/// Without this the next prompt would go out with the same key, and nobody would hear of it.
+#[rstest]
+#[case::nobody_else_is_there(None, ActionCard::BootstrapConnection)]
+#[case::another_account_is_there(
+	Some("google"),
+	ActionCard::ApprovePayer {
+		from: EnginePayer::Anthropic,
+		to: engine("Gemini 4 Neon", EnginePayer::Google),
+		reason: PayerLoss::Disconnected,
+	}
+)]
+#[tokio::test]
+async fn a_key_that_its_maker_refuses_has_to_be_given_again(
+	#[case] other: Option<&str>,
+	#[case] card: ActionCard,
+) {
+	let mut state = bare(TenantKind::Shared);
+	let key = connect(&mut state, "anthropic", "Claude");
+	let other = other.map(|provider| connect(&mut state, provider, provider));
+	let world = World::of(state);
+	OutsideTx::test_root(async |outside| {
+		let answer = world.turn(outside, "Hello", [refuses_the_key()]).await;
+		assert!(
+			answer
+				.body
+				.starts_with("This turn stopped early. The provider does not accept the key."),
+			"{}",
+			answer.body
+		);
+		assert_eq!(answer.action_cards, [card]);
+		let state = world.tenant();
+		let connection = state.registry.connection(key).unwrap();
+		assert_eq!(connection.state, ConnectionState::NeedsReconnection);
+		assert_eq!(status_of(&state).ready, other.is_some());
+		assert!(other.is_none_or(|id| state.registry.connection(id).unwrap().is_active()));
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn a_refused_key_of_the_operator_leaves_those_of_the_tenant_alone() {
+	let mut state = bare(TenantKind::Shared);
+	let key = connect(&mut state, "anthropic", "Claude");
+	lend(&mut state);
+	let world = World::of(state);
+	OutsideTx::test_root(async |outside| {
+		let answer = world.turn(outside, "Hello", [refuses_the_key()]).await;
+		assert!(matches!(
+			&answer.action_cards[..],
+			[ActionCard::ApprovePayer {
+				from: EnginePayer::Deployment,
+				reason: PayerLoss::Disconnected,
+				..
+			}]
+		));
+		assert!(world.tenant().registry.connection(key).unwrap().is_active());
+	})
+	.await;
+}
+
 /// The Registry does not know the deployment's model, so no Agent and no Run can be given it.
 #[tokio::test]
 async fn nothing_but_the_configurator_reaches_the_deployments_model() {

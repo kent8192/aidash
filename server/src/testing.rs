@@ -12,7 +12,7 @@ use crate::{
 use aidash_application::{
 	self as app, OutsideTx,
 	ports::TenantRepository,
-	registry::{ConnectionState, TenantConnection},
+	registry::{ConnectionState, INFERENCE, TenantConnection},
 	tenants::TenantState,
 	test_support::keyless_model,
 };
@@ -161,7 +161,13 @@ pub(crate) async fn connect(
 					revoked_at: None,
 				},
 				name: format!("service {}", state.registry.connections.len() + 1),
-				provider: "service".into(),
+				// Aidash calls the models of services that it knows, and only of those.
+				provider: if operation == INFERENCE {
+					"openrouter"
+				} else {
+					"service"
+				}
+				.into(),
 				account: None,
 				state: ConnectionState::Active,
 				created_by: Some(owner),

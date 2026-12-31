@@ -277,6 +277,11 @@ impl Error {
 		}
 	}
 
+	/// Whether the provider does not know the key that a model call came with. No time cures that.
+	pub fn refuses_the_key(&self) -> bool {
+		matches!(self, Self::ProviderRejected { status: 401, .. })
+	}
+
 	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
 		match self {
 			Self::ForbiddenBecause(reason) => Some(*reason),
