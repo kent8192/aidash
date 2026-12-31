@@ -28,11 +28,8 @@ mod inference;
 
 /// A wakeup carries no content or authority. A closed receiver falls back to polling.
 async fn wait_for_news(news: &mut watch::Receiver<u64>) {
-	let fallback = tokio::time::sleep(Duration::from_secs(1));
-	tokio::pin!(fallback);
-	tokio::select! {
-		_ = &mut fallback => {}
-		changed = news.changed() => if changed.is_err() { fallback.await; }
+	if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(1), news.changed()).await {
+		tokio::time::sleep(Duration::from_secs(1)).await;
 	}
 }
 

@@ -43,6 +43,62 @@
       "reason": "Step execution runs in spawn_isolated_root; supervisor uses outside sequentially on heartbeat ticks or after step.abort_and_join() (ADR 0234)."
     },
     {
+      "path": "crates/aidash-harness/src/execution/external.rs",
+      "site": "impl Worker::run_job",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "ACP job runs in spawn_isolated_root; supervisor uses outside sequentially on news wakeups or after job.join()/abort_and_join() (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-harness/src/execution/inference.rs",
+      "site": "impl Worker::infer",
+      "kind": "mux",
+      "count": 2,
+      "stage": "permanent",
+      "reason": "Provider inference runs in spawn_isolated_root racing a oneshot cancel channel; supervisor uses outside sequentially on news wakeups or after inference.join() (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/nats/bus.rs",
+      "site": "impl SignalDriver::run",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure Core NATS connection supervisor loop racing shutdown and command channels; no OutsideTx, DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/nats/bus.rs",
+      "site": "impl SignalDriver::session",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure Core NATS session multiplexer racing inbound subscriptions, outbound batcher, and connection lifetime timer; no OutsideTx or DB tx (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/nats/bus.rs",
+      "site": "impl SignalDriver::supervise",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure Core NATS reconnect backoff racing command/shutdown channels; no OutsideTx or DB tx (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/nats/bus/publisher.rs",
+      "site": "impl Outbound::next",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure Core NATS 50ms normal-signal batch timer racing outbound mpsc channel; no OutsideTx or DB tx (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/nats/bus/subscriptions.rs",
+      "site": "impl Subscriptions::next",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure Core NATS subscriber fan-in across active subjects; no OutsideTx or DB tx (ADR 0234)."
+    },
+    {
       "path": "crates/aidash-integrations/src/egress.rs",
       "site": "bridge_response",
       "kind": "mux",

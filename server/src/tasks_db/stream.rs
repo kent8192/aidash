@@ -37,35 +37,44 @@ enum Event {
 	Transition { id: Uuid, task: Uuid },
 }
 
-impl Event {
-	async fn number(self, tx: &mut Tx, workspace: Uuid) -> Result<()> {
-		let (table, id) = match self {
-			Self::Message(id) => ("messages", id),
-			Self::Activity(id) => ("run_activities", id),
-			Self::Transition { id, .. } => ("task_state_events", id),
-		};
+macro_rules! assign_stream_seq {
+	($tx:expr, $table:literal, $id:expr, $workspace:expr) => {{
 		// orm-query-exception: nextval and RETURNING on a row inserted by this transaction.
 		let (sql, args) = Query::update()
-			.table(Alias::new(table))
+			.table(Alias::new($table))
 			.value_expr(
 				Alias::new("stream_seq"),
 				Expr::cust("nextval('public.aidash_stream_seq')"),
 			)
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-			.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(workspace)))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value($id)))
+			.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value($workspace)))
 			.and_where(Expr::col(Alias::new("stream_seq")).eq(0_i64))
 			.returning([Alias::new("stream_seq")])
 			.build(PostgresQueryBuilder);
-		let row = TransactionExecutor::fetch_one(tx, &sql, convert_values(args)).await?;
-		if let Self::Transition { task, .. } = self {
-			Tasks::objects()
-				.filter(Tasks::field_workspace_id().eq(workspace))
-				.filter(Tasks::field_id().eq(task))
-				.update_fields_with_conn(
-					tx,
-					[Tasks::field_stream_seq().assign(row.get::<i64>("stream_seq")?)],
-				)
-				.await?;
+		TransactionExecutor::fetch_one($tx, &sql, convert_values(args)).await?
+	}};
+}
+
+impl Event {
+	async fn number(self, tx: &mut Tx, workspace: Uuid) -> Result<()> {
+		match self {
+			Self::Message(id) => {
+				assign_stream_seq!(tx, "messages", id, workspace);
+			}
+			Self::Activity(id) => {
+				assign_stream_seq!(tx, "run_activities", id, workspace);
+			}
+			Self::Transition { id, task } => {
+				let row = assign_stream_seq!(tx, "task_state_events", id, workspace);
+				Tasks::objects()
+					.filter(Tasks::field_workspace_id().eq(workspace))
+					.filter(Tasks::field_id().eq(task))
+					.update_fields_with_conn(
+						tx,
+						[Tasks::field_stream_seq().assign(row.get::<i64>("stream_seq")?)],
+					)
+					.await?;
+			}
 		}
 		Ok(())
 	}

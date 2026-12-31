@@ -281,11 +281,17 @@ impl terminal::OutcomeSink for Store {
 					.deliverable
 					.map(|c| (c.answer_text, c.artifact_versions))
 					.unwrap_or_else(|| (format!("Task {}", outcome.task.status), Vec::new()));
+				let task_seq = task.last_task_seq() + 1;
 				task.messages.push(Message {
 					id: message_id,
 					workspace_id: outcome.task.workspace_id,
 					task_id: id,
 					author: Author::System,
+					recipient_run_ids: Vec::new(),
+					priority: Default::default(),
+					reason: None,
+					task_seq,
+					goal_revision: None,
 					reply_to_id: None,
 					board_kind: None,
 					body,
