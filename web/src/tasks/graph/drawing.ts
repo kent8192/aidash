@@ -52,8 +52,9 @@ export function drawBack(
     );
 }
 
-/** What a single figure is, in the words of the stylesheet. */
-export function partOf({ members: [node] }: Figure): string {
+/** What a figure is, in the words of the stylesheet. */
+export const partOf = ({ crowd, members: [node] }: Figure): string => {
+  if (crowd) return crowd.of === "artifact" ? "artifact-stack" : "crowd";
   if (node.kind !== "run") return node.kind;
   switch (node.run.role_kind) {
     case "participant":
@@ -63,14 +64,18 @@ export function partOf({ members: [node] }: Figure): string {
     case "dreaming":
       return "dreaming";
   }
-}
+};
 
-export function drawFigure(
+/** Where the pages of a stack lie: two behind, and the one in front. */
+const SHEETS = ["translate(-2,-2)", "translate(1.5,-0.5)"];
+const FRONT = "translate(5,1)";
+
+export const drawFigure = (
   group: One,
   figure: Figure,
   box: Box,
   engine: RunEngine | null,
-): void {
+): void => {
   group.selectAll("*").remove();
   const add = (name: string, className: string) =>
     group.append(name).attr("class", className);
@@ -82,7 +87,7 @@ export function drawFigure(
       .attr("width", size)
       .attr("height", size)
       .attr("rx", corner);
-  const part = figure.crowd ? "crowd" : partOf(figure);
+  const part = partOf(figure);
   const [node] = figure.members;
 
   if (node.kind === "run" && !figure.crowd) {
@@ -153,6 +158,17 @@ export function drawFigure(
       add("path", "glyph").attr("d", shapes.fold);
       add("text", "number").attr("y", 7);
       break;
+    case "artifact-stack": {
+      for (const sheet of SHEETS)
+        add("path", "shape sheet")
+          .attr("d", shapes.page)
+          .attr("transform", sheet);
+      add("path", "shape").attr("d", shapes.page).attr("transform", FRONT);
+      add("path", "glyph").attr("d", shapes.fold).attr("transform", FRONT);
+      // In the middle of the page in front.
+      add("text", "number").attr("x", 5).attr("y", 8);
+      break;
+    }
     case "candidate":
       add("path", "shape").attr("d", shapes.hexagon);
       add("text", "number").attr("y", 4.5);
@@ -190,17 +206,21 @@ export function drawFigure(
   badge.append("path");
   add("text", "name");
   add("text", "note");
-}
+};
 
 // What changes from moment to moment ---------------------------------------
 
 /** The number inside a figure. */
-export function numberOn({ members: [node] }: Figure, look: Look): string {
-  if (look.kind === "crowd") return String(look.entered);
+export const numberOn = (
+  { crowd, members: [node] }: Figure,
+  look: Look,
+): string => {
+  if (look.kind === "crowd")
+    return crowd?.of === "artifact" ? `×${look.entered}` : String(look.entered);
   if (look.kind === "artifact") return String(look.version);
   if (node.kind === "candidate") return String(node.number);
   return node.kind === "question" ? "?" : "";
-}
+};
 
 export function drawLabel(
   group: One,

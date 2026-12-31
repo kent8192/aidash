@@ -405,7 +405,7 @@ function Picture({
 }
 
 /** What the pointer rests on in the picture. */
-function PointedCard({
+const PointedCard = ({
   scene: { story, cast, words },
   at,
   pointed: { on, x, y },
@@ -413,7 +413,7 @@ function PointedCard({
   scene: Scene;
   at: number;
   pointed: Point & { on: Picked };
-}) {
+}) => {
   if ("event" in on)
     return (
       <TipCard
@@ -437,11 +437,11 @@ function PointedCard({
       tip={{
         x,
         y,
-        title: words.name(figure),
+        title: words.name(figure, look),
         lines: entered
           ? [...new Set([state, note])].filter(Boolean)
           : [words.later],
       }}
     />
   );
-}
+};

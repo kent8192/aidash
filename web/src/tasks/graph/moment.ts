@@ -7,6 +7,7 @@ import type {
 } from "../../api/types.ts";
 import { finerWait } from "../model.ts";
 import type {
+  ArtifactNode,
   CandidateNode,
   ClaimNode,
   ConsentNode,
@@ -130,6 +131,23 @@ export function isPending(
 ): boolean {
   return settled === null || at < settled;
 }
+
+/** The Artifacts that were there by then, the one updated last first. */
+export const newestArtifacts = (
+  nodes: readonly StoryNode[],
+  at: number,
+): ArtifactNode[] => {
+  const updated = ({ versions }: ArtifactNode) =>
+    Math.max(
+      ...versions
+        .map(({ created_at }) => Date.parse(created_at))
+        .filter((time) => time <= at),
+    );
+  return joinedBy(
+    nodes.filter((node) => node.kind === "artifact"),
+    at,
+  ).sort((left, right) => updated(right) - updated(left));
+};
 
 /** Those of some nodes that had entered the story by then. */
 export function joinedBy<Node extends { born: number }>(

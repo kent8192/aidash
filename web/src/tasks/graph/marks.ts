@@ -38,6 +38,8 @@ export const badges: Record<Badge, string> = {
   question: "M-1.9 -1.6 A2 2 0 1 1 0.6 0.4 C0 0.6 0 1 0 1.4 M0 3.4 V3.5",
   /** A wrench. */
   tool: "M-3.4 3.4 L0 0 M3.7 -1.5 A2.2 2.2 0 1 1 1.5 -3.7",
+  /** An arrow that leaves through the open side of a bracket. */
+  exit: "M-0.8 -3.4 H-3.4 V3.4 H-0.8 M-1.2 0 H3.6 M1.6 -2 L3.6 0 L1.6 2",
 };
 
 /** How each layer's lines differ besides their colour. */

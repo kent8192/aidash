@@ -1,4 +1,4 @@
-import { bisectLeft, cumsum, extent, max, mean, range, sum } from "d3";
+import { bisectLeft, cumsum, extent, max, mean, min, range, sum } from "d3";
 import type { Cast, Figure, Link } from "./cast.ts";
 import { TASK, type RunNode } from "./story.ts";
 
@@ -43,8 +43,9 @@ const CROWD_ROOM = 124;
 const CROWD_SPREAD = 0.17;
 
 /** The outline of a figure without its name. */
-export function boxOf(figure: Figure, height: number, name: number): Box {
+export const boxOf = (figure: Figure, height: number, name: number): Box => {
   const [node] = figure.members;
+  if (figure.crowd?.of === "artifact") return { w: 30, h: 28 };
   if (figure.crowd) {
     const r = crowdRadius(figure.members.length, height);
     return { w: 2 * r, h: 2 * r };
@@ -68,7 +69,7 @@ export function boxOf(figure: Figure, height: number, name: number): Box {
     case "consent":
       return { w: 28, h: 28 };
   }
-}
+};
 /** A cluster grows a little with what it holds; its number tells the rest. */
 function crowdRadius(count: number, height: number): number {
   return Math.min(Math.max(CROWD_SPREAD * height, 24), 20 + Math.sqrt(count));
@@ -99,12 +100,12 @@ export function layoutOf(
   }
 }
 
-function arrange(
+const arrange = (
   cast: Cast,
   size: { width: number; height: number },
   scale: number,
   nameWidth: (figure: Figure) => number,
-): { layout: Layout; settled: boolean } {
+): { layout: Layout; settled: boolean } => {
   const parts = partsOf(cast.figures);
   const crew = seat(parts.runs);
   const boxes = (height: number) => (figure: Figure) =>
@@ -246,11 +247,14 @@ function arrange(
     figures: Figure[],
     at: { x: number; middle?: number; gap: number; side: Place["side"] },
     room: number,
-  ) => {
+    /** Returns whether there was room for the names. */
+  ): boolean => {
     const middle = at.middle ?? centre.y;
     const free = height - 24;
-    // Beside a cluster there is no room for its name.
-    const sideOf = ({ crowd }: Figure) => (crowd ? "below" : at.side);
+    // Beside a cluster there is no room for its name, but a stack of Artifacts
+    // is as small as one of them.
+    const sideOf = ({ crowd }: Figure) =>
+      crowd && crowd.of !== "artifact" ? "below" : at.side;
     const heights = figures.map(
       (figure) => boxFor(figure).h + (sideOf(figure) === "below" ? NAME : 0),
     );
@@ -265,12 +269,13 @@ function arrange(
         const { w, h } = boxFor(figure);
         const side = sideOf(figure);
         // Beside icons with their names, a cluster starts where they start.
-        const x = side === at.side ? at.x : at.x + w / 2 - 10;
+        const x =
+          side === at.side ? at.x + indentOf(figure) : at.x + w / 2 - 10;
         const own = figure.crowd ? Math.max(CROWD_ROOM, room) : room;
         put(figure, { x, y: top + h / 2 }, side, own);
         top += heights[index] + gap;
       });
-      return;
+      return true;
     }
     // Too many to be named one by one.
     const rows = Math.max(1, Math.floor(free / 34));
@@ -282,6 +287,7 @@ function arrange(
       const y = middle + ((index % rows) - (inColumn - 1) / 2) * 34;
       put(figure, { x, y }, at.side, 0);
     });
+    return false;
   };
   if (clustered)
     column(
@@ -291,7 +297,7 @@ function arrange(
     );
   column(parts.people, { x: 46, gap: 14, side: "below" }, 84);
   column(parts.asks, { x: width * 0.155, gap: 8, side: "below" }, 96);
-  column(
+  const artifactsNamed = column(
     parts.artifacts,
     { x: width * 0.69, gap: 20, side: "right" },
     // Up to where the names of the candidates begin.
@@ -324,17 +330,19 @@ function arrange(
   for (const { figure, y } of placed)
     put(figure, { x: width - 42, y: Math.max(32, y - over) }, "below", 78);
 
-  const settled = loosen(
-    cast.figures.map((figure) => ({
-      figure,
-      box: boxFor(figure),
-      name: nameWidth(figure),
-    })),
-    places,
-    { width, height },
-  );
-  return { layout: { width, height, places, sectors }, settled };
-}
+  const standing = cast.figures.map((figure) => ({
+    figure,
+    box: boxFor(figure),
+    name: nameWidth(figure),
+  }));
+  const settled = loosen(standing, places, { width, height });
+  if (settled && artifactsNamed) straighten(parts.artifacts, standing, places);
+  return {
+    layout: { width, height, places, sectors },
+    // An Artifact without its name says nothing.
+    settled: settled && artifactsNamed,
+  };
+};
 
 export type Area = { x0: number; x1: number; y0: number; y1: number };
 export const meet = (a: Area, b: Area) =>
@@ -410,6 +418,36 @@ function loosen(
   }
   return false;
 }
+
+/** The pages behind the one in front take room on the left of a stack. */
+const indentOf = ({ crowd }: Figure): number =>
+  crowd?.of === "artifact" ? -5 : 0;
+/**
+ * Puts the Artifacts in one line again after some of them made way for a
+ * neighbour, unless that would cover something.
+ */
+const straighten = (
+  artifacts: Figure[],
+  standing: Standing[],
+  places: Map<string, Place>,
+): void => {
+  const before = artifacts.flatMap((figure) => {
+    const place = places.get(figure.id);
+    return place ? [{ place, x: place.x, indent: indentOf(figure) }] : [];
+  });
+  const line = min(before, ({ x, indent }) => x - indent);
+  if (line === undefined) return;
+  for (const { place, indent } of before) place.x = line + indent;
+  const areas = standing.flatMap(({ figure, box, name }) => {
+    const place = places.get(figure.id);
+    return place ? [areaOf(place, box, name)] : [];
+  });
+  const covered = areas.some(
+    (one, index) =>
+      one.x0 < 0 || areas.slice(index + 1).some((other) => meet(one, other)),
+  );
+  if (covered) for (const { place, x } of before) place.x = x;
+};
 
 function partsOf(figures: Figure[]) {
   const pick = (test: (figure: Figure) => boolean) => figures.filter(test);

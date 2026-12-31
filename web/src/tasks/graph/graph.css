@@ -232,6 +232,10 @@
     --badge: var(--destructive);
     display: inline;
   }
+  .is-exit {
+    --badge: var(--muted-foreground);
+    display: inline;
+  }
   .is-pause,
   .is-alert,
   .is-question {
@@ -342,12 +346,38 @@
     opacity: 0.18;
   }
 }
+/* Between turns a Run is still there: solid and clear, but nothing moves. */
+.task-graph .between {
+  opacity: 1;
+
+  .shape {
+    fill: var(--raised);
+    stroke: color-mix(in srgb, var(--brand-mark) 55%, var(--border-strong));
+    stroke-width: 1.75;
+  }
+  .glyph {
+    opacity: 0.88;
+  }
+  .glyph.solid {
+    fill: var(--foreground);
+  }
+  .glyph:not(.solid) {
+    stroke: var(--foreground);
+  }
+}
 .task-graph .stalled .shape,
 .task-graph .waiting:not(.task) .shape {
   stroke: var(--warning);
 }
+/* It has left for good; one that failed is "failed" instead. */
 .task-graph .ended {
-  opacity: 0.42;
+  opacity: 0.5;
+
+  .shape {
+    fill: var(--background);
+    stroke: var(--border-strong);
+    stroke-dasharray: 3 3;
+  }
 }
 .task-graph .failed:not(.task) {
   opacity: 0.75;
@@ -388,7 +418,8 @@
     }
   }
 }
-.task-graph .artifact {
+.task-graph .artifact,
+.task-graph .artifact-stack {
   .shape,
   .glyph {
     stroke: var(--graph-artifact);
