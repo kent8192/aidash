@@ -207,6 +207,7 @@ fn every_operation_has_its_own_id_and_names_only_schemas_that_exist() {
 	let document = document();
 	let mut found = BTreeSet::new();
 	references(&document["paths"], &mut found);
+	references(&document["components"]["schemas"], &mut found);
 	assert!(found.len() > 60);
 	for name in found {
 		let name = name.strip_prefix("#/components/schemas/").unwrap();

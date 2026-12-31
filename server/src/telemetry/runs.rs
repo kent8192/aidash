@@ -6,11 +6,36 @@ use aidash_application::{
 	coordination::{CountedCall, RunCensus, WorkspaceState},
 };
 use aidash_domain::{
-	HarnessKind, RunAlertKind, RunCondition,
+	HarnessKind, RunActivityKind, RunAlertKind, RunCondition, RunId,
 	budgets::{Purpose, ReservationState},
+	ids::NoticeId,
+	notice::NoticeException,
 };
 use chrono::{DateTime, Duration, Utc};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+
+pub(super) const NOTICE_SECONDS: &str = "aidash_notice_delivery_duration_seconds";
+pub(super) const NOTICE_BOUNDS: &[f64] = &[
+	0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
+];
+
+pub(crate) fn deferred(context: &Value) -> u64 {
+	context["acp"]["open"]["deferred_urgent_count"]
+		.as_u64()
+		.unwrap_or_default()
+}
+
+pub(crate) fn presentation_latency(payload: &Map<String, Value>) -> Option<i64> {
+	let presented = payload.get("presented_at").is_some_and(Value::is_string)
+		|| payload
+			.get("delivery_state")
+			.is_some_and(|s| s == "presented");
+	payload
+		.get("latency_ms")?
+		.as_i64()
+		.filter(|ms| presented && *ms >= 0)
+}
 
 pub(super) const REPLY_SECONDS: &str = "aidash_model_reply_duration_seconds";
 /// A reply takes from a second to many minutes. An alert begins at five of them.
@@ -27,6 +52,10 @@ pub(crate) struct Counted {
 	/// Input and output tokens.
 	tokens: BTreeMap<Purpose, (u64, u64)>,
 	cost: BTreeMap<Purpose, u64>,
+	deliveries: BTreeMap<(RunId, NoticeId), i64>,
+	interruptions: u64,
+	downgrades: u64,
+	deferrals: u64,
 }
 
 impl Counted {
@@ -37,6 +66,42 @@ impl Counted {
 	) -> Result<Self> {
 		let mut counted = Self::default();
 		for task in state.tasks.values() {
+			let prior = before.tasks.get(&task.task.id);
+			// The cancellation and the later presentation both mention the interruption.
+			// Only the first commit changes the durable Inbox.
+			for (run, inbox) in &task.inboxes {
+				let was = prior.and_then(|t| t.inboxes.get(run));
+				counted.interruptions += inbox
+					.interruptions
+					.len()
+					.saturating_sub(was.map_or(0, |i| i.interruptions.len()))
+					as u64;
+				for (seq, outcome) in &inbox.exceptions {
+					if matches!(outcome, NoticeException::Downgraded { .. })
+						&& !matches!(
+							was.and_then(|i| i.exceptions.get(seq)),
+							Some(NoticeException::Downgraded { .. })
+						) {
+						counted.downgrades += 1;
+					}
+				}
+			}
+			for (run, context) in &task.contexts {
+				let old = prior.and_then(|t| t.contexts.get(run)).map_or(0, deferred);
+				counted.deferrals += deferred(context).saturating_sub(old);
+			}
+			for step in &task.activities {
+				if step.activity_kind == RunActivityKind::NoticeDelivered
+					&& let Some(ms) = presentation_latency(&step.payload)
+					&& let Some(id) = step
+						.payload
+						.get("notice_id")
+						.and_then(Value::as_str)
+						.and_then(|s| s.parse().ok())
+				{
+					counted.deliveries.entry((step.run_id, id)).or_insert(ms);
+				}
+			}
 			counted.calls.extend(&task.counted_calls);
 			counted.replies.extend(
 				task.counted_replies
@@ -81,6 +146,18 @@ impl Counted {
 	}
 
 	pub(crate) fn record(self) {
+		for ms in self.deliveries.into_values() {
+			metrics::histogram!(NOTICE_SECONDS).record(ms as f64 / 1000.0);
+		}
+		for (name, count) in [
+			("aidash_notice_interruptions_total", self.interruptions),
+			("aidash_notice_downgrades_total", self.downgrades),
+			("aidash_notice_deferrals_total", self.deferrals),
+		] {
+			if count > 0 {
+				metrics::counter!(name).increment(count);
+			}
+		}
 		for call in self.calls {
 			let outcome = if call.failed { "failed" } else { "succeeded" };
 			metrics::counter!(
@@ -119,9 +196,30 @@ impl Counted {
 	}
 }
 
+/// Older surveys combine every wait into one phase. They cannot report a Peer Wait count.
+pub(crate) trait Census {
+	fn counts(&self) -> (&RunCensus, Option<u64>);
+}
+
+impl Census for RunCensus {
+	fn counts(&self) -> (&RunCensus, Option<u64>) {
+		(self, None)
+	}
+}
+
+impl Census for (RunCensus, u64) {
+	fn counts(&self) -> (&RunCensus, Option<u64>) {
+		(&self.0, Some(self.1))
+	}
+}
+
 /// Every Worker counts the Runs of the whole deployment, so take the largest of their values and
 /// not the sum. What nobody does any more has to fall back to zero, so each series is always set.
-pub(crate) fn record_census(census: &RunCensus) {
+pub(crate) fn record_census(census: &impl Census) {
+	let (census, peers) = census.counts();
+	if let Some(peers) = peers {
+		metrics::gauge!("aidash_peer_waiting_runs").set(peers as f64);
+	}
 	for condition in RunCondition::ALL {
 		for harness in HarnessKind::ALL {
 			let count = census.runs.get(&(*condition, *harness)).copied();

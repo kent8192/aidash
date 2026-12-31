@@ -163,6 +163,7 @@ fn initialize_metrics(providers: &Providers) {
 		);
 		recorder.set_histogram_bounds(EXTERNAL_AGENT_HISTOGRAMS.into_iter(), EXTERNAL_AGENT_BOUNDS);
 		recorder.set_histogram_bounds(std::iter::once(runs::REPLY_SECONDS), runs::REPLY_BOUNDS);
+		recorder.set_histogram_bounds(std::iter::once(runs::NOTICE_SECONDS), runs::NOTICE_BOUNDS);
 		// A recorder installed earlier (an embedding host's, or a test's) wins.
 		metrics::set_global_recorder(recorder).is_err() || providers.exports_metrics
 	});

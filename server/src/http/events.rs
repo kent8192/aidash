@@ -1,70 +1,107 @@
-//! The stream of a Workspace or a Task. A cursor names the last Message and the last step that
-//! arrived, so a reader goes on where it stopped. The session and the access of the reader are
-//! checked again before every delivery.
+//! Resume committed Workspace and Task events in publication order (ADR 0220, ADR 0294).
+//! Mutable Task rows carry no new cursor. Recheck the session and access on every poll.
 use super::*;
+use crate::{
+	models::{Messages, RunActivities, TaskRuns, TaskStateEvents},
+	store::tenants as membership,
+	tasks_db,
+};
 use aidash_application::coordination::TaskState;
-use aidash_domain::{Message, TaskId, ids::MessageId};
+use aidash_domain::{Message, TaskId};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
-use std::{
-	collections::{HashMap, HashSet},
-	convert::Infallible,
-	fmt::Write,
-	str::FromStr,
-	time::Duration,
-};
+use reinhardt::db::orm::{AtomicTransaction as Tx, Model};
+use std::{collections::HashMap, convert::Infallible, fmt::Write, str::FromStr, time::Duration};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Default)]
-struct Cursor {
-	message: Option<MessageId>,
-	step: Option<Uuid>,
+const PAGE: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cursor {
+	Sequence(i64),
+	Legacy {
+		message: Option<Uuid>,
+		step: Option<Uuid>,
+	},
 }
 
 impl FromStr for Cursor {
 	type Err = Error;
 
 	fn from_str(text: &str) -> Result<Self> {
+		let invalid = || Error::Invalid("invalid event cursor".into());
+		if let Some(seq) = text.strip_prefix("s.") {
+			return seq
+				.parse::<i64>()
+				.ok()
+				.filter(|seq| *seq >= 0)
+				.map(Self::Sequence)
+				.ok_or_else(invalid);
+		}
 		let (message, step) = text.split_once('.').unwrap_or((text, "-"));
-		Ok(Self {
-			message: match message {
-				"-" => None,
-				id => Some(id.parse()?),
-			},
-			step: match step {
-				"-" => None,
-				id => Some(
-					Uuid::parse_str(id)
-						.map_err(|_| Error::Invalid("invalid event cursor".into()))?,
-				),
-			},
+		let parse = |id: &str| {
+			(id != "-")
+				.then(|| Uuid::parse_str(id).map_err(|_| invalid()))
+				.transpose()
+		};
+		Ok(Self::Legacy {
+			message: parse(message)?,
+			step: parse(step)?,
 		})
 	}
 }
 
-impl std::fmt::Display for Cursor {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self.message {
-			Some(id) => write!(f, "{id}.")?,
-			None => f.write_str("-.")?,
+macro_rules! scoped {
+	($model:ident, $ws:expr, $task:expr) => {{
+		let mut query = $model::objects().filter($model::field_workspace_id().eq($ws.get()));
+		if let Some(id) = $task {
+			query = query.filter($model::field_task_id().eq(id.get()));
 		}
-		match self.step {
-			Some(id) => write!(f, "{id}"),
-			None => f.write_str("-"),
+		query
+	}};
+}
+
+impl Cursor {
+	async fn resolve(self, tx: &mut Tx, ws: WorkspaceId, task: Option<TaskId>) -> Result<i64> {
+		let (message, step) = match self {
+			Self::Sequence(seq) => return Ok(seq),
+			Self::Legacy { message, step } => (message, step),
+		};
+		let mut after = 0;
+		if let Some(id) = message {
+			after = scoped!(Messages, ws, task)
+				.filter(Messages::field_id().eq(id))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.map_or(0, |m| m.stream_seq);
 		}
+		if let Some(id) = step {
+			let last = scoped!(RunActivities, ws, task)
+				.filter(RunActivities::field_id().eq(id))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.map_or(0, |a| a.stream_seq);
+			after = after.max(last);
+		}
+		Ok(after)
 	}
 }
 
-/// What there is to tell now.
+struct Event {
+	seq: i64,
+	name: &'static str,
+	data: Value,
+}
+
+#[derive(Default)]
 struct News {
-	messages: Vec<Message>,
-	steps: Vec<(Uuid, Value)>,
+	events: Vec<Event>,
 	rows: Vec<Row>,
 	state: Option<State>,
 }
 
-/// A claim, an Artifact, a candidate or a judgment as it is now. A later one with the same id
-/// replaces it.
 struct Row {
 	event: &'static str,
 	id: String,
@@ -87,7 +124,15 @@ fn rows(task: &TaskState) -> Result<Vec<Row>> {
 	});
 	let candidates = task.candidates.iter().map(|c| row("candidate", c.id, c));
 	let judgments = task.judgments.iter().map(|j| row("judgment", j.id, j));
+	let notices = tasks::notices(task).into_iter().map(|notice| {
+		row(
+			"notice",
+			format!("{}:{}", notice.run_id, notice.id),
+			&notice,
+		)
+	});
 	claims
+		.chain(notices)
 		.chain(artifacts)
 		.chain(candidates)
 		.chain(judgments)
@@ -100,136 +145,211 @@ struct State {
 	seen_as: String,
 }
 
+async fn published(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	task: Option<TaskId>,
+	after: i64,
+) -> Result<Vec<Event>> {
+	// READ COMMITTED gives each SELECT its own snapshot. Fix a visible upper bound before
+	// reading any page so a later activity cannot advance past a concurrent Message.
+	macro_rules! latest {
+		($model:ident) => {
+			scoped!($model, ws, task)
+				.filter($model::field_stream_seq().gt(after))
+				.order_by(&["-stream_seq"])
+				.limit(1)
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.map_or(after, |r| r.stream_seq)
+		};
+	}
+	let through = latest!(Messages)
+		.max(latest!(RunActivities))
+		.max(latest!(TaskStateEvents));
+	if through == after {
+		return Ok(vec![]);
+	}
+	macro_rules! page {
+		($model:ident) => {
+			scoped!($model, ws, task)
+				.filter($model::field_stream_seq().gt(after))
+				.filter($model::field_stream_seq().lte(through))
+				.order_by(&["stream_seq"])
+				.limit(PAGE)
+				.all_with_executor(tx)
+				.await?
+		};
+	}
+	let mut events = Vec::new();
+	for row in page!(Messages) {
+		events.push(message_event(row)?);
+	}
+	for row in page!(RunActivities) {
+		let mut data = tasks::step(&row);
+		if task.is_none() {
+			data["task_id"] = json!(row.task_id);
+		}
+		events.push(Event {
+			seq: row.stream_seq,
+			name: "activity",
+			data,
+		});
+	}
+	for row in page!(TaskStateEvents) {
+		events.push(Event {
+			seq: row.stream_seq,
+			name: "state",
+			data: json!({
+				"task_id":row.task_id,
+				"status":row.status,
+				"current_goal_revision":row.current_goal_revision,
+				"runs_updated_at":row.recorded_at
+			}),
+		});
+	}
+	events.sort_unstable_by_key(|event| event.seq);
+	events.truncate(PAGE);
+	Ok(events)
+}
+
+fn message_event(row: Messages) -> Result<Event> {
+	let seq = row.stream_seq;
+	let message: Message = serde_json::from_value(serde_json::to_value(row)?)?;
+	Ok(Event {
+		seq,
+		name: "message",
+		data: serde_json::to_value(message)?,
+	})
+}
+
+async fn snapshot(tx: &mut Tx, ws: WorkspaceId, id: TaskId) -> Result<(Vec<Row>, State)> {
+	let workspace = membership::read_workspace(tx, ws).await?;
+	let tenant = membership::read_tenant(tx, workspace.tenant_id).await?;
+	let mut state = WorkspaceState::new(tenant, workspace);
+	Box::pin(tasks_db::load(tx, &mut state, Some(id))).await?;
+	let shown = state.task(id)?;
+	let runs: Vec<_> = shown
+		.runs
+		.values()
+		.map(|run| json!([run.id, run.phase, run.wait_reason, run.peer_wait]))
+		.collect();
+	let changed = scoped!(TaskRuns, ws, Some(id))
+		.order_by(&["-updated_at"])
+		.limit(1)
+		.all_with_executor(tx)
+		.await?
+		.pop()
+		.map_or(shown.task.updated_at, |r| r.updated_at);
+	let event = json!({
+		"status": shown.task.status,
+		"current_goal_revision": shown.task.current_goal_revision,
+		"runs_updated_at": changed,
+	});
+	let seen_as = json!([shown.task.status, shown.task.current_goal_revision, runs]).to_string();
+	Ok((rows(shown)?, State { event, seen_as }))
+}
+
 async fn news(
 	store: &Store,
 	req: &Request,
 	ws: WorkspaceId,
 	task: Option<TaskId>,
-	after: Option<Uuid>,
+	cursor: Cursor,
+	streams: bool,
 ) -> Result<News> {
 	database::run_owner(database::run_root(async |outside| {
 		let by = identity::authenticate(store, outside, req).await?;
-		let (messages, rows, state) = store
-			.read_workspace(outside, ws, move |state, _| {
-				state.access(by.person)?;
-				let mut messages: Vec<Message> = match task {
-					Some(id) => state.task(id)?.messages.clone(),
-					None => state
-						.tasks
-						.values()
-						.flat_map(|t| t.messages.iter().cloned())
-						.collect(),
+		store
+			.workspace_tx(outside, ws, async |tx| {
+				membership::access(tx, ws, by.person).await?;
+				let after = cursor.resolve(tx, ws, task).await?;
+				if !streams {
+					return list(tx, ws, task, after).await;
+				}
+				let events = Box::pin(published(tx, ws, task, after)).await?;
+				let mut news = News {
+					events,
+					..Default::default()
 				};
-				messages.sort_by_key(|m| (m.created_at, m.id));
-				let Some(id) = task else {
-					return Ok((messages, Vec::new(), None));
-				};
-				let shown = state.task(id)?;
-				let runs: Vec<_> = shown
-					.runs
-					.values()
-					.map(|run| json!([run.id, run.phase, run.wait_reason]))
-					.collect();
-				let claims: Vec<_> = shown
-					.claims
-					.iter()
-					.map(|c| json!([c.id, c.claim_generation, c.released_at, c.waiting_run_ids]))
-					.collect();
-				let candidates: Vec<_> = shown
-					.candidates
-					.iter()
-					.map(|c| json!([c.id, c.status]))
-					.collect();
-				let judgments: Vec<_> = shown
-					.judgments
-					.iter()
-					.map(|j| json!([j.id, j.state]))
-					.collect();
-				let event = json!({
-					"status": shown.task.status,
-					"current_goal_revision": shown.task.current_goal_revision,
-				});
-				let seen_as = json!([
-					event,
-					runs,
-					claims,
-					candidates,
-					judgments,
-					shown.artifacts.len(),
-					shown.withdrawn.len(),
-				])
-				.to_string();
-				Ok((messages, rows(shown)?, Some(State { event, seen_as })))
+				if let Some(id) = task
+					&& news.events.len() < PAGE
+				{
+					let (rows, state) = Box::pin(snapshot(tx, ws, id)).await?;
+					news.rows = rows;
+					news.state = Some(state);
+				}
+				Ok(news)
 			})
-			.await?;
-		let (steps, changed) = match task {
-			Some(id) => tasks::steps(store, outside, ws, id, after).await?,
-			None => Default::default(),
-		};
-		let state = state.map(|mut state| {
-			state.event["runs_updated_at"] = json!(changed);
-			state
-		});
-		Ok(News {
-			messages,
-			steps,
-			rows,
-			state,
-		})
+			.await
 	}))
 	.await
 }
 
-/// What a reader has been told so far.
+async fn list(tx: &mut Tx, ws: WorkspaceId, task: Option<TaskId>, after: i64) -> Result<News> {
+	if let Some(id) = task {
+		use crate::models::Tasks;
+		if Tasks::objects()
+			.filter(Tasks::field_workspace_id().eq(ws.get()))
+			.filter(Tasks::field_id().eq(id.get()))
+			.all_with_executor(tx)
+			.await?
+			.is_empty()
+		{
+			return Err(Error::NotFound("Task".into()));
+		}
+	}
+	let events = scoped!(Messages, ws, task)
+		.filter(Messages::field_stream_seq().gt(after))
+		.order_by(&["stream_seq"])
+		.all_with_executor(tx)
+		.await?
+		.into_iter()
+		.map(message_event)
+		.collect::<Result<Vec<_>>>()?;
+	Ok(News {
+		events,
+		..Default::default()
+	})
+}
+
 #[derive(Default)]
 struct Reader {
-	cursor: Cursor,
-	/// Steps that may be found once more, because their ids are close to the newest one.
-	steps: HashSet<Uuid>,
-	/// What was told of each row last.
 	rows: HashMap<(&'static str, String), String>,
 	state: String,
 }
 
 impl Reader {
-	/// The events that are new to this reader. Every one of them moves the cursor.
-	fn tell(&mut self, news: &News) -> serde_json::Result<String> {
+	fn tell(&mut self, news: News) -> String {
 		let mut text = String::new();
-		let mut say = |cursor: Cursor, event: &str, data: String| {
-			// Writing to a String cannot fail.
-			let _ = write!(text, "id: {cursor}\nevent: {event}\ndata: {data}\n\n");
-		};
-		let from = self
-			.cursor
-			.message
-			.and_then(|id| news.messages.iter().position(|m| m.id == id))
-			.map_or(0, |at| at + 1);
-		for message in &news.messages[from..] {
-			self.cursor.message = Some(message.id);
-			say(self.cursor, "message", serde_json::to_string(message)?);
+		let mut transition = false;
+		for Event { seq, name, data } in news.events {
+			transition |= name == "state";
+			let _ = writeln!(text, "id: s.{seq}\nevent: {name}\ndata: {data}\n");
 		}
-		for (id, step) in &news.steps {
-			if self.steps.contains(id) {
-				continue;
+		// Full pages of committed events have no snapshot. Keep the last rows until
+		// the next snapshot can distinguish a withdrawal from a delayed refresh.
+		if news.state.is_none() && news.rows.is_empty() {
+			return text;
+		}
+		let previous = std::mem::replace(&mut self.rows, HashMap::with_capacity(news.rows.len()));
+		let mut changed = previous.len() != news.rows.len();
+		for Row { event, id, data } in news.rows {
+			let key = (event, id);
+			if previous.get(&key) != Some(&data) {
+				let _ = writeln!(text, "event: {event}\ndata: {data}\n");
+				changed = true;
 			}
-			self.cursor.step = self.cursor.step.max(Some(*id));
-			say(self.cursor, "activity", step.to_string());
+			self.rows.insert(key, data);
 		}
-		self.steps = news.steps.iter().map(|(id, _)| *id).collect();
-		for Row { event, id, data } in &news.rows {
-			let told = self.rows.entry((event, id.clone())).or_default();
-			if told != data {
-				told.clone_from(data);
-				say(self.cursor, event, data.clone());
+		if let Some(state) = news.state {
+			if !transition && (changed || self.state != state.seen_as) {
+				let _ = writeln!(text, "event: state\ndata: {}\n", state.event);
 			}
+			self.state = state.seen_as;
 		}
-		if let Some(state) = &news.state
-			&& state.seen_as != self.state
-		{
-			self.state.clone_from(&state.seen_as);
-			say(self.cursor, "state", state.event.to_string());
-		}
-		Ok(text)
+		text
 	}
 }
 
@@ -268,29 +388,33 @@ pub(super) async fn respond(store: Store, req: Request) -> Result<transport::Res
 		["api", "workspaces", ws, "events"] => (ws.parse()?, None),
 		_ => return Err(absent()),
 	};
-	let mut reader = Reader {
-		cursor: req
-			.header("last-event-id")
-			.map(str::parse)
-			.transpose()?
-			.unwrap_or_default(),
-		..Reader::default()
-	};
-	let mut latest = news(&store, &req, ws, task, reader.cursor.step).await?;
+	let mut cursor = req
+		.header("last-event-id")
+		.map(str::parse)
+		.transpose()?
+		.unwrap_or(Cursor::Sequence(0));
+	let mut latest = Box::pin(news(&store, &req, ws, task, cursor, streams)).await?;
 	if !streams {
-		return Ok(transport::response(Reply::json(latest.messages)?));
+		let messages: Vec<_> = latest.events.into_iter().map(|e| e.data).collect();
+		return Ok(transport::response(Reply::json(messages)?));
 	}
 	Ok(stream(async_stream::stream! {
+		let mut reader = Reader::default();
 		loop {
-			let Ok(text) = reader.tell(&latest) else { return };
+			let full = latest.events.len() == PAGE;
+			if let Some(last) = latest.events.last() {
+				cursor = Cursor::Sequence(last.seq);
+			}
+			let text = reader.tell(latest);
 			yield Ok(Frame::data(if text.is_empty() {
 				Bytes::from_static(b": current\n\n")
 			} else {
 				Bytes::from(text)
 			}));
-			tokio::time::sleep(Duration::from_secs(1)).await;
-			let after = reader.cursor.step;
-			let Ok(current) = Box::pin(news(&store, &req, ws, task, after)).await else { break };
+			if !full {
+				tokio::time::sleep(Duration::from_secs(1)).await;
+			}
+			let Ok(current) = Box::pin(news(&store, &req, ws, task, cursor, true)).await else { break };
 			latest = current;
 		}
 	}))
@@ -300,63 +424,35 @@ pub(super) async fn respond(store: Store, req: Request) -> Result<transport::Res
 mod tests {
 	use super::*;
 
-	fn found(steps: &[u128]) -> News {
-		News {
-			messages: Vec::new(),
-			steps: steps
-				.iter()
-				.map(|id| (Uuid::from_u128(*id), json!({"step": *id as u64})))
-				.collect(),
-			rows: Vec::new(),
+	#[test]
+	fn only_committed_events_advance_the_cursor() {
+		let snapshot = || News {
 			state: Some(State {
-				event: json!({"status": "active"}),
-				seen_as: format!("{}", steps.len() / 3),
+				event: json!({"status":"active"}),
+				seen_as: "active".into(),
 			}),
-		}
-	}
-
-	#[test]
-	fn a_reader_gets_each_step_once_even_if_it_was_recorded_late() {
-		let mut reader = Reader::default();
-		let first = reader.tell(&found(&[10, 12])).unwrap();
-		assert_eq!(first.matches("event: activity").count(), 2);
-		assert_eq!(first.matches("event: state").count(), 1);
-		let last = Uuid::from_u128(12);
-		assert!(first.contains(&format!("id: -.{last}\nevent: state")));
-		assert_eq!(reader.tell(&found(&[10, 12])).unwrap(), "");
-		let late = reader.tell(&found(&[10, 11, 12])).unwrap();
-		assert!(late.contains(r#"data: {"step":11}"#));
-		assert_eq!(late.matches("event: activity").count(), 1);
-		// The cursor stays at the newest one.
-		assert!(late.contains(&format!("id: -.{last}\n")));
-	}
-
-	#[test]
-	fn a_row_is_told_again_only_when_it_changed() {
+			..Default::default()
+		};
 		let with = |released: bool| News {
-			rows: vec![row("claim", 7, &json!({"id": 7, "released": released})).unwrap()],
-			..found(&[])
+			rows: vec![row("claim", 7, &json!({"id":7,"released":released})).unwrap()],
+			..snapshot()
 		};
 		let mut reader = Reader::default();
-		let first = reader.tell(&with(false)).unwrap();
-		assert!(first.contains("event: claim\ndata: {\"id\":7,\"released\":false}\n\n"));
-		assert_eq!(reader.tell(&with(false)).unwrap(), "");
-		let changed = reader.tell(&with(true)).unwrap();
-		assert_eq!(changed.matches("event: ").count(), 1);
+		assert!(reader.tell(with(false)).contains("event: claim"));
+		assert!(reader.tell(with(false)).is_empty());
+		let changed = reader.tell(with(true));
 		assert!(changed.contains(r#""released":true"#));
+		assert!(!changed.contains("id: "));
+		assert!(reader.tell(News::default()).is_empty());
+		assert!(reader.tell(snapshot()).contains("event: state"));
+		assert!(reader.tell(snapshot()).is_empty());
+		assert!(reader.tell(with(true)).contains("event: claim"));
 	}
 
 	#[test]
-	fn a_cursor_reads_back_and_a_bare_message_is_one() {
-		let message = MessageId::from(Uuid::from_u128(7));
-		let cursor = Cursor {
-			message: Some(message),
-			step: Some(Uuid::from_u128(9)),
-		};
-		let read: Cursor = cursor.to_string().parse().unwrap();
-		assert_eq!((read.message, read.step), (cursor.message, cursor.step));
-		let bare: Cursor = message.to_string().parse().unwrap();
-		assert_eq!((bare.message, bare.step), (Some(message), None));
-		assert!("-.nonsense".parse::<Cursor>().is_err());
+	fn malformed_cursors_do_not_restart_the_stream() {
+		for invalid in ["s.-1", "s.", "s.9223372036854775808", "-.nonsense", "bad"] {
+			assert!(invalid.parse::<Cursor>().is_err());
+		}
 	}
 }

@@ -11,7 +11,7 @@ use aidash_application::{
 	work_claims::ClaimProgress,
 };
 use aidash_domain::{
-	ArtifactVersionRef, BoardEntryKind, RunAuthority, TaskId, WorkspaceId,
+	ArtifactVersionRef, BoardEntryKind, NoticePriority, RunAuthority, TaskId, WorkspaceId,
 	budgets::BudgetMonth,
 	candidate::{GapAnswer, Submission, Submitted},
 	external_operations::ClaimHold,
@@ -35,7 +35,7 @@ mod runs;
 mod timeline;
 pub(crate) use approvals::ReceiptKeys;
 pub(crate) use artifacts::{listed, public, publish, read, read_version};
-pub(crate) use timeline::steps;
+pub(crate) use timeline::{notices, step};
 
 #[cfg(test)]
 mod tests;
@@ -134,38 +134,49 @@ pub(crate) async fn handle(
 				.map_err(semantic)?;
 			Reply::json(value)
 		}
-		_ => {
+		("POST", ["tasks"]) => {
+			require_person(actor)?;
 			let body = req.json()?;
 			let value = store
 				.transact(outside, ws, move |state, now| {
 					admit(state, actor, now)?;
-					match (method, path) {
-						("POST", ["tasks"]) if actor.run.is_none() => {
-							start(state, actor.person, serde_json::from_value(body)?, now)
-						}
-						("POST", ["tasks", id, tail @ ..]) => {
-							let id = id.parse()?;
-							state.task(id)?;
-							match actor.run {
-								Some(auth) if id == auth.task_id && ws == auth.workspace_id => {
-									write_run(state, auth, tail, body, now)
-								}
-								Some(_) => Err(Error::Unauthorized),
-								None => write_person(state, actor.person, id, tail, body, now),
-							}
-						}
-						("POST", ["tasks"]) => Err(Error::Unauthorized),
-						_ => Err(Error::NotFound("Task route".into())),
-					}
+					start(state, actor.person, serde_json::from_value(body)?, now)
 				})
 				.await
 				.map_err(semantic)?;
-			if matches!(path, ["tasks", _, "claims", _, "release"]) {
+			Reply::json(value)
+		}
+		("POST", ["tasks", id, tail @ ..]) => {
+			let id = id.parse()?;
+			if actor
+				.run
+				.is_some_and(|auth| id != auth.task_id || ws != auth.workspace_id)
+			{
+				return Err(Error::Unauthorized.into());
+			}
+			let body = req.json()?;
+			let change = move |state: &mut WorkspaceState, now| {
+				admit(state, actor, now)?;
+				state.task(id)?;
+				match actor.run {
+					Some(auth) => write_run(state, auth, tail, body, now),
+					None => write_person(state, actor.person, id, tail, body, now),
+				}
+			};
+			// Publishing an upload also needs the Workspace's completed upload record.
+			let value = if matches!(tail, ["artifacts"]) {
+				store.transact(outside, ws, change).await
+			} else {
+				store.transact_task(outside, ws, id, change).await
+			}
+			.map_err(semantic)?;
+			if matches!(tail, ["claims", _, "release"]) {
 				Ok(Reply::empty(StatusCode::NO_CONTENT))
 			} else {
 				Reply::json(value)
 			}
 		}
+		_ => Err(Error::NotFound("Task route".into()).into()),
 	}
 }
 
@@ -285,6 +296,11 @@ struct Revise {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Post {
+	#[serde(default)]
+	recipient_run_ids: Vec<RunId>,
+	#[serde(default)]
+	priority: NoticePriority,
+	reason: Option<String>,
 	body: String,
 	reply_to_id: Option<MessageId>,
 	board_kind: Option<BoardEntryKind>,
@@ -304,9 +320,9 @@ enum Response {
 impl Post {
 	fn message(self) -> NewMessage {
 		NewMessage {
-			recipient_run_ids: vec![],
-			priority: Default::default(),
-			reason: None,
+			recipient_run_ids: self.recipient_run_ids,
+			priority: self.priority,
+			reason: self.reason,
 			task_seq: 0,
 			id: Uuid::new_v4().into(),
 			reply_to: self.reply_to_id,
@@ -341,7 +357,10 @@ fn write_person(
 				Some(
 					Response::Preference { candidate_id } | Response::Information { candidate_id },
 				) => {
-					if post.reply_to_id.is_some()
+					if !post.recipient_run_ids.is_empty()
+						|| post.priority != NoticePriority::Normal
+						|| post.reason.is_some()
+						|| post.reply_to_id.is_some()
 						|| post.board_kind.is_some()
 						|| !post.artifact_refs.is_empty()
 					{
