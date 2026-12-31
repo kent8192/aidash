@@ -21,6 +21,7 @@ pub fn worker_demand(
 		all.released_waits = all.released_waits.saturating_add(row.released_waits);
 		all.due_duties = all.due_duties.saturating_add(row.due_duties);
 		all.expired_leases = all.expired_leases.saturating_add(row.expired_leases);
+		all.leftovers = all.leftovers.saturating_add(row.leftovers);
 		all.undelivered_outcomes = all
 			.undelivered_outcomes
 			.saturating_add(row.undelivered_outcomes);
@@ -203,7 +204,7 @@ impl WorkspaceState {
 		now: DateTime<Utc>,
 	) -> Result<()> {
 		for upload in self.files.uploads.values().filter(|u| u.cleanup_due(now)) {
-			units.add(RunDemand::ExpiredLease);
+			units.add_leftover();
 			if upload.completed.is_none() {
 				units.oldest_wait = units.oldest_wait.max(now - upload.expires_at);
 			}
@@ -213,7 +214,7 @@ impl WorkspaceState {
 				&& !still_calls(self.task(row.task_id)?.run(row.run_id)?, row, now)
 				&& counted.insert(row.run_id)
 			{
-				units.add(RunDemand::ExpiredLease);
+				units.add_leftover();
 			}
 		}
 		Ok(())

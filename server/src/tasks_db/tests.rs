@@ -3,6 +3,7 @@
 use crate::{
 	Store,
 	database::test_root,
+	models::TaskRuns,
 	testing::{connect, hire, in_tenant, tenant_of, workspace},
 };
 use aidash_application::{
@@ -913,6 +914,40 @@ async fn deferred_dreaming_survives_outcome_delivery_and_starts_once_a_model_rec
 		.await;
 		assert_eq!(wanted(&db, outside, ws).await, ActionableUnits::NONE);
 		assert!(next(&db, outside, ws).await.is_none(), "it learns once");
+	})
+	.await;
+}
+
+/// The Graph View asks for these again and again, so they come without the rest of the row.
+/// `a_file_and_the_whole_story_of_a_task_come_back_as_the_client_reads_them` has a past claim.
+#[tokio::test]
+async fn the_times_and_past_claims_of_runs_are_read_by_themselves() {
+	let (_fixture, db, ws, _) = workspace().await;
+	test_root(async |outside| {
+		let first = start(&db, outside, ws).await;
+		let task = first.task_id;
+		let (rows, past) = db
+			.workspace_tx(outside, ws, async |tx| {
+				let past = super::past(tx, ws.get(), task.get()).await?;
+				let rows = TaskRuns::rows(tx, ws.get()).await?;
+				Ok((rows, past))
+			})
+			.await
+			.unwrap();
+		assert_eq!(past.len(), rows.len());
+		for row in &rows {
+			let known = past.iter().find(|past| past.run == row.id).unwrap();
+			assert_eq!(known.times, (row.created_at, row.phase_changed_at));
+			assert!(known.claims.is_empty());
+		}
+		let (_, changed) = crate::tasks::steps(&db, outside, ws, task, None)
+			.await
+			.unwrap();
+		assert_eq!(changed, rows.iter().map(|row| row.updated_at).max());
+		let nobody = crate::tasks::steps(&db, outside, ws, Uuid::new_v4().into(), None)
+			.await
+			.unwrap();
+		assert_eq!(nobody.1, None);
 	})
 	.await;
 }

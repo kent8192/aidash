@@ -133,8 +133,9 @@ pub(crate) async fn advance(
 	outside: &mut OutsideTx,
 	ws: WorkspaceId,
 ) -> app::Result<()> {
+	// Each of the two takes the locks itself if there is something to do.
 	let (due, cleanup) = store
-		.transact(outside, ws, |state, now| {
+		.read_workspace(outside, ws, |state, now| {
 			let cleanup = state.files.uploads.values().any(|u| {
 				if u.completed.is_some() {
 					!u.parts.is_empty()

@@ -17,11 +17,18 @@ mod effects;
 mod judgment;
 mod runs;
 mod steps;
-pub(crate) use runs::past_claims;
+pub(crate) use runs::past;
 pub(crate) use steps::content_of;
 
 #[cfg(test)]
 mod tests;
+
+/// Whether to read what each Run said to its model so far, which can be megabytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Conversations {
+	Loaded,
+	LeftOut,
+}
 
 type Tx = AtomicTransaction;
 type Time = DateTime<Utc>;
@@ -46,7 +53,11 @@ fn number<T: TryFrom<U>, U>(n: U) -> Result<T> {
 		.map_err(|_| Error::Invalid("Value outside the supported range".into()))
 }
 
-pub(crate) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<Metadata> {
+pub(crate) async fn load(
+	tx: &mut Tx,
+	state: &mut WorkspaceState,
+	conversations: Conversations,
+) -> Result<Metadata> {
 	let ws = state.workspace.id.get();
 	let mut metadata = Metadata::default();
 	for row in Tasks::rows(tx, ws).await? {
@@ -81,7 +92,7 @@ pub(crate) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<Meta
 				available: Default::default(),
 				specialists: BTreeMap::new(),
 				runs: BTreeMap::new(),
-				contexts: BTreeMap::new(),
+				contexts: Default::default(),
 				inboxes: BTreeMap::new(),
 				wait_keys: BTreeMap::new(),
 				wait_inputs: BTreeMap::new(),
@@ -125,7 +136,10 @@ pub(crate) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<Meta
 			created_at: row.created_at,
 		});
 	}
-	runs::load(tx, state, &mut metadata).await?;
+	runs::load(tx, state, &mut metadata, conversations).await?;
+	if conversations == Conversations::LeftOut {
+		state.leave_out_conversations();
+	}
 	discussion::load(tx, state).await?;
 	judgment::load(tx, state).await?;
 	effects::load(tx, state).await?;

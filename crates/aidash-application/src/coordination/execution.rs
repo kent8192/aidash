@@ -13,6 +13,16 @@ use aidash_domain::{
 };
 use chrono::Duration;
 
+/// What is to be done about `run`. One whose lease ran out has nobody to warn, and whoever takes it
+/// over goes on.
+fn stall(run: &TaskRun, now: DateTime<Utc>) -> Stall {
+	if run.lease_has_expired(now) {
+		Stall::None
+	} else {
+		run.stall(now)
+	}
+}
+
 impl WorkspaceState {
 	pub(super) fn check_access(&self, task: TaskId, run: RunId) -> Result<&TaskRun> {
 		let state = self.task(task)?;
@@ -136,11 +146,43 @@ impl WorkspaceState {
 		self.detect_stall(auth.task_id, auth.run_id, now)
 	}
 
+	/// Whether [`keep_up`](Self::keep_up) would change anything now.
+	pub fn upkeep_is_due(&self, now: DateTime<Utc>) -> Result<bool> {
+		let mut runs = self.tasks.values().flat_map(|task| task.runs.values());
+		Ok(runs.any(|run| stall(run, now) != Stall::None)
+			|| !self.stale_dispatches(now)?.is_empty())
+	}
+
+	/// What comes due by the clock alone, for all Runs of the Workspace.
+	pub fn keep_up(&mut self, now: DateTime<Utc>) -> Result<()> {
+		self.reconcile_stale_dispatches(now)?;
+		let stalled: Vec<_> = self
+			.tasks
+			.values()
+			.flat_map(|task| task.runs.values())
+			.filter(|run| stall(run, now) != Stall::None)
+			.map(|run| (run.task_id, run.id))
+			.collect();
+		for (task, run) in stalled {
+			self.detect_stall(task, run, now)?;
+		}
+		Ok(())
+	}
+
+	/// The ended Tasks whose outcome nobody has been sent yet.
+	pub fn undelivered(&self) -> Vec<TaskId> {
+		self.tasks
+			.values()
+			.filter(|task| task.outcome().is_some())
+			.map(|task| task.task.id)
+			.collect()
+	}
+
 	/// The scheduler also runs this independently of Worker heartbeats.
 	pub fn detect_stall(&mut self, task: TaskId, id: RunId, now: DateTime<Utc>) -> Result<Stall> {
 		let state = self.task_mut(task)?;
 		let run = state.runs.get_mut(&id).ok_or_else(|| missing("Run"))?;
-		if run.lease_has_expired(now) {
+		if stall(run, now) == Stall::None {
 			return Ok(Stall::None);
 		}
 		let stall = run.act_on_stall(now);

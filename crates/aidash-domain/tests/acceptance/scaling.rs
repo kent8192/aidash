@@ -99,6 +99,31 @@ fn capacity_and_queue_age_shape_the_demand(
 	assert_eq!(WorkerDemand::calculate(units, slots).demand_slots, expected);
 }
 
+/// Regression (#2099): idle Slots went to every Workspace where something was at work.
+#[test]
+fn a_slot_is_only_wanted_for_what_it_can_take() {
+	let nothing_to_take = ActionableUnits {
+		active_runs: 20,
+		due_duties: 2,
+		undelivered_outcomes: 1,
+		..ActionableUnits::NONE
+	};
+	assert_eq!(nothing_to_take.acquirable_runs(), 0);
+	let to_take = ActionableUnits {
+		ready_runs: 1,
+		released_waits: 2,
+		expired_leases: 5,
+		leftovers: 1,
+		..nothing_to_take
+	};
+	assert_eq!(to_take.acquirable_runs(), 7);
+	let all = ActionableUnits {
+		ready_runs: u64::MAX,
+		..to_take
+	};
+	assert_eq!(all.acquirable_runs(), u64::MAX);
+}
+
 /// The Helm chart and KEDA read these names.
 #[test]
 fn the_demand_document_has_eight_plain_numbers() {
@@ -109,6 +134,7 @@ fn the_demand_document_has_eight_plain_numbers() {
 			due_duties: 3,
 			released_waits: 4,
 			expired_leases: 5,
+			leftovers: 2,
 			undelivered_outcomes: 6,
 			oldest_wait: chrono::Duration::zero(),
 		},

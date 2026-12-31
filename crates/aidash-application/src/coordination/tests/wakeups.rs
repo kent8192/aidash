@@ -284,3 +284,96 @@ fn a_used_up_allowance_is_looked_at_again_within_the_hour(
 	assert_eq!(demand(&ws, due - Duration::milliseconds(1)).demand_slots, 0);
 	assert_eq!(demand(&ws, due).demand_slots, 1);
 }
+
+/// Regression (#2099): every idle Slot locked the Tenant because of what no Slot can take.
+#[test]
+fn only_what_a_slot_can_take_brings_a_slot_to_a_workspace() {
+	let slots = |ws: &WorkspaceState, now| ws.actionable_units(now).unwrap().acquirable_runs();
+	/// Slots take what there is until nothing is left. As many come as were asked for.
+	fn taken(ws: &WorkspaceState, now: DateTime<Utc>) -> u64 {
+		let mut ws = ws.clone();
+		let mut count = 0;
+		while ws.acquire_next("free", LEASE, now).unwrap().is_some() {
+			count += 1;
+		}
+		count
+	}
+	let (mut ws, runs) = participants(3, NOW);
+	let (auth, owner) = (runs[0], ws.tenant.owner_identity_id);
+	let units = ws.actionable_units(NOW).unwrap();
+	assert_eq!((units.active_runs, units.acquirable_runs()), (3, 0));
+	assert_eq!(taken(&ws, NOW), 0);
+	let same = |ws: &WorkspaceState, now, count: u64, what: &str| {
+		assert_eq!((slots(ws, now), taken(ws, now)), (count, count), "{what}");
+	};
+	same(&ws, NOW + LEASE, 3, "leases that ran out");
+
+	ws.leave(auth, Leave::Yield, NOW).unwrap();
+	same(&ws, NOW, 1, "a Run that wants another turn");
+	ws.leave(runs[1], Leave::Wait(WaitReason::HumanQuestion), NOW)
+		.unwrap();
+	same(&ws, NOW, 1, "a question without an answer");
+	ws.answer_run(auth.task_id, runs[1].run_id, owner, json!("p. 2"), NOW)
+		.unwrap();
+	same(&ws, NOW, 2, "an answer");
+
+	let agent = ws.tasks[&auth.task_id].agents[0].clone();
+	for need in ["Check the index", " check  the INDEX", "Check the cover"] {
+		ws.request_help(runs[2], agent.clone(), need, 0, NOW)
+			.unwrap();
+	}
+	same(&ws, NOW, 4, "requests for help, equal ones once");
+
+	// What maintenance clears brings a Pod and locks nothing for a Slot.
+	let new = NewUpload {
+		file_name: "book.md".into(),
+		media_type: "text/markdown".into(),
+		total_bytes: 3,
+		expires_at: NOW + Duration::seconds(1),
+	};
+	ws.create_upload(owner, new, NOW).unwrap();
+	let later = NOW + Duration::seconds(1);
+	assert_eq!(ws.actionable_units(later).unwrap().expired_leases, 1);
+	same(&ws, later, 4, "an abandoned upload");
+	let call = charge(&ws, runs[2], Purpose::Participant);
+	ws.reserve(call, NOW).unwrap();
+	ws.stop_task(auth.task_id, owner, NOW).unwrap();
+	let units = ws.actionable_units(later).unwrap();
+	assert_eq!((units.expired_leases, units.undelivered_outcomes), (2, 1));
+	same(&ws, later, 0, "a call without its Run, and an outcome");
+}
+
+#[test]
+fn deferred_reviews_judges_and_lessons_are_taken_by_a_slot() {
+	let slots = |ws: &WorkspaceState| ws.actionable_units(NOW).unwrap().acquirable_runs();
+	let (mut ws, runs) = participants(1, NOW);
+	let (task, owner) = (runs[0].task_id, ws.tenant.owner_identity_id);
+	ws.interrupt(runs[0], Interrupt::AccessLost, NOW).unwrap();
+	assert_eq!(slots(&ws), 1, "a review that nobody started");
+	let review = ws.acquire_next("next", LEASE, NOW).unwrap().unwrap();
+	assert_eq!(slots(&ws), 0);
+
+	assert!(matches!(
+		ws.submit(review, submit("All pages are there."), NOW)
+			.unwrap(),
+		Submitted::Pending(_)
+	));
+	ws.leave(review, Leave::Retire, NOW).unwrap();
+	assert_eq!(slots(&ws), 1, "a judge");
+	let judge = ws.acquire_next("next", LEASE, NOW).unwrap().unwrap();
+	assert_eq!(
+		ws.tasks[&task].runs[&judge.run_id].role_kind,
+		RunKind::GoalJudge
+	);
+	assert_eq!(slots(&ws), 0);
+
+	let learn = Settings {
+		dreaming_enabled: Some(true),
+		..Settings::default()
+	};
+	ws.change_settings(owner, learn, NOW).unwrap();
+	ws.stop_task(task, owner, NOW).unwrap();
+	assert_eq!(slots(&ws), 1, "a lesson");
+	assert!(ws.acquire_next("next", LEASE, NOW).unwrap().is_some());
+	assert_eq!(slots(&ws), 0);
+}

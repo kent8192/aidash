@@ -30,7 +30,9 @@ pub trait WorkspaceRepository: Send + Sync {
 	/// change it right after, as they may after [`Self::transact`] returns.
 	///
 	/// A repository with locks answers without them, so that checking the authority of a Run does
-	/// not wait for all others of its Tenant.
+	/// not wait for all others of its Tenant. It may also leave out what the Runs said to their
+	/// models ([`CONVERSATION`](crate::coordination::CONVERSATION)): reading that is refused then,
+	/// and whoever needs it transacts.
 	async fn read_workspace<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,

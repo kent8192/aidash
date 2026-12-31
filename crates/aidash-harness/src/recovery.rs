@@ -51,8 +51,9 @@ pub(crate) async fn restore(
 	let Volume::Lost(copies) = storage.inspect(outside, auth).await? else {
 		return Ok(());
 	};
+	// The steps are counted in the conversation, which only a transaction has.
 	let (mut run, last_step, now) = repo
-		.read_workspace(outside, auth.workspace_id, move |state, now| {
+		.transact(outside, auth.workspace_id, move |state, now| {
 			Ok((
 				state.admit(auth, now)?.clone(),
 				Progress::load(state, auth)?.steps,

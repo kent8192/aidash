@@ -3,6 +3,7 @@
 //! the active operation immediately, without waiting for another model turn.
 pub mod terminal;
 pub mod timings;
+pub mod upkeep;
 
 use crate::{
 	Runtime,
@@ -69,6 +70,14 @@ pub struct Worker<R> {
 	drain: watch::Receiver<bool>,
 }
 
+/// A Run whose lease this Worker has and that no step was taken of yet.
+#[must_use = "the Run waits until its lease runs out"]
+pub struct Taken {
+	auth: RunAuthority,
+	/// When the Worker asked for the lease.
+	start: Instant,
+}
+
 impl<R: WorkspaceRepository + 'static> Worker<R> {
 	pub fn new(
 		repository: Arc<R>,
@@ -130,18 +139,33 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 	}
 
 	/// Serve one Slot without requiring an already materialized Run id.
-	/// Help admission and lease acquisition occur in the same transaction.
 	pub async fn execute_next(
 		self: &Arc<Self>,
 		outside: &mut OutsideTx,
 		workspace: aidash_domain::WorkspaceId,
-		mut interrupt: watch::Receiver<Option<Interrupt>>,
+		interrupt: watch::Receiver<Option<Interrupt>>,
 	) -> Result<Option<(RunAuthority, RunPhase)>> {
+		match self.take_next(outside, workspace).await? {
+			Some(taken) => self
+				.execute_taken(outside, taken, interrupt)
+				.await
+				.map(Some),
+			None => Ok(None),
+		}
+	}
+
+	/// The first half of [`execute_next`](Self::execute_next): take the lease of the Run that waited
+	/// longest. Help admission and lease acquisition occur in the same transaction.
+	pub async fn take_next(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+	) -> Result<Option<Taken>> {
 		if *self.drain.borrow() {
 			return Ok(None);
 		}
 		let start = Instant::now();
-		let acquired = self
+		let auth = self
 			.repository
 			.transact(outside, workspace, |state, now| {
 				if *self.drain.borrow() {
@@ -150,13 +174,20 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				state.acquire_next(&self.settings.worker_id, self.lease, now)
 			})
 			.await?;
-		let Some(auth) = acquired else {
-			return Ok(None);
-		};
+		Ok(auth.map(|auth| Taken { auth, start }))
+	}
+
+	/// The other half. Nobody renews the lease until this begins.
+	pub async fn execute_taken(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		Taken { auth, start }: Taken,
+		mut interrupt: watch::Receiver<Option<Interrupt>>,
+	) -> Result<(RunAuthority, RunPhase)> {
 		let phase = self
 			.execute_held(outside, auth, start, &mut interrupt)
 			.await?;
-		Ok(Some((auth, phase)))
+		Ok((auth, phase))
 	}
 
 	async fn execute_held(
