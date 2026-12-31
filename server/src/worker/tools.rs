@@ -744,12 +744,22 @@ async fn call(
 			let path = object
 				.remove("path")
 				.and_then(|v| v.as_str().map(str::to_owned));
-			let bytes = match (object.remove("content"), object.remove("content_base64")) {
+			let inline = (object.remove("content"), object.remove("content_base64"));
+			if tool == "artifact_publish" {
+				args["invocation_id"] = json!(invocation.id);
+			}
+			let bytes = match inline {
 				(Some(Value::String(text)), None) => text.into_bytes(),
 				(None, Some(Value::String(encoded))) => STANDARD
 					.decode(encoded)
 					.map_err(|_| Error::Invalid("Invalid base64".into()))?,
 				(None, None) if tool == "artifact_publish" => {
+					if recovering
+						&& let Some(published) =
+							store.published_before(outside, auth, args.clone()).await?
+					{
+						return Ok(done(crate::tasks::public(&published)));
+					}
 					let source = path
 						.as_deref()
 						.ok_or_else(|| Error::Invalid("Missing private path".into()))?;
@@ -763,7 +773,6 @@ async fn call(
 				scratch::save(store, outside, auth, &path, bytes).await?;
 				json!({"path":path,"bytes":size})
 			} else {
-				args["invocation_id"] = json!(invocation.id);
 				crate::tasks::public(
 					&crate::tasks::publish(store, outside, auth, args, bytes).await?,
 				)
@@ -1141,6 +1150,71 @@ mod tests {
 		})
 		.await;
 		rival.rollback().await.unwrap();
+	}
+
+	/// Regression: the version was saved, the Worker lost its lease, and the recovered call was
+	/// refused because its private file could not be read any more.
+	#[tokio::test]
+	async fn a_recovered_publication_does_not_read_its_private_file_again() {
+		use crate::{
+			database::test_root,
+			testing::{hire, workspace},
+		};
+		use aidash_domain::{
+			provider::ToolCall,
+			task::{GoalText, NewTask, TaskLimits},
+		};
+		use uuid::Uuid;
+
+		let (_database, store, ws, person) = workspace().await;
+		test_root(async |outside| {
+			let agent = hire(&store, outside, ws, "reader", "Read the report.").await;
+			let auth = store
+				.transact(outside, ws, |state, now| {
+					let new = NewTask {
+						id: Uuid::new_v4().into(),
+						workspace_id: ws,
+						requester: person,
+						title: "Route the skills".into(),
+						goal: GoalText::parse("Route the skills.")?,
+						limits: TaskLimits {
+							initial_participants: 1,
+							..Default::default()
+						},
+						duty_event_id: None,
+					};
+					let task = state.start_task(new, &[agent], now)?;
+					let run = *state.task(task)?.runs.keys().next().unwrap();
+					state.acquire(task, run, "worker", chrono::Duration::minutes(5), now)
+				})
+				.await
+				.unwrap();
+			let id = Uuid::new_v4();
+			let mut data = json!({"name": "routed-skills.json", "media_type": "application/json"});
+			let mut arguments = data.clone();
+			arguments["path"] = json!("gone.json");
+			data["invocation_id"] = json!(id);
+			let version = crate::tasks::publish(&store, outside, auth, data, b"[]".to_vec())
+				.await
+				.unwrap();
+
+			let invocation = Invocation {
+				id,
+				authority: auth,
+				call: ToolCall {
+					id: "call".into(),
+					name: "artifact_publish".into(),
+					arguments,
+				},
+				investigating: None,
+			};
+			let outcome = execute(&store, outside, invocation, true).await.unwrap();
+			let ToolOutcome::Returned(AgentResult::Done { data }) = outcome else {
+				panic!("the publication is done");
+			};
+			assert_eq!(data, crate::tasks::public(&version));
+		})
+		.await;
 	}
 
 	/// Regression: a Goal judge has these tools, and each of them refused it as no participant.

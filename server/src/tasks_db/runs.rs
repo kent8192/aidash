@@ -16,7 +16,7 @@ use reinhardt::{
 		backends::TransactionExecutor,
 		orm::{FieldAssignment, Model, QuerySet, execution::convert_values},
 	},
-	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
+	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, Values},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_value, json, to_value};
@@ -93,24 +93,45 @@ pub(crate) async fn past(tx: &mut Tx, ws: Uuid, task: Uuid) -> Result<Vec<Past>>
 		.collect()
 }
 
-/// [`TaskRuns::rows`] without what the Runs said to their models. Everything else in
-/// `context_state` is there, also what the server keeps for them beside it.
-async fn rows_without_conversations(tx: &mut Tx, ws: Uuid) -> Result<Vec<TaskRuns>> {
+/// The value of `context_state` to load. What a Run said to its model comes only with one that can
+/// still take a step: a Workspace keeps every Run that has ended, and their conversations are most
+/// of its bytes. Everything else in the column is there, also what the server keeps beside it.
+fn context_state(conversations: Conversations) -> String {
+	let without = format!("context_state #- '{{harness,{CONVERSATION}}}'");
+	match conversations {
+		Conversations::LeftOut => without,
+		Conversations::Loaded => {
+			let ended: Vec<_> = RunPhase::ALL
+				.iter()
+				.filter(|phase| phase.has_ended())
+				.map(|phase| format!("'{phase}'"))
+				.collect();
+			let ended = ended.join(", ");
+			format!("CASE WHEN phase IN ({ended}) THEN {without} ELSE context_state END")
+		}
+	}
+}
+
+fn select_runs(ws: Uuid, conversations: Conversations) -> (String, Values) {
 	let columns = TaskRuns::field_metadata()
 		.into_iter()
 		.map(|field| field.db_column_name().to_owned())
 		.filter(|column| column != "context_state")
 		.map(Alias::new);
 	// orm-query-exception: a JSON column without one path, which can be megabytes.
-	let (sql, args) = Query::select()
+	Query::select()
 		.columns(columns)
 		.expr_as(
-			Expr::cust(format!("context_state #- '{{harness,{CONVERSATION}}}'")),
+			Expr::cust(context_state(conversations)),
 			Alias::new("context_state"),
 		)
 		.from(Alias::new("task_runs"))
 		.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(ws)))
-		.build(PostgresQueryBuilder);
+		.build(PostgresQueryBuilder)
+}
+
+async fn rows(tx: &mut Tx, ws: Uuid, conversations: Conversations) -> Result<Vec<TaskRuns>> {
+	let (sql, args) = select_runs(ws, conversations);
 	TransactionExecutor::fetch_all(tx, &sql, convert_values(args))
 		.await?
 		.into_iter()
@@ -190,11 +211,7 @@ pub(super) async fn load(
 			.specialists
 			.insert(specialist.agent.clone(), specialist);
 	}
-	let rows = match conversations {
-		Conversations::Loaded => TaskRuns::rows(tx, ws).await?,
-		Conversations::LeftOut => rows_without_conversations(tx, ws).await?,
-	};
-	for row in rows {
+	for row in rows(tx, ws, conversations).await? {
 		let run = TaskRun {
 			id: row.id.into(),
 			task_id: row.task_id.into(),
@@ -237,6 +254,9 @@ pub(super) async fn load(
 			metadata.past_claims.insert(id, past);
 		}
 		context.restore(s, id);
+		if run.phase.has_ended() {
+			s.contexts.leave_out_conversation_of(id);
+		}
 		s.run_phase_changed_at.insert(id, row.phase_changed_at);
 		s.runs.insert(id, run);
 	}
@@ -383,6 +403,56 @@ async fn put_beside_context(tx: &mut Tx, row: &TaskRuns) -> Result<()> {
 	Ok(())
 }
 
+/// What a Run said to its model as its row has it, for one that was loaded without that.
+async fn stored_conversation(tx: &mut Tx, row: &TaskRuns) -> Result<Option<Value>> {
+	let stored = row_of(row).all_with_executor(tx).await?.pop();
+	let mut context = stored.ok_or_else(inconsistent)?.context_state;
+	let harness = context.get_mut("harness").and_then(Value::as_object_mut);
+	Ok(harness.and_then(|harness| harness.remove(CONVERSATION)))
+}
+
+fn with_conversation(mut context: Context, conversation: Option<Value>) -> Result<Context> {
+	let harness = context.harness.get_or_insert_with(|| json!({}));
+	let harness = harness.as_object_mut().ok_or_else(inconsistent)?;
+	if harness.contains_key(CONVERSATION) {
+		return Err(Error::Internal(
+			"A Run that has ended got another conversation".into(),
+		));
+	}
+	if let Some(conversation) = conversation {
+		harness.insert(CONVERSATION.into(), conversation);
+	}
+	Ok(context)
+}
+
+/// How [`save`] writes `context_state`.
+#[derive(Debug, PartialEq, Eq)]
+enum ContextWrite {
+	/// It did not change.
+	Keep,
+	/// It changed, and the conversation, which only the database has, goes back into it.
+	BesideConversation,
+	Whole,
+}
+
+fn context_write(
+	old: Option<&TaskState>,
+	s: &TaskState,
+	id: RunId,
+	superseded: &[WorkClaim],
+) -> ContextWrite {
+	let Some(prev) = old.filter(|prev| prev.runs.contains_key(&id)) else {
+		return ContextWrite::Whole;
+	};
+	if same_context(prev, s, id) && superseded.iter().all(|claim| claim.holder_run_id != id) {
+		ContextWrite::Keep
+	} else if s.contexts.is_conversation_left_out(id) {
+		ContextWrite::BesideConversation
+	} else {
+		ContextWrite::Whole
+	}
+}
+
 pub(super) async fn save(
 	tx: &mut Tx,
 	old: Option<&TaskState>,
@@ -401,14 +471,19 @@ pub(super) async fn save(
 	}
 	for (&id, run) in &s.runs {
 		let prior = old.and_then(|p| p.runs.get(&id));
-		let keeps_context = prior.is_some()
-			&& old.is_some_and(|prev| same_context(prev, s, id))
-			&& superseded.iter().all(|claim| claim.holder_run_id != id);
-		if keeps_context && prior == Some(run) && old.is_some_and(|prev| same_wait(prev, s, id)) {
+		let write = context_write(old, s, id, superseded);
+		if write == ContextWrite::Keep
+			&& prior == Some(run)
+			&& old.is_some_and(|prev| same_wait(prev, s, id))
+		{
 			continue;
 		}
+		let context = || {
+			let past = metadata.past_claims.get(&id).cloned();
+			Context::from_task(s, id, past.unwrap_or_default())
+		};
 		let (created_at, phase_at) = metadata.run_times.get(&id).copied().unwrap_or((now, now));
-		let row = TaskRuns {
+		let mut row = TaskRuns {
 			id: id.get(),
 			workspace_id: run.workspace_id.get(),
 			task_id: run.task_id.get(),
@@ -431,25 +506,27 @@ pub(super) async fn save(
 			stall_warned_at: run.stall_warned_at,
 			scratch_checkpoint_id: run.scratch_checkpoint_id,
 			scratch_gap_detected: run.scratch_gap_detected,
-			// Left as it is in the database then, and not written from here.
-			context_state: if keeps_context {
-				Value::Null
+			// Otherwise this value is not written, or filled in below.
+			context_state: if write == ContextWrite::Whole {
+				to_value(context())?
 			} else {
-				to_value(Context::from_task(
-					s,
-					id,
-					metadata.past_claims.get(&id).cloned().unwrap_or_default(),
-				))?
+				Value::Null
 			},
 			created_at,
 			updated_at: now,
 		};
 		if prior.is_none() {
 			row.add(tx).await?;
-		} else if keeps_context {
-			put_beside_context(tx, &row).await?;
 		} else {
-			row.put(tx).await?;
+			match write {
+				ContextWrite::Keep => put_beside_context(tx, &row).await?,
+				ContextWrite::BesideConversation => {
+					let conversation = stored_conversation(tx, &row).await?;
+					row.context_state = to_value(with_conversation(context(), conversation)?)?;
+					row.put(tx).await?;
+				}
+				ContextWrite::Whole => row.put(tx).await?,
+			}
 		}
 		steps::note_condition(tx, old, s, run, now).await?;
 	}
@@ -572,9 +649,101 @@ mod tests {
 	}
 
 	#[test]
-	fn the_narrow_update_names_every_column_but_the_context_and_the_keys() {
+	fn only_a_run_that_can_take_a_step_is_loaded_with_its_conversation() {
+		let ws = Uuid::new_v4();
+		let (sql, _) = select_runs(ws, Conversations::Loaded);
+		let without = "context_state #- '{harness,harness}'";
+		let (_, cases) = sql.split_once("CASE WHEN phase IN (").expect(&sql);
+		let (ended, rest) = cases.split_once(") THEN ").expect(&sql);
+		assert_eq!(ended, "'retired', 'completed', 'stopped', 'failed'");
+		let expected = format!("{without} ELSE context_state END AS \"context_state\"");
+		assert!(rest.starts_with(&expected), "{sql}");
+		for field in TaskRuns::field_metadata() {
+			let column = format!("\"{}\"", field.db_column_name());
+			assert!(sql.contains(&column), "{column} in {sql}");
+		}
+
+		let (sql, _) = select_runs(ws, Conversations::LeftOut);
+		assert!(sql.contains(without) && !sql.contains("CASE"), "{sql}");
+	}
+
+	/// The conversation of an ended Run is only in the database, so no change may write the whole
+	/// context from here.
+	#[test]
+	fn a_change_to_an_ended_run_never_writes_the_context_without_its_conversation() {
 		let now = Utc::now();
-		let row = TaskRuns {
+		let (mut state, leased) = participants(2, now);
+		let (auth, active) = (leased[0], leased[1]);
+		let task = state.task_mut(auth.task_id).unwrap();
+		for run in [auth.run_id, active.run_id] {
+			task.contexts.insert(run, json!({CONVERSATION: ["said"]}));
+		}
+		// A Run that ends now was loaded with its conversation.
+		let before = task.clone();
+		task.runs.get_mut(&auth.run_id).unwrap().stop();
+		task.retry_waits.insert(auth.run_id, now);
+		let write = |before: &TaskState, task: &TaskState, run, claims: &[WorkClaim]| {
+			context_write(Some(before), task, run, claims)
+		};
+		assert_eq!(write(&before, task, auth.run_id, &[]), ContextWrite::Whole);
+
+		task.contexts.leave_out_conversation_of(auth.run_id);
+		let before = task.clone();
+		assert_eq!(write(&before, task, auth.run_id, &[]), ContextWrite::Keep);
+		task.runs.get_mut(&auth.run_id).unwrap().last_progress_at = now;
+		assert_eq!(write(&before, task, auth.run_id, &[]), ContextWrite::Keep);
+
+		let claim = |run: RunId| WorkClaim {
+			id: Uuid::new_v4().into(),
+			workspace_id: auth.workspace_id,
+			resource: aidash_domain::work_claims::ClaimedResource {
+				task_id: auth.task_id,
+				resource_kind: "page".into(),
+				resource_key: "one".into(),
+				input_version: "1".into(),
+			},
+			holder_run_id: run,
+			claim_generation: serde_json::from_value(json!(1)).unwrap(),
+			initial_granted_at: now,
+			hard_cap_at: now,
+			expires_at: now,
+			released_at: None,
+			waiting_run_ids: Vec::new(),
+		};
+		let beside = ContextWrite::BesideConversation;
+		assert_eq!(
+			write(&before, task, auth.run_id, &[claim(auth.run_id)]),
+			beside
+		);
+		assert_eq!(
+			write(&before, task, active.run_id, &[claim(active.run_id)]),
+			ContextWrite::Whole
+		);
+		task.contexts.get_mut(&auth.run_id).unwrap()["live_preview"] = json!({"id": 1});
+		assert_eq!(write(&before, task, auth.run_id, &[]), beside);
+
+		let context = || Context::from_task(task, auth.run_id, vec![claim(auth.run_id)]);
+		let written = with_conversation(context(), Some(json!(["said"]))).unwrap();
+		let written = to_value(written).unwrap();
+		assert_eq!(
+			written["harness"],
+			json!({"live_preview": {"id": 1}, CONVERSATION: ["said"]})
+		);
+		assert_eq!(written["past_claims"].as_array().unwrap().len(), 1);
+
+		let silent = to_value(with_conversation(context(), None).unwrap()).unwrap();
+		assert_eq!(silent["harness"], json!({"live_preview": {"id": 1}}));
+		let bare = with_conversation(Context::default(), Some(json!(["said"]))).unwrap();
+		assert_eq!(bare.harness, Some(json!({CONVERSATION: ["said"]})));
+		let another = Context {
+			harness: Some(json!({CONVERSATION: ["new"]})),
+			..Default::default()
+		};
+		assert!(with_conversation(another, Some(json!(["said"]))).is_err());
+	}
+
+	fn row(now: Time) -> TaskRuns {
+		TaskRuns {
 			id: Uuid::new_v4(),
 			workspace_id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),
@@ -596,7 +765,12 @@ mod tests {
 			context_state: Value::Null,
 			created_at: now,
 			updated_at: now,
-		};
+		}
+	}
+
+	#[test]
+	fn the_narrow_update_names_every_column_but_the_context_and_the_keys() {
+		let row = row(Utc::now());
 		let (sql, _) = row_of(&row)
 			.update_fields_sql(beside_context(&row))
 			.unwrap();
@@ -608,5 +782,77 @@ mod tests {
 			assert_eq!(set.contains(&column), !is_left, "{column} in {sql}");
 			assert_eq!(found_by.contains(&column), is_key, "{column} in {sql}");
 		}
+	}
+}
+
+/// Apart from the tests above, because these need PostgreSQL.
+#[cfg(test)]
+mod stored_tests {
+	use super::*;
+	use crate::{
+		database::test_root,
+		testing::{hire, workspace},
+	};
+	use aidash_application::ports::WorkspaceRepository;
+	use aidash_domain::task::{GoalText, Leave, NewTask, TaskLimits};
+
+	#[tokio::test]
+	async fn an_ended_run_keeps_its_conversation_through_every_later_change() {
+		let (_database, store, ws, person) = workspace().await;
+		test_root(async |outside| {
+			let agent = hire(&store, outside, ws, "reader", "Read the book.").await;
+			let said = json!({"steps": 7, "history": ["Page 3 is missing."]});
+			let kept = said.clone();
+			let auth = store
+				.transact(outside, ws, move |state, now| {
+					let new = NewTask {
+						id: Uuid::new_v4().into(),
+						workspace_id: ws,
+						requester: person,
+						title: "Read the book".into(),
+						goal: GoalText::parse("Read the book.")?,
+						limits: TaskLimits {
+							initial_participants: 2,
+							..Default::default()
+						},
+						duty_event_id: None,
+					};
+					let id = state.start_task(new, &[agent], now)?;
+					let run = *state.task(id)?.runs.keys().next().unwrap();
+					let lease = chrono::Duration::minutes(5);
+					let auth = state.acquire(id, run, "worker", lease, now)?;
+					state.task_mut(id)?.keep(run, CONVERSATION, &kept)?;
+					state.leave(auth, Leave::Retire, now)?;
+					Ok(auth)
+				})
+				.await
+				.unwrap();
+			store
+				.transact(outside, ws, move |state, _| {
+					let task = state.task_mut(auth.task_id)?;
+					assert!(task.contexts.is_conversation_left_out(auth.run_id));
+					assert!(task.contexts[&auth.run_id].get(CONVERSATION).is_none());
+					task.keep(auth.run_id, "live_preview", &json!({"id": 1}))
+				})
+				.await
+				.unwrap();
+			store
+				.transact(outside, ws, move |state, now| {
+					let task = state.task_mut(auth.task_id)?;
+					assert_eq!(task.contexts[&auth.run_id]["live_preview"]["id"], 1);
+					task.runs.get_mut(&auth.run_id).unwrap().last_progress_at = now;
+					Ok(())
+				})
+				.await
+				.unwrap();
+			let rows = store
+				.workspace_tx(outside, ws, async |tx| TaskRuns::rows(tx, ws.get()).await)
+				.await
+				.unwrap();
+			let row = rows.iter().find(|row| row.id == auth.run_id.get()).unwrap();
+			assert_eq!(row.context_state["harness"][CONVERSATION], said);
+			assert_eq!(row.context_state["harness"]["live_preview"]["id"], 1);
+		})
+		.await;
 	}
 }

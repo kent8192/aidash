@@ -12,6 +12,8 @@ pub const CONVERSATION: &str = "harness";
 pub struct Contexts {
 	by_run: BTreeMap<RunId, Arc<Value>>,
 	lacks_conversations: bool,
+	/// The Runs whose conversation alone stayed in the repository.
+	left_out: BTreeSet<RunId>,
 }
 
 impl Contexts {
@@ -52,15 +54,33 @@ impl Contexts {
 		Ok(())
 	}
 
+	/// Go without the conversation of a Run that has ended: it takes no more steps, so nobody
+	/// needs it to change the Workspace. Unlike after
+	/// [`WorkspaceState::leave_out_conversations`], this can be saved, and a repository then keeps
+	/// the conversation that it has.
+	pub fn leave_out_conversation_of(&mut self, run: RunId) {
+		self.left_out.insert(run);
+		if let Some(context) = self.by_run.get_mut(&run) {
+			forget_conversation(context);
+		}
+	}
+
+	/// Whether the conversation of `run` may exist though its context here has none.
+	pub fn is_conversation_left_out(&self, run: RunId) -> bool {
+		self.lacks_conversations || self.left_out.contains(&run)
+	}
+
 	fn leave_out_conversations(&mut self) {
 		self.lacks_conversations = true;
-		for context in self.by_run.values_mut() {
-			if context.get(CONVERSATION).is_some()
-				&& let Some(context) = Arc::make_mut(context).as_object_mut()
-			{
-				context.remove(CONVERSATION);
-			}
-		}
+		self.by_run.values_mut().for_each(forget_conversation);
+	}
+}
+
+fn forget_conversation(context: &mut Arc<Value>) {
+	if context.get(CONVERSATION).is_some()
+		&& let Some(context) = Arc::make_mut(context).as_object_mut()
+	{
+		context.remove(CONVERSATION);
 	}
 }
 
@@ -142,5 +162,30 @@ mod tests {
 		contexts.require("engine").unwrap();
 		whole.require(CONVERSATION).unwrap();
 		assert_eq!(whole[&run][CONVERSATION], json!(["a"]));
+		assert!(!whole.is_conversation_left_out(run));
+		assert!(contexts.is_conversation_left_out(run));
+	}
+
+	#[test]
+	fn the_conversation_of_one_run_is_left_out_without_the_others() {
+		let (ended, active) = (
+			RunId::new(uuid::Uuid::new_v4()),
+			RunId::new(uuid::Uuid::new_v4()),
+		);
+		let mut contexts = Contexts::default();
+		for run in [ended, active] {
+			contexts.insert(run, json!({CONVERSATION: ["a"], "engine": "aidash"}));
+		}
+		contexts.leave_out_conversation_of(ended);
+		assert_eq!(contexts[&ended], json!({"engine": "aidash"}));
+		assert_eq!(contexts[&active][CONVERSATION], json!(["a"]));
+		contexts.require(CONVERSATION).unwrap();
+
+		// Every transaction saves by comparing with a copy, so the copy has to know it too.
+		let mut copy = contexts.clone();
+		copy.get_mut(&ended).unwrap()["live_preview"] = json!({"id": 1});
+		assert!(copy.is_conversation_left_out(ended));
+		assert!(!copy.is_conversation_left_out(active));
+		assert!(!copy.is_same(&contexts, ended));
 	}
 }

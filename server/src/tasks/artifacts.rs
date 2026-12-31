@@ -109,49 +109,66 @@ pub(super) fn from_upload(
 	state.publish(auth, new, held, now).map(|a| public(&a))
 }
 
-/// The invocation id travels unchanged through a recovered tool call. A
-/// successful retry of that invocation must find its own original publication.
-pub(crate) async fn publish(
-	store: &Store,
-	outside: &mut OutsideTx,
-	auth: RunAuthority,
-	mut input: Value,
-	bytes: Vec<u8>,
-) -> Result<Artifact> {
-	let obj = input
-		.as_object_mut()
-		.ok_or_else(|| Error::Invalid("Expected Artifact metadata".into()))?;
-	let invocation = obj
-		.remove("invocation_id")
-		.map(serde_json::from_value::<Uuid>)
-		.transpose()?
-		.unwrap_or_else(Uuid::new_v4);
-	let media_type = obj
-		.remove("media_type")
-		.map(serde_json::from_value::<String>)
-		.transpose()?
-		.unwrap_or_else(|| "application/octet-stream".into());
-	// Keep the exact publication request, including the generation of any
-	// Work Claim, bound to its invocation after that grant changes hands.
-	input.sort_all_objects();
-	let fingerprint = aidash_domain::registry::digest(&input);
-	let metadata: Publication = serde_json::from_value(input)?;
-	let ws = auth.workspace_id;
-	let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
-	let size = bytes.len() as u64;
-	let suffix = format!("/{invocation}");
-	let binding = format!("/{fingerprint}{suffix}");
-	let previous = |state: &WorkspaceState, now| -> Result<Option<Artifact>> {
+/// What one tool call asks to publish. The invocation id travels unchanged through a recovered
+/// call, so a retry finds its own original publication.
+struct Request {
+	invocation: Uuid,
+	media_type: String,
+	/// The exact request, including the generation of any Work Claim, stays bound to its invocation
+	/// after that grant changes hands.
+	fingerprint: String,
+	metadata: Publication,
+}
+
+impl Request {
+	fn parse(mut input: Value) -> Result<Self> {
+		let obj = input
+			.as_object_mut()
+			.ok_or_else(|| Error::Invalid("Expected Artifact metadata".into()))?;
+		let invocation = obj
+			.remove("invocation_id")
+			.map(serde_json::from_value::<Uuid>)
+			.transpose()?
+			.unwrap_or_else(Uuid::new_v4);
+		let media_type = obj
+			.remove("media_type")
+			.map(serde_json::from_value::<String>)
+			.transpose()?
+			.unwrap_or_else(|| "application/octet-stream".into());
+		input.sort_all_objects();
+		Ok(Self {
+			invocation,
+			media_type,
+			fingerprint: aidash_domain::registry::digest(&input),
+			metadata: serde_json::from_value(input)?,
+		})
+	}
+
+	/// The end of the storage key of what this request publishes.
+	fn binding(&self) -> String {
+		format!("/{}/{}", self.fingerprint, self.invocation)
+	}
+
+	/// What this invocation has published already. `digest` is of the bytes to publish, where they
+	/// are at hand.
+	fn published(
+		&self,
+		state: &WorkspaceState,
+		auth: RunAuthority,
+		digest: Option<Digest>,
+		now: DateTime<Utc>,
+	) -> Result<Option<Artifact>> {
 		state.participant(auth, now)?;
 		let task = state.task(auth.task_id)?;
+		let suffix = format!("/{}", self.invocation);
 		let saved = task
 			.artifacts
 			.iter()
 			.find(|a| a.author_run_id == auth.run_id && a.storage_key.ends_with(&suffix));
 		if let Some(a) = saved
-			&& (a.sha256 != digest.to_string()
-				|| !a.storage_key.ends_with(&binding)
-				|| a.media_type != media_type
+			&& (digest.is_some_and(|digest| a.sha256 != digest.to_string())
+				|| !a.storage_key.ends_with(&self.binding())
+				|| a.media_type != self.media_type
 				|| task.withdrawn.contains(&a.reference()))
 		{
 			return Err(Error::Conflict(
@@ -159,7 +176,39 @@ pub(crate) async fn publish(
 			));
 		}
 		Ok(saved.cloned())
-	};
+	}
+}
+
+impl Store {
+	/// What a tool call published before its Worker lost the lease. The version is final, so it
+	/// counts also when the private file it came from is gone or has changed since.
+	pub(crate) async fn published_before(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		input: Value,
+	) -> Result<Option<Artifact>> {
+		let request = Request::parse(input)?;
+		self.read_workspace(outside, auth.workspace_id, |state, now| {
+			request.published(state, auth, None, now)
+		})
+		.await
+	}
+}
+
+pub(crate) async fn publish(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+	input: Value,
+	bytes: Vec<u8>,
+) -> Result<Artifact> {
+	let request = Request::parse(input)?;
+	let (metadata, binding) = (&request.metadata, request.binding());
+	let ws = auth.workspace_id;
+	let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
+	let size = bytes.len() as u64;
+	let previous = |state: &WorkspaceState, now| request.published(state, auth, Some(digest), now);
 	if let Some(artifact) = store
 		.read_workspace(outside, ws, |state, now| previous(state, now))
 		.await?
@@ -195,7 +244,7 @@ pub(crate) async fn publish(
 				digest,
 				size as i64,
 				key.clone(),
-				&media_type,
+				&request.media_type,
 			)?;
 			state.publish(auth, new, metadata.claim, now)
 		})
@@ -339,4 +388,54 @@ pub(super) async fn download(
 		HeaderValue::from_static("private, no-store"),
 	);
 	Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_application::test_support::participants;
+
+	/// Regression: a recovered call read its private file first, and was refused when that was gone
+	/// though the version had been published.
+	#[test]
+	fn a_recovered_call_finds_its_publication_without_the_bytes() {
+		let now = Utc::now();
+		let (mut state, runs) = participants(2, now);
+		let (auth, peer) = (runs[0], runs[1]);
+		let input = json!({
+			"invocation_id": Uuid::new_v4(), "name": "routed-skills.json",
+			"media_type": "application/json",
+		});
+		let request = |input: &Value| Request::parse(input.clone()).unwrap();
+		let first = request(&input);
+		let find = |state: &WorkspaceState, input: &Value, auth, digest| {
+			request(input).published(state, auth, digest, now)
+		};
+		assert!(find(&state, &input, auth, None).unwrap().is_none());
+
+		let digest = Digest::from_bytes(Sha256::digest(b"[]").into());
+		let key = format!("{digest}/g2{}", first.binding());
+		let task = state.task(auth.task_id).unwrap();
+		let new = first
+			.metadata
+			.record(task, digest, 2, key, &first.media_type)
+			.unwrap();
+		let version = state.publish(auth, new, None, now).unwrap();
+		let found = find(&state, &input, auth, None).unwrap().unwrap();
+		assert_eq!(found.reference(), version.reference());
+		assert!(find(&state, &input, peer, None).unwrap().is_none());
+
+		let mut other_call = input.clone();
+		other_call["invocation_id"] = json!(Uuid::new_v4());
+		assert!(find(&state, &other_call, auth, None).unwrap().is_none());
+		let mut other_request = input.clone();
+		other_request["name"] = json!("other.json");
+		let other_bytes = Digest::from_bytes(Sha256::digest(b"{}").into());
+		for refused in [
+			find(&state, &other_request, auth, None),
+			find(&state, &input, auth, Some(other_bytes)),
+		] {
+			assert!(matches!(refused, Err(Error::Conflict(_))));
+		}
+	}
 }

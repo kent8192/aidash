@@ -315,7 +315,11 @@ impl Error {
 				S::SERVICE_UNAVAILABLE,
 				json!({"error":"temporarily unavailable"}),
 			),
-			_ => (S::INTERNAL_SERVER_ERROR, json!({"error":"request failed"})),
+			// The client learns nothing of the cause, so only this line tells it.
+			_ => {
+				tracing::error!(error = %self, debug = ?self, "HTTP 500 internal request failure");
+				(S::INTERNAL_SERVER_ERROR, json!({"error":"request failed"}))
+			}
 		};
 		HttpResponse::new(status)
 			.with_body(serde_json::to_vec(&body).expect("error envelope"))
@@ -335,5 +339,44 @@ mod tests {
 		assert!(
 			matches!(round_tripped, App::Unavailable(ref msg) if msg == "Agent has no active model")
 		);
+	}
+
+	#[derive(Clone, Default)]
+	struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+	impl std::io::Write for Log {
+		fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+			self.0.lock().unwrap().write(bytes)
+		}
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	/// The answer to `error` and what the server logged meanwhile.
+	fn answered(error: Error) -> (HttpResponse, String) {
+		let log = Log::default();
+		let writer = log.clone();
+		let subscriber = tracing_subscriber::fmt()
+			.with_ansi(false)
+			.with_writer(move || writer.clone())
+			.finish();
+		let response = tracing::subscriber::with_default(subscriber, || error.http_response());
+		let bytes = log.0.lock().unwrap().clone();
+		(response, String::from_utf8(bytes).unwrap())
+	}
+
+	/// Regression: 338 answers of this kind left no line in the log.
+	#[test]
+	fn an_internal_failure_is_told_to_the_log_and_not_to_the_client() {
+		let (response, log) = answered(Error::Internal("the ledger row is missing".into()));
+		assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+		assert_eq!(response.body.as_ref(), br#"{"error":"request failed"}"#);
+		assert!(log.contains("ERROR"), "{log}");
+		assert!(log.contains("HTTP 500 internal request failure"), "{log}");
+		assert!(log.contains("the ledger row is missing"), "{log}");
+
+		let (response, log) = answered(Error::NotFound("Run".into()));
+		assert_eq!(response.status, StatusCode::NOT_FOUND);
+		assert_eq!(log, "", "a refusal is no failure of the server");
 	}
 }

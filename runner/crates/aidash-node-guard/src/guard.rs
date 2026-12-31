@@ -178,6 +178,9 @@ fn delete_inline(x: &Execution<'_>, b: &V, snapshot: Option<&V>) {
 		eprintln!("runtime cleanup left to the watchdog: {e}")
 	}
 }
+fn is_outdated(snapshot: Option<&V>, current: &V) -> bool {
+	snapshot.is_some_and(|seen| seen != current)
+}
 pub fn handle(r: &V, snapshot: Option<&V>) -> Result<V> {
 	let x = Execution::new(r)?;
 	let op = field(r, "action")?;
@@ -190,8 +193,10 @@ pub fn handle(r: &V, snapshot: Option<&V>) -> Result<V> {
 	let area_lock = lock(&root().join(format!("{}.lock", x.area)), true)?;
 	let path = root().join(format!("{}.json", x.area));
 	let mut prev = optional(load(&path))?.unwrap_or_default();
-	if let Some(old) = snapshot {
-		ensure!(*old == prev, "watch snapshot changed")
+	// The Runner or the PID counter wrote the record after the watchdog had read it. Nothing may be
+	// done by the old one, and the watchdog reads the new one at its next tick.
+	if is_outdated(snapshot, &prev) {
+		return Ok(json!({"status":"changed"}));
 	}
 	let bound = same(&prev, r);
 	let terminal = prev["terminated"] == true || host::gone(&prev)?;
@@ -452,5 +457,19 @@ pub fn handle(r: &V, snapshot: Option<&V>) -> Result<V> {
 				network::handle(r, &path, &mut prev)
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn only_an_unchanged_snapshot_is_acted_on() {
+		let seen = json!({"epoch":1,"deadline":5.0});
+		assert!(!is_outdated(Some(&seen), &seen));
+		assert!(is_outdated(Some(&seen), &json!({"epoch":1,"deadline":9.0})));
+		assert!(is_outdated(Some(&seen), &V::Null), "the record is gone");
+		assert!(!is_outdated(None, &seen), "a request has no snapshot");
 	}
 }

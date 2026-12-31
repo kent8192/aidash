@@ -169,8 +169,8 @@ impl Controller {
 			return;
 		};
 		for live::Placed { uid, placement } in pods {
-			if self.monitor_one(&uid, &placement).await.is_err() {
-				tracing::warn!(pod_id=?placement["pod_id"],"Task Pod observation unavailable")
+			if let Err(error) = self.monitor_one(&uid, &placement).await {
+				tracing::warn!(pod_id=?placement["pod_id"],%error,"Task Pod observation unavailable")
 			}
 		}
 	}
@@ -225,6 +225,10 @@ impl Controller {
 			);
 		}
 
+		// Its containers go one after the other now, and there is nothing left to resize.
+		if live.metadata.deletion_timestamp.is_some() {
+			return Ok(());
+		}
 		if observations::condition(&live, "PodResizePending", "True", Some("Infeasible")) {
 			tracing::warn!(%uid, pod = %n, "Task Pod resize infeasible");
 		}
