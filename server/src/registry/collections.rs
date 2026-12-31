@@ -972,3 +972,5 @@ pub(super) async fn route(
 		})
 		.await
 }
+#[cfg(test)]
+mod query_tests;
