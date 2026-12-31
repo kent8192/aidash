@@ -46,11 +46,6 @@ import hashlib, pathlib, sys
 assert hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() == pathlib.Path(sys.argv[2]).read_text().split()[0]
 PY
 chmod +x "$tools_dir/kind"
-created=true
-kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 --wait 180s
-# The disposable cluster needs the ScaledObject CRD and an active metrics adapter.
-helm install keda keda --repo https://kedacore.github.io/charts --version 2.18.2 \
-  --kubeconfig "$KUBECONFIG" --namespace keda --create-namespace --wait --timeout 5m
 helm lint deploy/helm/aidash --set deployment.id=aidash://acceptance --set existingSecret=acceptance
 export AIDASH_CLUSTER_SOURCE_MANIFEST="$PWD/private/platform/$cluster-source.json"
 python3 - <<'SOURCE_MANIFEST'
@@ -67,5 +62,11 @@ docker build --build-arg CARGO_PROFILE=dev --target frontend -t aidash-frontend:
 postgres_image="${AIDASH_CLUSTER_POSTGRES_IMAGE:-aidash-postgres:17-pgvector-0.8.7}"
 docker build -f deploy/postgres/Dockerfile -t "$postgres_image" .
 docker build -f deploy/nats/Dockerfile -t aidash-nats:2.12.15 .
+# The cluster starts after the builds: a Docker machine of 16 GB holds only one of the two.
+created=true
+kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 --wait 180s
+# The disposable cluster needs the ScaledObject CRD and an active metrics adapter.
+helm install keda keda --repo https://kedacore.github.io/charts --version 2.18.2 \
+  --kubeconfig "$KUBECONFIG" --namespace keda --create-namespace --wait --timeout 5m
 kind load docker-image "$backend_image" aidash-frontend:cluster-acceptance aidash-nats:2.12.15 "$postgres_image" --name "$cluster"
 python3 scripts/cluster_acceptance.py --kubeconfig "$KUBECONFIG" --image "$backend_image" --frontend-image aidash-frontend:cluster-acceptance --postgres-image "$postgres_image"
