@@ -18,19 +18,19 @@ import oidc_fixture
 
 
 class FakeAidash(http.server.BaseHTTPRequestHandler):
-    """Just enough of /auth/* and the approval route to drive a session."""
+    """Just enough of /auth/* to drive a session."""
 
     origin = ""
     issuer = ""
     verifier = "v" * 43
-    subjects = []
-    approved = []
+    people = []
+    granted = {}
 
     def log_message(self, *_):
         pass
 
     def reply(self, status, body=None, headers=()):
-        raw = b"" if body is None else json.dumps(body).encode()
+        raw = body.encode() if isinstance(body, str) else b"" if body is None else json.dumps(body).encode()
         self.send_response(status)
         for name, value in headers:
             self.send_header(name, value)
@@ -38,95 +38,100 @@ class FakeAidash(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def signed_in(self):
+        return self.headers["Cookie"] == "aidash-session=s1; aidash-csrf=c1" and self.headers["X-Aidash-CSRF"] == "c1"
+
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path)
-        if path.path == "/auth/login":
-            challenge = oidc_fixture.base64url(hashlib.sha256(self.verifier.encode()).digest())
-            query = urllib.parse.urlencode({
-                "client_id": oidc_fixture.CLIENT_ID, "code_challenge_method": "S256", "code_challenge": challenge,
-                "nonce": "n", "state": "s", "redirect_uri": self.origin_https + "/auth/callback"})
-            self.reply(307, headers=[("Location", f"{self.issuer}/authorize?{query}"), ("Set-Cookie", "__Host-aidash-login=l; Secure")])
-        elif path.path == "/auth/callback":
-            assert "__Host-aidash-login=l" in self.headers.get("Cookie", "")
+        if path.path == "/auth/oidc/callback":
+            assert self.headers["Cookie"] == "aidash-login=l"
             code = urllib.parse.parse_qs(path.query)["code"][0]
             form = urllib.parse.urlencode({"grant_type": "authorization_code", "code": code, "code_verifier": self.verifier,
-                                           "redirect_uri": self.origin_https + "/auth/callback"}).encode()
+                                           "redirect_uri": self.origin + path.path}).encode()
             with urllib.request.urlopen(urllib.request.Request(self.issuer + "/token", data=form)) as token:
                 claims = json.load(token)["id_token"].split(".")[1]
-            subject = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["sub"]
-            self.subjects.append(subject)
-            self.reply(303, headers=[("Set-Cookie", "__Host-aidash-login=; Max-Age=0"),
-                                     ("Set-Cookie", "__Host-aidash-session=s1; HttpOnly; Secure"), ("Set-Cookie", "aidash-csrf=c1")])
-        elif path.path == "/auth/session":
-            mappings = [{"id": "m1", "tenant": "acme", "subject": "alice"}] if self.approved else []
-            self.reply(200, {"mappings": mappings})
+            self.people.append(json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4))))
+            self.reply(303, headers=[("Set-Cookie", "aidash-login=; Max-Age=0"),
+                                     ("Set-Cookie", "aidash-session=s1; HttpOnly"), ("Set-Cookie", "aidash-csrf=c1")])
+        elif path.path == "/auth/desktop/authorize" and self.signed_in():
+            self.reply(200, '<form><input type="hidden" name="request" value="r1"><input type="hidden" name="csrf" value="c1"></form>')
         else:
             self.reply(404)
 
     def do_POST(self):
-        if self.path == "/auth/registration":
-            assert self.headers["X-Aidash-CSRF"] == "c1" and self.headers["Origin"] == self.origin_https
-            self.reply(200, {"id": "r1", "status": "pending"})
-        elif self.path == "/api/dashboard/registrations/r1/approve":
-            assert self.headers["Authorization"] == "Bearer admin-token"
-            self.approved.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-            self.reply(200, {"tenant": "acme", "subject": "alice"})
-        elif self.path == "/api/tenants/acme/nodes":
-            assert self.headers["X-Aidash-Context"] == "mapping:acme:m1"
-            self.reply(201, {"name": "lab"})
+        assert self.headers["Origin"] == self.origin
+        raw = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if self.path == "/auth/oidc/start":
+            challenge = oidc_fixture.base64url(hashlib.sha256(self.verifier.encode()).digest())
+            query = urllib.parse.urlencode({
+                "client_id": oidc_fixture.CLIENT_ID, "code_challenge_method": "S256", "code_challenge": challenge,
+                "nonce": "n", "state": "s", "redirect_uri": self.origin + "/auth/oidc/callback"})
+            self.reply(200, {"authorization_url": f"{self.issuer}/authorize?{query}"}, [("Set-Cookie", "aidash-login=l")])
+        elif self.path == "/auth/desktop/start":
+            self.granted.update(json.loads(raw))
+            self.reply(200, {"authorization_url": f"{self.origin}/auth/desktop/authorize?request=r1"})
+        elif self.path == "/auth/desktop/authorize" and self.signed_in():
+            assert urllib.parse.parse_qs(raw) == {"request": ["r1"], "csrf": ["c1"]}, raw
+            self.reply(303, headers=[("Location", f"{self.granted['redirect_uri']}?code=d1&state={self.granted['state']}")])
+        elif self.path == "/auth/desktop/exchange":
+            proof = json.loads(raw)
+            challenge = oidc_fixture.base64url(hashlib.sha256(proof["verifier"].encode()).digest())
+            assert (proof["code"], proof["state"], challenge) == ("d1", self.granted["state"], self.granted["code_challenge"])
+            self.reply(200, {"access_token": "desktop-token"})
         else:
             self.reply(404)
 
 
 class BrowserSessionTests(unittest.TestCase):
-    def test_a_tenant_administrator_acts_through_an_approved_mapping(self):
-        with tempfile.TemporaryDirectory() as directory, oidc_fixture.IdentityProvider(pathlib.Path(directory)) as provider:
-            FakeAidash.subjects, FakeAidash.approved = [], []
-            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeAidash)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            self.addCleanup(server.server_close)
-            self.addCleanup(server.shutdown)
-            base = f"http://127.0.0.1:{server.server_port}"
-            FakeAidash.issuer = provider.issuer
-            FakeAidash.origin_https = f"https://127.0.0.1:{server.server_port}"
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.provider = self.enterContext(oidc_fixture.IdentityProvider(pathlib.Path(directory)))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeAidash)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_port}"
+        FakeAidash.issuer, FakeAidash.origin, FakeAidash.people = self.provider.issuer, self.base, []
 
-            session = oidc_fixture.tenant_administrator(base, FakeAidash.origin_https, provider, "admin-token", "acme", "alice")
+    def test_a_person_signs_in_with_the_claims_their_account_is_made_from(self):
+        session = oidc_fixture.BrowserSession(self.base, self.base, self.provider).login("alice")
 
-            self.assertEqual(FakeAidash.subjects, ["administrator-acme-alice"])
-            self.assertEqual(FakeAidash.approved, [{"tenant": "acme", "subject": "alice"}])
-            self.assertNotIn("__Host-aidash-login", session.cookies)
-            self.assertEqual(session.api("/api/tenants/acme/nodes", {"label": "Lab"}), {"name": "lab"})
-            self.assertEqual(session.headers()["X-Aidash-Context"], "mapping:acme:m1")
-            self.assertEqual(session.headers()["Cookie"], "__Host-aidash-session=s1; aidash-csrf=c1")
-            self.assertEqual(provider.calls["exchange"], 1)
+        person, = FakeAidash.people
+        self.assertEqual((person["sub"], person["name"], person["email"], person["email_verified"]),
+                         ("alice", "alice", "alice@example.test", True))
+        self.assertEqual(session.headers(), {"Origin": self.base, "Cookie": "aidash-session=s1; aidash-csrf=c1",
+                                             "X-Aidash-CSRF": "c1"})
+        self.assertEqual(self.provider.calls["exchange"], 1)
+        with self.assertRaisesRegex(RuntimeError, "/missing answered 404"):
+            session.api("/missing")
 
-    def test_the_approval_creates_the_administrator_in_the_given_groups(self):
-        with tempfile.TemporaryDirectory() as directory, oidc_fixture.IdentityProvider(pathlib.Path(directory)) as provider:
-            FakeAidash.subjects, FakeAidash.approved = [], []
-            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeAidash)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            self.addCleanup(server.server_close)
-            self.addCleanup(server.shutdown)
-            FakeAidash.issuer = provider.issuer
-            FakeAidash.origin_https = f"https://127.0.0.1:{server.server_port}"
+    def test_a_desktop_token_is_granted_through_the_consent_page(self):
+        session = oidc_fixture.BrowserSession(self.base, self.base, self.provider).login("alice")
 
-            oidc_fixture.tenant_administrator(f"http://127.0.0.1:{server.server_port}", FakeAidash.origin_https, provider,
-                                              "admin-token", "acme", "alice", groups=["administrators"])
-
-            self.assertEqual(FakeAidash.approved, [{"tenant": "acme", "subject": "alice", "groups": ["administrators"]}])
+        self.assertEqual(session.desktop_token(), "desktop-token")
+        self.assertEqual(FakeAidash.granted["redirect_uri"], oidc_fixture.DESKTOP_REDIRECT)
 
 
 def authorize(issuer, **extra):
     """The subject the issuer signs in for one authorization request."""
     query = urllib.parse.urlencode({"client_id": oidc_fixture.CLIENT_ID, "code_challenge_method": "S256",
                                     "code_challenge": "c", "nonce": "n", "state": "s",
-                                    "redirect_uri": "https://127.0.0.1:1/auth/callback", **extra})
+                                    "redirect_uri": "https://127.0.0.1:1/auth/oidc/callback", **extra})
     status, headers, _ = oidc_fixture._send(urllib.request.Request(f"{issuer}/authorize?{query}"))
     assert status == 307, status
     return urllib.parse.parse_qs(urllib.parse.urlsplit(headers["Location"]).query)["code"][0]
 
 
 class IssuerTests(unittest.TestCase):
+    def test_only_the_sign_in_callback_of_this_host_receives_a_code(self):
+        with tempfile.TemporaryDirectory() as directory, oidc_fixture.IdentityProvider(pathlib.Path(directory)) as provider:
+            for redirect, status in (("http://127.0.0.1:1/auth/oidc/callback", 307), ("https://example.test/auth/oidc/callback", 400),
+                                     ("http://127.0.0.1:1/callback", 400)):
+                query = urllib.parse.urlencode({"client_id": oidc_fixture.CLIENT_ID, "code_challenge_method": "S256",
+                                                "code_challenge": "c", "nonce": "n", "state": "s", "redirect_uri": redirect})
+                answer = oidc_fixture._send(urllib.request.Request(f"{provider.issuer}/authorize?{query}"))
+                self.assertEqual(answer[0], status, redirect)
+
     def test_login_hint_names_the_person_and_its_absence_the_default(self):
         with tempfile.TemporaryDirectory() as directory, oidc_fixture.IdentityProvider(pathlib.Path(directory)) as provider:
             hinted = authorize(provider.issuer, login_hint="carol")
