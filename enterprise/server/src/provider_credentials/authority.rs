@@ -205,7 +205,9 @@ async fn active_run(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::provider_credentials::tests::{BROKER_ACCOUNT, brokers, id_token};
+	use crate::provider_credentials::tests::{
+		BROKER_ACCOUNT, brokers, brokers_without_google, id_token,
+	};
 	use aidash_application::test_support::{MemoryRepository, connect_model, participants};
 	use aidash_capability::RunSubject;
 	use aidash_domain::ConnectionWorkspaceScope;
@@ -333,6 +335,13 @@ mod tests {
 				));
 			}
 			req.headers.insert(AUTHORIZATION, bearer(BROKER_ACCOUNT));
+			// A broker takes only a server error for "no answer". Anything else would cut every
+			// answer under way while Google's keys cannot be fetched.
+			let undecided = check(&repo, outside, &req, &brokers_without_google())
+				.await
+				.err()
+				.unwrap();
+			assert!(undecided.http_response().status.is_server_error());
 			req.headers.append(AUTHORIZATION, bearer(BROKER_ACCOUNT));
 			assert!(matches!(
 				check(&repo, outside, &req, &brokers()).await,

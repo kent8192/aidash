@@ -28,12 +28,32 @@ impl SigningKeys for FixtureKeys {
 	}
 }
 
+struct GoogleIsAway;
+#[async_trait::async_trait]
+impl SigningKeys for GoogleIsAway {
+	async fn key(&self, _: &str) -> Result<DecodingKey> {
+		Err(aidash_integrations::Error::upstream(
+			aidash_application::upstream::Service::Oidc,
+			"fetch signing keys",
+			"signing keys unavailable",
+		))
+	}
+}
+
 /// What the server makes of its settings, but for Google's keys.
 pub(super) fn brokers() -> BrokerCallers {
+	brokers_by(Arc::new(FixtureKeys))
+}
+
+pub(super) fn brokers_without_google() -> BrokerCallers {
+	brokers_by(Arc::new(GoogleIsAway))
+}
+
+fn brokers_by(keys: Arc<dyn SigningKeys>) -> BrokerCallers {
 	let config = json!({"store":secret_manager(),"broker":broker("test"),"tenant_secret_broker":tenant_broker()});
 	let accounts = cloud(&config, false).unwrap().unwrap().callers;
 	assert_eq!(accounts, [BROKER_ACCOUNT, TENANT_SECRET_ACCOUNT]);
-	BrokerCallers::new(SERVER, accounts, Arc::new(FixtureKeys)).unwrap()
+	BrokerCallers::new(SERVER, accounts, keys).unwrap()
 }
 
 /// An ID token for this server, as Google signs it for a service account.
