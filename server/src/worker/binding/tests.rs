@@ -123,10 +123,14 @@ async fn a_model_call_is_checked_without_waiting_for_the_tenant() {
 		(context, model.endpoint)
 	})
 	.await;
+	let origin = reqwest::Url::parse(&endpoint)
+		.unwrap()
+		.origin()
+		.ascii_serialization();
 	let policy = AccessPolicy {
 		store: store.clone(),
 		route,
-		keyless: KeylessAccess::permitting(PermittedOrigins::parse([&endpoint]).unwrap()),
+		keyless: KeylessAccess::permitting(PermittedOrigins::parse([&origin]).unwrap()),
 	};
 	let rival = crate::testing::rival(&store, ws).await;
 	test_root(async |outside| {

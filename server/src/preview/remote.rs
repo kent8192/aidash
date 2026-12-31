@@ -2,9 +2,20 @@
 //! Use the existing issuer TLS listener for one-time handoffs and revocation.
 //! Neither object keys nor Pod addresses cross that interface.
 use super::*;
+use crate::database::native::Row;
 use crate::models::{Artifacts, TaskRuns, WorkspaceFiles};
 use api::Authority;
-use app::ports::blob_store::{FencedBlobs, StorageGeneration};
+use app::{
+	coordination::CONVERSATION,
+	ports::blob_store::{FencedBlobs, StorageGeneration},
+};
+use reinhardt::{
+	db::{
+		backends::TransactionExecutor,
+		orm::{AtomicTransaction, Model, execution::convert_values},
+	},
+	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
+};
 use serde::de::DeserializeOwned;
 use std::sync::OnceLock;
 
@@ -216,6 +227,36 @@ pub(super) async fn read(
 		bytes,
 	})
 }
+
+/// A browser that shows a preview asks for this with each request. What the Run said to its model
+/// can be megabytes, and nothing here reads it.
+async fn run_without_conversation(
+	tx: &mut AtomicTransaction,
+	ws: WorkspaceId,
+	run: RunId,
+) -> Result<Option<TaskRuns>> {
+	let columns = TaskRuns::field_metadata()
+		.into_iter()
+		.map(|field| field.db_column_name().to_owned())
+		.filter(|column| column != "context_state")
+		.map(Alias::new);
+	// orm-query-exception: a JSON column without one path, which can be megabytes.
+	let (sql, args) = Query::select()
+		.columns(columns)
+		.expr_as(
+			Expr::cust(format!("context_state #- '{{harness,{CONVERSATION}}}'")),
+			Alias::new("context_state"),
+		)
+		.from(Alias::new("task_runs"))
+		.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(ws.get())))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.get())))
+		.build(PostgresQueryBuilder);
+	TransactionExecutor::fetch_optional(tx, &sql, convert_values(args))
+		.await?
+		.map(|row| Row::from_backend(row).into_model())
+		.transpose()
+}
+
 #[async_trait::async_trait]
 impl Authority for Remote {
 	async fn exchange(&self, host: &str, ticket: &str) -> app::Result<api::Exchange> {
@@ -245,12 +286,8 @@ impl Authority for Remote {
 			self.store
 				.workspace_tx(outside, ws, async |tx| {
 					let run = permit.run.ok_or_else(denied)?;
-					let row = TaskRuns::objects()
-						.filter(TaskRuns::field_workspace_id().eq(ws.get()))
-						.filter(TaskRuns::field_id().eq(run.get()))
-						.all_with_executor(tx)
+					let row = run_without_conversation(tx, ws, run)
 						.await?
-						.pop()
 						.ok_or_else(denied)?;
 					live::upstream(row, ws, id)?.ok_or_else(denied)
 				})

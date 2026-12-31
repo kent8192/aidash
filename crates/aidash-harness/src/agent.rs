@@ -71,9 +71,27 @@ pub(crate) enum Action {
 	Invoke {
 		invocation: Box<Invocation>,
 		recovering: bool,
+		/// The step that the answer completes.
+		step: u64,
 	},
-	Progress,
+	/// The next call can let go of the Run at once. Nothing has changed yet: save the Scratch Space
+	/// through this step first, so that it commits with the call.
+	Save(u64),
+	/// The last step that the Run has completed.
+	Progress(u64),
 	Released,
+}
+
+/// Whether the Run may be let go of, or have to wait for its model, in the transaction or the Slot
+/// step that carries out `tool`. Retiring is left out, because an ended Run needs no files.
+fn can_let_go(tool: BuiltinTool) -> bool {
+	matches!(
+		tool,
+		BuiltinTool::HumanRequest
+			| BuiltinTool::TaskWait
+			| BuiltinTool::CandidateSubmit
+			| BuiltinTool::MemoryLookup
+	)
 }
 
 impl Progress {
@@ -101,11 +119,14 @@ impl Progress {
 
 	/// Count a finished step. The Run may have been let go of by it.
 	fn count(&mut self, state: &mut WorkspaceState, auth: RunAuthority) -> Result<()> {
-		self.steps = self
-			.steps
-			.checked_add(1)
-			.ok_or_else(|| Error::Conflict("step counter exhausted".into()))?;
+		self.steps = self.next_step()?;
 		self.save(state, auth)
+	}
+
+	fn next_step(&self) -> Result<u64> {
+		self.steps
+			.checked_add(1)
+			.ok_or_else(|| Error::Conflict("step counter exhausted".into()))
 	}
 
 	fn advanced(
@@ -163,10 +184,12 @@ impl Progress {
 		Ok(Some(progress.steps))
 	}
 
+	/// `asked_to_save` tells that an [`Action::Save`] was tried already.
 	pub fn next(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
 		free_slots: u64,
+		asked_to_save: bool,
 		now: DateTime<Utc>,
 	) -> Result<Action> {
 		let run = state.admit(auth, now)?.clone();
@@ -177,7 +200,7 @@ impl Progress {
 					if !coordination::judge(state, auth, &answer, now)? {
 						progress.notice(Source::Step, json!({"error":coordination::NO_VERDICT}));
 						progress.advanced(state, auth, now)?;
-						return Ok(Action::Progress);
+						return Ok(Action::Progress(progress.steps));
 					}
 				}
 				RunKind::Participant => coordination::depart(state, auth, &answer, now)?,
@@ -216,6 +239,9 @@ impl Progress {
 			})
 		} else {
 			let effect = match BuiltinTool::parse(&call.name) {
+				Some(tool) if !asked_to_save && can_let_go(tool) => {
+					return Ok(Action::Save(progress.next_step()?));
+				}
 				Some(tool) => {
 					coordination::carry_out(state, auth, tool, &call.arguments, free_slots, now)?
 				}
@@ -228,7 +254,7 @@ impl Progress {
 		};
 		progress.answered(state, auth, Returned::plain(refusal)?, now)?;
 		progress.advanced(state, auth, now)?;
-		Ok(Action::Progress)
+		Ok(Action::Progress(progress.steps))
 	}
 
 	fn invoke(
@@ -242,6 +268,7 @@ impl Progress {
 		let recovering = self.invocation.is_some();
 		let (id, _) = *self.invocation.get_or_insert_with(|| (Uuid::new_v4(), now));
 		self.save(state, auth)?;
+		let step = self.next_step()?;
 		let investigating = (run.role_kind == RunKind::GoalJudge)
 			.then(|| brief::candidate(state, auth))
 			.transpose()?;
@@ -253,6 +280,7 @@ impl Progress {
 				investigating,
 			}),
 			recovering,
+			step,
 		})
 	}
 
@@ -297,7 +325,7 @@ impl Progress {
 		if self.calls.is_empty() && !self.lookups.is_empty() {
 			return Ok(Action::Infer(Box::new(run)));
 		}
-		Ok(Action::Progress)
+		Ok(Action::Progress(self.steps))
 	}
 
 	/// Take in what the oldest open call returned.
@@ -372,7 +400,7 @@ impl Progress {
 				parting.leave(state, auth, now)?;
 				Ok(Action::Released)
 			}
-			None => Ok(Action::Progress),
+			None => Ok(Action::Progress(progress.steps)),
 		}
 	}
 
@@ -400,7 +428,7 @@ impl Progress {
 			progress.answered(state, auth, returned, now)?;
 		}
 		progress.advanced(state, auth, now)?;
-		Ok(Action::Progress)
+		Ok(Action::Progress(progress.steps))
 	}
 
 	pub fn prepare(
@@ -499,13 +527,14 @@ impl Progress {
 		progress.save(state, auth)
 	}
 
+	/// Returns the step that the reply completes.
 	pub fn answer(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
 		attempt: AttemptId,
 		mut response: ModelResponse,
 		now: DateTime<Utc>,
-	) -> Result<()> {
+	) -> Result<u64> {
 		let kind = state.admit(auth, now)?.role_kind;
 		let mut progress = Self::load(state, auth)?;
 		if progress.inference != Some(attempt) {
@@ -529,6 +558,7 @@ impl Progress {
 				reasoning: response.reasoning,
 			});
 		}
-		progress.advanced(state, auth, now)
+		progress.advanced(state, auth, now)?;
+		Ok(progress.steps)
 	}
 }

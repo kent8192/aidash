@@ -1,5 +1,8 @@
 //! Write each call down before dispatch. Settle under the original attempt even when a
 //! different generation owns the Run by the time the response arrives.
+//!
+//! A model call changes no file, and [`Worker::work`] has saved the Scratch Space through the last step
+//! before it. So the Run can be let go of here to wait without another copy.
 use super::*;
 use crate::dispatch;
 use aidash_application::model_calls::{self, PlanRetry};
@@ -73,8 +76,8 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					}
 					match response {
 						Ok(reply) => {
-							Progress::answer(state, auth, id, reply, now)?;
-							Ok(Ok(Some(Action::Progress)))
+							let step = Progress::answer(state, auth, id, reply, now)?;
+							Ok(Ok(Some(Action::Progress(step))))
 						}
 						Err(_) if refreshed && rejected => {
 							Progress::retry(state, auth, id)?;

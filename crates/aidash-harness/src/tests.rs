@@ -34,7 +34,7 @@ use std::{
 	},
 	time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 #[derive(Default)]
 struct Transport {
@@ -117,6 +117,7 @@ impl Runtime for Environment {
 			"human_request",
 			"memory_lookup",
 			"notify",
+			"slow_tool",
 		]
 		.into_iter()
 		.map(|name| ToolSpec {
@@ -140,7 +141,11 @@ impl Runtime for Environment {
 	}
 	async fn invoke(&self, _: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {
 		let lost = invocation.call.name == "notify";
+		let waits = invocation.call.name == "slow_tool";
 		self.invoked.lock().unwrap().push(invocation);
+		if waits {
+			return Ok(ToolOutcome::WaitingForEvent("receipt".into()));
+		}
 		if lost {
 			return Err(Error::Unavailable("transport failed".into()));
 		}
@@ -165,6 +170,9 @@ pub(crate) struct Storage {
 	lost: Mutex<Option<Vec<(ScratchCheckpoint, String)>>>,
 	mounted: Mutex<Vec<Option<Uuid>>>,
 	purged: Mutex<Vec<ScratchSpace>>,
+	/// The step that each saved copy goes through.
+	saved: Mutex<std::collections::HashMap<Uuid, u64>>,
+	is_broken: AtomicBool,
 }
 #[async_trait]
 impl ScratchStorage for Storage {
@@ -185,9 +193,14 @@ impl ScratchStorage for Storage {
 		self.mounted.lock().unwrap().push(copy.map(|copy| copy.id));
 		Ok(())
 	}
-	async fn checkpoint(&self, _: &mut OutsideTx, _: RunAuthority, _: u64) -> Result<Archive> {
+	async fn checkpoint(&self, _: &mut OutsideTx, _: RunAuthority, step: u64) -> Result<Archive> {
+		if self.is_broken.load(Ordering::SeqCst) {
+			return Err(Error::Unavailable("no blob store".into()));
+		}
+		let id = Uuid::new_v4();
+		self.saved.lock().unwrap().insert(id, step);
 		Ok(Archive {
-			id: Uuid::new_v4(),
+			id,
 			sha256: "f".repeat(64),
 		})
 	}
@@ -294,6 +307,22 @@ impl Fixture {
 		)
 		.await
 		.expect("Worker should release its Slot")
+	}
+
+	/// The step that the committed copy of the Scratch Space goes through, and the last one the Run
+	/// took. A Worker Pod that never held the files detects a gap when they differ.
+	fn saved_and_last_step(&self) -> (u64, u64) {
+		let state = self.repo.snapshot();
+		let task = &state.tasks[&self.space.task_id];
+		let copy = task.runs[&self.space.run_id].scratch_checkpoint_id;
+		let saved = copy.map_or(0, |id| self.storage.saved.lock().unwrap()[&id]);
+		let kept: Option<Progress> = task
+			.kept(
+				self.space.run_id,
+				aidash_application::coordination::CONVERSATION,
+			)
+			.unwrap();
+		(saved, kept.unwrap_or_default().steps)
 	}
 }
 fn call(name: &str, args: Value) -> ToolCall {
@@ -1228,4 +1257,310 @@ fn agent_discover_tells_peers_what_each_agent_is_and_runs_on() {
 		found,
 		json!({"agents": expected, "specialists": specialists})
 	);
+}
+
+/// Regression: only the end of a quantum saved the Scratch Space, so the files of a Run that waited
+/// were gone when another Worker Pod went on with it.
+#[tokio::test]
+async fn a_run_that_waits_for_its_model_leaves_a_copy_of_every_step() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		let model = &fx.runtime.model;
+		model.reply(vec![call("file_read", json!({"path":"source"}))], "");
+		let dropped = Err(Error::Unavailable("connection dropped".into()));
+		model.replies.lock().unwrap().push_back(dropped);
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		assert_eq!(fx.saved_and_last_step(), (2, 2));
+	})
+	.await
+}
+
+#[tokio::test]
+async fn a_run_whose_model_is_turned_off_leaves_a_copy_of_every_step() {
+	use aidash_application::tenants::change_tenant;
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(1);
+		let model = &fx.runtime.model;
+		model.reply(vec![call("file_read", json!({"path":"source"}))], "");
+		for _ in 0..2 {
+			assert_eq!(
+				fx.run(outside, fx.space).await.unwrap(),
+				Some(RunPhase::Ready)
+			);
+		}
+		let tenant = fx.repo.snapshot().tenant.id;
+		change_tenant(outside, &*fx.repo, tenant, |state, _| {
+			for model in state.registry.models.values_mut() {
+				model.enabled = false;
+			}
+			Ok(())
+		})
+		.await
+		.unwrap();
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		assert_eq!(fx.saved_and_last_step(), (2, 2));
+	})
+	.await
+}
+
+#[rstest::rstest]
+#[case::for_a_person("human_request", json!({"question":"Which edition?"}), RunPhase::WaitingForHuman)]
+#[case::for_a_tool("slow_tool", json!({}), RunPhase::WaitingForOperation)]
+#[tokio::test]
+async fn a_tool_that_makes_the_run_wait_saves_the_step_it_ends(
+	#[case] tool: &str,
+	#[case] arguments: Value,
+	#[case] waits: RunPhase,
+) {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		let calls = vec![
+			call("file_read", json!({"path":"source"})),
+			call(tool, arguments),
+		];
+		fx.runtime.model.reply(calls, "");
+		assert_eq!(fx.run(outside, fx.space).await.unwrap(), Some(waits));
+		assert_eq!(fx.saved_and_last_step(), (3, 3));
+	})
+	.await
+}
+
+/// A submission that a person has to judge ends the lease in the middle of the quantum.
+#[tokio::test]
+async fn a_submission_that_pauses_the_task_saves_the_step_it_ends() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		let id = fx.space.task_id;
+		fx.repo
+			.transact(outside, fx.space.workspace_id, move |state, _| {
+				let task = &mut state.task_mut(id)?.task;
+				task.max_judgment_attempts = 0;
+				Ok(())
+			})
+			.await
+			.unwrap();
+		let submit = json!({"goal_revision":1,"answer_text":"Page 3 is missing."});
+		fx.runtime
+			.model
+			.reply(vec![call("candidate_submit", submit)], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Ready)
+		);
+		let state = fx.repo.snapshot();
+		assert_eq!(state.tasks[&id].task.status, TaskStatus::WaitingForHuman);
+		assert_eq!(fx.saved_and_last_step(), (2, 2));
+	})
+	.await
+}
+
+/// Nobody gets to save anything once the Worker Pod is killed.
+#[tokio::test]
+async fn a_worker_that_dies_during_a_tool_leaves_a_copy_of_every_finished_step() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		let calls = vec![
+			call("file_read", json!({"path":"source"})),
+			call("notify", json!({"item":"receipt"})),
+		];
+		fx.runtime.model.reply(calls, "");
+		assert!(fx.run(outside, fx.space).await.is_err());
+		assert_eq!(fx.saved_and_last_step(), (2, 2));
+	})
+	.await
+}
+
+/// What a tool did is known only from its receipt, so a blob store that is down cannot hold it up.
+#[tokio::test]
+async fn a_receipt_is_kept_and_the_run_waits_even_if_its_files_cannot_be_saved() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		fx.storage.is_broken.store(true, Ordering::SeqCst);
+		fx.runtime
+			.model
+			.reply(vec![call("slow_tool", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		assert_eq!(fx.saved_and_last_step(), (0, 2));
+	})
+	.await
+}
+
+/// Regression: each Run that ended retired the Pods of all that had ended before it.
+#[tokio::test]
+async fn a_run_that_ends_gives_up_its_own_scratch_space_alone() {
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(3, now);
+		state.leave(leased[1], Leave::Retire, now).unwrap();
+		state.leave(leased[2], Leave::Retire, now).unwrap();
+		let fx = Fixture::of(state, leased[0], None, 4, now);
+		fx.runtime.model.reply(vec![call("retire", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+		assert_eq!(*fx.storage.purged.lock().unwrap(), [fx.space]);
+	})
+	.await
+}
+
+/// A repository whose transactions fail as long as somebody wants them to.
+struct Flaky {
+	inner: MemoryRepository,
+	failure: Mutex<Option<fn() -> Error>>,
+	failed: std::sync::atomic::AtomicUsize,
+}
+#[async_trait]
+impl WorkspaceRepository for Flaky {
+	async fn transact<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		let failure = *self.failure.lock().unwrap();
+		if let Some(error) = failure {
+			self.failed.fetch_add(1, Ordering::SeqCst);
+			return Err(error());
+		}
+		self.inner.transact(outside, workspace, change).await
+	}
+	async fn read_workspace<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		self.inner.read_workspace(outside, workspace, inspect).await
+	}
+}
+
+/// How a Run with a lease of 30 seconds ends whose model takes 40, and how many renewals failed.
+/// They fail with `failure` from the start until `outage` is over.
+async fn renewals(outage: Duration, failure: fn() -> Error) -> (Result<Option<RunPhase>>, usize) {
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (state, leased) = participants(1, now);
+		let fx = Fixture::of(state, leased[0], None, 4, now);
+		let repo = Arc::new(Flaky {
+			inner: MemoryRepository::new(fx.repo.snapshot()),
+			failure: Mutex::new(None),
+			failed: Default::default(),
+		});
+		let settings = Settings {
+			worker_id: "reader".into(),
+			lease: Duration::from_secs(30),
+			steps_per_slot: 1.try_into().unwrap(),
+		};
+		let slow = Arc::new(Slow(fx.runtime.clone()));
+		let worker = Worker::new(
+			repo.clone(),
+			slow,
+			fx.storage.clone(),
+			settings,
+			fx.drain.subscribe(),
+		);
+		let worker = Arc::new(worker.unwrap());
+		fx.runtime.model.reply(vec![call("retire", json!({}))], "");
+		let (_stop, rx) = watch::channel(None);
+		let trouble = async {
+			fx.runtime.model.started.notified().await;
+			*repo.failure.lock().unwrap() = Some(failure);
+			tokio::time::sleep(outage).await;
+			*repo.failure.lock().unwrap() = None;
+		};
+		let (phase, ()) = tokio::join!(worker.execute(outside, fx.space, rx), trouble);
+		(phase, repo.failed.load(Ordering::SeqCst))
+	})
+	.await
+}
+
+/// The same environment, whose model answers after 40 seconds.
+struct Slow(Arc<Environment>);
+struct SlowModel(Arc<Transport>);
+#[async_trait]
+impl ModelProvider for SlowModel {
+	async fn infer(
+		&self,
+		outside: &mut OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+	) -> Result<ModelResponse> {
+		let answer = self.0.infer(outside, request, progress).await;
+		tokio::time::sleep(Duration::from_secs(40)).await;
+		answer
+	}
+}
+#[async_trait]
+impl Runtime for Slow {
+	fn free_slots(&self) -> u64 {
+		self.0.free_slots()
+	}
+	async fn bind(
+		&self,
+		outside: &mut OutsideTx,
+		run: &TaskRun,
+		attempt: AttemptId,
+	) -> Result<Binding> {
+		let binding = self.0.bind(outside, run, attempt).await?;
+		Ok(Binding {
+			provider: Arc::new(SlowModel(self.0.model.clone())),
+			..binding
+		})
+	}
+	async fn invoke(&self, outside: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {
+		self.0.invoke(outside, invocation).await
+	}
+	async fn reconcile(
+		&self,
+		outside: &mut OutsideTx,
+		invocation: Invocation,
+	) -> Result<ToolOutcome> {
+		self.0.reconcile(outside, invocation).await
+	}
+	async fn take_turn(&self, outside: &mut OutsideTx, turn: acp::Turn) -> Result<()> {
+		self.0.take_turn(outside, turn).await
+	}
+}
+
+fn pool_timed_out() -> Error {
+	Error::TemporaryDatabase("pool timed out".into())
+}
+
+/// Regression: one failed renewal threw the running step away with 20 seconds of the lease left.
+#[tokio::test(start_paused = true)]
+async fn a_short_database_outage_does_not_cut_a_step_whose_lease_still_runs() {
+	let outage = Duration::from_millis(12_500);
+	let (phase, failed) = renewals(outage, pool_timed_out).await;
+	assert_eq!(phase.unwrap(), Some(RunPhase::Ready));
+	assert_eq!(failed, 3, "asked again each second");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_is_cut_before_a_lease_that_nobody_can_renew_runs_out() {
+	let begun = Instant::now();
+	let outage = Duration::from_secs(60);
+	let (phase, failed) = renewals(outage, pool_timed_out).await;
+	assert!(matches!(phase, Err(Error::TemporaryDatabase(_))));
+	assert_eq!(failed, 19, "from the 10th second to the 28th");
+	// The outage itself is waited for as well.
+	assert_eq!(begun.elapsed(), outage);
+}
+
+/// Asking again cannot bring back an authority that is gone.
+#[tokio::test(start_paused = true)]
+async fn a_refused_renewal_cuts_the_step_at_once() {
+	let lost = || Error::Conflict("the lease belongs to another Worker".into());
+	let (phase, failed) = renewals(Duration::from_secs(60), lost).await;
+	assert!(matches!(phase, Err(Error::Conflict(_))));
+	assert_eq!(failed, 1);
 }

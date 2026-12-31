@@ -12,10 +12,10 @@ use aidash_domain::{
 	ids::PluginId,
 	provider::ToolSpec,
 };
-use aidash_integrations::runner::{PluginAccess, PluginAction, PodLease, StdioHost};
+use aidash_integrations::runner::{PluginAccess, PluginAction, PodLease, RunnerRefusal, StdioHost};
 use aidash_runner_protocol::{
-	CommandCode, CommandRequest, CommandResult, EgressCredential, FileManifestRequest,
-	FileReadRequest, FileWriteRequest,
+	CommandCode, CommandRequest, CommandResult, EgressCredential, ExecutionPodErrorCode,
+	FileManifestRequest, FileReadRequest, FileWriteRequest,
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -355,6 +355,13 @@ fn ended_the_pod(result: &CommandResult) -> bool {
 	result.error_code.as_deref() == Some("memory_limit_exceeded")
 }
 
+/// Whether the Runner knows of no such command, so that it can start now. Any other failure leaves
+/// open what the command did already, and the next recovery asks again.
+fn never_started(error: &Error) -> bool {
+	RunnerRefusal::of(error)
+		.is_some_and(|refusal| refusal.code == ExecutionPodErrorCode::CommandNotFound)
+}
+
 fn format_command_result(result: &CommandResult) -> Value {
 	json!({
 		"status": result.status,
@@ -430,6 +437,7 @@ pub(super) async fn execute_command(
 					.collect();
 				(known, existing)
 			}
+			Err(error) if !never_started(&error) => return Err(error),
 			Err(_) => {
 				let known = sync_to_pod(store, outside, &runner, auth, judge).await?;
 				let lease = live_lease(store, outside, auth, judge).await?;
@@ -774,6 +782,33 @@ mod tests {
 			pod_ensure_target(Some(expected_gen1), &gen2, &PluginAction::Check),
 			Some(expected_gen2)
 		);
+	}
+
+	/// Regression: a timeout of the lookup ran the command a second time.
+	#[test]
+	fn a_recovered_command_starts_again_only_if_the_runner_never_had_it() {
+		let refusal = |code: &str, status| {
+			Error::Port(Box::new(RunnerRefusal {
+				route: "/v2/commands/result".into(),
+				status,
+				code: code.into(),
+				message: String::new(),
+				detail: None,
+				trace_id: None,
+			}))
+		};
+		assert!(never_started(&refusal("command_not_found", 409)));
+		for error in [
+			refusal("runner_unavailable", 503),
+			refusal("stale_generation", 409),
+			Error::Port(Box::new(aidash_integrations::runner::RunnerTimeout {
+				route: "/v2/commands/result".into(),
+				seconds: 60,
+			})),
+			Error::Unavailable("connection reset".into()),
+		] {
+			assert!(!never_started(&error), "{error}");
+		}
 	}
 
 	/// The Scratch Space of one Pod, which lists two files at a time.
