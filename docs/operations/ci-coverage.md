@@ -31,9 +31,9 @@ runs `scripts/e2e-coverage-gate.py` on the same LCOV files, and the job fails
 when coverage from E2E tests alone drops below the floor in
 `scripts/e2e-coverage.toml` (Issue #1127).
 
-- **What counts as covered:** only hits from the integration partition
-  (execution). It runs the server against disposable PostgreSQL and
-  fake services. Hits from the foundation and server-unit partitions do not count.
+- **What counts as covered:** hits from the server's own partitions
+  (execution and server-unit). They run the server against disposable PostgreSQL
+  and fake services. Hits from the foundation partition do not count.
 - **What is measured:** every instrumented line any partition loaded, so code
   that no E2E test links still counts as uncovered.
 - **What is left out:** `tests/` directories, `tests.rs` and `*_tests.rs` files,
@@ -121,8 +121,9 @@ when merged. Existing thresholds, exclusions and required partitions are unchang
 An instrumented two-crate regression checks that server tests contribute coverage
 to a dependency while its unit tests remain excluded from that partition.
 
-Bruno runs every endpoint and scenario in the contract manifest rendered from `contracts.json` in its own required job; only
-sanitized source identity, executable hashes and assertion results are archived.
+Bruno holds the release server to its own `aidash openapi` in a required job.
+Every operation needs a step in `scripts/bruno_contracts.py`, and only
+sanitized source identity, the executable's hash and assertion results are archived.
 Both LLVM export and Codecov exclude test directories, `tests.rs`, and sibling
 `*_tests.rs` modules so those test bodies do not contribute to application coverage.
 

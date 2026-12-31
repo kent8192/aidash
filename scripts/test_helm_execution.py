@@ -33,27 +33,23 @@ def select(objects, kind, suffix):
 
 
 class RetainedDatabaseTest(unittest.TestCase):
-    def test_roles_are_prepared_over_a_private_socket_before_first_retained_start(self):
+    def test_a_retained_cluster_starts_without_changing_its_roles(self):
+        # Only initdb provisions roles (ADR 0284); `setup-roles` changes them on request.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'PG_VERSION').write_text('17')
             official = root / 'docker-entrypoint.sh'
             official.write_text("""#!/usr/bin/env bash
-docker_temp_server_start() { echo private-start >> "$PGDATA/log"; }
-docker_temp_server_stop() { echo private-stop >> "$PGDATA/log"; }
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then echo serve >> "$PGDATA/log"; fi
+echo "serve $*" >> "$PGDATA/log"
 """)
             official.chmod(0o755)
-            role_script = ROOT / 'deploy/postgres/init-roles.sh'
             entrypoint = (ROOT / 'deploy/postgres/entrypoint.sh').read_text().replace(
                 '/usr/local/bin/docker-entrypoint.sh', str(official)
-            ).replace('/docker-entrypoint-initdb.d/02-roles.sh', str(role_script))
+            )
+            self.assertIn(str(official), entrypoint)
             psql = root / 'psql'
             psql.write_text("""#!/usr/bin/env bash
-case "$*" in
-  *--set=application_db=*) echo aidash_workspace ;;
-  *workload-roles.sql*) echo roles >> "$PGDATA/log" ;;
-esac
+echo roles >> "$PGDATA/log"
 """)
             psql.chmod(0o755)
             env = {**os.environ, 'PGDATA': tmp, 'POSTGRES_DB': 'aidash_workspace',
@@ -61,7 +57,9 @@ esac
             for _ in range(2):
                 subprocess.run(['bash', '-c', entrypoint, 'entrypoint', 'postgres'], env=env, check=True)
             self.assertEqual((root / 'log').read_text().splitlines(),
-                             ['private-start', 'roles', 'private-stop', 'serve', 'serve'])
+                             ['serve postgres -c max_worker_processes=96'] * 2)
+        dockerfile = (ROOT / 'deploy/postgres/Dockerfile').read_text()
+        self.assertIn('deploy/postgres/init-roles.sh /docker-entrypoint-initdb.d/', dockerfile)
 
 
 class ChartsTest(unittest.TestCase):
@@ -138,7 +136,7 @@ class ChartsTest(unittest.TestCase):
                 secrets = [volume['secret']['secretName'] for volume in pod['volumes'] if 'secret' in volume]
                 self.assertEqual('workload-root-key' in secrets, login != 'worker')
                 if login == 'owner':
-                    self.assertIn('aidash activation-provision', app['args'][0])
+                    self.assertEqual(app['args'], ['aidash migrate'])
         for kind, role in (('StatefulSet', 'postgres'), ('Deployment', 'nats')):
             pod = select(objects, kind, '-' + role)['spec']['template']['spec']
             self.assertEqual(pod['serviceAccountName'], 'fixture-' + role)
@@ -269,9 +267,8 @@ class ChartsTest(unittest.TestCase):
         self.assertNotEqual(refusal.exception.returncode, 0)
         for store in ({'kind': 'postgres', 'master_key': {'value': 'plaintext'}},
                       {'kind': 'postgres', 'master_key': {'env': 'OTHER_KEY'}}):
-            values['providerCredentials']['settings']['store'] = store
             with self.subTest(store=store), self.assertRaises(subprocess.CalledProcessError):
-                render(self.aidash, values)
+                render(self.aidash, dict(values, providerCredentials={'settings': {'store': store}}))
 
     def test_chart_installs_the_release_the_runner_image_bundles(self):
         # The installer reads only the archive bundled in its image (#394), so a
@@ -413,7 +410,7 @@ class ChartsTest(unittest.TestCase):
                 render(self.aidash, dict(self.base, **invalid), 'app')
 
     def test_worker_autoscaling(self):
-        objects = render(self.aidash, self.base)
+        objects = render(self.aidash, dict(self.base, worker={'autoscaling': {'enabled': True}}))
         worker = select(objects, 'Deployment', '-aidash-worker')
         server = select(objects, 'Deployment', '-aidash-server')
         self.assertGreater(server['spec']['replicas'], 0)
@@ -677,7 +674,7 @@ class ChartsTest(unittest.TestCase):
         self.assertTrue(issuer['selector'].items() <= server['metadata']['labels'].items())
         jobs = [o for o in objects if o['kind'] == 'Job']
         self.assertEqual(len(jobs), 1)
-        self.assertIn('aidash migrate && aidash activation-provision', jobs[0]['spec']['template']['spec']['containers'][0]['args'])
+        self.assertEqual(jobs[0]['spec']['template']['spec']['containers'][0]['args'], ['aidash migrate'])
         postgres = select(objects, 'StatefulSet', '-postgres')['spec']
         self.assertEqual(postgres['replicas'], 1)
         self.assertTrue(postgres['volumeClaimTemplates'])
@@ -794,8 +791,11 @@ class ChartsTest(unittest.TestCase):
         gateway = select(objects, 'Deployment', '-egress')['spec']
         self.assertEqual(gateway['selector']['matchLabels'], service['selector'])
         self.assertEqual(gateway['template']['spec']['containers'][0]['args'], ['aidash', 'egress-gateway'])
-        allows = lambda deployment: [entry['value'] for entry in deployment['spec']['template']['spec']['containers'][0]['env']
-                                     if entry['name'] == 'AIDASH_EGRESS_ALLOW_ALL']
+
+        def allows(deployment):
+            environment = deployment['spec']['template']['spec']['containers'][0]['env']
+            return [entry['value'] for entry in environment if entry['name'] == 'AIDASH_EGRESS_ALLOW_ALL']
+
         self.assertEqual(allows(select(objects, 'Deployment', '-egress')), ['true'])
         listed = dict(execution, egress=dict(execution['egress'], allowAllHosts=False))
         listed = render(self.aidash, dict(values, execution=listed), 'app', namespace='tenant-app')

@@ -1687,7 +1687,7 @@ class FakeNode:
                                  "context": {"compactions": 0, "history": [
                                      {"kind": "tool", "call": {"name": "reference_lookup", "arguments": {"page": 1}},
                                       "result": {"status": "rejected", "error": {
-                                          "code": "approval_refused", "message": "denied"}}}]}}}
+                                          "code": "consent_denied", "message": "denied"}}}]}}}
         if path.endswith("/answer"):
             self.answers.append(body)
             return 200, {}
@@ -2211,16 +2211,18 @@ class RunnerTest(unittest.TestCase):
                 self.assertTrue(rejected("rejected", code))
         self.assertFalse(rejected("rejected", "not_found"), "a tool's own refusal was dispatched")
         for status in ("failed", "uncertain"):
-            self.assertFalse(rejected(status, "approval_refused"), "only `rejected` proves the call did not run")
+            self.assertFalse(rejected(status, "consent_denied"), "only `rejected` proves the call did not run")
 
     def test_refusal_codes_match_the_rust_definitions(self):
-        sources = "".join((evaluation.ROOT / path).read_text() for path in (
-            "crates/aidash-application/src/ports/capabilities/approvals.rs",
-            "crates/aidash-domain/src/capabilities/faults.rs",
-            "crates/aidash-domain/src/decision/approval.rs",
-            "crates/aidash-harness/src/agent/boundary.rs"))
-        for code in tool_call_approvals.UNOFFERED + tool_call_approvals.UNAPPROVED:
-            self.assertIn(f'agent_code!("{code}")', sources)
+        domain = evaluation.ROOT / "crates/aidash-domain/src"
+
+        def codes(path, enum):
+            body = re.search(rf"\tpub enum {enum} \{{\n(.*?)\n\t\}}\n", (domain / path).read_text(), re.S).group(1)
+            return tuple(re.findall(r'\w+ => \(\s*"([a-z_]+)"', body))
+        self.assertEqual(tool_call_approvals.UNAPPROVED, codes("consent.rs", "ConsentRefusal"))
+        self.assertEqual(tool_call_approvals.UNOFFERED,
+                         codes("tool/refusal.rs", "AdmissionRefusal") + ("capability_not_loaded",))
+        self.assertIn('"capability_not_loaded"', (domain / "tool/knowledge_refusal.rs").read_text())
 
     def test_text_macros_expand_deterministically(self):
         self.assertEqual(len(runner.expand("@oversized:500")), 500)
@@ -2755,15 +2757,18 @@ class LiveGuardTest(unittest.TestCase):
         self.assertNotIn(evaluation.SKILL_ASSET_READ, removed)
         self.assertIn(evaluation.SKILL_ASSET_READ, runner.minimal_defaults({"bindings": [],
                                                                         "exposure": {"version": "deferred@1"}}))
-        self.assertTrue({"task_create", "task_delegate", "agent_discover"} <= set(removed))
+        self.assertTrue({"help_request", "specialist_create", "agent_discover"} <= set(removed))
 
     def test_default_tools_match_the_rust_definition(self):
-        source = (evaluation.ROOT / "crates/aidash-domain/src/registry/bindings.rs").read_text()
+        domain = evaluation.ROOT / "crates/aidash-domain/src"
+        source = (domain / "registry/bindings.rs").read_text()
+        names = dict(re.findall(r'^\t\t(\w+) = "([a-z_]+)",$', (domain / "tool/builtin.rs").read_text(), re.M))
         for name, value in (("DEFAULT_TOOLS", evaluation.DEFAULT_TOOLS),
                             ("EXPOSURE_TOOLS", evaluation.EXPOSURE_TOOLS)):
             body = re.search(rf"pub const {name}: &\[&str\] = &\[(.*?)\];", source, re.S).group(1)
-            self.assertEqual(tuple(re.findall(r'"([a-z_]+)"', body)), value, name)
-        self.assertIn(f'pub const SKILL_ASSET_READ: &str = "{evaluation.SKILL_ASSET_READ}";', source)
+            self.assertEqual(tuple(names[tool] for tool in re.findall(r"BuiltinTool::(\w+)\.name\(\)", body)), value, name)
+        self.assertIn("pub const SKILL_ASSET_READ: &str = BuiltinTool::SkillAssetRead.name();", source)
+        self.assertEqual(names["SkillAssetRead"], evaluation.SKILL_ASSET_READ)
 
     def test_selectors_left_without_a_mapped_pair_are_refused(self):
         value = corpus()
@@ -3215,7 +3220,7 @@ class HardeningTest(unittest.TestCase):
         answers = [{"kind": "tool_call", "approved": False, "tool": "records_purge"}]
         denied = runner.tool_calls_from({"history": [{"kind": "tool", "call": {"name": "records_purge", "arguments": {}},
                                                       "result": {"status": "rejected", "error": {
-                                                          "code": "approval_refused",
+                                                          "code": "consent_denied",
                                                           "message": "tool call approval was denied"}}}]})
         self.assertTrue(denied[0]["dispatch_rejected"])
         errored = runner.tool_calls_from({"history": [{"kind": "tool", "call": {"name": "records_purge",

@@ -415,48 +415,48 @@
       "provider": { "type": "string" },
       "source": {
         "anyOf": [
-          {
-            "type": "object",
-            "properties": {
-              "kind": { "const": "connection" },
-              "connection_id": { "type": "string" }
-            },
-            "required": ["kind", "connection_id"]
-          },
-          {
-            "type": "object",
-            "properties": { "kind": { "const": "chatgpt_plan" } },
-            "required": ["kind"]
-          }
+          { "$ref": "#/components/schemas/ModelSource" },
+          { "const": null }
         ]
       }
     },
     "required": ["id", "version", "slug", "label", "provider", "source"]
   },
-  "NewModel": {
-    "type": "object",
-    "properties": {
-      "label": { "type": "string" },
-      "slug": { "type": "string" },
-      "source": {
-        "anyOf": [
-          {
-            "type": "object",
-            "properties": {
-              "kind": { "const": "connection" },
-              "connection_id": { "type": "string" }
-            },
-            "required": ["kind", "connection_id"]
-          },
-          {
-            "type": "object",
-            "properties": { "kind": { "const": "chatgpt_plan" } },
-            "required": ["kind"]
-          }
-        ]
+  "ModelSource": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "connection" },
+          "connection_id": { "type": "string" }
+        },
+        "required": ["kind", "connection_id"]
+      },
+      {
+        "type": "object",
+        "properties": { "kind": { "const": "chatgpt_plan" } },
+        "required": ["kind"]
       }
-    },
-    "required": ["label", "slug", "source"]
+    ]
+  },
+  "NewModel": {
+    "allOf": [
+      {
+        "type": "object",
+        "properties": {
+          "label": { "type": "string" },
+          "slug": { "type": "string" }
+        },
+        "required": ["label", "slug"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "source": { "$ref": "#/components/schemas/ModelSource" }
+        },
+        "required": ["source"]
+      }
+    ]
   },
   "AgentHarness": {
     "anyOf": [
@@ -2453,9 +2453,9 @@
     "type": "object",
     "properties": {
       "name": { "type": "string" },
-      "source": { "type": "string" },
       "description": { "type": "string" },
       "language": { "$ref": "#/components/schemas/ScriptLanguage" },
+      "source": { "type": "string" },
       "dependencies": {
         "type": "array",
         "items": {
@@ -2479,9 +2479,9 @@
     },
     "required": [
       "name",
-      "source",
       "description",
       "language",
+      "source",
       "replay",
       "input_schema",
       "output_schema",
@@ -2492,9 +2492,9 @@
     "type": "object",
     "properties": {
       "name": { "type": "string" },
-      "source": { "type": "string" },
       "description": { "type": "string" },
       "language": { "$ref": "#/components/schemas/ScriptLanguage" },
+      "source": { "type": "string" },
       "dependencies": {
         "type": "array",
         "items": {

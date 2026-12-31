@@ -250,31 +250,24 @@ class LifecycleTests(unittest.TestCase):
         self.assertGreater(found, 0, "expected to inspect IAM condition expressions")
         self.assertEqual(violations, [], "\n".join(violations))
 
-    def test_memory_recovery_alert_events_are_emitted_by_server(self):
+    def test_alerts_watch_only_events_that_a_program_writes(self):
         import re
 
         repo_root = Path(__file__).resolve().parents[4]
-        tf = (repo_root / "enterprise" / "infra" / "gcp" / "bootstrap" / "memory_recovery.tf").read_text()
-        events = set(re.findall(r'jsonPayload\.event=\\"(memory_recovery_[a-z_]+)\\"', tf))
-        self.assertTrue(events, "expected memory_recovery alert events in bootstrap/memory_recovery.tf")
-
-        # Pre-existing on develop: `memory_archives` alert ORs this legacy name
-        # with `memory_recovery_command_failed` + `action="backup-all"`.
-        legacy_absent_on_develop = {"memory_recovery_archive_failed"}
+        watched = {
+            event
+            for path in (repo_root / "enterprise/infra/gcp").rglob("*.tf")
+            for event in re.findall(r'jsonPayload\.event\s*=\s*\\"([a-z_]+)\\"', path.read_text())
+        }
         sources = "\n".join(
             path.read_text()
-            for path in (repo_root / "server" / "src" / "apps" / "knowledge").rglob("*.rs")
-        )
-        missing = sorted(
-            event
-            for event in events - legacy_absent_on_develop
-            if f'"{event}"' not in sources
-        )
-        self.assertEqual(
-            missing,
-            [],
-            f"Terraform alert events missing from server knowledge sources: {missing}",
-        )
+            for directory in ("server/src", "crates", "runner", "enterprise")
+            for pattern in ("*.rs", "*.py")
+            for path in (repo_root / directory).rglob(pattern)
+            if "target" not in path.parts and "tests" not in path.parts
+        ) if watched else ""
+        self.assertEqual([event for event in sorted(watched) if f'"{event}"' not in sources], [],
+                         "an alert that watches an event that nothing writes never fires, or never stops")
 
 
 if __name__ == "__main__":

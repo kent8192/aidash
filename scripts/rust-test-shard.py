@@ -13,8 +13,10 @@ def main():
     if not 1 <= shard <= count:
         raise ValueError(f"Rust test shard must be between 1 and {count}")
     binary, *arguments = sys.argv[1:]
+    # libtest refuses an option given twice, and callers may choose a color for the run.
+    options = [argument for argument in arguments if not argument.startswith("--color=")]
     listing = subprocess.check_output(
-        [binary, *arguments, "--list", "--format=terse", "--color=never"], text=True,
+        [binary, *options, "--list", "--format=terse", "--color=never"], text=True,
     )
     names = sorted(
         line.rsplit(": ", 1)[0] for line in listing.splitlines()

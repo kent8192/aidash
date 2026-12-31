@@ -235,6 +235,16 @@ fn every_operation_has_its_own_id_and_names_only_schemas_that_exist() {
 }
 
 #[test]
+fn every_property_is_an_object_because_the_client_generator_reads_no_other_schema() {
+	let document = document();
+	for (name, schema) in document["components"]["schemas"].as_object().unwrap() {
+		for (property, shape) in schema["properties"].as_object().into_iter().flatten() {
+			assert!(shape.is_object(), "{name}.{property} is {shape}");
+		}
+	}
+}
+
+#[test]
 #[should_panic(expected = "tenant_kind")]
 fn an_answer_without_a_property_that_the_client_reads_is_refused() {
 	conforms("Workspace", &json!({"id": "0"}));

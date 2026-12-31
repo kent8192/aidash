@@ -478,6 +478,49 @@ def check_retired_subsystems(root):
     return errors
 
 
+BOOTSTRAP = "server/src/bootstrap.rs"
+# Calls that the Workspace cutover (ADR 0284) left without a command, and that a decision has to settle: bring the
+# command back, or remove the call with what it serves. Demo data is ADR 0080; the schedules copy the retired Home
+# ledger to buckets that still hold it. Delete the entry with the call.
+MISSING_COMMANDS = {("enterprise/infra/gcp/control/kube.py", "demo-data"),
+                    ("deploy/helm/aidash/templates/memory-recovery.yaml", "memory-recovery")}
+
+
+def check_program_commands(root):
+    """A deployment that calls a command that `aidash` does not have stops at its first step."""
+    dispatcher = re.search(r"match command\.as_str\(\) \{(.*?)\n\t\t_ =>", (root / BOOTSTRAP).read_text(), re.S)
+    if not dispatcher:
+        return [f"{BOOTSTRAP}: cannot find the commands of the program"]
+    commands = {name for arm in re.findall(r'^\t\t("[^=]+) =>', dispatcher[1], re.M) for name in re.findall(r'"([a-z-]+)"', arm)}
+    callers = [root / "compose.yaml", *(root / "deploy").rglob("*.y*ml"), *(root / "deploy").rglob("*.tpl"),
+               *(root / "enterprise/infra").glob("*/control/*.py")]
+    errors = []
+    for path in sorted(path for path in callers if path.is_file()):
+        rel = path.relative_to(root).as_posix()
+        text = re.sub(r"#.*", "", path.read_text())
+        # In a shell line, or as two items of a YAML list.
+        for call in re.finditer(r"(?<![\w/.-])(?:aidash|manage)(?: |\n\s*- )([a-z]+(?:-[a-z]+)*)\b", text):
+            if call[1] not in commands and (rel, call[1]) not in MISSING_COMMANDS:
+                line = text.count("\n", 0, call.start()) + 1
+                errors.append(f"{rel}:{line}: `aidash {call[1]}` is no command of {BOOTSTRAP}")
+    return errors
+
+
+NATIVE_LABELS = "desktop/tests/labels.json"
+
+
+def check_native_labels(root):
+    """The native suites run only on three systems in CI, so the interface may lose a word that they look for."""
+    path = root / NATIVE_LABELS
+    if not path.exists():
+        return []
+    copy = "".join(source.read_text() for source in sorted((root / "web/src").rglob("*.ts*")))
+    # A label ending in a space goes on with a name.
+    return [f"{NATIVE_LABELS}: {name}: the interface no longer says {label!r}"
+            for name, label in json.loads(path.read_text()).items()
+            if (f"`{label}${{" if label.endswith(" ") else f'"{label}"') not in copy]
+
+
 def check_migrations_test(root, graph, by_app):
     """Reject merge-colliding global literal pins in migrations.rs (ADR 0265)."""
     path = root / MIGRATIONS_TEST
@@ -7418,6 +7461,8 @@ def check_browser_evidence_mapping(root):
 CHECKS = {
     "workspace-rls": check_workspace_rls,
     "retired-subsystems": check_retired_subsystems,
+    "program-commands": check_program_commands,
+    "native-labels": check_native_labels,
     "gateway-grants": check_gateway_grants,
     "run-lifecycle-writes": check_run_lifecycle_writes,
     "tier2-protocols": check_tier2_protocols,

@@ -4,10 +4,10 @@ import { goal, home } from "./goal.ts";
 
 const main = (page: Page) => page.locator("#main");
 const pane = (page: Page) =>
-  page.getByRole("complementary", { name: "Goal, outcomes and spending" });
+  page.getByRole("complementary", { name: "Goal, outcomes & usage" });
 const open = async (page: Page, screen: string) => {
   await page
-    .getByRole("navigation", { name: "Main navigation" })
+    .getByRole("navigation", { name: "Primary navigation" })
     .getByRole("link", { name: screen })
     .click();
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(screen);
@@ -36,12 +36,14 @@ test(
   async ({ page }) => {
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.getByRole("button", { name: /^Finished/ }).click();
+    await page.getByRole("button", { name: /^Completed/ }).click();
     await main(page).getByRole("link", { name: goal.title }).first().click();
     await expect(pane(page)).toContainText(goal.request);
-    await expect(page.getByText("Goal met").first()).toBeVisible();
+    await expect(
+      page.getByText("Task completed — Goal verified").first(),
+    ).toBeVisible();
     await pane(page)
-      .getByRole("region", { name: "Outcomes" })
+      .getByRole("region", { name: "Deliverables & Artifacts" })
       .getByRole("button", { name: / v\d+/ })
       .first()
       .click();
@@ -52,7 +54,7 @@ test(
     await page.keyboard.press("Escape");
     await page.getByRole("tab", { name: "Activity" }).click();
     await expect(
-      page.getByRole("slider", { name: "Time in this Task" }),
+      page.getByRole("slider", { name: "Timeline position" }),
     ).toBeVisible();
     for (const screen of ["Inbox", "Duties"]) await open(page, screen);
     for (const kind of ["Files", "Memory", "Collections"])
@@ -73,11 +75,11 @@ test("a request starts a shared Task at once, and stopping ends it", async ({
   await page.getByRole("link", { name: "New Task" }).click();
   const form = page.getByRole("form", { name: "New Task" });
   const title = `Browser check ${Date.now()}`;
-  await form.getByLabel("What should be done?").fill(title);
-  await form.getByRole("button", { name: "Start Task" }).click();
+  await form.getByLabel("Describe your Goal").fill(title);
+  await form.getByRole("button", { name: "Launch Task" }).click();
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(title);
   await expect(page.getByRole("log", { name: "Conversation" })).toContainText(
-    "Goal revision 1",
+    "Initial request (Goal rev 1)",
   );
   await page.getByRole("tab", { name: "Activity" }).click();
   await page.getByRole("button", { name: "Runs", exact: true }).click();
@@ -87,26 +89,30 @@ test("a request starts a shared Task at once, and stopping ends it", async ({
     .getByRole("dialog", { name: "Stop this Task?" })
     .getByRole("button", { name: "Stop Task" })
     .click();
-  await expect(pane(page)).toContainText("ended without an accepted result");
+  await expect(pane(page)).toContainText(
+    "closed without an accepted Deliverable",
+  );
 });
 
 test("a note is written, found, changed and deleted", async ({ page }) => {
   const title = `Browser note ${Date.now()}`;
   await openLibrary(page, "Memory");
-  await page.getByRole("button", { name: "New note" }).first().click();
+  await page.getByRole("button", { name: "Create note" }).first().click();
   const form = page.getByRole("dialog");
-  const body = form.getByLabel("Note", { exact: true });
+  const body = form.getByLabel("Content", { exact: true });
   await form.getByLabel("Title").fill(title);
   await body.fill("The archive closes at 17:00.");
   await form.getByRole("button", { name: "Save note" }).click();
   await expect(form).toBeHidden();
-  await page.getByRole("searchbox", { name: "Search notes" }).fill(title);
-  await page.getByRole("button", { name: `Edit: ${title}` }).click();
+  await page
+    .getByRole("searchbox", { name: "Search Memory notes" })
+    .fill(title);
+  await page.getByRole("button", { name: `Edit ${title}` }).click();
   await body.fill("The archive closes at 18:00.");
   await form.getByRole("button", { name: "Save note" }).click();
   await expect(form).toBeHidden();
   await expect(main(page)).toContainText("The archive closes at 18:00.");
-  await page.getByRole("button", { name: `Delete: ${title}` }).click();
+  await page.getByRole("button", { name: `Delete ${title}` }).click();
   await form.getByRole("button", { name: "Delete note" }).click();
   await expect(main(page)).not.toContainText(title);
 });
@@ -114,18 +120,18 @@ test("a note is written, found, changed and deleted", async ({ page }) => {
 test("a Record keeps the version it was saved on", async ({ page }) => {
   const slug = `browser-papers-${Date.now()}`;
   await openLibrary(page, "Collections");
-  await page.getByRole("button", { name: "New Collection" }).first().click();
+  await page.getByRole("button", { name: "Create Collection" }).first().click();
   const form = page.getByRole("dialog");
-  await form.getByLabel("Name", { exact: true }).fill("Browser papers");
-  await form.getByLabel("Address").fill(slug);
+  await form.getByLabel("Display name", { exact: true }).fill("Browser papers");
+  await form.getByLabel("Slug").fill(slug);
   await form.getByRole("button", { name: "Create Collection" }).click();
   await expect(page).toHaveURL(new RegExp(`/collections/${slug}$`));
-  await page.getByRole("button", { name: "New Record" }).first().click();
-  const data = form.getByLabel("Data (JSON)");
+  await page.getByRole("button", { name: "Add Record" }).first().click();
+  const data = form.getByLabel("Payload (JSON)");
   await data.fill('{ "title": "Paper 1" }');
   await form.getByRole("button", { name: "Save" }).click();
   await expect(form).toBeHidden();
-  await page.getByRole("button", { name: "Open: Paper 1" }).click();
+  await page.getByRole("button", { name: "Inspect: Paper 1" }).click();
   await data.fill('{ "title": "Paper 1", "year": 2026 }');
   await form.getByRole("button", { name: "Save" }).click();
   await expect(form).toBeHidden();

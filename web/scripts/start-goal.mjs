@@ -32,12 +32,12 @@ try {
   });
   await page.goto(home);
   // A Workspace without a Task shows the form itself, others in a dialog.
-  await page.getByRole("link", { name: "新しいタスク" }).click();
-  const form = page.getByRole("form", { name: "新しいタスク" });
-  await form.getByLabel("何をしてほしいですか？").fill(goal.request);
-  await form.getByRole("button", { name: "変更" }).click();
-  await form.getByText("タイトルと判定").click();
-  await form.getByLabel("タイトル", { exact: true }).fill(goal.title);
+  await page.getByRole("link", { name: "新規タスク" }).click();
+  const form = page.getByRole("form", { name: "新規タスク" });
+  await form.getByLabel("達成したいゴールを入力").fill(goal.request);
+  await form.getByRole("button", { name: "設定を変更" }).click();
+  await form.getByText("タイトルと判定回数").click();
+  await form.getByLabel("タスクタイトル", { exact: true }).fill(goal.title);
   await form.getByRole("button", { name: "タスクを開始" }).click();
   await page
     .getByRole("heading", { name: goal.title, level: 1 })

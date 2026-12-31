@@ -321,7 +321,7 @@ pub(super) async fn begin(
 	let id = connection.id();
 	let mut created = store
 		.in_tenant(outside, tenant, async |tx| {
-			let (state, mut row) = changed(tx, tenant, |state, _| {
+			let (state, mut row) = changed(tx, tenant, person, |state, _| {
 				check_name(state, &connection.name)?;
 				state.add_connection(person, connection)?;
 				Ok(id)

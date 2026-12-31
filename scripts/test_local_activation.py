@@ -1,4 +1,4 @@
-"""Fresh local stacks provision activation before starting their writers."""
+"""Fresh local stacks migrate before starting their writers."""
 
 import json
 from pathlib import Path
@@ -22,7 +22,7 @@ class LocalActivationTest(unittest.TestCase):
         config = compose_config(ROOT)
         services = config['services']
         provision = services['migration']
-        self.assertIn('aidash activation-provision', str(provision['command']))
+        self.assertIn('local-dev-db', str(provision['command']))
         self.assertEqual(provision['environment']['NATS_URL'], services['backend']['environment']['NATS_URL'])
         self.assertEqual(provision['environment']['AIDASH_DEPLOYMENT_ID'], services['backend']['environment']['AIDASH_DEPLOYMENT_ID'])
         self.assertEqual(provision['depends_on']['nats']['condition'], 'service_healthy')

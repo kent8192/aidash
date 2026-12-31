@@ -635,6 +635,19 @@ async fn connection_resolution_checks_each_requested_host_and_stops_on_revocatio
 		assert!(!record.to_string().contains(value));
 		assert!(record.get("credential").is_none());
 		let id: ConnectionId = serde_json::from_value(record["id"].clone()).unwrap();
+		// Nobody else learns from the refusal which names and Connections there are.
+		let rename = request("PATCH", "", json!({"name": "provider"}), "");
+		let absent = Uuid::new_v4().to_string();
+		for (path, request) in [
+			(&["connections"][..], &create),
+			(&["connections", &id.to_string()], &rename),
+			(&["connections", &absent], &rename),
+		] {
+			assert!(matches!(
+				handle(&store, outside, &other, tenant, path, request).await,
+				Err(Error::ForbiddenBecause(_))
+			));
+		}
 		for host in ["one.example.test", "two.example.test"] {
 			let (bound, secret) = credential(&store, outside, tenant, id, host).await.unwrap();
 			assert_eq!(bound, host);

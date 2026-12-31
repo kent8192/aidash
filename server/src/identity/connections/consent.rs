@@ -52,7 +52,7 @@ pub(super) async fn begin(
 ) -> Result<Reply> {
 	let created = store
 		.in_tenant(outside, tenant, async |tx| {
-			let (state, mut row) = changed(tx, tenant, |state, now| {
+			let (state, mut row) = changed(tx, tenant, person, |state, now| {
 				Ok(prepare(state, person, body, ConnectionState::Pending, now)?.id())
 			})
 			.await?;
@@ -153,7 +153,7 @@ pub(super) async fn finish(
 			if row.revision != revision || row.state != "needs_reconnection" {
 				return Err(missing());
 			}
-			let (_, row) = changed(tx, tenant, |state, now| {
+			let (_, row) = changed(tx, tenant, person, |state, now| {
 				state.connect(person, id, None, now)?;
 				Ok(id)
 			})

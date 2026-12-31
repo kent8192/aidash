@@ -11,10 +11,13 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - "scripts/acceptance_stack.py"
+      - "scripts/desktop_consent.py"
       - "scripts/generate-api.sh"
       - "scripts/install-browser.sh"
       - "scripts/install-ci-protoc.sh"
       - "scripts/measure-server-rustc.py"
+      - "scripts/oidc_fixture.py"
       - "scripts/setup-ci-swap.sh"
       - "scripts/test-desktop-browser.sh"
       - ".github/workflows/desktop.yml"
@@ -111,8 +114,9 @@ jobs:
       - run: scripts/install-browser.sh
       - run: npm run test:desktop --prefix web
       - env:
+          AIDASH_BINARY: ${{ github.workspace }}/target/debug/aidash
           AIDASH_TEST_POSTGRES_PREBUILT: "1"
-        run: mold -run scripts/measure-server-rustc.py bash scripts/test-desktop-browser.sh
+        run: scripts/test-desktop-browser.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: desktop-web-assets

@@ -7,6 +7,8 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   timeout: 45000,
+  // The server, its database, the Workers and the browser share one CI runner.
+  expect: { timeout: 15000 },
   use: {
     ...chromiumOptions,
     baseURL: process.env.AIDASH_E2E_URL ?? "http://127.0.0.1:18080",

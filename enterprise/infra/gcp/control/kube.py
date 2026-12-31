@@ -890,12 +890,10 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False, output=None):
         # `aidash_*` roles, default privileges, and extensions before `migrate`.
         container["args"] = [
             f"aidash setup-roles --superuser-url \"$DATABASE_URL\" {role_maps} "
-            "&& aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"
+            "&& aidash migrate"
         ]
     else:
-        container["args"] = [
-            "aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"
-        ]
+        container["args"] = ["aidash migrate"]
     if demo:
         container["args"][0] += f" && aidash demo-data --from {DEMO_STRUCTURE}"
         if people is not None:

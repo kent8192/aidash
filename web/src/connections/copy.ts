@@ -29,6 +29,8 @@ export const connectionCopy = localized<{
   removeModel: string;
   removeModelBody: string;
   plan: string;
+  /** A model whose endpoint asks for no key. */
+  nobody: string;
   gone: string;
 }>(
   {
@@ -62,6 +64,7 @@ export const connectionCopy = localized<{
     removeModelBody:
       "Agents using this Model won't start until reassigned to another engine.",
     plan: "ChatGPT Plan",
+    nobody: "none, no key needed",
     gone: "deleted Connection",
   },
   {
@@ -95,6 +98,7 @@ export const connectionCopy = localized<{
     removeModelBody:
       "このモデルを参照しているエージェントは、別のエンジンに切り替えるまで起動できません。",
     plan: "ChatGPT Plan",
+    nobody: "なし(鍵は不要)",
     gone: "削除された接続",
   },
 );

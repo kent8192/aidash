@@ -173,11 +173,7 @@ spec:
           image: {{ ternary (printf "%s@%s" .Values.image.repository .Values.image.digest) (printf "%s:%s" .Values.image.repository .Values.image.tag) (ne .Values.image.digest "") | quote }}
           command: [sh, -ec]
           args:
-            - >-
-              aidash migrate && aidash activation-provision
-              {{- if .Values.memoryRecovery.bucket }}
-              && aidash memory-recovery init-if-missing
-              {{- end }}
+            - aidash migrate
           envFrom: [{ secretRef: { name: {{ .Values.server.existingSecret | default .Values.existingSecret | quote }} } }]
           env:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" . "role" "aidash_owner") | quote }} }

@@ -64,9 +64,9 @@ run "storage_foundation_does_not_grant_history_deletion_or_project_admin" {
     error_message = "Writers cannot erase safety history and automation cannot administer unrelated buckets or project IAM."
   }
 }
-run "production_recovery_alerts_survive_job_restarts" {
+run "production_never_grants_bucket_deletion" {
   command   = apply
-  state_key = "recovery-alerts"
+  state_key = "production-buckets"
   variables {
     deployment_tier               = "production"
     nonproduction_project_id      = "aidash-nonproduction-fixture"
@@ -81,14 +81,8 @@ run "production_recovery_alerts_survive_job_restarts" {
       strcontains(google_project_iam_member.external_storage_bucket_configure.condition[0].expression, "-capabilities") &&
       strcontains(google_project_iam_member.external_storage_bucket_configure.condition[0].expression, "-memory-ledger") &&
       strcontains(google_project_iam_member.memory_bucket_configure[0].condition[0].expression, "-memory-history") &&
-      strcontains(google_project_iam_member.memory_bucket_configure[0].condition[0].expression, "-memory-archives") &&
-      strcontains(google_monitoring_alert_policy.memory_closed[0].conditions[0].condition_matched_log[0].filter, "memory_recovery_closed") &&
-      strcontains(google_logging_metric.memory_prune[0].filter, "memory_recovery_prune_succeeded") &&
-      strcontains(google_monitoring_alert_policy.memory_prune[0].conditions[0].condition_prometheus_query_language[0].query, "[30m]") &&
-      strcontains(google_monitoring_alert_policy.memory_prune[0].conditions[0].condition_prometheus_query_language[0].query, "or vector(0)") &&
-      strcontains(google_monitoring_alert_policy.memory_archives[0].conditions[0].condition_matched_log[0].filter, "jsonPayload.stale_count>0") &&
-      toset(google_monitoring_alert_policy.memory_archives[0].notification_channels) == toset([google_monitoring_notification_channel.production[0].name])
+      strcontains(google_project_iam_member.memory_bucket_configure[0].condition[0].expression, "-memory-archives")
     )
-    error_message = "Eight-hour stale-copy events and missing prune success for thirty minutes must notify the production destination across Job restarts."
+    error_message = "Production automation configures the recovery buckets and never deletes one."
   }
 }

@@ -9,20 +9,22 @@ import { useTenant } from "../tenants/context";
 import { useCopy } from "../ui";
 import { connectionCopy } from "./copy";
 
-/** What pays for a Model: a Connection by its name, or the person's Plan. */
+/** What pays for a Model: a Connection by its name, the person's Plan, or nobody. */
 export const usePayer = (): ((model: Model) => string) => {
   const copy = useCopy(connectionCopy);
   const { tenant } = useTenant();
   const connections = useQuery(registry.connections(tenant.id)).data;
   return ({ source }) =>
-    source.kind === "chatgpt_plan"
-      ? copy.plan
-      : nameIn(
-          connections,
-          source.connection_id,
-          ({ name }) => name,
-          copy.gone,
-        );
+    !source
+      ? copy.nobody
+      : source.kind === "chatgpt_plan"
+        ? copy.plan
+        : nameIn(
+            connections,
+            source.connection_id,
+            ({ name }) => name,
+            copy.gone,
+          );
 };
 
 export const ModelDetails = ({ model }: { model: Model }) => {

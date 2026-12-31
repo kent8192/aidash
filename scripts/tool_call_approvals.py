@@ -12,8 +12,10 @@ import uuid
 PENDING = "/api/capabilities/approvals?state=pending&role=approver"
 # The `error.code` of the refusals that stop a call before its tool runs (ADR 0258).
 # test_fixed_task_evaluation.py checks them against the Rust definitions.
-UNOFFERED = ("tool_unavailable", "capability_not_loaded", "capability_not_loaded_yet")
-UNAPPROVED = ("approval_refused", "blocked_by_auto", "approval_unavailable", "approval_denied", "person_not_asked")
+UNOFFERED = ("tool_not_bound", "tool_not_for_this_run", "core_capability_off", "plugin_tool_not_pinned",
+             "capability_not_loaded")
+UNAPPROVED = ("outside_connection_scope", "connection_revoked", "consent_pending", "consent_denied",
+              "consent_for_another_call", "consent_decider_left", "advance_consent_ended")
 ERRORED = ("rejected", "failed", "uncertain")
 
 

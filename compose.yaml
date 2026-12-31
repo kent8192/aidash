@@ -61,8 +61,6 @@ services:
         for db in aidash_workspace aidash_test; do
           local-dev-db "postgres://aidash_owner@postgres:5432/$$db?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key"
         done
-        aidash activation-provision
-        aidash memory-recovery init-if-missing --directory /var/lib/aidash/memory-recovery
     depends_on:
       postgres: { condition: service_healthy }
       nats: { condition: service_healthy }
