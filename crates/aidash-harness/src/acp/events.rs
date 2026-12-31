@@ -44,6 +44,7 @@ pub async fn observe(
 		let Some(open) = exchange.turn_mut(operation) else {
 			return Ok(Some(why.unwrap_or(Cut::Stop)));
 		};
+		let mut progressed = false;
 		for mut record in records {
 			if open.seen.is_some_and(|seen| record.sequence <= seen) {
 				continue;
@@ -54,17 +55,23 @@ pub async fn observe(
 			}
 			strip_nul(&mut record.payload);
 			match take_in(open, record, now) {
-				Some(Taken::Step(row)) => state.record_activity(auth.task_id, auth.run_id, row)?,
+				Some(Taken::Step(row)) => {
+					progressed = true;
+					state.record_activity(auth.task_id, auth.run_id, row)?;
+				}
 				Some(Taken::Tool(step)) => {
+					// Coordination tools record their own progress. Replayed calls,
+					// session usage updates and Peer Wait itself are not new work.
+					progressed |= !open.calls.iter().any(|call| call.reports_ours(&step));
 					state.record_tool_step(auth.task_id, auth.run_id, *step)?;
 				}
 				None => {}
 			}
 		}
-		exchange.save(state, auth)?;
-		if why.is_none() {
+		if progressed && why.is_none() && open.urgent_cancel.is_none() {
 			coordination::progressed(state, auth, now)?;
 		}
+		exchange.save(state, auth)?;
 		Ok(why)
 	})
 	.await

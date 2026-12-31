@@ -13,6 +13,9 @@ mod events;
 mod gateway;
 mod prompt;
 mod tools;
+mod urgent;
+
+pub use urgent::{UrgentCancel, poll_urgent_cancellation};
 
 pub use ending::{Completion, Outcome, Report, complete};
 pub(crate) use ending::{returned, settle};
@@ -32,7 +35,7 @@ use aidash_domain::{
 	budgets::{NewReservation, Payment, Reserved},
 	digest::raw_hex_sha256,
 	external_agent::{ExternalAgentAuthMode, ExternalAgentSnapshot, GatewayCall, TurnChecks},
-	ids::{AttemptId, GoalRevision, OperationId},
+	ids::{AttemptId, GoalRevision, NoticeId, OperationId},
 	projection::native::{Envelope, NativeMessage, Source},
 	registry::EntityRef,
 	run_activity::{ActivityUsage, NewActivity, RunActivityKind},
@@ -41,6 +44,7 @@ use aidash_domain::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// Where a Run's context keeps the exchange with its External Agent.
@@ -77,6 +81,10 @@ pub enum Cut {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Exchange {
+	/// Last known context window of this Agent. A usage update never refills an open turn.
+	context_window: Option<usize>,
+	/// Keep the previous input until a restored session has actually accepted a prompt.
+	restore_input: Vec<NativeMessage>,
 	session: Option<Session>,
 	work: Option<OperationId>,
 	/// What the next prompt tells.
@@ -123,6 +131,18 @@ struct Open {
 	#[serde(default)]
 	calls: Vec<events::OpenCall>,
 	receipts: Vec<tools::Receipt>,
+	#[serde(default)]
+	active_gateway_attempts: BTreeSet<AttemptId>,
+	#[serde(default)]
+	urgent_cancel: Option<UrgentCancel>,
+	#[serde(default)]
+	deferred_urgent_count: u64,
+	#[serde(default)]
+	deferred_since: Option<DateTime<Utc>>,
+	#[serde(default)]
+	deferred_ids: BTreeSet<NoticeId>,
+	#[serde(default)]
+	deferral_latency_ms: Option<i64>,
 	parting: Option<Parting>,
 	/// Since when another execution of the Run waits for its report.
 	orphaned_at: Option<DateTime<Utc>>,
@@ -130,6 +150,8 @@ struct Open {
 
 #[derive(Serialize, Deserialize)]
 struct Ended {
+	#[serde(default)]
+	reconsider: bool,
 	generation: ExecutionGeneration,
 	/// `None` for a turn that nobody reported on.
 	outcome: Option<Outcome>,
@@ -204,7 +226,11 @@ pub fn turn(
 	exchange
 		.open
 		.as_ref()
-		.filter(|open| open.operation == operation && open.generation == auth.generation)
+		.filter(|open| {
+			open.operation == operation
+				&& open.generation == auth.generation
+				&& open.urgent_cancel.is_none()
+		})
 		.map(|open| exchange.turn_of(auth, open))
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 }
@@ -263,6 +289,8 @@ fn begin(
 		.is_some_and(|session| session.engine != definition.engine)
 	{
 		exchange.session = None;
+		exchange.context_window = None;
+		exchange.parts.append(&mut exchange.restore_input);
 	}
 	let mut parts = std::mem::take(&mut exchange.parts);
 	let input = state
@@ -272,9 +300,13 @@ fn begin(
 	if let Some(input) = input {
 		parts.push(brief::resolved(exchange.question.take(), input));
 	}
+	state.begin_notice_turn(auth, exchange.context_window, now)?;
 	if let Some(news) = state.turn(auth, now)? {
 		activity::notices(state, auth, &news.notices, now)?;
-		parts.push(brief::data(Source::TurnNotice, serde_json::to_value(news)?));
+		parts.insert(
+			0,
+			brief::data(Source::TurnNotice, serde_json::to_value(news)?),
+		);
 	}
 	let goal = task.current_goal_revision;
 	let told = exchange.session.as_ref().map(|session| session.goal);
@@ -342,6 +374,12 @@ fn begin(
 		context: None,
 		calls: Vec::new(),
 		receipts: Vec::new(),
+		active_gateway_attempts: BTreeSet::new(),
+		urgent_cancel: None,
+		deferred_since: None,
+		deferred_ids: BTreeSet::new(),
+		deferred_urgent_count: 0,
+		deferral_latency_ms: None,
 		parting: None,
 		orphaned_at: None,
 	};

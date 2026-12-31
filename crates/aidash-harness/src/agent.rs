@@ -8,7 +8,7 @@ use crate::{
 };
 use aidash_application::{Error, Result, coordination::WorkspaceState};
 use aidash_domain::{
-	RunAuthority, RunKind, TaskRun,
+	AgentEngine, NoticePriority, RunAuthority, RunKind, TaskRun,
 	agent_result::AgentResult,
 	budgets::NewReservation,
 	identity::Principal,
@@ -180,7 +180,13 @@ impl Progress {
 						return Ok(Action::Progress);
 					}
 				}
-				RunKind::Participant => coordination::depart(state, auth, &answer, now)?,
+				RunKind::Participant => {
+					if state.has_retirement_blocking_news(auth, now)? {
+						progress.save(state, auth)?;
+						return Ok(Action::Infer(Box::new(run)));
+					}
+					coordination::depart(state, auth, &answer, now)?;
+				}
 				RunKind::Dreaming => match serde_json::from_str::<Extraction>(&answer) {
 					Ok(extraction) => {
 						let leave = match state.save_extraction(
@@ -203,6 +209,29 @@ impl Progress {
 		let Some(call) = progress.calls.front().cloned() else {
 			return Ok(Action::Infer(Box::new(run)));
 		};
+		// An invocation without a receipt must first reconcile under its original ID.
+		if run.role_kind == RunKind::Participant && progress.invocation.is_none() {
+			if let Some(urgent) = state.next_urgent(auth, now)?
+				&& activity::interrupt(state, auth, urgent, now)?
+			{
+				progress.discard_unstarted()?;
+				progress.save(state, auth)?;
+				return Ok(Action::Infer(Box::new(run)));
+			}
+			if state
+				.task(auth.task_id)?
+				.pending_notices(auth.run_id)?
+				.iter()
+				.any(|n| n.priority >= NoticePriority::High)
+				&& let Some(news) = state.turn(auth, now)?
+			{
+				activity::notices(state, auth, &news.notices, now)?;
+				// Insert after all receipts at prepare, never inside a native tool turn.
+				progress
+					.responses
+					.push(brief::data(Source::TurnNotice, serde_json::to_value(news)?));
+			}
+		}
 		let refusal = if !brief::available(&call.name, run.role_kind) {
 			AgentResult::rejected(&AdmissionRefusal::RunKind)
 		} else if !progress.bound.contains(&call.name) {
@@ -229,6 +258,23 @@ impl Progress {
 		progress.answered(state, auth, Returned::plain(refusal)?, now)?;
 		progress.advanced(state, auth, now)?;
 		Ok(Action::Progress)
+	}
+
+	/// Keep the Assistant and the matching prefix of confirmed tool results together.
+	fn discard_unstarted(&mut self) -> Result<()> {
+		let index = self
+			.history
+			.iter()
+			.rposition(|part| matches!(part, NativeMessage::Assistant { .. }))
+			.ok_or_else(|| Error::Conflict("missing assistant tool batch".into()))?;
+		let confirmed = self.history.len() - index - 1;
+		if confirmed == 0 {
+			self.history.pop();
+		} else if let NativeMessage::Assistant { tool_calls, .. } = &mut self.history[index] {
+			tool_calls.truncate(confirmed);
+		}
+		self.calls.clear();
+		Ok(())
 	}
 
 	fn invoke(
@@ -389,6 +435,10 @@ impl Progress {
 		if progress.invocation.is_some() {
 			return Err(Error::Conflict("already started tool".into()));
 		}
+		let waiting = progress
+			.calls
+			.front()
+			.is_some_and(|call| call.name == BuiltinTool::PeerWait.name());
 		if progress.answer.take().is_some() {
 			progress.notice(Source::Step, json!({"answer_refused":refusal}));
 		} else {
@@ -399,7 +449,11 @@ impl Progress {
 			};
 			progress.answered(state, auth, returned, now)?;
 		}
-		progress.advanced(state, auth, now)?;
+		if waiting {
+			progress.count(state, auth)?;
+		} else {
+			progress.advanced(state, auth, now)?;
+		}
 		Ok(Action::Progress)
 	}
 
@@ -410,7 +464,16 @@ impl Progress {
 		attempt: AttemptId,
 		now: DateTime<Utc>,
 	) -> Result<ModelRequest> {
-		let role = state.admit(auth, now)?.role_kind;
+		let run = state.admit(auth, now)?;
+		let role = run.role_kind;
+		let window = match state.engine(run)? {
+			AgentEngine::InternalModel { model_id } => state
+				.registry
+				.models
+				.get(&model_id)
+				.map(|model| model.definition.context_window),
+			AgentEngine::ExternalAcp { .. } => None,
+		};
 		let mut progress = Self::load(state, auth)?;
 		if progress.inference.is_some() || !progress.calls.is_empty() || progress.answer.is_some() {
 			return Err(Error::Conflict("previous step has not settled".into()));
@@ -419,11 +482,12 @@ impl Progress {
 			progress.notice(Source::PodNotice, gap);
 		}
 		progress.history.append(&mut progress.responses);
-		if role != RunKind::Dreaming
-			&& let Some(news) = state.turn(auth, now)?
-		{
-			activity::notices(state, auth, &news.notices, now)?;
-			progress.notice(Source::TurnNotice, serde_json::to_value(news)?);
+		if role != RunKind::Dreaming {
+			state.begin_notice_turn(auth, window, now)?;
+			if let Some(news) = state.turn(auth, now)? {
+				activity::notices(state, auth, &news.notices, now)?;
+				progress.notice(Source::TurnNotice, serde_json::to_value(news)?);
+			}
 		}
 		let input = if role == RunKind::Dreaming {
 			let inputs = state.dreaming_inputs(auth, now)?;
@@ -511,6 +575,9 @@ impl Progress {
 		if progress.inference != Some(attempt) {
 			return Err(Error::Conflict("model reply is stale".into()));
 		}
+		if kind == RunKind::Participant {
+			state.note_inference_completed(auth, now)?;
+		}
 		response.sanitize_for_storage();
 		progress.lookups.clear();
 		progress.inference = None;
@@ -529,6 +596,16 @@ impl Progress {
 				reasoning: response.reasoning,
 			});
 		}
-		progress.advanced(state, auth, now)
+		// Asking only to wait is not intervening work between consecutive timeouts.
+		if !progress.calls.is_empty()
+			&& progress
+				.calls
+				.iter()
+				.all(|call| call.name == BuiltinTool::PeerWait.name())
+		{
+			progress.count(state, auth)
+		} else {
+			progress.advanced(state, auth, now)
+		}
 	}
 }

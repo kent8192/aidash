@@ -26,6 +26,16 @@ use tokio::{sync::watch, time::Instant};
 mod external;
 mod inference;
 
+/// A wakeup carries no content or authority. A closed receiver falls back to polling.
+async fn wait_for_news(news: &mut watch::Receiver<u64>) {
+	let fallback = tokio::time::sleep(Duration::from_secs(1));
+	tokio::pin!(fallback);
+	tokio::select! {
+		_ = &mut fallback => {}
+		changed = news.changed() => if changed.is_err() { fallback.await; }
+	}
+}
+
 /// When a provider that did not say when is asked again.
 pub(crate) const RETRY: chrono::Duration = chrono::Duration::seconds(30);
 /// When a payer is looked at again that the Tenant has set up and the provider does not know.
@@ -100,7 +110,19 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		self: &Arc<Self>,
 		outside: &mut OutsideTx,
 		space: ScratchSpace,
+		interrupt: watch::Receiver<Option<Interrupt>>,
+	) -> Result<Option<RunPhase>> {
+		self.execute_with_news(outside, space, interrupt, watch::channel(0).1)
+			.await
+	}
+
+	/// As above, with a separate watch for committed Run news (ADR 0294).
+	pub async fn execute_with_news(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		space: ScratchSpace,
 		mut interrupt: watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
 	) -> Result<Option<RunPhase>> {
 		if *self.drain.borrow() {
 			return Ok(None);
@@ -124,7 +146,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			})
 			.await?;
 		let Some(auth) = auth else { return Ok(None) };
-		self.execute_held(outside, auth, start, &mut interrupt)
+		self.execute_held(outside, auth, start, &mut interrupt, news)
 			.await
 			.map(Some)
 	}
@@ -135,7 +157,19 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		self: &Arc<Self>,
 		outside: &mut OutsideTx,
 		workspace: aidash_domain::WorkspaceId,
+		interrupt: watch::Receiver<Option<Interrupt>>,
+	) -> Result<Option<(RunAuthority, RunPhase)>> {
+		self.execute_next_with_news(outside, workspace, interrupt, watch::channel(0).1)
+			.await
+	}
+
+	/// As above, with a separate watch for committed Run news (ADR 0294).
+	pub async fn execute_next_with_news(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
 		mut interrupt: watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
 	) -> Result<Option<(RunAuthority, RunPhase)>> {
 		if *self.drain.borrow() {
 			return Ok(None);
@@ -154,7 +188,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			return Ok(None);
 		};
 		let phase = self
-			.execute_held(outside, auth, start, &mut interrupt)
+			.execute_held(outside, auth, start, &mut interrupt, news)
 			.await?;
 		Ok(Some((auth, phase)))
 	}
@@ -165,6 +199,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		auth: RunAuthority,
 		start: Instant,
 		interrupt: &mut watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
 	) -> Result<RunPhase> {
 		let cause = *interrupt.borrow_and_update();
 		let result = if let Some(reason) = cause {
@@ -174,7 +209,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				})
 				.await
 		} else {
-			self.supervise(outside, auth, start.elapsed(), interrupt)
+			self.supervise(outside, auth, start.elapsed(), interrupt, news)
 				.await
 		};
 		let phase = self
@@ -205,8 +240,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		auth: RunAuthority,
 		elapsed: Duration,
 		interrupt: &mut watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
 	) -> Result<()> {
-		let Err(error) = self.hold_lease(outside, auth, elapsed, interrupt).await else {
+		let Err(error) = self
+			.hold_lease(outside, auth, elapsed, interrupt, news)
+			.await
+		else {
 			return Ok(());
 		};
 		let is_let_go = self
@@ -228,10 +267,13 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		auth: RunAuthority,
 		elapsed: Duration,
 		interrupt: &mut watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
 	) -> Result<()> {
 		let worker = self.clone();
 		let mut step = spawn_isolated_root(outside, move |child| {
-			Box::pin(async move { timings::with_lease(elapsed, worker.drive(child, auth)).await })
+			Box::pin(
+				async move { timings::with_lease(elapsed, worker.drive(child, auth, news)).await },
+			)
 		});
 		let mut listening = true;
 		let mut tick = tokio::time::interval_at(
@@ -274,7 +316,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 	}
 
 	/// Take the Run's next steps on the engine it has now.
-	async fn drive(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<()> {
+	async fn drive(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		mut news: watch::Receiver<u64>,
+	) -> Result<()> {
 		let is_external = self
 			.repository
 			.transact(outside, auth.workspace_id, move |state, now| {
@@ -287,8 +334,8 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			})
 			.await?;
 		match is_external {
-			Some(true) => self.converse(outside, auth).await,
-			Some(false) => self.work(outside, auth).await,
+			Some(true) => self.converse(outside, auth, &mut news).await,
+			Some(false) => self.work(outside, auth, &mut news).await,
 			None => Ok(()),
 		}
 	}
@@ -319,7 +366,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		if is_held { Ok(()) } else { Err(error) }
 	}
 
-	async fn work(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<()> {
+	async fn work(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		news: &mut watch::Receiver<u64>,
+	) -> Result<()> {
 		let starting_step = self
 			.repository
 			.transact(outside, auth.workspace_id, move |state, now| {
@@ -337,7 +389,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			}
 			let step = starting_step.saturating_add(u64::from(offset));
 			let result =
-				timings::record(RunPhase::Running, step, self.advance(outside, auth)).await;
+				timings::record(RunPhase::Running, step, self.advance(outside, auth, news)).await;
 			match result {
 				Ok(Action::Progress) => {}
 				Ok(Action::Released) => return Ok(()),
@@ -350,7 +402,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		self.checkpoint(outside, auth).await
 	}
 
-	async fn advance(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<Action> {
+	async fn advance(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		news: &mut watch::Receiver<u64>,
+	) -> Result<Action> {
 		let action = {
 			let _context = timings::context();
 			let free_slots = self.runtime.free_slots();
@@ -361,7 +418,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				.await
 		};
 		match action {
-			Ok(Action::Infer(run)) => timings::model(self.infer(outside, auth, *run)).await,
+			Ok(Action::Infer(run)) => timings::model(self.infer(outside, auth, *run, news)).await,
 			Ok(Action::Invoke {
 				invocation,
 				recovering,

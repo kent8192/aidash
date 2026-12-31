@@ -26,7 +26,6 @@ pub async fn admit_request(
 			let grant = grant(state, auth, operation, now)?;
 			if let Some(attempt) = attempt {
 				reserve(state, auth, attempt, now)?;
-				crate::coordination::progressed(state, auth, now)?;
 			}
 			Ok(grant)
 		})
@@ -76,9 +75,11 @@ fn reserve(
 	attempt: AttemptId,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	let exchange = Exchange::load(state, auth)?;
+	let mut exchange = Exchange::load(state, auth)?;
 	let open = exchange
 		.open
+		.as_mut()
+		.filter(|open| open.urgent_cancel.is_none())
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
 	let reservation = NewReservation {
 		attempt_id: attempt,
@@ -92,7 +93,9 @@ fn reserve(
 		model: open.model_name(),
 		connection_id: open.agent.connection_id,
 	};
-	dispatch::begin(state, reservation, route, now)
+	dispatch::begin(state, reservation, route, now)?;
+	open.active_gateway_attempts.insert(attempt);
+	exchange.save(state, auth)
 }
 
 /// Settle a request, also after its turn or its Run has ended. Repeating it changes nothing.
@@ -111,7 +114,20 @@ pub async fn settle_request(
 		if !is_own {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
-		dispatch::settle(state, attempt, outcome, now)
+		let completed = matches!(outcome, UsageOutcome::Completed(_));
+		dispatch::settle(state, attempt, outcome, now)?;
+		let mut exchange = Exchange::load(state, auth)?;
+		if let Some(open) = &mut exchange.open
+			&& open.generation == auth.generation
+			&& open.active_gateway_attempts.remove(&attempt)
+		{
+			// A late receipt pays its own bill. It cannot complete a subsequent turn.
+			if completed && open.urgent_cancel.is_none() && state.admit(auth, now).is_ok() {
+				state.note_inference_completed(auth, now)?;
+			}
+			exchange.save(state, auth)?;
+		}
+		Ok(())
 	})
 	.await
 }

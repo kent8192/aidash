@@ -47,6 +47,14 @@ pub(in crate::acp) struct OpenCall {
 }
 
 impl OpenCall {
+	pub(super) fn reports_ours(&self, step: &ToolStep) -> bool {
+		self.is_ours && step.content.tool_call_id.as_deref() == Some(&self.id)
+	}
+
+	pub(in crate::acp) fn is_over(&self) -> bool {
+		self.is_over
+	}
+
 	fn learn(&mut self, told: &Value, harness: HarnessKind) {
 		let input = &told["rawInput"];
 		let text = |value: &Value| {
@@ -199,11 +207,13 @@ pub(super) fn take_in(
 	let has_texts = content.input.is_some() || content.diff.is_some() || content.output.is_some();
 	// Most updates only bring more output. It goes to the call.
 	let is_shown = is_named || has_facts || (has_texts && index.is_none());
+	// Even an unnamed or invisible call can be writing. Without a usable ID
+	// no later update can establish that it is safe to cancel this turn.
+	if index.is_none() && (!id.is_empty() || !is_over) {
+		remember(calls, unknown);
+	}
 	if !is_shown && !has_texts {
 		return None;
-	}
-	if index.is_none() && !id.is_empty() {
-		remember(calls, unknown);
 	}
 	Some(Taken::Tool(Box::new(ToolStep {
 		activity: step,
@@ -214,8 +224,10 @@ pub(super) fn take_in(
 }
 
 fn remember(calls: &mut Vec<OpenCall>, call: OpenCall) {
-	if calls.len() >= MOST_CALLS {
-		let oldest = calls.iter().position(|call| call.is_over).unwrap_or(0);
+	// Bound completed history only. Never forget proof of a running tool.
+	if calls.len() >= MOST_CALLS
+		&& let Some(oldest) = calls.iter().position(OpenCall::is_over)
+	{
 		calls.remove(oldest);
 	}
 	calls.push(call);

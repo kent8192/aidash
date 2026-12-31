@@ -21,7 +21,9 @@ const RUNNING: Duration = Duration::seconds(60);
 const MOST_RECEIPTS: usize = 32;
 
 /// The builtins that reach an External Agent. The others work inside a Pod, and it has its own.
-const OFFERED: [BuiltinTool; 19] = [
+const OFFERED: [BuiltinTool; 21] = [
+	BuiltinTool::ParticipantList,
+	BuiltinTool::PeerWait,
 	BuiltinTool::MessageRead,
 	BuiltinTool::MessageSearch,
 	BuiltinTool::MessagePost,
@@ -75,6 +77,12 @@ struct Kept {
 	result: Option<Value>,
 	notices: Vec<Value>,
 	interrupt: Option<Cut>,
+}
+
+impl Receipt {
+	pub(super) fn running(&self) -> bool {
+		self.answer.is_none()
+	}
 }
 
 /// What became of a call inside the first transaction.
@@ -146,6 +154,12 @@ fn begin(
 	let (Some(open), None) = (open, why) else {
 		return Ok(Begun::Answered(over(why)?));
 	};
+	if open.urgent_cancel.is_some() {
+		return Err(Error::Unavailable("the turn is being cancelled".into()));
+	}
+	if open.generation != auth.generation {
+		return Ok(Begun::Answered(over(why)?));
+	}
 	let role = open.role;
 	let receipt = open.receipts.iter().find(|r| r.call_id == call.call_id);
 	let mut is_repeated = false;
@@ -179,7 +193,6 @@ fn begin(
 		}
 	}
 	exchange.save(state, auth)?;
-	coordination::progressed(state, auth, now)?;
 
 	if let Some(refusal) = refusal(state, auth, role, call)? {
 		return answer(state, auth, operation, call, refusal, None, now).map(Begun::Answered);
@@ -190,6 +203,9 @@ fn begin(
 	};
 	let (result, parting) = match effect {
 		None => {
+			if BuiltinTool::parse(&call.name).is_none() {
+				coordination::progressed(state, auth, now)?;
+			}
 			let investigating = (role == RunKind::GoalJudge)
 				.then(|| brief::candidate(state, auth))
 				.transpose()?;
@@ -290,6 +306,19 @@ fn answer(
 		Some(kept) => kept,
 		None => {
 			let mut notices = Vec::new();
+			let keep = !is_read_again(&call.name);
+			if keep && result["status"] != "rejected" {
+				// A fresh session needs confirmed effects and the exact pages that
+				// advanced the Inbox. Volatile reads (including Memory) stay out.
+				open.parts.push(NativeMessage::Data {
+					envelope: brief::envelope(
+						Source::Tool,
+						json!({"tool":call.name,"call_id":call.call_id}),
+						result.clone(),
+					),
+					media: vec![],
+				});
+			}
 			// What a Run that retires has not read stays unread.
 			if why.is_none()
 				&& !retires && let Some(news) = state.turn(auth, now)?
@@ -297,6 +326,11 @@ fn answer(
 				activity::notices(state, auth, &news.notices, now)?;
 				for notice in &news.notices {
 					notices.push(serde_json::to_value(notice)?);
+				}
+				if let Some(indicator) = &news.urgent_indicator {
+					let mut kind = serde_json::to_value(indicator)?;
+					kind["kind"] = json!("urgent_indicator");
+					notices.push(json!({"kind":kind}));
 				}
 				if let Some(board) = &news.board {
 					let mut kind = serde_json::to_value(board)?;
@@ -306,8 +340,11 @@ fn answer(
 				open.parts
 					.push(brief::data(Source::TurnNotice, serde_json::to_value(news)?));
 			}
+			if why.is_none() {
+				open.record_deferral_latency(now);
+			}
 			Kept {
-				result: (!is_read_again(&call.name)).then(|| result.clone()),
+				result: keep.then(|| result.clone()),
 				notices,
 				interrupt: why.or(retires.then_some(Cut::Stop)),
 			}
@@ -336,13 +373,15 @@ fn answer(
 /// An answer that can be long and that asking again gives as well.
 fn is_read_again(name: &str) -> bool {
 	BuiltinTool::parse(name).is_some_and(|tool| {
-		tool == BuiltinTool::FileImport || tool.effect() == ToolEffect::ReadOnly
+		tool != BuiltinTool::MessageRead
+			&& (tool == BuiltinTool::FileImport || tool.effect() == ToolEffect::ReadOnly)
 	})
 }
 
 /// Of all that a turn asked for, being done counts first, then a person's answer.
 fn ends_with(former: &mut Option<Parting>, new: Parting) {
 	let rank = |parting: &Parting| match parting {
+		Parting::PeerWait { .. } => 3,
 		Parting::Retire => 2,
 		Parting::Question { .. } => 1,
 		Parting::Operation { .. } | Parting::Event { .. } | Parting::Key { .. } => 0,
