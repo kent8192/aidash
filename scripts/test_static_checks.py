@@ -1605,6 +1605,31 @@ class WorkspaceRlsTests(unittest.TestCase):
         self.assertEqual(len(self.check()), 2)
 
 
+class ProgramCommandTests(unittest.TestCase):
+    def test_deployments_call_only_commands_of_the_program(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(static_checks.BOOTSTRAP, """async fn execute() {
+\tmatch command.as_str() {
+\t\t"openapi" => {}
+\t\t"migrate" => {
+\t\t\t"not-a-command" => {}
+\t\t}
+\t\t"server" | "issuer-only" => {}
+\t\t_ => {}
+""")
+        chart = "deploy/helm/aidash/templates/jobs.yaml"
+        tree.write("compose.yaml", "command: aidash migrate && aidash issuer-only # aidash gone\nimage: x/aidash gone\n")
+        tree.write(chart, "args:\n  - aidash\n  - server\n")
+        self.assertEqual(static_checks.run_check("program-commands", tree.root), [])
+        tree.write("compose.yaml", "command: aidash migrate && aidash not-a-command\n")
+        tree.write(chart, "args:\n  - aidash\n  - gone\n")
+        tree.write("enterprise/infra/gcp/control/kube.py", 'args = ["aidash gone"]\n')
+        self.assertEqual([error.split("`")[:2] for error in static_checks.run_check("program-commands", tree.root)], [
+            ["compose.yaml:1: ", "aidash not-a-command"], [chart + ":2: ", "aidash gone"],
+            ["enterprise/infra/gcp/control/kube.py:1: ", "aidash gone"]])
+
+
 class RetiredSubsystemTests(unittest.TestCase):
     def setUp(self):
         self.tree = Tree()

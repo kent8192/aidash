@@ -136,7 +136,7 @@ class ChartsTest(unittest.TestCase):
                 secrets = [volume['secret']['secretName'] for volume in pod['volumes'] if 'secret' in volume]
                 self.assertEqual('workload-root-key' in secrets, login != 'worker')
                 if login == 'owner':
-                    self.assertIn('aidash activation-provision', app['args'][0])
+                    self.assertEqual(app['args'], ['aidash migrate'])
         for kind, role in (('StatefulSet', 'postgres'), ('Deployment', 'nats')):
             pod = select(objects, kind, '-' + role)['spec']['template']['spec']
             self.assertEqual(pod['serviceAccountName'], 'fixture-' + role)
@@ -674,7 +674,7 @@ class ChartsTest(unittest.TestCase):
         self.assertTrue(issuer['selector'].items() <= server['metadata']['labels'].items())
         jobs = [o for o in objects if o['kind'] == 'Job']
         self.assertEqual(len(jobs), 1)
-        self.assertIn('aidash migrate && aidash activation-provision', jobs[0]['spec']['template']['spec']['containers'][0]['args'])
+        self.assertEqual(jobs[0]['spec']['template']['spec']['containers'][0]['args'], ['aidash migrate'])
         postgres = select(objects, 'StatefulSet', '-postgres')['spec']
         self.assertEqual(postgres['replicas'], 1)
         self.assertTrue(postgres['volumeClaimTemplates'])

@@ -684,7 +684,7 @@ class SealAndMigrationTests(unittest.TestCase):
             container["args"],
             [
                 f'aidash setup-roles --superuser-url "$DATABASE_URL" {expected_role_maps} '
-                "&& aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"
+                "&& aidash migrate"
             ],
         )
 

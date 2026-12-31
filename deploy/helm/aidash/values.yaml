@@ -380,8 +380,7 @@ preview:
     requests: { cpu: 50m, memory: 128Mi }
     limits: { cpu: "1", memory: 512Mi }
 
-# Stable across Pod replacements. Provision once with `aidash activation-provision`
-# using NATS operator credentials and these same values; runtime does not create objects.
+# Stable across Pod replacements.
 # The stream has no byte or age limit: it holds at most one message per unsettled
 # activation (ADR 0167).
 # `replicas` is how many NATS servers keep a copy of each stream. Set it to 3 with three
