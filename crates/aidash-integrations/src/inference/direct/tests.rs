@@ -585,6 +585,17 @@ async fn a_stream_that_breaks_the_api_of_its_provider_is_no_answer(
 	events(&[json!({"type":"error","error":{"type":"permission_error","message":"not allowed"}})]),
 	403
 )]
+// As the API answered on 2026-12-31: a wrong key has no status of its own there.
+#[case::google_key(
+	Provider::Google,
+	(StatusCode::BAD_REQUEST, Json(json!({"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com","metadata":{"service":"generativelanguage.googleapis.com"}}]}}))).into_response(),
+	401
+)]
+#[case::google_request(
+	Provider::Google,
+	(StatusCode::BAD_REQUEST, Json(json!({"error":{"code":400,"message":"Unknown name","status":"INVALID_ARGUMENT","details":[]}}))).into_response(),
+	400
+)]
 #[case::google_stream(
 	Provider::Google,
 	events(&[json!({"error":{"code":503,"message":"overloaded","status":"UNAVAILABLE"}})]),

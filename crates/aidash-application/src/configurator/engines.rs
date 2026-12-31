@@ -104,7 +104,7 @@ pub struct Engine {
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "ConfiguratorPayerLoss")]
 pub enum PayerLoss {
-	/// The plan or the balance is used up for now.
+	/// The plan, the balance or the rate of the account is used up for now.
 	UsageLimit,
 	/// The key or the sign-in is gone, or no longer taken.
 	Disconnected,
@@ -126,6 +126,12 @@ impl PayerLoss {
 			| Error::ProviderRejected { status: 401, .. } => Self::Disconnected,
 			Error::Plan(Failure::Unavailable(_)) => Self::Unavailable,
 			Error::Plan(_) | Error::ProviderRejected { .. } => Self::Refused,
+			_ if error
+				.provider_throttle()
+				.is_some_and(|throttle| throttle.status == 429) =>
+			{
+				Self::UsageLimit
+			}
 			_ => Self::Unavailable,
 		}
 	}

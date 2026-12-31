@@ -916,6 +916,8 @@ async fn a_refused_model_gives_way_to_the_next_one_of_its_payer() {
 )]
 #[case::the_seat_is_lost(renewed().while_it_answers(sign_out), PayerLoss::Disconnected)]
 #[case::it_does_not_answer(fails(Error::InferenceStalled), PayerLoss::Unavailable)]
+#[case::it_takes_no_more_for_now(throttled(429), PayerLoss::UsageLimit)]
+#[case::it_is_overloaded(throttled(529), PayerLoss::Unavailable)]
 #[tokio::test]
 async fn nobody_else_pays_before_a_person_agreed(
 	#[case] failure: Reply,

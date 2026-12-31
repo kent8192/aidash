@@ -23,6 +23,14 @@ pub(super) fn fails(error: Error) -> Reply {
 	}
 }
 
+pub(super) fn throttled(status: u16) -> Reply {
+	fails(Error::Port(Box::new(crate::recovery::ProviderThrottle {
+		status,
+		retry_after: None,
+		reason: "Not now".into(),
+	})))
+}
+
 pub(super) fn renewed() -> Reply {
 	Reply {
 		is_renewed: true,
