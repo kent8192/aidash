@@ -359,11 +359,14 @@ fn destinations(hosts: &[String]) -> Result<BTreeSet<String>> {
 }
 
 /// Save what `change` does to the Tenant, and read the row of the Connection that it names.
+/// Whoever may not change it learns nothing of what is there, so `change` begins after that.
 async fn changed(
 	tx: &mut AtomicTransaction,
 	tenant: TenantId,
+	person: IdentityId,
 	change: impl FnOnce(&mut TenantState, DateTime<Utc>) -> Result<ConnectionId> + Send,
 ) -> Result<(TenantState, Connection)> {
+	access(tx, tenant, person, true).await?;
 	let (mut state, now) = tenants::load(tx, tenant).await?;
 	let before = state.clone();
 	let id = change(&mut state, now)?;
@@ -468,7 +471,7 @@ async fn create(
 ) -> Result<Reply> {
 	let created = store
 		.in_tenant(outside, tenant, async |tx| {
-			let (state, mut row) = changed(tx, tenant, |state, now| {
+			let (state, mut row) = changed(tx, tenant, person, |state, now| {
 				Ok(prepare(state, person, &body, ConnectionState::Active, now)?.id())
 			})
 			.await?;
@@ -514,7 +517,7 @@ async fn update(
 ) -> Result<Reply> {
 	let changed = store
 		.in_tenant(outside, tenant, async |tx| {
-			let (state, _) = changed(tx, tenant, |state, now| {
+			let (state, _) = changed(tx, tenant, person, |state, now| {
 				// Adding it again asks every rule about it that a new one has to follow.
 				let mut connection = state
 					.registry
@@ -571,7 +574,7 @@ async fn give_key(
 	let hosts = key.destinations.as_deref().map(destinations).transpose()?;
 	let connected = store
 		.in_tenant(outside, tenant, async |tx| {
-			let (state, row) = changed(tx, tenant, |state, now| {
+			let (state, row) = changed(tx, tenant, person, |state, now| {
 				// A port is not part of a host name, so the hosts are set beside the rule.
 				state.connect(person, id, None, now)?;
 				if let Some(hosts) = hosts {
@@ -724,7 +727,7 @@ async fn route(
 				// A model provider takes a key, which a person gives separately.
 				let created = store
 					.in_tenant(outside, tenant, async |tx| {
-						let (state, row) = changed(tx, tenant, |state, now| {
+						let (state, row) = changed(tx, tenant, person, |state, now| {
 							Ok(prepare(state, person, &body, ConnectionState::Pending, now)?.id())
 						})
 						.await?;
