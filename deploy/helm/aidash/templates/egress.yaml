@@ -11,6 +11,24 @@
 {{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag -}}
 {{- with .Values.image.digest -}}{{- $image = printf "%s@%s" $.Values.image.repository . -}}{{- end -}}
 {{- $groups := merge (dict "shared" (dict "clusterIP" $e.clusterIP)) $e.ipGroups -}}
+{{- if and .Values.workloadCertificates.environmentRelease (not .Values.workloadCertificates.natsService) }}
+---
+# The Environment's dependency policy admits server, worker and migration.
+# Gateways also need Core NATS enforcement on the same Cell broker.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: {{ .Release.Name }}-egress-nats }
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Values.workloadCertificates.environmentRelease | quote }}
+      aidash.run/dependency: nats
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: {{ toJson $selector }} }
+      ports: [{ protocol: TCP, port: 4222 }]
+{{- end }}
 {{- range $group, $settings := $groups }}
 {{- $name := printf "%s-egress" $.Release.Name }}
 {{- if ne $group "shared" }}
@@ -90,6 +108,9 @@ spec:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" "aidash_egress") | quote }} }
             {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" "aidash_egress") | nindent 12 }}
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ include "aidash.deploymentId" $ | quote }} }
+            - { name: AIDASH_CELL, value: {{ $.Values.workloadCertificates.cell | quote }} }
+            - { name: AIDASH_ACTIVATION_NAMESPACE, value: {{ $.Values.activation.namespace | quote }} }
+            - { name: NATS_URL, value: {{ include "aidash.workloadNatsURL" $ | quote }} }
             - { name: AIDASH_SECRET_ATTACHER_HOST, value: {{ printf "%s-backend" $.Release.Name | quote }} }
             - { name: AIDASH_ENDPOINT, value: {{ printf "http://%s-backend:8080" $.Release.Name | quote }} }
             - { name: AIDASH_EGRESS_IP_GROUP, value: {{ $group | quote }} }

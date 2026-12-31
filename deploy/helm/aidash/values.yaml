@@ -120,6 +120,8 @@ worker:
   # Install KEDA before enabling. The server publishes demand even at zero Workers.
   autoscaling:
     enabled: false
+    # Internal External Push Scaler on the server Pods.
+    grpcPort: 8082
     minReplicaCount: 0
     # 16 Pods of 64 Slots are the 1,024 Slots of ADR 0287.
     maxReplicaCount: 16
