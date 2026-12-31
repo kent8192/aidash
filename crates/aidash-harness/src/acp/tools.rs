@@ -17,7 +17,8 @@ use chrono::Duration;
 
 /// A call without an answer is taken to be running for this long. After that it is reconciled.
 const RUNNING: Duration = Duration::seconds(60);
-/// So many calls of a turn can be repeated for the same answer. They go with the turn.
+/// Above so many calls of a turn, those that only read something are forgotten. A repeated one reads
+/// it again. All receipts go with the turn.
 pub(super) const MOST_RECEIPTS: usize = 512;
 
 /// The builtins that reach an External Agent. The others work inside a Pod, and it has its own.
@@ -75,22 +76,25 @@ pub(super) struct Receipt {
 struct Kept {
 	/// `None` for what is read again instead.
 	result: Option<Value>,
-	/// The call changed nothing that a repeated one would change twice.
+	/// The call changed nothing that a repeated one would change twice. A receipt from before this
+	/// was written down does not tell, so it is kept like that of a change.
+	#[serde(default)]
 	is_read: bool,
 	notices: Vec<Value>,
 	interrupt: Option<Cut>,
 }
 
-/// Add a receipt. Above the limit, what was only read goes first, because asking again reads it
-/// again. Without its receipt, a repeated call that changed something would change it twice.
+/// Add a receipt. Above the limit the oldest readings go, those without a kept answer first. What
+/// changed something stays, whatever the number: without its receipt, a repeated call would change
+/// it twice.
 fn keep(receipts: &mut Vec<Receipt>, receipt: Receipt) {
 	receipts.push(receipt);
 	while receipts.len() > MOST_RECEIPTS {
-		let answered = receipts.iter().enumerate().filter_map(|(index, receipt)| {
-			let kept = receipt.answer.as_ref()?;
-			Some((!kept.is_read, kept.result.is_some(), index))
+		let readings = receipts.iter().enumerate().filter_map(|(index, receipt)| {
+			let kept = receipt.answer.as_ref().filter(|kept| kept.is_read)?;
+			Some((kept.result.is_some(), index))
 		});
-		let Some((.., index)) = answered.min() else {
+		let Some((_, index)) = readings.min() else {
 			return;
 		};
 		receipts.remove(index);

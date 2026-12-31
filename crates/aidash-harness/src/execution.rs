@@ -7,7 +7,7 @@ pub mod upkeep;
 
 use crate::{
 	Runtime,
-	agent::{Action, Progress},
+	agent::{Action, Progress, Saving},
 	coordination,
 	recovery::{self, Archive, ScratchStorage},
 };
@@ -515,26 +515,28 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		auth: RunAuthority,
 		news: &mut watch::Receiver<u64>,
 	) -> Result<Option<Completed>> {
-		let mut copy = None;
-		let mut action = self.next(outside, auth, false, None).await;
-		if let Ok(Action::Save(step)) = action {
-			copy = self
-				.copy(outside, auth, step)
-				.await
-				.map(|copy| (copy, step));
-			action = self.next(outside, auth, true, copy.clone()).await;
+		let mut saving = Saving::Unasked;
+		let mut decided = self.next(outside, auth, &saving).await;
+		if let Ok((Action::Save(step), _)) = decided {
+			saving = match self.copy(outside, auth, step).await {
+				Some(copy) => Saving::Saved(copy, step),
+				None => Saving::Failed,
+			};
+			decided = self.next(outside, auth, &saving).await;
 		}
-		let mut is_saved = copy.is_some();
-		let done = match action {
-			Ok(Action::Infer(run)) => {
-				is_saved = false;
-				timings::model(self.infer(outside, auth, *run, news)).await?
+		let (done, is_saved) = match decided {
+			Ok((Action::Infer(run), _)) => {
+				let answered = timings::model(self.infer(outside, auth, *run, news)).await?;
+				(answered, false)
 			}
-			Ok(Action::Invoke {
-				invocation,
-				recovering,
-				step,
-			}) => {
+			Ok((
+				Action::Invoke {
+					invocation,
+					recovering,
+					step,
+				},
+				_,
+			)) => {
 				let id = invocation.id;
 				let outcome = timings::tool(async {
 					if recovering {
@@ -552,8 +554,9 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				};
 				// The answer can let go of the Run, so what the tool left commits with it.
 				let copy = self.copy(outside, auth, step).await;
-				is_saved = copy.is_some();
-				self.repository
+				let is_saved = copy.is_some();
+				let done = self
+					.repository
 					.transact_task(
 						outside,
 						auth.workspace_id,
@@ -565,7 +568,8 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 							Progress::tool(state, auth, id, outcome, now)
 						},
 					)
-					.await?
+					.await?;
+				(done, is_saved)
 			}
 			Err(error) => {
 				let refusal = coordination::refused(error)?;
@@ -575,17 +579,24 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 						auth.workspace_id,
 						auth.task_id,
 						move |state, now| {
-							if let Some((copy, step)) = &copy {
-								commit(state, auth, copy, *step, now)?;
-							}
-							Progress::reject(state, auth, refusal, now)
+							let done = Progress::reject(state, auth, refusal, now)?;
+							let is_saved = match (&done, &saving) {
+								(Action::Progress(reached), Saving::Saved(copy, step))
+									if reached == step =>
+								{
+									commit(state, auth, copy, *step, now)?;
+									true
+								}
+								_ => false,
+							};
+							Ok((done, is_saved))
 						},
 					)
 					.await?
 			}
-			Ok(Action::Released) => {
+			Ok((Action::Released, is_saved)) => {
 				timings::outcome("released");
-				Action::Released
+				(Action::Released, is_saved)
 			}
 			Ok(other) => other,
 		};
@@ -598,22 +609,25 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		}
 	}
 
-	/// Decide on the next action, and carry out a call that only the shared Task needs. `copy` was
-	/// saved for the step that this completes.
+	/// Decide on the next action, and carry out a call that only the shared Task needs. Also returns
+	/// whether that committed the copy in `saving`.
 	async fn next(
 		&self,
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
-		asked_to_save: bool,
-		copy: Option<(Archive, u64)>,
-	) -> Result<Action> {
+		saving: &Saving,
+	) -> Result<(Action, bool)> {
 		let _context = timings::context();
 		let free_slots = self.runtime.free_slots();
+		let saving = saving.clone();
 		let step = move |state: &mut WorkspaceState, now| {
-			if let Some((copy, step)) = &copy {
-				commit(state, auth, copy, *step, now)?;
-			}
-			Progress::next(state, auth, free_slots, asked_to_save, now)
+			let action = Progress::next(state, auth, free_slots, &saving, now)?;
+			let committed = state
+				.task(auth.task_id)?
+				.run(auth.run_id)?
+				.scratch_checkpoint_id;
+			let is_saved = matches!(&saving, Saving::Saved(copy, _) if committed == Some(copy.id));
+			Ok((action, is_saved))
 		};
 		let in_task = step.clone();
 		let action = self

@@ -35,7 +35,7 @@ use std::{
 	collections::VecDeque,
 	sync::{
 		Mutex,
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::Duration,
 };
@@ -204,7 +204,17 @@ pub(crate) struct Storage {
 	purged: Mutex<Vec<ScratchSpace>>,
 	/// The step that each saved copy goes through.
 	saved: Mutex<std::collections::HashMap<Uuid, u64>>,
+	/// The last step before the files changed.
+	unchanged_through: AtomicU64,
+	/// Whose person sends an Urgent Notice while the copy of this step is saved.
+	urgent_during: Mutex<Option<(u64, Arc<MemoryRepository>)>>,
 	is_broken: AtomicBool,
+}
+impl Storage {
+	fn digest(&self, step: u64) -> String {
+		let is_old = step <= self.unchanged_through.load(Ordering::SeqCst);
+		if is_old { "e" } else { "f" }.repeat(64)
+	}
 }
 #[async_trait]
 impl ScratchStorage for Storage {
@@ -225,15 +235,33 @@ impl ScratchStorage for Storage {
 		self.mounted.lock().unwrap().push(copy.map(|copy| copy.id));
 		Ok(())
 	}
-	async fn checkpoint(&self, _: &mut OutsideTx, _: RunAuthority, step: u64) -> Result<Archive> {
+	async fn checkpoint(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		step: u64,
+	) -> Result<Archive> {
 		if self.is_broken.load(Ordering::SeqCst) {
 			return Err(Error::Unavailable("no blob store".into()));
 		}
 		let id = Uuid::new_v4();
 		self.saved.lock().unwrap().insert(id, step);
+		let urgent = self
+			.urgent_during
+			.lock()
+			.unwrap()
+			.take_if(|(during, _)| *during == step);
+		if let Some((_, repo)) = urgent {
+			repo.transact(outside, auth.workspace_id, |state, now| {
+				let owner = state.tenant.owner_identity_id;
+				let notice = notices::urgent(auth.run_id, "the premise is wrong");
+				state.post_person(owner, auth.task_id, notice, now)
+			})
+			.await?;
+		}
 		Ok(Archive {
 			id,
-			sha256: "f".repeat(64),
+			sha256: self.digest(step),
 		})
 	}
 	async fn purge(&self, _: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
@@ -848,9 +876,9 @@ async fn settles_late(fx: &Fixture, outside: &mut OutsideTx, lost: AttemptId) {
 	);
 	fx.repo
 		.transact(outside, fx.space.workspace_id, move |state, now| {
-			assert!(!state.release_unsent(lost, now)?);
 			assert!(state.settle(lost, Some(4), now)?);
 			assert!(!state.settle(lost, Some(4), now)?);
+			assert!(!state.release_unsent(lost, now)?);
 			Ok(())
 		})
 		.await

@@ -6,7 +6,7 @@ use aidash_domain::{
 };
 use chrono::Duration as Span;
 
-fn urgent(recipient: RunId, body: &str) -> NewMessage {
+pub(super) fn urgent(recipient: RunId, body: &str) -> NewMessage {
 	NewMessage {
 		id: Uuid::new_v4().into(),
 		recipient_run_ids: vec![recipient],
@@ -240,7 +240,7 @@ async fn a_batch_keeps_confirmed_receipts_and_discards_only_unstarted_calls_on_u
 		fx.repo
 			.transact(outside, space.workspace_id, |state, now| {
 				let crate::agent::Action::Invoke { invocation, .. } =
-					Progress::next(state, auth, 1, false, now)?
+					Progress::next(state, auth, 1, &crate::agent::Saving::Unasked, now)?
 				else {
 					panic!("expected second read")
 				};
@@ -339,6 +339,135 @@ async fn news_taken_in_before_a_save_still_reaches_the_model() {
 		fx.run(outside, space).await.unwrap();
 		let told = json!(prompt(model, 1)).to_string();
 		assert_eq!(told.matches("read the second edition").count(), 1, "{told}");
+	})
+	.await;
+}
+
+/// Regression: the copy that was saved for a call was committed although an Urgent Notice discarded
+/// the call. It went through a step that the Run never took, and it pushed out the copy of the last
+/// step that it did take. Another Worker then went on without the files of that step.
+#[tokio::test]
+async fn a_copy_for_a_call_that_urgency_discards_never_replaces_the_one_of_the_last_step() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		let model = &fx.runtime.model;
+		let space = fx.space;
+		// The reading in step 2 changes files. Nothing does after it.
+		fx.storage.unchanged_through.store(1, Ordering::SeqCst);
+		*fx.storage.urgent_during.lock().unwrap() = Some((3, fx.repo.clone()));
+		model.reply(
+			vec![
+				call("file_read", json!({"path":"source"})),
+				call(
+					"peer_wait",
+					json!({"any_of":[{"kind":"elapsed","seconds":60}]}),
+				),
+			],
+			"",
+		);
+		let dropped = Err(Error::InferenceStalled);
+		model.replies.lock().unwrap().push_back(dropped);
+		let start = fx.repo.snapshot().workspace.created_at;
+		assert_eq!(
+			fx.run(outside, space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		assert!(fx.storage.urgent_during.lock().unwrap().is_none());
+		assert_eq!(fx.saved_and_last_step(), (2, 2));
+
+		// Another Worker without the volume finds the committed copies in storage.
+		let state = fx.repo.snapshot();
+		let task = &state.tasks[&space.task_id];
+		let run = &task.runs[&space.run_id];
+		let copies: Vec<_> = task
+			.committed_scratch(space.run_id)
+			.unwrap()
+			.into_iter()
+			.map(|copy| {
+				let through_step = fx.storage.saved.lock().unwrap()[&copy.id];
+				let sha256 = fx.storage.digest(through_step);
+				let manifest = ScratchCheckpoint {
+					id: copy.id,
+					space,
+					execution_generation: run.execution_generation,
+					through_step,
+					sha256: sha256.clone(),
+					saved_at: start,
+				};
+				(manifest, sha256)
+			})
+			.collect();
+		let last = copies.iter().find(|(copy, _)| copy.through_step == 2);
+		let last = last.expect("the copy of the last step").0.id;
+		*fx.storage.lost.lock().unwrap() = Some(copies);
+		fx.repo.set_time(start + Span::minutes(2));
+		model.reply(vec![], "changed");
+		let (_stop, rx) = watch::channel(None);
+		let (auth, phase) = fx
+			.worker
+			.execute_next(outside, space.workspace_id, rx)
+			.await
+			.unwrap()
+			.expect("the Run is due");
+		assert_eq!((auth.run_id, phase), (space.run_id, RunPhase::Retired));
+		assert_eq!(*fx.storage.mounted.lock().unwrap(), [Some(last)]);
+		let told = json!(prompt(model, 2)).to_string();
+		assert!(told.contains("the premise is wrong"), "{told}");
+		assert!(!told.contains("scratch_gap_detected"), "{told}");
+	})
+	.await;
+}
+
+/// Regression: a call that urgency gave up counted as one of unknown cost forever, although its late
+/// answer proved that it had never left.
+#[tokio::test]
+async fn a_call_given_up_for_urgency_is_free_once_it_is_known_not_to_have_left() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::metered(4);
+		let space = fx.space;
+		let worker = fx.worker.clone();
+		let (news, rx) = watch::channel(0);
+		let task = spawn_isolated_root(outside, move |child| {
+			Box::pin(async move {
+				worker
+					.execute_with_news(child, space, watch::channel(None).1, rx)
+					.await
+			})
+		});
+		let model = fx.runtime.model.clone();
+		started(&model).await;
+		let given_up = *fx.repo.snapshot().reservations.keys().next().unwrap();
+		fx.repo
+			.transact(outside, space.workspace_id, |state, now| {
+				let owner = state.tenant.owner_identity_id;
+				state.post_person(owner, space.task_id, urgent(space.run_id, "recheck"), now)
+			})
+			.await
+			.unwrap();
+		let unsent = Err(Error::ConnectionStoreUnavailable);
+		model.replies.lock().unwrap().push_back(unsent);
+		model.reply(vec![call("retire", json!({}))], "");
+		// The Worker hears of the Notice before the call ends.
+		news.send_replace(1);
+		model.resume.notify_one();
+		assert_eq!(task.join().await.value.unwrap(), Some(RunPhase::Retired));
+
+		let state = fx.repo.snapshot();
+		let attempt = &state.reservations[&given_up];
+		assert_eq!(attempt.state, ReservationState::Rejected);
+		assert_eq!(attempt.charge(), Charge::Known { nanocredits: 0 });
+		let spent = state.task_spending(space.task_id);
+		assert_eq!((spent.spent_nanocredits, spent.unknown_cost_calls), (7, 0));
+		let ends: Vec<_> = state.tasks[&space.task_id]
+			.activities
+			.iter()
+			.filter(|row| {
+				row.activity_kind == RunActivityKind::DispatchFinished
+					&& row.payload["attempt_id"] == json!(given_up)
+			})
+			.map(|row| row.status.as_deref().unwrap())
+			.collect();
+		assert_eq!(ends, ["unknown", "rejected"]);
 	})
 	.await;
 }

@@ -7,7 +7,7 @@ use aidash_application::{
 	coordination::{InferenceRoute, WorkspaceState},
 };
 use aidash_domain::{
-	budgets::{NewReservation, ReservationState, Reserved},
+	budgets::{NewReservation, Reserved},
 	external_agent::Harness,
 	ids::AttemptId,
 	judgment::JudgmentRefusal,
@@ -80,17 +80,11 @@ pub(crate) fn settle(
 	let mut payload = payload(attempt);
 	let mut usage = ActivityUsage::default();
 	let status = outcome.as_str();
-	// A bill can come after the lease has run out, and its use counts all the same.
-	let is_news = match before.state {
-		ReservationState::Dispatched => true,
-		ReservationState::Unknown => matches!(outcome, UsageOutcome::Completed(_)),
-		_ => false,
-	};
-	match outcome {
-		UsageOutcome::Rejected { .. } => {
-			state.release_unsent(attempt, now)?;
-		}
-		UsageOutcome::Unknown => {}
+	// A bill, or the proof that nothing left, can come after the call was given up. It counts all
+	// the same.
+	let is_news = match outcome {
+		UsageOutcome::Rejected { .. } => state.release_unsent(attempt, now)?,
+		UsageOutcome::Unknown => false,
 		UsageOutcome::Completed(report) => {
 			usage.input_tokens = report.input_tokens;
 			usage.output_tokens = report.output_tokens;
@@ -107,10 +101,11 @@ pub(crate) fn settle(
 					label = model;
 				}
 			}
-			state.record_usage(attempt, report, now)?;
+			let is_news = state.record_usage(attempt, report, now)?;
 			usage.cost_nanocredits = state.reservations[&attempt].actual_nanocredits;
+			is_news
 		}
-	}
+	};
 	if !is_news {
 		return Ok(());
 	}
@@ -195,6 +190,45 @@ mod tests {
 		assert_eq!(rows[1].payload["attempt_id"], json!(attempt));
 		assert_eq!(rows[1].payload["reported_model"], "gpt-6.1-terra");
 		assert_eq!(rows[1].input_tokens, Some(900));
+	}
+
+	/// Each settlement that changes what is known of a call is shown, and none is shown twice.
+	#[test]
+	fn a_call_shows_every_end_that_corrects_the_last_one() {
+		let now = Utc::now();
+		let (mut state, runs) = participants(1, now);
+		let auth = runs[0];
+		let attempt = AttemptId::from(uuid::Uuid::new_v4());
+		let reservation = NewReservation {
+			attempt_id: attempt,
+			tenant_id: state.tenant.id,
+			authority: auth,
+			purpose: Purpose::Participant,
+			request_digest: "b".repeat(64),
+			payment: Payment::Included,
+		};
+		let route = InferenceRoute {
+			model: "reader".into(),
+			connection_id: None,
+		};
+		begin(&mut state, reservation, route, now).unwrap();
+		for outcome in [
+			UsageOutcome::Unknown,
+			UsageOutcome::not_dispatched(),
+			UsageOutcome::Completed(ReportedUsage::default()),
+			UsageOutcome::not_dispatched(),
+		] {
+			for _ in 0..2 {
+				settle(&mut state, attempt, outcome.clone(), now).unwrap();
+			}
+		}
+		let ends: Vec<_> = state.tasks[&auth.task_id]
+			.activities
+			.iter()
+			.filter(|row| row.activity_kind == RunActivityKind::DispatchFinished)
+			.map(|row| row.status.as_deref())
+			.collect();
+		assert_eq!(ends, [Some("unknown"), Some("rejected"), Some("completed")]);
 	}
 
 	/// Regression: a bill that came after the lease had run out was paid, but Graph View never

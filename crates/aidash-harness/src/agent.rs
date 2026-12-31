@@ -5,6 +5,7 @@ use crate::{
 	Binding, Invocation, ToolOutcome, activity, brief,
 	coordination::{self, Effect},
 	dispatch,
+	recovery::Archive,
 };
 use aidash_application::{Error, Result, coordination::WorkspaceState};
 use aidash_domain::{
@@ -95,6 +96,16 @@ pub(crate) enum Action {
 	/// The last step that the Run has completed.
 	Progress(u64),
 	Released,
+}
+
+/// What came of an [`Action::Save`].
+#[derive(Clone)]
+pub(crate) enum Saving {
+	/// It was not asked for yet.
+	Unasked,
+	Failed,
+	/// The copy, and the step that it was saved for.
+	Saved(Archive, u64),
 }
 
 /// Whether the Run may be let go of, or have to wait for its model, in the transaction or the Slot
@@ -214,12 +225,13 @@ impl Progress {
 		Ok(!Self::load(state, auth)?.lookups.is_empty())
 	}
 
-	/// `asked_to_save` tells that an [`Action::Save`] was tried already.
+	/// A copy that was saved for the next call commits only if that call is carried out. An Urgent
+	/// Notice can discard the call instead, and then the Run never takes the step of the copy.
 	pub fn next(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
 		free_slots: u64,
-		asked_to_save: bool,
+		saving: &Saving,
 		now: DateTime<Utc>,
 	) -> Result<Action> {
 		let run = state.admit(auth, now)?.clone();
@@ -296,12 +308,19 @@ impl Progress {
 			})
 		} else {
 			let effect = match BuiltinTool::parse(&call.name) {
-				Some(tool) if !asked_to_save && can_let_go(tool) => {
+				Some(tool) if matches!(saving, Saving::Unasked) && can_let_go(tool) => {
 					// The Notices taken in above count as told once this commits.
 					progress.save(state, auth)?;
 					return Ok(Action::Save(progress.next_step()?));
 				}
 				Some(tool) => {
+					// From here on the transaction completes the step or changes nothing. The call
+					// can end the lease, which a commit needs.
+					if let Saving::Saved(copy, step) = saving
+						&& *step == progress.next_step()?
+					{
+						state.commit_scratch(auth, copy.id, *step, &copy.sha256, now)?;
+					}
 					coordination::carry_out(state, auth, tool, &call.arguments, free_slots, now)?
 				}
 				None => None,

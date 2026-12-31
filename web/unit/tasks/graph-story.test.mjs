@@ -184,6 +184,31 @@ test("a bill that comes late belongs to the call that it names", () => {
   assert.deepEqual([calls, input, cost], [2, 300, 5]);
 });
 
+test("a call that was given up and never left is one refused call", () => {
+  const given = {
+    payload: { attempt_id: "a" },
+    started_at: minutes(-30),
+  };
+  const { turns, steps } = readActivity(
+    [
+      row("dispatch_started", -30, given),
+      done("dispatch_finished", -28, { ...given, status: "unknown" }),
+      done("dispatch_finished", -25, { ...given, status: "rejected" }),
+    ],
+    null,
+  );
+  assert.deepEqual(
+    turns.map(({ until, status, refused, cost }) => [
+      until,
+      status,
+      refused,
+      cost,
+    ]),
+    [[at(-28), "rejected", true, null]],
+  );
+  assert.equal(usedAt(tallyOf(turns, steps), at(0)).calls, 1);
+});
+
 test("a call that was given up ends there, and a late bill opens no second one", () => {
   const call = (attempt_id) => ({ payload: { attempt_id } });
   const asked = [

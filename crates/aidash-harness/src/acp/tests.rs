@@ -1593,3 +1593,114 @@ async fn a_long_turn_forgets_what_it_read_before_what_it_changed() {
 	})
 	.await;
 }
+
+/// Regression: a turn with 512 changes forgot the oldest one with the next call, so sending that one
+/// again changed something twice.
+#[tokio::test]
+async fn a_turn_never_forgets_what_it_changed() {
+	let fx = Fixture::new(vec![]);
+	OutsideTx::test_root(async |outside| {
+		let auth = fx
+			.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				state.acquire(fx.space.task_id, fx.space.run_id, "host", LEASE, now)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
+		let ask = async |outside: &mut OutsideTx, call: &Call| {
+			let call = call.clone();
+			call_tool(outside, &*fx.repo, &*fx.pod, auth, turn.operation, call)
+				.await
+				.unwrap()
+		};
+		let call = |name: &str, arguments: Value| Call {
+			call_id: Uuid::new_v4(),
+			name: name.into(),
+			arguments,
+		};
+		let post = call("message_post", json!({"body":"Page 1 differs."}));
+		let first = ask(outside, &post).await;
+		for page in 0..tools::MOST_RECEIPTS + 2 {
+			let body = format!("Page {page} is the same.");
+			ask(outside, &call("message_post", json!({"body":body}))).await;
+			if page % 64 == 0 {
+				ask(outside, &call("participant_list", json!({}))).await;
+			}
+		}
+		let posted = fx.task().messages.len();
+		assert_eq!(ask(outside, &post).await, first);
+		assert_eq!(fx.task().messages.len(), posted);
+	})
+	.await;
+}
+
+/// Regression: a turn that was open while Aidash was updated could neither go on nor end, because
+/// its receipts did not say yet whether the call had only read something.
+#[tokio::test]
+async fn a_turn_that_an_earlier_version_opened_goes_on_and_ends() {
+	let fx = Fixture::new(vec![]);
+	OutsideTx::test_root(async |outside| {
+		let space = fx.space;
+		let auth = fx
+			.repo
+			.transact(outside, space.workspace_id, move |state, now| {
+				state.acquire(space.task_id, space.run_id, "host", LEASE, now)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
+		let post = Call {
+			call_id: Uuid::new_v4(),
+			name: "message_post".into(),
+			arguments: json!({"body":"Page 1 differs."}),
+		};
+		let ask = async |outside: &mut OutsideTx| {
+			let call = post.clone();
+			call_tool(outside, &*fx.repo, &*fx.pod, auth, turn.operation, call)
+				.await
+				.unwrap()
+		};
+		let first = ask(outside).await;
+		fx.repo
+			.transact(outside, space.workspace_id, move |state, _| {
+				let contexts = &mut state.task_mut(space.task_id)?.contexts;
+				let exchange = &mut contexts.get_mut(&space.run_id).unwrap()[CONTEXT];
+				let mut forget = |at: &str, fields: &[&str]| {
+					let part = exchange.pointer_mut(at).unwrap().as_object_mut().unwrap();
+					for field in fields {
+						assert!(part.remove(*field).is_some(), "{at}/{field}");
+					}
+				};
+				forget("", &["context_window", "restore_input"]);
+				forget(
+					"/open",
+					&[
+						"calls",
+						"active_gateway_attempts",
+						"urgent_cancel",
+						"deferred_urgent_count",
+						"deferred_since",
+						"deferred_ids",
+						"deferral_latency_ms",
+					],
+				);
+				forget("/open/receipts/0/answer", &["is_read"]);
+				Ok(())
+			})
+			.await
+			.unwrap();
+		assert_eq!(ask(outside).await, first);
+		assert_eq!(fx.task().messages.len(), 1);
+
+		let Act::End(completion) = says("done") else {
+			unreachable!()
+		};
+		let completion = serde_json::from_value(completion).unwrap();
+		complete(outside, &*fx.repo, auth, turn.operation, completion)
+			.await
+			.unwrap();
+		assert_eq!(fx.rows(RunActivityKind::AcpTurnFinished).len(), 1);
+	})
+	.await;
+}
