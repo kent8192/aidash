@@ -4,6 +4,7 @@ use crate::{
 	testing::{connect, in_tenant, tenant_of, workspace},
 };
 use aidash_application::registry::{ConnectionState, INFERENCE};
+use chrono::TimeDelta;
 use uuid::Uuid;
 
 /// A provider that answers every call with this status.
@@ -26,11 +27,13 @@ impl ModelProvider for Refuses {
 
 /// Without this a Run goes on asking with a key that nobody knows, and no person hears of it.
 #[rstest::rstest]
-#[case::the_key(401, ConnectionState::NeedsReconnection)]
-#[case::the_model(404, ConnectionState::Active)]
+#[case::the_key(401, 0, ConnectionState::NeedsReconnection)]
+#[case::the_model(404, 0, ConnectionState::Active)]
+#[case::a_key_that_was_replaced_meanwhile(401, 1, ConnectionState::Active)]
 #[tokio::test]
 async fn a_key_that_a_provider_refuses_is_not_sent_again(
 	#[case] status: u16,
+	#[case] seconds_before_the_key: i64,
 	#[case] state: ConnectionState,
 ) {
 	let (_database, store, ws, _) = workspace().await;
@@ -45,10 +48,15 @@ async fn a_key_that_a_provider_refuses_is_not_sent_again(
 			INFERENCE,
 		)
 		.await;
+		let key_given_at = in_tenant(&store, outside, ws, move |tenant, _| {
+			Ok(tenant.registry.connection(connection)?.updated_at)
+		})
+		.await;
 		let watch = KeyWatch {
 			tenant: tenant_of(&store, outside, ws).await,
 			store: store.clone(),
 			connection,
+			bound_at: key_given_at - TimeDelta::seconds(seconds_before_the_key),
 			provider: Arc::new(Refuses(status)),
 		};
 		let answer = watch

@@ -61,6 +61,7 @@ pub struct Turn {
 	/// The operation whose archive of `/work` is the newest.
 	pub work: Option<OperationId>,
 	pub prompt: String,
+	pub started_at: DateTime<Utc>,
 }
 
 /// What ends a turn at once, as a job is told.
@@ -170,6 +171,7 @@ impl Exchange {
 				.map(|session| (session.id.clone(), session.saved_by)),
 			work: self.work,
 			prompt: open.prompt.clone(),
+			started_at: open.started_at,
 		}
 	}
 }

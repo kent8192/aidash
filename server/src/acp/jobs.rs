@@ -300,7 +300,7 @@ pub(super) async fn complete(
 						use app::ports::TenantRepository;
 						store
 							.transact_tenant(outside, tenant, |state, now| {
-								state.connection_refused(connection, now)
+								state.connection_refused(connection, turn.started_at, now)
 							})
 							.await?;
 					}

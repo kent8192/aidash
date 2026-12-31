@@ -869,7 +869,7 @@ async fn deferred_dreaming_survives_outcome_delivery_and_starts_once_a_model_rec
 				},
 			};
 			t.save_model(owner, &draft, now)?;
-			t.connection_refused(connection, now)
+			t.connection_refused(connection, now, now)
 		})
 		.await;
 		let learn = Settings {

@@ -89,11 +89,13 @@ struct Choice {
 struct Seat {
 	model: EngineModel,
 	payer: TurnPayer,
+	/// When the call begins.
+	at: DateTime<Utc>,
 }
 
 impl Seat {
 	/// Whoever `choice` names, as they are now. Ask again before each call.
-	fn of(state: &TenantState, choice: Choice) -> Result<Self> {
+	fn of(state: &TenantState, choice: Choice, at: DateTime<Utc>) -> Result<Self> {
 		let candidate = engines::candidates(state)
 			.into_iter()
 			.find(|candidate| candidate.payer == choice.payer)
@@ -103,6 +105,7 @@ impl Seat {
 		Ok(Self {
 			model: candidate.model(choice.model).clone(),
 			payer: candidate.pays,
+			at,
 		})
 	}
 
@@ -650,8 +653,20 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		retry: &mut PlanRetry,
 	) -> Result<Option<ModelResponse>> {
 		let seat = self.begin(outside, asked.engine).await?;
-		self.infer(outside, &seat, asked, history.to_vec(), retry)
-			.await
+		let reply = self
+			.infer(outside, &seat, asked, history.to_vec(), retry)
+			.await;
+		if let TurnPayer::Connection { id, .. } = seat.payer
+			&& reply.as_ref().is_err_and(Error::refuses_the_key)
+		{
+			self.configurator
+				.repository
+				.transact_tenant(outside, self.tenant, |state, now| {
+					state.connection_refused(id, seat.at, now)
+				})
+				.await?;
+		}
+		reply
 	}
 
 	/// Find another engine after `error`, or give the error back.
@@ -669,18 +684,10 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		}
 		let former = asked.engine;
 		let (is_refused, reason) = (engines::refuses_the_model(&error), PayerLoss::of(&error));
-		let refuses_the_key = error.refuses_the_key();
 		let approved = asked.approved.clone();
 		let (choice, card) = self
-			.go_on(outside, |state, entry, now| {
+			.go_on(outside, |state, entry, _| {
 				let candidates = engines::candidates(state);
-				let paid = candidates
-					.iter()
-					.find(|candidate| candidate.payer == former.payer)
-					.map(|candidate| &candidate.pays);
-				if refuses_the_key && let Some(TurnPayer::Connection { id, .. }) = paid {
-					state.connection_refused(*id, now)?;
-				}
 				let further = candidates
 					.iter()
 					.find(|candidate| candidate.payer == former.payer)
@@ -691,9 +698,8 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 					.find(|candidate| candidate.payer > former.payer)
 					.map(|candidate| (candidate, 0));
 				let Some((candidate, model)) = further.or(next) else {
-					let card = (configurator_takes_keys(state.offering)
-						&& engines::candidates(state).is_empty())
-					.then_some(ActionCard::BootstrapConnection);
+					let card = (configurator_takes_keys(state.offering) && candidates.is_empty())
+						.then_some(ActionCard::BootstrapConnection);
 					entry.message.action_cards.extend(card.clone());
 					return Ok((None, card));
 				};
@@ -726,8 +732,8 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 
 	/// Write down that a call begins, by whoever `choice` names as the Tenant is now.
 	async fn begin(&self, outside: &mut OutsideTx, choice: Choice) -> Result<Seat> {
-		self.go_on(outside, |state, entry, _| {
-			let seat = Seat::of(state, choice)?;
+		self.go_on(outside, |state, entry, now| {
+			let seat = Seat::of(state, choice, now)?;
 			let turn = entry.turn.get_or_insert_default();
 			turn.spending = turn.spending.and(seat.begun());
 			Ok(seat)

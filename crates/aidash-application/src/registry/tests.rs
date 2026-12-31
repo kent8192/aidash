@@ -248,9 +248,15 @@ fn a_model_call_asks_its_connection_again_each_time() {
 			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 		));
 	}
-	state.connection_refused(id, NOW).unwrap();
+	state.connection_refused(id, NOW, NOW).unwrap();
 	assert!(waits(&state), "the service no longer takes the key");
 	state.connect(owner, id, None, NOW).unwrap();
+	let earlier = NOW - chrono::Duration::seconds(1);
+	state.connection_refused(id, earlier, NOW).unwrap();
+	assert!(
+		!waits(&state),
+		"the key is newer than the call that was refused"
+	);
 	let other_use = ConnectionDraft {
 		operations: Some(hosts(&["issues.create"])),
 		..router()

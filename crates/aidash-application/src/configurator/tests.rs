@@ -765,7 +765,7 @@ fn the_operator_pays_first_and_then_the_accounts_in_their_order() {
 #[case::nobody_gave_it(|state: &mut TenantState, id| {
 	state.registry.connections.get_mut(&id).unwrap().state = ConnectionState::Pending;
 }, false)]
-#[case::the_service_refused_it(|state: &mut TenantState, id| state.connection_refused(id, Utc::now()).unwrap(), false)]
+#[case::the_service_refused_it(|state: &mut TenantState, id| state.connection_refused(id, Utc::now(), Utc::now()).unwrap(), false)]
 #[case::it_is_for_other_calls(|state: &mut TenantState, id| {
 	state.registry.connections.get_mut(&id).unwrap().scope.operations = ["files.read".into()].into();
 }, false)]

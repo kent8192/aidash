@@ -679,14 +679,21 @@ impl TenantState {
 
 	/// The service refused the key. Nothing is sent with it any more, and the Runs that need it
 	/// wait until an Administrator [connects](Self::connect) it again.
-	pub fn connection_refused(&mut self, id: ConnectionId, now: DateTime<Utc>) -> Result<()> {
+	///
+	/// `asked` is when the call began. What a person gave after that is not what was refused.
+	pub fn connection_refused(
+		&mut self,
+		id: ConnectionId,
+		asked: DateTime<Utc>,
+		now: DateTime<Utc>,
+	) -> Result<()> {
 		self.registry.connection(id)?;
 		let connection = self
 			.registry
 			.connections
 			.get_mut(&id)
 			.expect("just read the Connection");
-		if connection.is_active() {
+		if connection.is_active() && connection.updated_at <= asked {
 			connection.state = ConnectionState::NeedsReconnection;
 			connection.updated_at = now;
 		}

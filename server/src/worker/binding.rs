@@ -23,6 +23,7 @@ use aidash_domain::{
 };
 use aidash_harness::{Binding, Invocation, ToolOutcome};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
 pub(crate) fn origins() -> Result<KeylessAccess> {
@@ -83,6 +84,7 @@ struct KeyWatch {
 	store: Store,
 	tenant: TenantId,
 	connection: ConnectionId,
+	bound_at: DateTime<Utc>,
 	provider: Arc<dyn ModelProvider>,
 }
 
@@ -114,11 +116,11 @@ impl ModelProvider for KeyWatch {
 			.infer_attempt(outside, request, progress, retry)
 			.await;
 		if answer.as_ref().is_err_and(Error::refuses_the_key) {
-			let connection = self.connection;
+			let (connection, bound_at) = (self.connection, self.bound_at);
 			let told = self
 				.store
 				.transact_tenant(outside, self.tenant, |state, now| {
-					state.connection_refused(connection, now)
+					state.connection_refused(connection, bound_at, now)
 				})
 				.await;
 			// The Run has to settle its call all the same.
@@ -306,7 +308,7 @@ impl aidash_harness::Runtime for Runtime {
 		attempt: AttemptId,
 	) -> Result<Binding> {
 		let auth = run.authority();
-		let (tenant, model, plan, definition, mut instructions) = self
+		let (tenant, bound_at, model, plan, definition, mut instructions) = self
 			.store
 			.read_workspace(outside, auth.workspace_id, move |state, now| {
 				let run = state.admit(auth, now)?;
@@ -346,7 +348,7 @@ impl aidash_harness::Runtime for Runtime {
 						));
 					}
 				}
-				Ok((state.tenant.id, model, plan, definition, instructions))
+				Ok((state.tenant.id, now, model, plan, definition, instructions))
 			})
 			.await?;
 		let mut plugins = Vec::new();
@@ -425,6 +427,7 @@ impl aidash_harness::Runtime for Runtime {
 					store: self.store.clone(),
 					tenant,
 					connection,
+					bound_at,
 					provider,
 				}),
 				None => provider,
