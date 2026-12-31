@@ -1188,6 +1188,8 @@ mod encoded_image_tests;
 #[cfg(test)]
 mod in_history_tests;
 #[cfg(test)]
+mod media_tests;
+#[cfg(test)]
 mod nul_tests;
 #[cfg(test)]
 mod unparsed_arguments_tests;

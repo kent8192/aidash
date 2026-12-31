@@ -239,3 +239,190 @@ fn provider_activity_replays_an_admitted_search_schema() {
 		json!("openrouter:shell");
 	assert!(!replay_item_is_closed(&forged, None));
 }
+
+/// Valid parameters of each tool, with the models that have no default filled in.
+fn authored(tool: &Declaration) -> Parameters {
+	let mut binding = tool.defaults();
+	if binding.parameters.get("model").is_some() {
+		binding.parameters["model"] = json!("openai/gpt-4.1");
+	}
+	if binding.parameters.get("analysis_models").is_some() {
+		binding.parameters["analysis_models"] = json!(["openai/gpt-4.1"]);
+	}
+	binding
+}
+
+#[test]
+fn each_tool_refuses_a_missing_cap_and_shows_the_schema_that_accepts_its_defaults() {
+	for tool in TOOLS {
+		let valid = authored(tool);
+		tool.validate(&valid).unwrap();
+		let schema = jsonschema::validator_for(&tool.binding_schema()).unwrap();
+		assert!(
+			schema.is_valid(&serde_json::to_value(&valid).unwrap()),
+			"{}",
+			tool.id
+		);
+		let refused = |binding: &Parameters| tool.validate(binding).unwrap_err().to_string();
+		for calls in [0, MAX_TOOL_CALLS + 1] {
+			let mut binding = valid.clone();
+			binding.max_tool_calls = calls;
+			assert!(
+				refused(&binding).contains("max_tool_calls must be"),
+				"{}",
+				tool.id
+			);
+			assert!(!schema.is_valid(&serde_json::to_value(&binding).unwrap()));
+		}
+		for field in tool.defaults().parameters.as_object().unwrap().keys() {
+			let mut binding = valid.clone();
+			binding.parameters.as_object_mut().unwrap().remove(field);
+			assert!(
+				refused(&binding).contains(tool.tool_type),
+				"{} {field}",
+				tool.id
+			);
+		}
+		let mut binding = valid.clone();
+		binding.parameters["surprise"] = json!(1);
+		assert!(refused(&binding).contains("surprise"), "{}", tool.id);
+		binding.parameters = json!([]);
+		assert!(
+			refused(&binding).contains("must be an object"),
+			"{}",
+			tool.id
+		);
+	}
+}
+
+#[test]
+fn domains_instructions_and_result_totals_are_bounded() {
+	let refused = |kind: &str, field: &str, value: Value| {
+		let tool = declaration(kind).unwrap();
+		let mut binding = authored(tool);
+		binding.parameters[field] = value;
+		tool.validate(&binding).is_err()
+	};
+	let search = "openrouter:web_search";
+	assert!(!refused(search, "allowed_domains", json!(["example.com"])));
+	for domains in [
+		json!([]),
+		json!("example.com"),
+		json!(["a b"]),
+		json!([1]),
+		json!(vec!["a"; 33]),
+	] {
+		assert!(
+			refused(search, "allowed_domains", domains.clone()),
+			"{domains}"
+		);
+		assert!(refused("openrouter:web_fetch", "blocked_domains", domains));
+	}
+	assert!(refused(search, "max_total_results", json!(1)));
+	assert!(!refused(
+		"openrouter:advisor",
+		"instructions",
+		json!("Be brief.")
+	));
+	assert!(refused(
+		"openrouter:advisor",
+		"instructions",
+		json!("x".repeat(8193))
+	));
+	assert!(refused(
+		"openrouter:advisor",
+		"model",
+		json!("openrouter/auto")
+	));
+	assert!(refused(
+		"openrouter:datetime",
+		"timezone",
+		json!("Asia Tokyo")
+	));
+	let tool = declaration(search).unwrap();
+	let mut both = authored(tool);
+	both.parameters["allowed_domains"] = json!(["a.example"]);
+	both.parameters["excluded_domains"] = json!(["b.example"]);
+	assert!(
+		tool.validate(&both)
+			.unwrap_err()
+			.to_string()
+			.contains("only one of")
+	);
+}
+
+#[test]
+fn a_signed_request_may_carry_only_what_its_binding_pinned() {
+	let tool = declaration("openrouter:datetime").unwrap();
+	let pinned = PinnedTool {
+		tool_type: tool.tool_type.into(),
+		binding: tool.defaults(),
+	};
+	let digest = pinned.digest();
+	let check = |body: &Value| authorize(body, [(tool.tool_type, digest.as_str(), 3)]);
+	let mut body = json!({"model": "openai/gpt-4.1", "tools": [
+		{"type": "function", "function": {"name": "a"}}
+	]});
+	append(&mut body, &[]);
+	assert!(body.get("max_tool_calls").is_none());
+	append(&mut body, std::slice::from_ref(&pinned));
+	assert_eq!(body["max_tool_calls"], 3);
+	check(&body).unwrap();
+	assert!(authorize(&body, []).is_err());
+	for (path, value) in [
+		("/model", json!("openai/gpt-4.1:online")),
+		("/max_tool_calls", json!(4)),
+		("/max_tool_calls", json!(0)),
+		("/tools", json!({})),
+		("/tools/0/type", json!(5)),
+		("/tools/1/parameters/timezone", json!("Asia/Tokyo")),
+		("/tools/0", pinned.entry()),
+	] {
+		let mut changed = body.clone();
+		*changed.pointer_mut(path).unwrap() = value;
+		assert!(check(&changed).is_err(), "{path}");
+	}
+	for (field, value) in [
+		("plugins", json!([{"id": "web"}])),
+		("transforms", json!(["middle-out"])),
+		("truncation", json!("auto")),
+		("preset", json!("a")),
+	] {
+		let mut changed = body.clone();
+		changed[field] = value;
+		assert!(check(&changed).is_err(), "{field}");
+	}
+	body["plugins"] = compression_disabled();
+	body["transforms"] = json!([]);
+	body["truncation"] = json!("disabled");
+	check(&body).unwrap();
+	// A shared loop limit without any server tool is unexplained spending.
+	assert!(authorize(&json!({"max_tool_calls": 1}), []).is_err());
+}
+
+#[test]
+fn a_tool_that_runs_outside_the_sandbox_says_so() {
+	for tool in TOOLS {
+		let id = tool.id.strip_suffix("@1").unwrap();
+		let warned = warning_acknowledgment(id, "1.0.0");
+		assert_eq!(warned.is_some(), tool.warning, "{id}");
+		assert_eq!(warning_acknowledgment(id, "2.0.0"), None);
+		let warned = warned.unwrap_or_default();
+		assert_eq!(
+			warned.contains("child model"),
+			matches!(tool.alias, "provider_advisor" | "provider_subagent")
+		);
+		assert_eq!(
+			warned.contains("OpenRouter container"),
+			tool.alias == "provider_shell"
+		);
+		if tool.is_read_only() {
+			assert!(!matches!(
+				tool.alias,
+				"provider_shell" | "provider_advisor" | "provider_subagent"
+			));
+		}
+	}
+	assert!(declaration("openrouter:web_fetch").unwrap().is_read_only());
+	assert!(!declaration("openrouter:shell").unwrap().is_read_only());
+}

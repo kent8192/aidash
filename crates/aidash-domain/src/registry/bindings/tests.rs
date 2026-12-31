@@ -456,3 +456,155 @@ fn prompt_cache_ttl_round_trips_and_omission_keeps_digest_identical() {
 		base_digest
 	);
 }
+
+#[test]
+fn a_narrowed_tool_refuses_what_it_cannot_check() {
+	let narrowing =
+		|value: serde_json::Value| -> Narrowing { serde_json::from_value(value).unwrap() };
+	let refused = |narrowing: &Narrowing, mut input: serde_json::Value| {
+		narrowing.apply(&mut input).unwrap_err().to_string()
+	};
+	assert!(refused(&Narrowing::default(), json!([])).contains("must be an object"));
+	let hosts = narrowing(json!({"allowed_hosts": ["a.example"]}));
+	assert!(refused(&hosts, json!({})).contains("requires a URL"));
+	assert!(refused(&hosts, json!({"url": "not a url"})).contains("requires a URL"));
+	let nested = narrowing(json!({"scope": {"/target/id": ["a"]}}));
+	nested.apply(&mut json!({"target": {"id": "a"}})).unwrap();
+	assert!(refused(&nested, json!({"target": {"id": "b"}})).contains("exceeds Binding scope"));
+	let limit = narrowing(json!({"limits": {"count": 3}}));
+	assert!(refused(&limit, json!({"count": "2"})).contains("exceeds Binding limit"));
+}
+
+#[test]
+fn two_narrowings_must_leave_something_to_do() {
+	let narrowing =
+		|value: serde_json::Value| -> Narrowing { serde_json::from_value(value).unwrap() };
+	let tool = |zone: &str| {
+		narrowing(json!({"provider_tool": {"max_tool_calls": 1, "parameters": {"timezone": zone}}}))
+	};
+	let kept = tool("UTC").intersect(&Narrowing::default()).unwrap();
+	assert_eq!(kept, tool("UTC"));
+	assert_eq!(Narrowing::default().intersect(&kept).unwrap(), kept);
+	assert!(tool("UTC").intersect(&tool("Asia/Tokyo")).is_err());
+	for (left, right) in [
+		(
+			json!({"allowed_hosts": ["a.example"]}),
+			json!({"allowed_hosts": ["b.example"]}),
+		),
+		(
+			json!({"scope": {"to": ["a"]}}),
+			json!({"scope": {"to": ["b"]}}),
+		),
+		(json!({"limits": {"count": 0}}), json!({})),
+	] {
+		let refused = narrowing(left).intersect(&narrowing(right)).unwrap_err();
+		assert!(
+			refused.to_string().contains("empty intersection"),
+			"{refused}"
+		);
+	}
+}
+
+#[test]
+fn each_binding_kind_takes_only_its_own_fields() {
+	let binding = |kind: &str, extra: serde_json::Value| -> Binding {
+		let mut value = json!({"kind": kind, "target": {"id": "thing", "version": "1.0.0"}});
+		for (key, field) in extra.as_object().unwrap() {
+			value[key] = field.clone();
+		}
+		serde_json::from_value(value).unwrap()
+	};
+	for kind in [BindingKind::Tool, BindingKind::Bundle, BindingKind::Skill] {
+		let plain = binding(kind.as_str(), json!({}));
+		assert_eq!(plain.kind, kind);
+		plain.validate().unwrap();
+	}
+	binding("bundle", json!({"members": ["a", "b"]}))
+		.validate()
+		.unwrap();
+	let provider = json!({"narrow": {"provider_tool": {"max_tool_calls": 1, "parameters": {}}}});
+	for (kind, extra) in [
+		("skill", provider),
+		("skill", json!({"narrow": {"concurrency": "sequential"}})),
+		("skill", json!({"alias": "reader"})),
+		("bundle", json!({"alias": "reader"})),
+		("tool", json!({"alias": "not an alias"})),
+		("tool", json!({"members": ["a"]})),
+		("bundle", json!({"members": ["a", "a"]})),
+		(
+			"tool",
+			json!({"target": {"id": "thing", "version": "latest"}}),
+		),
+		(
+			"tool",
+			json!({"target": {"id": "-thing", "version": "1.0.0"}}),
+		),
+	] {
+		assert!(
+			binding(kind, extra.clone()).validate().is_err(),
+			"{kind} {extra}"
+		);
+	}
+}
+
+#[test]
+fn release_owned_agents_may_miss_only_their_own_optional_tools() {
+	use builtin_agents::*;
+	let agent = |id: &str, version: &str| QualifiedRef {
+		id: id.into(),
+		version: version.into(),
+	};
+	for id in IDS {
+		let current = agent(id, VERSION);
+		let connectors: Vec<_> = connector_targets(&current).collect();
+		assert!(
+			connectors
+				.iter()
+				.all(|target| optional_tool(&current, target)),
+			"{id}"
+		);
+		assert_eq!(connector_targets(&agent(id, "9.0.0")).count(), 0, "{id}");
+		for (operation, version) in sandbox_tools(id) {
+			let target = agent(&format!("aidash.{operation}"), version);
+			assert!(optional_tool(&current, &target), "{id} {operation}");
+			assert!(
+				!optional_tool(&agent(id, "9.0.0"), &target),
+				"{id} {operation}"
+			);
+		}
+		assert!(!optional_tool(
+			&current,
+			&agent("aidash.message_post", "1.0.0")
+		));
+		assert!(!optional_tool(&current, &agent("other.shell", "1.1.0")));
+	}
+	let secretary = agent("aidash.secretary", VERSION);
+	let mail = agent("aidash.preinstalled.gmail_create_draft", "1.0.0");
+	assert!(optional_tool(&secretary, &mail));
+	assert!(!optional_tool(&agent("aidash.researcher", VERSION), &mail));
+	assert!(optional_page(
+		&agent("aidash.researcher", VERSION),
+		&page_target()
+	));
+	assert!(!optional_page(&secretary, &page_target()));
+	// Starting a job makes its poll and cancel operations optional too.
+	for (id, operation, optional) in [
+		("aidash.developer", "shell_poll", true),
+		("aidash.developer", "python_poll", false),
+		("aidash.data-analyst", "python_cancel", true),
+		("aidash.document-maker", "document_poll", true),
+		("aidash.document-maker", "shell_cancel", false),
+	] {
+		let target = agent(&format!("aidash.{operation}"), "1.0.0");
+		assert_eq!(
+			optional_tool(&agent(id, VERSION), &target),
+			optional,
+			"{id} {operation}"
+		);
+	}
+	let runner = agent(SCRIPT_RUNNER_ID, SCRIPT_RUNNER_VERSION);
+	assert!(optional_tool(
+		&runner,
+		&agent("aidash.python_poll", "1.0.0")
+	));
+}

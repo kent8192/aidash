@@ -262,3 +262,91 @@ fn a_new_space_starts_at_the_default_or_a_lower_ceiling() {
 	assert!(existing.validate(&low, &hosts).is_err());
 	assert!(existing.validate_existing(&low, &hosts).is_ok());
 }
+
+#[test]
+fn both_host_policies_must_permit_a_destination() {
+	let hosts = |names: &[&str]| {
+		HostAllowlist::Hosts(names.iter().map(|name| (*name).to_owned()).collect())
+	};
+	let some = hosts(&["a.example", "b.example"]);
+	assert_eq!(HostAllowlist::All.intersection(&some), some);
+	assert_eq!(some.intersection(&HostAllowlist::All), some);
+	assert_eq!(
+		some.intersection(&hosts(&["b.example", "c.example"])),
+		hosts(&["b.example"])
+	);
+}
+
+#[test]
+fn an_address_is_accepted_only_in_its_canonical_form() {
+	for host in ["pypi.org", "10.0.0.1", "[::1]"] {
+		assert!(valid_host(host), "{host}");
+	}
+	for host in [
+		"PyPI.org",
+		"010.0.0.1",
+		"[0:0::1]",
+		"::1",
+		"a..b",
+		"-a.example",
+		"a_b.example",
+	] {
+		assert!(!valid_host(host), "{host}");
+	}
+}
+
+#[test]
+fn a_refusal_tells_what_to_change_for_every_violation() {
+	use ScratchSettingsViolation as V;
+	let hosts: BTreeSet<String> = ["a.example".to_owned(), "b.example".to_owned()].into();
+	let limit = |deployment_admin_can_raise| V::NumericLimit {
+		field: "cpu_millis",
+		value: 9,
+		min: 100,
+		max: 8000,
+		deployment_admin_can_raise,
+	};
+	let say = |all_hosts_allowed, violation| {
+		ScratchSettingsRefusal {
+			all_hosts_allowed,
+			violations: vec![violation],
+		}
+		.to_string()
+	};
+	for (violation, words) in [
+		(
+			V::OutsideWorkspaceHosts {
+				hosts: hosts.clone(),
+			},
+			"host policy excludes a.example, b.example.",
+		),
+		(V::InvalidHosts { hosts }, "invalid host entries"),
+		(
+			V::AllHostsNotAllowed {
+				deployment_all_hosts_allowed: true,
+				workspace_policy_allows_all_hosts: false,
+			},
+			"switch is true. The Workspace policy's all-hosts permission is false.",
+		),
+		(
+			limit(false),
+			"cpu_millis is 9. Choose a value from 100 to 8000.",
+		),
+		(limit(true), "requires a Deployment Administrator"),
+		(V::DockerNotAllowed, "Docker is disabled"),
+		(V::InvalidExecutionImage, "pinned by its SHA-256 digest"),
+	] {
+		let said = say(false, violation);
+		assert!(
+			said.contains("This Workspace may not choose all hosts."),
+			"{said}"
+		);
+		assert!(said.contains(words), "{said}");
+	}
+	let said = say(true, limit(false));
+	assert!(
+		said.contains("This Workspace may choose all hosts."),
+		"{said}"
+	);
+	assert!(!said.contains("Deployment Administrator"), "{said}");
+}

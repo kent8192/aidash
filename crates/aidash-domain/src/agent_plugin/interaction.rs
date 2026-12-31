@@ -522,4 +522,226 @@ mod tests {
 			assert!(ElicitationRequest::parse(&params).is_err(), "{params}");
 		}
 	}
+
+	fn form(properties: Value) -> Value {
+		json!({"message": "Choose", "requestedSchema": {"type": "object", "properties": properties}})
+	}
+
+	fn failure<T: std::fmt::Debug>(result: Result<T>) -> Option<McpFailure> {
+		McpFailure::of(&result.unwrap_err())
+	}
+
+	#[test]
+	fn required_input_needs_a_question_or_a_state_and_a_known_method() {
+		let ask = |id: &str, method: &str, params: Value| RequiredInput {
+			request_state: None,
+			requests: [(
+				id.to_owned(),
+				InputRequest {
+					method: method.into(),
+					params,
+				},
+			)]
+			.into(),
+		};
+		let text = json!({"role": "user", "content": {"type": "text", "text": "hi"}});
+		ask(
+			"one",
+			"sampling/createMessage",
+			json!({"messages": [text], "maxTokens": 5}),
+		)
+		.validate()
+		.unwrap();
+		for invalid in [
+			RequiredInput::default(),
+			ask("", "elicitation/create", form(json!({}))),
+			ask("a\nb", "elicitation/create", form(json!({}))),
+			RequiredInput {
+				request_state: Some("x".repeat(MAX_INTERACTION_BYTES)),
+				requests: BTreeMap::new(),
+			},
+			RequiredInput {
+				request_state: None,
+				requests: (0..=MAX_INPUTS)
+					.map(|n| {
+						let method = "elicitation/create".into();
+						(
+							n.to_string(),
+							InputRequest {
+								method,
+								params: form(json!({})),
+							},
+						)
+					})
+					.collect(),
+			},
+		] {
+			assert_eq!(failure(invalid.validate()), Some(McpFailure::InputInvalid));
+		}
+		assert_eq!(
+			failure(ask("one", "roots/list", json!({})).validate()),
+			Some(McpFailure::InputUnsupported)
+		);
+	}
+
+	#[test]
+	fn an_answer_counts_once_and_only_for_the_input_that_waits() {
+		let limits = InteractionLimits::default();
+		assert_eq!(limits.human_wait_seconds, 604_800);
+		let now = DateTime::<Utc>::UNIX_EPOCH;
+		let request = InputRequest {
+			method: "elicitation/create".into(),
+			params: form(json!({})),
+		};
+		let mut call = CallCheckpoint::new("call".into());
+		assert!(call.next_input().is_none());
+		assert_eq!(
+			failure(call.answer("one", json!({}), now)),
+			Some(McpFailure::InputStale)
+		);
+		call.accept(RequiredInput {
+			request_state: None,
+			requests: [("one".into(), request.clone()), ("two".into(), request)].into(),
+		})
+		.unwrap();
+		assert_eq!(call.next_input().unwrap().0, "one");
+		let deadline = call.begin_wait("one", now, 5, limits).unwrap();
+		// The same wait keeps its first deadline.
+		let later = now + chrono::Duration::seconds(3);
+		assert_eq!(call.begin_wait("one", later, 60, limits).unwrap(), deadline);
+		assert_eq!(
+			failure(call.answer("two", json!({}), later)),
+			Some(McpFailure::InputOverlap)
+		);
+		assert_eq!(
+			failure(call.continue_call(limits)),
+			Some(McpFailure::InputIncomplete)
+		);
+		call.answer("one", json!({}), later).unwrap();
+		assert_eq!(call.waited_millis, 3_000);
+		assert_eq!(
+			failure(call.answer("one", json!({}), later)),
+			Some(McpFailure::InputStale)
+		);
+		assert_eq!(call.next_input().unwrap().0, "two");
+	}
+
+	#[test]
+	fn a_sampling_request_may_not_bring_tools_other_media_or_an_empty_limit() {
+		let text = json!({"role": "user", "content": [
+			{"type": "text", "text": "a"}, {"type": "text", "text": "b"}
+		]});
+		let valid = json!({"messages": [text], "maxTokens": 9});
+		let parsed = SamplingRequest::parse(&valid, 100).unwrap();
+		assert_eq!(
+			(parsed.messages[0].text.as_str(), parsed.max_tokens),
+			("ab", 9)
+		);
+		assert_eq!(
+			failure(SamplingRequest::parse(&valid, 0)),
+			Some(McpFailure::SamplingInvalid)
+		);
+		let message = |role: &str, content: Value| json!([{"role": role, "content": content}]);
+		for (field, value) in [
+			("messages", json!([])),
+			(
+				"messages",
+				message("system", json!({"type": "text", "text": "a"})),
+			),
+			(
+				"messages",
+				message("user", json!({"type": "image", "data": "AAEC"})),
+			),
+			("messages", message("user", json!({"type": "text"}))),
+			(
+				"messages",
+				message("user", json!({"type": "text", "text": "a\u{0}"})),
+			),
+			("tools", json!([])),
+			("toolChoice", json!("auto")),
+			("maxTokens", json!(0)),
+			("systemPrompt", json!(5)),
+			("systemPrompt", json!("a\u{0}")),
+		] {
+			let mut params = valid.clone();
+			params[field] = value;
+			assert_eq!(
+				failure(SamplingRequest::parse(&params, 100)),
+				Some(McpFailure::SamplingInvalid),
+				"{params}"
+			);
+		}
+	}
+
+	#[test]
+	fn a_form_takes_flat_typed_fields_only() {
+		ElicitationRequest::parse(&form(json!({
+			"name": {"type": "string", "title": "Name", "enum": ["a", "b"], "default": "a"},
+			"count": {"type": "integer", "const": 3, "minimum": 1},
+			"ratio": {"type": "number", "default": 0.5},
+			"agree": {"type": "boolean", "default": true}
+		})))
+		.unwrap();
+		let schema = |key: &str, value: Value| {
+			let mut params = form(json!({"name": {"type": "string"}}));
+			params["requestedSchema"][key] = value;
+			params
+		};
+		for params in [
+			json!({"requestedSchema": {"type": "object", "properties": {}}}),
+			json!({"message": "No schema"}),
+			schema("type", json!("array")),
+			schema("properties", json!([])),
+			schema("title", json!(5)),
+			schema("required", json!(["other"])),
+			schema("required", json!("name")),
+			form(json!({"a": "string"})),
+			form(json!({"a": {"type": "integer", "default": 1.5}})),
+			form(json!({"a": {"type": "boolean", "const": "yes"}})),
+			form(json!({"a": {"type": "number", "enum": []}})),
+			form(json!({"a": {"type": "null", "default": 1}})),
+			form(
+				(0..33)
+					.map(|n| (n.to_string(), json!({"type": "string"})))
+					.collect::<serde_json::Map<_, _>>()
+					.into(),
+			),
+		] {
+			assert_eq!(
+				failure(ElicitationRequest::parse(&params)),
+				Some(McpFailure::ElicitationInvalid),
+				"{params}"
+			);
+		}
+		ElicitationRequest::parse(&schema("required", json!(["name"]))).unwrap();
+	}
+
+	#[test]
+	fn an_accepted_form_returns_only_fields_that_were_asked_for() {
+		let asked = ElicitationRequest::parse(&form(json!({"name": {"type": "string"}}))).unwrap();
+		let accept = json!({"action": "accept", "content": {"name": "a"}});
+		assert_eq!(asked.response(&accept).unwrap(), accept);
+		assert_eq!(
+			asked.response(&json!({})).unwrap(),
+			json!({"action": "decline"})
+		);
+		assert_eq!(
+			asked
+				.response(&json!({"action": "cancel", "content": {"name": "a"}}))
+				.unwrap(),
+			json!({"action": "cancel"})
+		);
+		for answer in [
+			json!({"action": "submit"}),
+			json!({"action": "accept"}),
+			json!({"action": "accept", "content": "a"}),
+			json!({"action": "accept", "content": {"other": 1}}),
+		] {
+			assert_eq!(
+				failure(asked.response(&answer)),
+				Some(McpFailure::ElicitationAnswerInvalid),
+				"{answer}"
+			);
+		}
+	}
 }

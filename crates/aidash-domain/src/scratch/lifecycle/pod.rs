@@ -632,4 +632,105 @@ mod tests {
 		assert!(pod.place(&run, &authority, deadline).is_ok());
 		assert_eq!(pod.state, PodState::Provisioning);
 	}
+
+	#[test]
+	fn every_state_reads_back_from_its_stored_name() {
+		for state in PodState::ALL {
+			assert_eq!(PodState::parse(state.as_str()), Some(state));
+		}
+		assert_eq!(PodState::parse("Running"), None);
+	}
+
+	#[test]
+	fn a_report_about_another_pod_or_an_unissued_incarnation_changes_nothing() {
+		let mut pod = running();
+		let run = running_run(1);
+		let now = DateTime::UNIX_EPOCH + Duration::seconds(1);
+		let report = Observation {
+			pod_id: Some(pod.id),
+			authority: Some(run.authority()),
+			pod_generation: Some(pod.generation),
+			observed_at: now,
+			kind: started(true),
+		};
+		let before = pod.clone();
+		for (changed, ignored) in [
+			(
+				Observation {
+					pod_id: Some(Uuid::from_u128(9)),
+					..report.clone()
+				},
+				Ignored::Unrelated,
+			),
+			(
+				Observation {
+					authority: None,
+					..report.clone()
+				},
+				Ignored::Stale,
+			),
+			(
+				Observation {
+					pod_generation: Some(pod.generation.saturating_add(1)),
+					..report.clone()
+				},
+				Ignored::Unexpected,
+			),
+			(
+				Observation {
+					kind: ObservationKind::TerminationConfirmed { uid: "u1".into() },
+					..report.clone()
+				},
+				Ignored::Duplicate,
+			),
+		] {
+			let effects = pod.advance(Some(&run), Some(&changed), now);
+			assert_eq!(effects.ignored, Some(ignored));
+			assert_eq!(pod, before);
+		}
+	}
+
+	#[test]
+	fn a_pod_cannot_be_given_to_another_task_or_an_older_lease() {
+		let mut pod = running();
+		let run = running_run(1);
+		let now = DateTime::UNIX_EPOCH;
+		// The same lease cannot start a second incarnation.
+		assert!(pod.place(&run, &run.authority(), now).is_err());
+		let mut other = run.clone();
+		other.task_id = Uuid::from_u128(77).into();
+		assert!(pod.place(&other, &other.authority(), now).is_err());
+		assert_eq!(pod.state, PodState::Running);
+	}
+
+	#[test]
+	fn a_crash_is_lost_and_a_requested_end_is_stopped() {
+		for (drained, reason, state) in [
+			(false, PodEndReason::Stopped, PodState::Stopped),
+			(true, PodEndReason::Oom, PodState::Stopped),
+			(false, PodEndReason::Oom, PodState::Lost),
+		] {
+			let mut pod = running();
+			let now = DateTime::UNIX_EPOCH;
+			if drained {
+				pod.schedule_drain(now, now);
+			}
+			let gone = ObservationKind::PodGone {
+				uid: "u1".into(),
+				reason,
+			};
+			let mut effects = PodEffects::default();
+			pod.observe(Some(pod.generation), &gone, now, &mut effects);
+			assert_eq!(pod.state, state);
+			assert!(pod.quiet() && effects.ended);
+			// A Pod that ended reports nothing more about its new generation.
+			let mut effects = PodEffects::default();
+			pod.observe(Some(pod.generation), &gone, now, &mut effects);
+			assert_eq!(effects.ignored, Some(Ignored::Duplicate));
+			let mut effects = PodEffects::default();
+			pod.observe(Some(pod.generation), &started(true), now, &mut effects);
+			assert_eq!(effects.ignored, Some(Ignored::Unexpected));
+			assert!(!pod.record_stop_deadline(now, now));
+		}
+	}
 }

@@ -324,3 +324,6 @@ pub fn execution_contract(
 		None => Ok(crate::harness_contract::HarnessContract::from_omitted()),
 	}
 }
+
+#[cfg(test)]
+mod entry_tests;

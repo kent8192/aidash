@@ -72,3 +72,125 @@ fn physical_page_rounding_is_checked_and_preserves_the_minimum_page(
 ) {
 	assert_eq!(rounded_working_bytes(bytes, page), expected);
 }
+
+#[rstest::rstest]
+#[case("stopped", Some("cancelled"), true, ExchangeOutcome::Cancelled)]
+#[case(
+	"failed",
+	Some("cancelled_before_prompt"),
+	false,
+	ExchangeOutcome::Cancelled
+)]
+// Once the prompt was queued, "before the prompt" cannot be true.
+#[case(
+	"failed",
+	Some("cancelled_before_prompt"),
+	true,
+	ExchangeOutcome::Uncertain
+)]
+#[case("stopped", None, true, ExchangeOutcome::Completed)]
+#[case(
+	"failed",
+	Some("authentication_required"),
+	false,
+	ExchangeOutcome::AuthenticationRequired
+)]
+#[case(
+	"failed",
+	Some("allowance_exhausted"),
+	true,
+	ExchangeOutcome::AllowanceExhausted
+)]
+#[case("failed", Some("rate_limited"), true, ExchangeOutcome::RateLimited)]
+#[case(
+	"failed",
+	Some("api_key_rejected"),
+	true,
+	ExchangeOutcome::ApiKeyRejected
+)]
+#[case("failed", Some("crashed"), true, ExchangeOutcome::Uncertain)]
+#[case("failed", Some("crashed"), false, ExchangeOutcome::Failed)]
+#[case("unknown", None, true, ExchangeOutcome::Failed)]
+fn a_reply_is_read_together_with_whether_the_prompt_was_queued(
+	#[case] status: &str,
+	#[case] reason: Option<&str>,
+	#[case] queued: bool,
+	#[case] outcome: ExchangeOutcome,
+) {
+	assert_eq!(ExchangeOutcome::from_reply(status, reason, queued), outcome);
+}
+
+#[test]
+fn a_refused_prompt_is_uncertain_only_when_it_was_queued() {
+	use super::super::OperationState as S;
+	use ExchangeOutcome as E;
+	for refused in [
+		E::AuthenticationRequired,
+		E::AllowanceExhausted,
+		E::RateLimited,
+		E::ApiKeyRejected,
+	] {
+		assert!(refused.possible_effects(true), "{refused:?}");
+		assert!(!refused.possible_effects(false), "{refused:?}");
+		assert_eq!(refused.report(false, false, true), S::Uncertain);
+		assert_eq!(refused.report(false, false, false), S::Failed);
+	}
+	assert!(E::Uncertain.possible_effects(false));
+	for settled in [E::Cancelled, E::Completed, E::Failed] {
+		assert!(!settled.possible_effects(true), "{settled:?}");
+	}
+	assert_eq!(E::Cancelled.report(true, true, true), S::Cancelled);
+	assert_eq!(E::Completed.report(true, true, true), S::Completed);
+	assert_eq!(E::Failed.report(true, true, true), S::Failed);
+	// Only signing in and reading the history keep the operation running.
+	assert_eq!(
+		E::AuthenticationRequired.report(true, false, true),
+		S::Running
+	);
+	assert_eq!(E::RateLimited.report(true, true, true), S::Uncertain);
+	assert_eq!(E::Uncertain.report(false, true, true), S::Running);
+	assert_eq!(E::Uncertain.report(true, false, true), S::Uncertain);
+}
+
+#[test]
+fn a_stop_receipt_claims_no_more_than_the_journal_proves() {
+	use super::super::OperationState as S;
+	for (dispatch, fact, receipt) in [
+		(
+			DispatchFact::FencedBeforeSend,
+			JobFact::Cancelled,
+			(S::Cancelled, true, false),
+		),
+		(
+			DispatchFact::InterruptedBeforeSend,
+			JobFact::Failed,
+			(S::Failed, true, false),
+		),
+		(
+			DispatchFact::LostReply,
+			JobFact::Uncertain,
+			(S::Uncertain, true, true),
+		),
+		// A reply arrived, so a stop cannot say that nothing happened.
+		(
+			DispatchFact::ReceivedReply,
+			JobFact::Completed,
+			(S::Uncertain, true, true),
+		),
+	] {
+		assert_eq!(dispatch.observation(), fact);
+		assert_eq!(fact.stop_receipt(false), receipt, "{fact:?}");
+		assert_eq!(fact.stop_receipt(true), (S::Uncertain, false, true));
+	}
+	for unsettled in [
+		JobFact::AwaitingFiles,
+		JobFact::Accepted,
+		JobFact::Starting,
+		JobFact::Dispatching,
+		JobFact::Retiring,
+		JobFact::Absent,
+	] {
+		assert!(!unsettled.settled());
+		assert_eq!(unsettled.stop_receipt(false), (S::Uncertain, false, true));
+	}
+}
