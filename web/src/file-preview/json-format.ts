@@ -13,7 +13,7 @@ const LONGEST = 2 * FILE_PREVIEW_BYTE_LIMIT;
  * deep, or too long that way. Every value stays as it was written: to parse it
  * and write it again would round long numbers and drop keys that occur twice.
  */
-export function formatJson(text: string): string | null {
+export const formatJson = (text: string): string | null => {
   try {
     JSON.parse(text);
   } catch {
@@ -40,4 +40,4 @@ export function formatJson(text: string): string | null {
     before = token;
   }
   return parts.join("");
-}
+};

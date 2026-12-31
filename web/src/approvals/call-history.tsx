@@ -22,7 +22,7 @@ const text = localized(
 );
 
 /** The calls of this Task that people have decided about, newest first. */
-export function CallHistory() {
+export const CallHistory = () => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { task } = useTask();
@@ -43,9 +43,9 @@ export function CallHistory() {
       </RowList>
     </Disclosure>
   );
-}
+};
 
-function CallRow({ approval }: { approval: Approval }) {
+const CallRow = ({ approval }: { approval: Approval }) => {
   const words = useCopy(approvalWords);
   const { locale } = useI18n();
   const { call } = approval;
@@ -81,4 +81,4 @@ function CallRow({ approval }: { approval: Approval }) {
       </div>
     </HistoryRow>
   );
-}
+};

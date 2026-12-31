@@ -5,8 +5,13 @@ use crate::{
 	registry::{Registry, TenantAgent, TenantConnection, TenantModel, TenantSkill},
 	script_tools::ScriptVersion,
 };
-use aidash_domain::{TenantMembership, TenantPlugin, Workspace, registry::Localized};
+use aidash_domain::{
+	TenantMembership, TenantPlugin, Workspace, agent_plugin::PluginFile, registry::Localized,
+};
 use serde_json::{Value, json};
+
+/// How much text of a Plugin's files one item shows.
+const MAX_FILES_BYTES: usize = 256 * 1024;
 
 /// What makes an item long. A list leaves it out.
 const LONG: [&str; 5] = [
@@ -126,6 +131,24 @@ pub(super) fn plugin(row: &TenantPlugin) -> Value {
 			"checked_at": report.checked_at,
 		})),
 	})
+}
+
+/// The same with its files. `text` is missing where a file is no text, or where there is no room.
+pub(super) fn plugin_with(row: &TenantPlugin, files: &[PluginFile]) -> Value {
+	let mut room = MAX_FILES_BYTES;
+	let files: Vec<_> = files
+		.iter()
+		.map(|file| {
+			let text = std::str::from_utf8(&file.bytes)
+				.ok()
+				.filter(|text| text.len() <= room && !text.contains('\0'));
+			room -= text.map_or(0, str::len);
+			json!({"path": file.path, "size_bytes": file.bytes.len(), "text": text})
+		})
+		.collect();
+	let mut item = plugin(row);
+	item["files"] = json!(files);
+	item
 }
 
 pub(super) fn script(row: &ScriptVersion) -> Value {

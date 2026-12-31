@@ -34,6 +34,7 @@ use aidash_server::{
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 /// The Slots of an installation that sets none, which bound a Tenant without a subscription.
@@ -106,6 +107,41 @@ fn subscription(slots: u16, status: Status) -> Subscription {
 		portal_url: None,
 		status,
 	}
+}
+
+#[tokio::test]
+async fn reading_the_bill_waits_for_no_change_of_the_tenant() {
+	let f = support::database().await;
+	let store = &f.store;
+	let (owner, shared) = test_root(async |outside| {
+		let owner = person(store, outside).await;
+		(owner, tenant(store, outside, owner).await.0)
+	})
+	.await;
+	let scope = DatabaseScope::Tenant(shared.get());
+	let (has_lock, locked) = oneshot::channel();
+	let (release, released) = oneshot::channel::<()>();
+	let pool = store.pool.clone();
+	let rival = tokio::spawn(test_root(async move |outside| {
+		pool.atomic_with(outside, &scope, async move |tx| {
+			lock_tenant(tx, shared).await?;
+			has_lock.send(()).unwrap();
+			released.await.unwrap();
+			Ok(())
+		})
+		.await
+	}));
+	locked.await.unwrap();
+	let read = test_root(async |outside| report(store, outside, owner, shared, None).await);
+	let read = tokio::time::timeout(std::time::Duration::from_secs(2), read).await;
+	let change = json!({"slot_limit": 2});
+	let change =
+		test_root(async |outside| report(store, outside, owner, shared, Some(change)).await);
+	let change = tokio::time::timeout(std::time::Duration::from_secs(2), change).await;
+	release.send(()).unwrap();
+	rival.await.unwrap().unwrap();
+	assert_eq!(read.unwrap().unwrap()["slots"], INSTALLATION_SLOTS);
+	assert!(change.is_err(), "a change still takes its turn");
 }
 
 #[tokio::test]

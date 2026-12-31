@@ -21,6 +21,7 @@ import type {
   Collection,
   CollectionRecord,
   CompletionCandidate,
+  ConfiguratorModelChoice,
   ConfiguratorSession,
   ConfiguratorSessionDetail,
   ConfiguratorStatus,
@@ -105,15 +106,15 @@ import type {
 } from "./types";
 
 /** Builds a path whose interpolated values are each one encoded segment. */
-export function path(
+export const path = (
   strings: TemplateStringsArray,
   ...values: (string | number)[]
-): string {
+): string => {
   return strings.reduce(
     (built, part, index) =>
       built + encodeURIComponent(String(values[index - 1])) + part,
   );
-}
+};
 
 type Options = RequestInit;
 /** A part of a list; the server names its own first 100 when neither is given. */
@@ -122,9 +123,9 @@ type Page = { limit?: number; offset?: number };
 export const PAGE_SIZE = 500;
 
 /** Reads page after page until one is not full. */
-async function everyPage<T extends { id: string }>(
+const everyPage = async <T extends { id: string }>(
   read: (page: Required<Page>) => Promise<T[]>,
-): Promise<T[]> {
+): Promise<T[]> => {
   // What moves to a later page between two requests arrives twice.
   const found = new Map<string, T>();
   for (let offset = 0; ; offset += PAGE_SIZE) {
@@ -132,16 +133,16 @@ async function everyPage<T extends { id: string }>(
     for (const item of page) found.set(item.id, item);
     if (page.length < PAGE_SIZE) return [...found.values()];
   }
-}
+};
 
 const get = <T>(url: string, options?: Options) => apiFetch<T>(url, options);
 const remove = (url: string) => apiFetch<void>(url, { method: "DELETE" });
-function send<T>(
+const send = <T>(
   method: "POST" | "PUT" | "PATCH" | "DELETE",
   url: string,
   body?: unknown,
   options?: Options,
-): Promise<T> {
+): Promise<T> => {
   return apiFetch<T>(url, {
     ...options,
     method,
@@ -150,13 +151,13 @@ function send<T>(
       body: JSON.stringify(body),
     }),
   });
-}
+};
 
-function recordPage(
+const recordPage = (
   ws: string,
   slug: string,
   { limit, offset, ...options }: Options & Page = {},
-): Promise<CollectionRecord[]> {
+): Promise<CollectionRecord[]> => {
   const page = new URLSearchParams();
   if (limit !== undefined) page.set("limit", String(limit));
   if (offset !== undefined) page.set("offset", String(offset));
@@ -165,7 +166,7 @@ function recordPage(
       (page.size > 0 ? `?${page}` : ""),
     options,
   );
-}
+};
 
 /**
  * Every route of the API, in the order the contract lists them. A first
@@ -412,6 +413,12 @@ export const api = {
       get<ConfiguratorStatus>(
         path`/api/tenants/${tenant}/configurator/status`,
         options,
+      ),
+    chooseModel: (tenant: string, body: ConfiguratorModelChoice) =>
+      send<ConfiguratorStatus>(
+        "PUT",
+        path`/api/tenants/${tenant}/configurator/model`,
+        body,
       ),
     sessions: (tenant: string, options?: Options) =>
       get<ConfiguratorSession[]>(

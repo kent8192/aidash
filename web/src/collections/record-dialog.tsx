@@ -42,7 +42,7 @@ const text = localized(
 );
 
 /** Creates a Record, or changes one version of it and no other. */
-export function RecordDialog({
+export const RecordDialog = ({
   collection,
   record,
   close,
@@ -50,7 +50,7 @@ export function RecordDialog({
   collection: Collection;
   record: CollectionRecord | null;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();
@@ -164,4 +164,4 @@ export function RecordDialog({
       </form>
     </Modal>
   );
-}
+};

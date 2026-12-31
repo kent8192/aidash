@@ -23,7 +23,7 @@ import { tenantCopy } from "./copy";
 import { assignsRoles } from "./model";
 
 /** An administrator invites a person after confirming what they will read. */
-export function InviteDialog({ close }: { close: () => void }) {
+export const InviteDialog = ({ close }: { close: () => void }) => {
   const copy = useCopy(tenantCopy);
   const { locale } = useI18n();
   const { tenant, workspaces } = useTenant();
@@ -108,4 +108,4 @@ export function InviteDialog({ close }: { close: () => void }) {
       </form>
     </Modal>
   );
-}
+};

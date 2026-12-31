@@ -44,14 +44,15 @@ struct Broker {
 	kid: String,
 }
 
-struct ProviderIssuer {
-	broker: Broker,
-	project: String,
-	signer: Arc<AuditedSigner>,
-}
-
 impl Broker {
-	fn provider(self, project: &str, environment: &str) -> Result<ProviderIssuer> {
+	/// Tokens for the Credential Broker, which `signing` signs. The Worker's are for Runs, and the
+	/// server's for the Tenant Configurator.
+	fn provider(
+		&self,
+		signing: &Self,
+		project: &str,
+		environment: &str,
+	) -> Result<CapabilityIssuer> {
 		if self.audience != environment {
 			return Err(Error::Invalid(
 				"Credential Broker audience must match the configured Secret Store environment"
@@ -62,22 +63,16 @@ impl Broker {
 			Error::Invalid("Capability Token metadata configuration unavailable".into())
 		})?);
 		let signer = Arc::new(
-			KmsTokenSigner::new(self.kid.clone(), tokens)
+			KmsTokenSigner::new(signing.kid.clone(), tokens)
 				.map_err(|_| Error::Invalid("invalid Capability Token KMS key version".into()))?,
 		);
-		let signer = Arc::new(AuditedSigner(signer));
-		CapabilityIssuer::new(
+		Ok(CapabilityIssuer::new(
 			self.endpoint.clone(),
-			self.issuer.clone(),
+			signing.issuer.clone(),
 			self.audience.clone(),
 			project.to_owned(),
-			signer.clone(),
-		)?;
-		Ok(ProviderIssuer {
-			broker: self,
-			project: project.to_owned(),
-			signer,
-		})
+			Arc::new(AuditedSigner(signer)),
+		)?)
 	}
 
 	// The worker uses its own signing key with the Tenant Secret broker's audience.
@@ -103,7 +98,7 @@ impl Broker {
 
 struct Cloud {
 	manager: SecretManager,
-	issuer: Option<ProviderIssuer>,
+	issuer: Option<CapabilityIssuer>,
 	calls: Option<connections::Calls>,
 	webhooks: Option<WebhookSecrets>,
 }
@@ -136,12 +131,23 @@ fn cloud(config: &Value, worker: bool) -> Result<Option<Cloud>> {
 	let manager = SecretManager::new(project.clone(), environment.clone())?;
 	let provider: Option<Broker> = serde_json::from_value(provider.clone())
 		.map_err(|e| Error::Invalid(format!("invalid Credential Broker: {e}")))?;
-	let issuer = provider
-		.clone()
-		.map(|b| b.provider(&project, &environment))
-		.transpose()?;
 	let tenant: Option<Broker> = serde_json::from_value(tenant.clone())
 		.map_err(|e| Error::Invalid(format!("invalid Tenant Secret Broker: {e}")))?;
+	let issuer = if let Some(broker) = &provider {
+		// Checked in either process, so that a mistake shows wherever it is made.
+		let of_the_worker = broker.provider(broker, &project, &environment)?;
+		if worker {
+			Some(of_the_worker)
+		} else {
+			tenant
+				.as_ref()
+				.map(|server| broker.provider(server, &project, &environment))
+				.transpose()?
+				.map(CapabilityIssuer::for_configurator)
+		}
+	} else {
+		None
+	};
 	let mut webhooks = None;
 	let calls = if let Some(tenant) = tenant {
 		let signing = tenant.signing(worker, provider.as_ref())?;
@@ -209,15 +215,14 @@ pub fn configure(store: &mut Store, worker: bool) -> Result<()> {
 		return Ok(());
 	};
 	let key = fingerprint_key(config)?;
-	if worker && let Some(issuer) = cloud.issuer {
-		aidash_server::worker::install_credential_broker(
-			issuer.broker.endpoint,
-			issuer.broker.issuer,
-			issuer.broker.audience,
-			issuer.project,
-			issuer.signer,
-			Arc::new(provider::Worker(store.clone())),
-		)?;
+	if let Some(issuer) = cloud.issuer {
+		let repository = Arc::new(provider::Connections(store.clone()));
+		if worker {
+			aidash_server::worker::install_credential_broker(issuer, repository)?;
+		} else {
+			let broker = aidash_server::worker::brokered(issuer, repository)?;
+			store.configurator_broker = Some(Arc::new(broker));
+		}
 	}
 	if let Some(webhooks) = cloud.webhooks {
 		store.webhook_secrets = Some(Arc::new(webhooks));

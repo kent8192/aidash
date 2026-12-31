@@ -68,6 +68,12 @@ fn conflict() -> Error {
 
 /// An Owner or Administrator manages what the Tenant shares (ADR 0289).
 async fn administrator(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Result<()> {
+	lock_tenant(tx, tenant).await?;
+	administers(tx, tenant, person).await
+}
+
+/// [`administrator`] without the Tenant's lock, for whoever only looks.
+async fn administers(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Result<()> {
 	member(tx, tenant, person)
 		.await?
 		.administrates()
@@ -76,7 +82,6 @@ async fn administrator(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Res
 }
 
 async fn member(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Result<TenantRole> {
-	lock_tenant(tx, tenant).await?;
 	let member = TenantMembers::rows(tx, tenant.get())
 		.await?
 		.into_iter()
@@ -87,6 +92,7 @@ async fn member(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Result<Ten
 
 /// Only an Owner deletes a Tenant.
 async fn owner(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Result<()> {
+	lock_tenant(tx, tenant).await?;
 	match member(tx, tenant, person).await? {
 		TenantRole::Owner => Ok(()),
 		TenantRole::Administrator | TenantRole::Member => Err(denied()),
@@ -204,7 +210,7 @@ impl New {
 			return Err(Error::Invalid("Invalid Connection".into()));
 		}
 		let destinations = normalize(&self.destinations)?;
-		if let Ok(provider) = Provider::parse(&self.provider) {
+		if let Some(provider) = Provider::authorized(&self.provider) {
 			let endpoint = domain::endpoint_host(provider.require_credential()?.base_url())?;
 			if self.credential.is_some()
 				|| self.secret.is_some()
@@ -477,7 +483,7 @@ impl Managed {
 	) -> Result<Reply> {
 		let given: GivenSecret = serde_json::from_slice(&req.body)?;
 		let mut row = self.current(outside, person, tenant, id).await?;
-		if Provider::parse(&row.provider).is_ok() {
+		if Provider::authorized(&row.provider).is_some() {
 			return Err(provider_needs_authorization());
 		}
 		let inline = self.manager.secret_resource(row.id);

@@ -364,19 +364,41 @@ run "tenant_role_requires_the_worker_issuer" {
   }
   expect_failures = [var.secondary_issuer]
 }
-run "key_material_role_rejects_a_secondary_key" {
+run "key_material_role_takes_the_servers_key_for_the_configurator" {
+  command = apply
+  variables {
+    enabled                         = true
+    secondary_signing_key_id        = "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/tenant-secret"
+    secondary_verification_versions = ["1", "2"]
+    secondary_issuer                = "aidash-server"
+  }
+  assert {
+    condition = (
+      keys(jsondecode({ for item in google_cloud_run_v2_service.broker[0].template[0].containers[0].env : item.name => item.value }["AIDASH_CAPABILITY_PUBLIC_KEYS"])) == ["projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/capability/cryptoKeyVersions/1"] &&
+      { for item in google_cloud_run_v2_service.broker[0].template[0].containers[0].env : item.name => item.value }["AIDASH_CAPABILITY_ISSUER"] == "aidash-worker" &&
+      keys(jsondecode({ for item in google_cloud_run_v2_service.broker[0].template[0].containers[0].env : item.name => item.value }["AIDASH_CONFIGURATOR_PUBLIC_KEYS"])) == [
+        "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/tenant-secret/cryptoKeyVersions/1",
+        "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/tenant-secret/cryptoKeyVersions/2",
+      ] &&
+      { for item in google_cloud_run_v2_service.broker[0].template[0].containers[0].env : item.name => item.value }["AIDASH_CONFIGURATOR_ISSUER"] == "aidash-server"
+    )
+    error_message = "The server's key is never among the Worker's, which speak for Runs."
+  }
+}
+run "key_material_role_rejects_the_workers_key_as_the_servers" {
   command = plan
   variables {
     enabled                  = true
     secondary_signing_key_id = "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/capability"
+    secondary_issuer         = "aidash-worker"
   }
   expect_failures = [var.secondary_signing_key_id]
 }
-run "key_material_role_rejects_a_secondary_issuer" {
+run "a_secondary_issuer_needs_its_key" {
   command = plan
   variables {
     enabled          = true
-    secondary_issuer = "aidash-worker"
+    secondary_issuer = "aidash-server"
   }
   expect_failures = [var.secondary_issuer]
 }

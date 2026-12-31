@@ -18,6 +18,7 @@ use crate::{
 	provider_access::KeyMaterialReader,
 	provider_authorization::{challenge, random_secret},
 	provider_credentials::Store,
+	task_group::spawn_shielded_root,
 };
 use aidash_domain::plan_connections::{
 	self as domain, Callback, CallbackResult, Failure, Pin, PlanConnection, PlanModel, Scope, State,
@@ -42,6 +43,13 @@ pub const SYSTEM_ACTOR: &str = "system";
 /// Listings of an ending connection's versions that are revoked and deleted. A
 /// refresh the ending interrupted can add one version while the first runs.
 const ENDING_ROUNDS: usize = 2;
+
+/// The waits before each further try of a write that must not be lost.
+const RETRY_WAITS: [std::time::Duration; 3] = [
+	std::time::Duration::from_millis(100),
+	std::time::Duration::from_millis(250),
+	std::time::Duration::from_millis(500),
+];
 
 /// Bounded retry count when concurrent writers advance revision/generation
 /// while reading or reconciling a connection snapshot.
@@ -191,8 +199,10 @@ pub fn begin(
 	let state = SecretString::from(random_secret());
 	let nonce = SecretString::from(random_secret());
 	let verifier = SecretString::from(random_secret());
-	let mut url = url::Url::parse(Provider::Chatgpt.authorization_url())
-		.map_err(|_| Error::Invalid("invalid Sign in with ChatGPT URL".into()))?;
+	let mut url = Provider::Chatgpt
+		.authorization_url()
+		.and_then(|url| url::Url::parse(url).ok())
+		.ok_or_else(|| Error::Invalid("invalid Sign in with ChatGPT URL".into()))?;
 	{
 		let mut query = url.query_pairs_mut();
 		query
@@ -752,6 +762,27 @@ enum RecoveryOutcome {
 	Reload,
 }
 
+/// Waits before another try of a write that failed with `error`. `false` once
+/// `waits` is used up, if the same write would be refused again, or if the
+/// caller's token may not open another transaction (`usable`).
+async fn may_retry(
+	usable: bool,
+	error: &Error,
+	waits: &mut std::slice::Iter<'_, std::time::Duration>,
+) -> bool {
+	// A conflict is a refusal of this attempt, not of the write.
+	let refused = error.is_refusal() && !matches!(error, Error::Conflict(_));
+	if refused || !usable {
+		return false;
+	}
+	let Some(wait) = waits.next() else {
+		return false;
+	};
+	tokio::time::sleep(*wait).await;
+	true
+}
+
+#[derive(Clone)]
 pub struct Service {
 	pub repository: Arc<dyn Repository>,
 	/// Plan versions must be durable and visible through `versions`/`reader`
@@ -1105,11 +1136,10 @@ impl Service {
 						intent_version: Some(intent),
 						..
 					},
-				) => {
-					!self
-						.replacement_stored(outside, &row, &versions, intent)
-						.await
-				}
+				) => self
+					.stored_replacement(outside, &row, &versions, intent)
+					.await
+					.is_none(),
 				Some(
 					RefreshClaimState::Uncertain {
 						intent_version: None,
@@ -1456,18 +1486,18 @@ impl Service {
 		self.mark_uncertain(outside, row).await
 	}
 
-	/// Whether the refresh that wrote `intent` also stored the pair it was
-	/// issued, along with the intent that proves it. An unreadable version
-	/// proves nothing.
-	async fn replacement_stored(
+	/// The version in which the refresh that wrote `intent` stored the pair it
+	/// was issued, if the intent that proves it is there too. An unreadable
+	/// version proves nothing.
+	async fn stored_replacement(
 		&self,
 		outside: &mut crate::OutsideTx,
 		row: &PlanConnection,
 		versions: &[String],
 		intent: &str,
-	) -> bool {
+	) -> Option<String> {
 		if !versions.iter().any(|version| version == intent) {
-			return false;
+			return None;
 		}
 		for version in versions {
 			if let Ok(value) = self
@@ -1475,10 +1505,10 @@ impl Service {
 				.read(outside, row.tenant_id, &row.secret_resource, version)
 				.await && matches!(StoredVersion::open(&value), Ok(StoredVersion::Tokens(Stored { rotation: Some(rotation), .. })) if rotation.intent_version == intent)
 			{
-				return true;
+				return Some(version.clone());
 			}
 		}
-		false
+		None
 	}
 
 	/// Stores the marker of a grant whose revocation is unconfirmed.
@@ -1691,9 +1721,20 @@ impl Service {
 					}
 				}
 				ClaimOutcome::Acquired(claim) => {
-					return self
-						.refresh_claimed(outside, owner, row, tokens, claim, lease, now)
-						.await;
+					// The old refresh token is spent once OpenAI has rotated
+					// it. A Run cancelled after that must not take the only
+					// copy of the new one with it.
+					let (service, owner) = (self.clone(), *owner);
+					let refresh = spawn_shielded_root(outside, move |outside| {
+						Box::pin(async move {
+							service
+								.refresh_claimed(outside, &owner, row, tokens, claim, lease, now)
+								.await
+						})
+					});
+					let refreshed = refresh.try_join().await.map_err(|_| plan_unavailable())?;
+					refreshed.apply_refusal_note();
+					return refreshed.value;
 				}
 			}
 		}
@@ -2017,6 +2058,130 @@ impl Service {
 		}
 	}
 
+	/// Takes back a refresh that did not spend its token. The intent goes
+	/// first: one left behind reads as an interrupted refresh, which ends the
+	/// connection, and so does a claim still dispatched with it.
+	async fn withdraw_intent(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Scope,
+		claim: RefreshClaim,
+		intent_version: &str,
+	) -> Result<()> {
+		let mut waits = RETRY_WAITS.iter();
+		while let Err(error) = gone(
+			self.store
+				.destroy(outside, owner.tenant_id(), intent_version)
+				.await,
+		) {
+			if !may_retry(outside.is_usable(), &error, &mut waits).await {
+				return Err(error);
+			}
+		}
+		// Whether the dispatch was recorded is unknown if its commit failed.
+		for recorded in [Some(intent_version.to_owned()), None] {
+			let mut waits = RETRY_WAITS.iter();
+			loop {
+				match self
+					.repository
+					.release_refresh_claim(outside, owner, claim, recorded.clone())
+					.await
+				{
+					Ok(true) => return Ok(()),
+					Ok(false) => break,
+					Err(error) => {
+						if !may_retry(outside.is_usable(), &error, &mut waits).await {
+							return Err(error);
+						}
+					}
+				}
+			}
+		}
+		Ok(())
+	}
+
+	/// Stores the rotated pair, of which the caller holds the only copy. A
+	/// failed write may have landed, and recovery refuses to choose between two
+	/// copies, so each further try first looks for the last one.
+	async fn store_replacement(
+		&self,
+		outside: &mut crate::OutsideTx,
+		row: &PlanConnection,
+		intent_version: &str,
+		replacement: &SecretString,
+	) -> Result<String> {
+		let mut waits = RETRY_WAITS.iter();
+		loop {
+			let error = match self
+				.store
+				.add_version(outside, row.tenant_id, &row.secret_resource, replacement)
+				.await
+			{
+				Ok(version) => return Ok(version),
+				Err(error) => error,
+			};
+			if !may_retry(outside.is_usable(), &error, &mut waits).await {
+				return Err(error);
+			}
+			if let Ok(versions) = self
+				.store
+				.versions(outside, row.tenant_id, &row.secret_resource)
+				.await && let Some(version) = self
+				.stored_replacement(outside, row, &versions, intent_version)
+				.await
+			{
+				return Ok(version);
+			}
+		}
+	}
+
+	/// Commits the refreshed `row`, whose pair is durable. If every try fails,
+	/// the next call recovers it from the Store.
+	async fn commit_rotation(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Scope,
+		claim: RefreshClaim,
+		intent_version: &str,
+		row: &PlanConnection,
+	) -> Result<CommitRefreshOutcome> {
+		let mut waits = RETRY_WAITS[..2].iter();
+		let mut retried = false;
+		loop {
+			match self
+				.repository
+				.commit_refreshed(
+					outside,
+					owner,
+					claim,
+					intent_version,
+					row,
+					"plan_connection.refreshed",
+					SYSTEM_ACTOR,
+				)
+				.await
+			{
+				// The earlier try committed and only its answer was lost.
+				Ok(CommitRefreshOutcome::Stale)
+					if retried
+						&& self.snapshot(outside, owner).await?.row.is_some_and(|now| {
+							now.id == row.id && now.pinned_version == row.pinned_version
+						}) =>
+				{
+					return Ok(CommitRefreshOutcome::Committed);
+				}
+				Ok(outcome) => return Ok(outcome),
+				Err(error) => {
+					if !may_retry(outside.is_usable(), &error, &mut waits).await {
+						return Err(error);
+					}
+					retried = true;
+				}
+			}
+		}
+	}
+
+	/// Runs on a task that outlives its caller; see [`Self::access_inner`].
 	#[allow(clippy::too_many_arguments)]
 	async fn refresh_claimed(
 		&self,
@@ -2053,15 +2218,26 @@ impl Service {
 		};
 		// Commit dispatch state BEFORE calling the OIDC provider, closing the
 		// database transaction completely before any network I/O.
-		if !self
+		match self
 			.repository
 			.mark_refresh_dispatched(outside, owner, claim, &intent_version, lease)
-			.await?
+			.await
 		{
+			Ok(true) => {}
 			// Claim was lost before dispatch committed; the provider was never called.
-			self.destroy_quietly(outside, row.tenant_id, &intent_version)
-				.await;
-			return Err(plan_unavailable());
+			Ok(false) => {
+				self.destroy_quietly(outside, row.tenant_id, &intent_version)
+					.await;
+				return Err(plan_unavailable());
+			}
+			Err(error) => {
+				if outside.is_usable() {
+					let _ = self
+						.withdraw_intent(outside, owner, claim, &intent_version)
+						.await;
+				}
+				return Err(error);
+			}
 		}
 		let rotation = aidash_domain::rotation::Intent::written(&intent_version);
 		let issued = match outside
@@ -2105,15 +2281,10 @@ impl Service {
 				return Err(Error::Plan(Failure::NeedsReconnection));
 			}
 			Err(RefreshFailure::Unavailable(error)) => {
-				// The provider confirmed it did not rotate. A lost cleanup is
+				// The token is unspent. A cleanup that keeps failing is
 				// conservatively treated like an interrupted request on restart.
-				self.store
-					.destroy(outside, row.tenant_id, &intent_version)
+				self.withdraw_intent(outside, owner, claim, &intent_version)
 					.await?;
-				let _ = self
-					.repository
-					.release_refresh_claim(outside, owner, claim, Some(intent_version))
-					.await;
 				return Err(error);
 			}
 			Err(RefreshFailure::Ambiguous(error)) => {
@@ -2185,16 +2356,13 @@ impl Service {
 		// is already spent.
 		let receipt = rotation.received(replacement);
 		let version = match self
-			.store
-			.add_version(
-				outside,
-				row.tenant_id,
-				&row.secret_resource,
-				&receipt.value().seal(),
-			)
+			.store_replacement(outside, &row, &intent_version, &receipt.value().seal())
 			.await
 		{
 			Ok(version) => version,
+			// This token can no longer call out to revoke the grant. The write
+			// may have landed, so the next call looks for it.
+			Err(error) if !outside.is_usable() => return Err(error),
 			Err(error) => {
 				return Err(self
 					.abandon_rotation(outside, owner, &row, &issued, &intent_version, claim, error)
@@ -2212,16 +2380,7 @@ impl Service {
 		// durable replacement in the Secret Store so recovery or disconnect can
 		// adopt or revoke it without replaying the spent token.
 		match self
-			.repository
-			.commit_refreshed(
-				outside,
-				owner,
-				claim,
-				&intent_version,
-				&row,
-				"plan_connection.refreshed",
-				SYSTEM_ACTOR,
-			)
+			.commit_rotation(outside, owner, claim, &intent_version, &row)
 			.await?
 		{
 			CommitRefreshOutcome::Committed => {

@@ -8,13 +8,13 @@ import { sharedId } from "../../../web/tests/workspace-data";
 import { expect, test } from "./fixtures/hosted";
 
 const home = `/w/${sharedId}/tasks`;
-async function openAccount(page: Page) {
+const openAccount = async (page: Page) => {
   await page.goto(home);
   await page.getByRole("button", { name: "Account", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Sign out of this device" }),
   ).toBeVisible();
-}
+};
 const setup = (page: Page) =>
   page.getByRole("button", { name: "Configure 2-step verification" });
 

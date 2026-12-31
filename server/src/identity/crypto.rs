@@ -39,7 +39,27 @@ pub(super) fn managed_signing_key(root: &SecretString) -> Arc<Zeroizing<[u8; 32]
 	Arc::new(signing)
 }
 
+/// The key for the one secret that a managed deployment keeps in its own database: what the operator
+/// pays with for the model that they lend to a Configurator (ADR 0292). It is the operator's own
+/// key. The Credential Broker keeps those of a Tenant, and this one opens none of them.
+pub(super) fn managed_operator_key(root: &SecretString) -> Arc<CredentialKey> {
+	let mut master = Zeroizing::new([0u8; 32]);
+	Hkdf::<Sha256>::new(Some(keys::HKDF_SALT), root.expose_secret().as_bytes())
+		.expand(b"managed-configurator-model/v1", master.as_mut())
+		.expect("fixed HKDF output");
+	Arc::new(CredentialKey::derive(master))
+}
+
 impl Config {
+	/// The keys that may seal and open the secret `resource`, the current one first.
+	fn sealing(&self, resource: &str) -> impl Iterator<Item = &CredentialKey> {
+		let operator = self
+			.managed_operator
+			.as_deref()
+			.filter(|_| resource == crate::store::lent_key_name());
+		self.keys.iter().map(|key| &key.credential).chain(operator)
+	}
+
 	pub(crate) fn signing_key(&self) -> app::Result<&[u8; 32]> {
 		if let Some(key) = &self.managed_signing {
 			return Ok(key);
@@ -178,17 +198,15 @@ pub(crate) fn seal(
 ) -> Result<CredentialStoreVersions> {
 	let key = store
 		.identity
-		.keys
-		.first()
+		.sealing(resource)
+		.next()
 		.ok_or(app::Error::ConnectionStoreUnavailable)?;
-	let SealedVersion { nonce, ciphertext } = key
-		.credential
-		.seal_version(tenant, resource, version, value)?;
+	let SealedVersion { nonce, ciphertext } = key.seal_version(tenant, resource, version, value)?;
 	Ok(CredentialStoreVersions {
 		tenant_id: tenant.get(),
 		resource: resource.into(),
 		version,
-		key_id: key.credential.id().into(),
+		key_id: key.id().into(),
 		nonce: nonce.to_vec(),
 		ciphertext,
 		created_at: Utc::now(),
@@ -198,9 +216,8 @@ pub(crate) fn seal(
 pub(crate) fn open(store: &Store, row: &CredentialStoreVersions) -> Result<SecretString> {
 	let key = store
 		.identity
-		.keys
-		.iter()
-		.find(|k| k.credential.id() == row.key_id)
+		.sealing(&row.resource)
+		.find(|key| key.id() == row.key_id)
 		.ok_or(app::Error::ConnectionStoreUnavailable)?;
 	let sealed = SealedVersion {
 		nonce: row
@@ -210,7 +227,5 @@ pub(crate) fn open(store: &Store, row: &CredentialStoreVersions) -> Result<Secre
 			.map_err(|_| app::Error::ConnectionStoreUnavailable)?,
 		ciphertext: row.ciphertext.clone(),
 	};
-	Ok(key
-		.credential
-		.open_version(row.tenant_id.into(), &row.resource, row.version, &sealed)?)
+	Ok(key.open_version(row.tenant_id.into(), &row.resource, row.version, &sealed)?)
 }

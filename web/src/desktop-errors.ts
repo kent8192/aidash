@@ -166,7 +166,7 @@ const PORT_IN_USE =
   "The local callback port required for sign-in is already occupied by another process.";
 
 /** Puts an error of the native side into the language of the interface. */
-export function explainNative(message: string, locale: Locale): string {
+export const explainNative = (message: string, locale: Locale): string => {
   if (locale === "en-US")
     return message === "PORT_IN_USE" ? PORT_IN_USE : message;
   const known = japaneseErrors[message];
@@ -183,4 +183,4 @@ export function explainNative(message: string, locale: Locale): string {
       );
   }
   return message;
-}
+};

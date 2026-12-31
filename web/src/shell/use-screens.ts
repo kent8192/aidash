@@ -10,7 +10,7 @@ import {
 } from "./screens";
 
 /** The screens in the order that the rail and the number keys have. */
-export function useScreens() {
+export const useScreens = () => {
   const copy = useCopy(shellCopy);
   const { tenant, tenants, workspace, workspaces } = useTenant();
   const several = hasOtherPlaces(tenants, workspaces);
@@ -27,4 +27,4 @@ export function useScreens() {
     screens: tenantScreens(tenant.id),
   });
   return { groups, screens: groups.flatMap(({ screens }) => screens), several };
-}
+};

@@ -9,10 +9,10 @@ const text = localized(
   { you: "You", former: "Removed member" },
   { you: "自分", former: "退出済みメンバー" },
 );
-export function memberName(member: Member): string {
+export const memberName = (member: Member): string => {
   return member.display_name ?? member.email ?? member.identity_id;
-}
-function useNames(members: Member[] | undefined, identity: string) {
+};
+const useNames = (members: Member[] | undefined, identity: string) => {
   const copy = useCopy(text);
   const find = (id: string) =>
     members?.find((member) => member.identity_id === id);
@@ -25,16 +25,16 @@ function useNames(members: Member[] | undefined, identity: string) {
       return member ? memberName(member) : members ? copy.former : "…";
     },
   };
-}
+};
 /** The people of the open Workspace by id. */
-export function usePeople() {
+export const usePeople = () => {
   const { workspace, identity } = useWorkspace();
   const members = useQuery(queries.members(workspace.id)).data;
   return useNames(members, identity);
-}
+};
 /** The people of the open Tenant by id. */
-export function useTenantPeople() {
+export const useTenantPeople = () => {
   const { tenant, identity } = useTenant();
   const members = useQuery(queries.tenantMembers(tenant.id)).data;
   return useNames(members, identity);
-}
+};

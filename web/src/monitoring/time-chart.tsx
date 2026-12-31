@@ -59,7 +59,7 @@ const GAP = 2;
 const BAR = 24;
 
 /** Values over time; each period leads to the Run that stands out in it. */
-export function TimeChart<B extends Bucket>(props: ChartProps<B>) {
+export const TimeChart = <B extends Bucket>(props: ChartProps<B>) => {
   const { title, buckets, series, shape, format, whole = false } = props;
   const { tick = format, runOf } = props;
   const copy = useCopy(monitoringCopy);
@@ -253,13 +253,13 @@ export function TimeChart<B extends Bucket>(props: ChartProps<B>) {
       </Disclosure>
     </figure>
   );
-}
+};
 
 /**
  * Tells the series apart in words. One alone is named by the title and keeps
  * the place free, so that plots side by side stand level.
  */
-function Legend<B>({ series, shape }: ChartProps<B>) {
+const Legend = <B,>({ series, shape }: ChartProps<B>) => {
   if (series.length < 2) return <div aria-hidden className="h-4" />;
   return (
     <ul className="flex min-h-4 flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
@@ -284,10 +284,10 @@ function Legend<B>({ series, shape }: ChartProps<B>) {
       ))}
     </ul>
   );
-}
+};
 
 /** One period as a bar; only its upper end is round. */
-function Stack<B>({
+const Stack = <B,>({
   bucket,
   series,
   center,
@@ -299,7 +299,7 @@ function Stack<B>({
   center: number;
   width: number;
   y: (value: number) => number;
-}) {
+}) => {
   const parts: { color: string; from: number; to: number }[] = [];
   let sum = 0;
   for (const { color, value } of series) {
@@ -323,10 +323,10 @@ function Stack<B>({
       />
     );
   });
-}
+};
 
 /** A line that breaks where nothing was measured. */
-function Line<B>({
+const Line = <B,>({
   series: { color, dashed },
   values,
   pointed,
@@ -338,7 +338,7 @@ function Line<B>({
   pointed: number | null;
   x: (at: number) => number;
   y: (value: number) => number;
-}) {
+}) => {
   const path = line<number | null>()
     .defined((value) => value !== null)
     .x((_, at) => x(at))
@@ -375,13 +375,13 @@ function Line<B>({
       })}
     </>
   );
-}
+};
 
 /**
  * A place to point at and to press for every period, as high as the plot. One
  * of them takes part in the order of the Tab key; arrows go to the others.
  */
-function Columns<B extends Bucket>({
+const Columns = <B extends Bucket>({
   title,
   buckets,
   runOf,
@@ -393,7 +393,7 @@ function Columns<B extends Bucket>({
   runOf: (bucket: B) => MonitoringRunLink | null;
   nameOf: (bucket: B, link: MonitoringRunLink) => string;
   point: (pointed: { at: number; x: number; y: number } | null) => void;
-}) {
+}) => {
   const { workspace } = useWorkspace();
   const box = useRef<HTMLDivElement>(null);
   const links = buckets.map(runOf);
@@ -460,10 +460,10 @@ function Columns<B extends Bucket>({
       })}
     </div>
   );
-}
+};
 
 /** A period in words, with its day where the chart covers more than one. */
-function useRange(buckets: readonly Bucket[]): (bucket: Bucket) => string {
+const useRange = (buckets: readonly Bucket[]): ((bucket: Bucket) => string) => {
   const { locale } = useI18n();
   const first = buckets[0];
   const final = buckets.at(-1);
@@ -479,9 +479,9 @@ function useRange(buckets: readonly Bucket[]): (bucket: Bucket) => string {
   });
   return ({ bucket_start, bucket_end }) =>
     format.formatRange(new Date(bucket_start), new Date(bucket_end));
-}
+};
 
-function useWidth(element: RefObject<HTMLElement | null>): number {
+const useWidth = (element: RefObject<HTMLElement | null>): number => {
   const [width, setWidth] = useState(0);
   useLayoutEffect(() => {
     const target = element.current;
@@ -493,4 +493,4 @@ function useWidth(element: RefObject<HTMLElement | null>): number {
     return () => observer.disconnect();
   }, [element]);
   return width;
-}
+};

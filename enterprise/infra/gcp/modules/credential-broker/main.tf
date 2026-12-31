@@ -26,11 +26,16 @@ locals {
   broker_deadline_secs = var.timeout_secs - 30
   // Provider and Tenant Secret tokens must never share an audience, even though
   // their JWS typ already differs.
-  audience = local.tenant_secret_role ? "${var.environment_id}-tsec" : var.environment_id
-  public_keys = merge(
-    { for v, k in data.google_kms_crypto_key_version.verification : "${var.signing_key_id}/cryptoKeyVersions/${v}" => k.public_key[0].pem },
-    { for v, k in data.google_kms_crypto_key_version.secondary_verification : "${var.secondary_signing_key_id}/cryptoKeyVersions/${v}" => k.public_key[0].pem },
-  )
+  audience       = local.tenant_secret_role ? "${var.environment_id}-tsec" : var.environment_id
+  primary_keys   = { for v, k in data.google_kms_crypto_key_version.verification : "${var.signing_key_id}/cryptoKeyVersions/${v}" => k.public_key[0].pem }
+  secondary_keys = { for v, k in data.google_kms_crypto_key_version.secondary_verification : "${var.secondary_signing_key_id}/cryptoKeyVersions/${v}" => k.public_key[0].pem }
+  // The Key Material broker must know whose key it is: the server's speaks for the
+  // Tenant Configurator and never for a Run (ADR 0292).
+  public_keys = local.tenant_secret_role ? merge(local.primary_keys, local.secondary_keys) : local.primary_keys
+  configurator = local.tenant_secret_role || var.secondary_signing_key_id == "" ? {} : {
+    AIDASH_CONFIGURATOR_PUBLIC_KEYS = jsonencode(local.secondary_keys)
+    AIDASH_CONFIGURATOR_ISSUER      = var.secondary_issuer
+  }
   // Each public key names the issuer its tokens must carry. Both the server and
   // the worker may mint Tenant Secret tokens, so one issuer string cannot cover
   // both keys.
@@ -129,6 +134,7 @@ resource "google_cloud_run_v2_service" "broker" {
             AIDASH_CAPABILITY_ISSUER          = var.issuer
             AIDASH_CAPABILITY_AUDIENCE        = local.audience
           },
+          local.configurator,
         )
         content {
           name  = env.key

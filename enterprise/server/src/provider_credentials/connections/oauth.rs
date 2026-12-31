@@ -196,8 +196,10 @@ impl Managed {
 			Uuid::new_v4().simple()
 		);
 		let verifier = self.verifier(tenant, &state)?;
-		let mut url = if let Ok(provider) = Provider::credential(&row.provider) {
-			let mut url = Url::parse(provider.authorization_url()).map_err(|_| denied())?;
+		let mut url = if let Some(consent) =
+			Provider::authorized(&row.provider).and_then(Provider::authorization_url)
+		{
+			let mut url = Url::parse(consent).map_err(|_| denied())?;
 			url.query_pairs_mut()
 				.append_pair("callback_url", callback.as_str())
 				.append_pair("key_label", &key_label(&row.name));

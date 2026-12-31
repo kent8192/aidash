@@ -28,3 +28,11 @@ A Self-hosted Deployment also accepts Key Material that a person supplies, becau
 - A supplied key has no key digest and no key-settings deep link. The digest exception above rests on every authorization issuing a fresh key; a supplied key may be stored in several Tenants, so a digest would correlate them.
 - Environment-variable model keys (`AIDASH_SECRET_*`, `credential_env`) stay removed on every Offering: such a variable could still be named by Registry configuration and sent to a configured endpoint.
 - Adding providers that issue keys only by hand, such as Anthropic or Gemini, to the Provider Catalog is a separate decision.
+
+## Amendment (2026-12-31)
+
+This decides what the amendment of 2026-11-11 left open: Anthropic, Google and OpenAI join the providers whose models Aidash calls, although they issue keys only by hand.
+
+- A key of theirs is the credential of a Connection ([ADR 0289](0289-connections-and-plugins-use-workspace-access.md)) that a Tenant Administrator makes. It is sent to the maker's own API host alone and pays for Registry Models in Tasks and for the [Tenant Configurator](0292-tenant-configurator-for-the-tenant-registry.md).
+- This holds on every Offering, also on Cloud and Dedicated, where the amendment of 2026-11-11 kept pasted keys out. A pasted key is stored there like every Tenant Secret, sealed to the maker's host. Neither the server nor a Worker can read it back; the Tenant Secret broker adds it to the call ([ADR 0095](0095-cloud-tenant-secret-calls-pass-an-in-cluster-gateway-and-a-separate-broker-identity.md), [ADR 0096](0096-on-cloud-a-tenant-secrets-hosts-are-sealed-with-its-value.md)). An OpenRouter key still comes only from Provider Authorization there.
+- An operator can lend the Tenant Configurator of one Tenant a model through Host Access, on any Offering. Its key is a row of its own, encrypted under a key derived for this purpose. Nothing in the Registry can name it, so it reaches no configured endpoint, Workspace, Task or Run. It takes the place of the two environment variables that ADR 0292 had, so no Offering reads a model key from its environment.

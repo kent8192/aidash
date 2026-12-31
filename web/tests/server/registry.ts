@@ -38,7 +38,7 @@ const allows = ({ workspace_scope }: Api.Connection, workspace: string) =>
   workspace_scope.kind === "all" ||
   workspace_scope.workspace_ids.includes(workspace);
 /** The part of the Registry whose Connections a Workspace may use. */
-function usable(registry: Registry, workspace: string): Registry {
+const usable = (registry: Registry, workspace: string): Registry => {
   const connections = registry.connections.filter(
     (connection) =>
       connection.state !== "revoked" && allows(connection, workspace),
@@ -60,12 +60,12 @@ function usable(registry: Registry, workspace: string): Registry {
     ),
     plugins: registry.plugins.filter(({ enabled }) => enabled),
   };
-}
+};
 const asListed = (kind: Kind, registry: Registry) =>
   kind === "models" ? { models: registry.models } : registry[kind];
 
 /** The two lists of one kind, and what an administrator can do to a row. */
-function lists(...kinds: Kind[]): Routes {
+const lists = (...kinds: Kind[]): Routes => {
   return Object.fromEntries(
     kinds.flatMap((kind) => [
       [
@@ -81,8 +81,8 @@ function lists(...kinds: Kind[]): Routes {
       ],
     ]),
   );
-}
-function removal(kind: Exclude<Kind, "plugins">): Routes {
+};
+const removal = (kind: Exclude<Kind, "plugins">): Routes => {
   return {
     [`DELETE ${tenant}/${kind}/:id`]: (call) => {
       const { registry } = asAdministrator(call);
@@ -96,21 +96,21 @@ function removal(kind: Exclude<Kind, "plugins">): Routes {
       ).filter((entry) => entry !== row);
     },
   };
-}
+};
 /** A change of a definition is another version of it. */
-function change<T extends { id: string; version: string }>(
+const change = <T extends { id: string; version: string }>(
   { params, body }: Call,
   rows: T[],
-): T {
+): T => {
   const row = found(rows.find(({ id }) => id === params.id));
   return Object.assign(row, body, { version: String(Number(row.version) + 1) });
-}
+};
 
 /** A person's own subscription pays only in their Personal Tenant. */
-function checkEngine(
+const checkEngine = (
   { tenant, registry }: InTenant,
   engine: Api.AgentEngine,
-): void {
+): void => {
   if (engine.kind === "internal_model") {
     const model = found(
       registry.models.find(({ id }) => id === engine.model_id),
@@ -124,13 +124,13 @@ function checkEngine(
     return;
   }
   found(registry.connections.find(({ id }) => id === engine.connection_id));
-}
+};
 
-function tryPlugin(
+const tryPlugin = (
   world: World,
   plugin: Api.Plugin,
   trial: Api.PluginTrial,
-): Api.PluginCheck {
+): Api.PluginCheck => {
   const { digest, findings } = plugin.package;
   const problems = trial.components.flatMap(
     (component): Api.PluginProblem[] => {
@@ -155,7 +155,7 @@ function tryPlugin(
     },
   );
   return { digest, findings, problems, checked_at: stamp(world) };
-}
+};
 const openPlugin = (call: Call) =>
   found(
     asAdministrator(call).registry.plugins.find(
@@ -172,7 +172,7 @@ const keptData = (call: Call): Api.PluginData => {
   );
 };
 
-function checkScript(asked: Api.NewScript): void {
+const checkScript = (asked: Api.NewScript): void => {
   const effects = asked.declared_effects ?? [];
   const changes = effects.some((effect) =>
     ["records:write", "scripts:invoke"].includes(effect),
@@ -188,7 +188,7 @@ function checkScript(asked: Api.NewScript): void {
     (changes && asked.replay === "read_only")
   )
     refuse(422, "INVALID_SCRIPT");
-}
+};
 
 export const registryRoutes: Routes = {
   ...lists("connections", "models", "skills", "agents", "plugins", "scripts"),

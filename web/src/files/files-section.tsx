@@ -61,7 +61,7 @@ const text = localized(
 );
 
 /** The files of the Workspace, to add to, open and download. */
-export function FilesSection() {
+export const FilesSection = () => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const files = useQuery(queries.files(workspace.id));
@@ -113,15 +113,15 @@ export function FilesSection() {
       </Section>
     </>
   );
-}
+};
 
-function FileTable({
+const FileTable = ({
   files,
   open,
 }: {
   files: WorkspaceFile[];
   open: (file: WorkspaceFile) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const client = useQueryClient();
@@ -188,4 +188,4 @@ function FileTable({
       </TableBody>
     </Table>
   );
-}
+};

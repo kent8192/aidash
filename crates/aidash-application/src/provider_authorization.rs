@@ -72,8 +72,10 @@ pub fn begin(provider: Provider, callback_url: &str, workspace_label: &str) -> R
 	}
 	let state = SecretString::from(random_secret());
 	let verifier = SecretString::from(random_secret());
-	let mut url = url::Url::parse(provider.authorization_url())
-		.map_err(|_| Error::Invalid("invalid Provider Authorization URL".into()))?;
+	let mut url = provider
+		.authorization_url()
+		.and_then(|url| url::Url::parse(url).ok())
+		.ok_or_else(|| Error::Invalid("this provider has no Provider Authorization".into()))?;
 	url.query_pairs_mut()
 		.append_pair("callback_url", callback.as_str())
 		.append_pair("code_challenge", &challenge(&verifier))

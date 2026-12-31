@@ -5,6 +5,7 @@ import {
   type UseQueryResult,
 } from "@tanstack/react-query";
 import { useEngineSupply } from "../agents/use-engine-supply";
+import { useHarnesses } from "../agents/use-harnesses";
 import { queries, registry, type RegistryKind } from "../api/queries";
 import { usePlanOffer } from "../connections/use-plan-offer";
 import { useTenant } from "../tenants/context";
@@ -14,7 +15,7 @@ import { registryCopy } from "./copy";
 import { personalEntries, registryKinds, type RegistryEntry } from "./model";
 
 /** One list of a Registry as rows. */
-export function entriesOf(kind: RegistryKind, tenant: string) {
+export const entriesOf = (kind: RegistryKind, tenant: string) => {
   switch (kind) {
     case "agents":
       return queryOptions({
@@ -53,14 +54,15 @@ export function entriesOf(kind: RegistryKind, tenant: string) {
           all.map((item): RegistryEntry => ({ kind, id: item.id, item })),
       });
   }
-}
+};
 
 /** Everything in the Registry of the open Tenant. */
-export function useRegistry() {
+export const useRegistry = () => {
   const copy = useCopy(registryCopy);
   const { tenant } = useTenant();
   const personal = usesPersonalSignIn(tenant.kind);
   const offersPlan = usePlanOffer();
+  const harnesses = useHarnesses();
   const lists = useQueries({
     queries: registryKinds.map((kind) => entriesOf(kind, tenant.id)),
   });
@@ -81,6 +83,7 @@ export function useRegistry() {
     entries.push(
       ...personalEntries(
         profiles.data,
+        harnesses,
         offersPlan ? (plan.data ?? null) : undefined,
       ),
     );
@@ -99,4 +102,4 @@ export function useRegistry() {
         : []),
     ],
   };
-}
+};

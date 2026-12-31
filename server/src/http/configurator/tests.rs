@@ -4,10 +4,14 @@ use crate::{
 	api_schema::conformance::conforms,
 	database::test_root,
 	http::tests::{Browser, workspace_of},
-	identity::People,
+	identity::{BrokeredAnthropic, People},
 	testing::{in_tenant, workspace},
 };
-use aidash_domain::keyless::PermittedOrigins;
+use aidash_application::{configurator::EnginePayer, ports::InferenceProgressSink};
+use aidash_domain::{
+	keyless::PermittedOrigins,
+	provider::{ModelRequest, ModelResponse},
+};
 use http_body_util::BodyExt;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use std::{collections::VecDeque, sync::Mutex};
@@ -70,6 +74,36 @@ impl Engine {
 	}
 }
 
+/// Stands in for the makers' own APIs, which no test calls.
+struct Greets;
+
+#[async_trait]
+impl ConfiguratorModels for Greets {
+	async fn bind(
+		&self,
+		_: &mut OutsideTx,
+		_: EngineCall,
+		_: &ModelConfig,
+	) -> app::Result<Arc<dyn ModelProvider>> {
+		Ok(Arc::new(Self))
+	}
+}
+
+#[async_trait]
+impl ModelProvider for Greets {
+	async fn infer(
+		&self,
+		_: &mut OutsideTx,
+		_: ModelRequest,
+		_: &dyn InferenceProgressSink,
+	) -> app::Result<ModelResponse> {
+		Ok(ModelResponse {
+			text: "Hello.".into(),
+			..Default::default()
+		})
+	}
+}
+
 struct World {
 	owner: Browser,
 	member: Browser,
@@ -106,10 +140,8 @@ async fn world() -> World {
 		member.post(outside, &accept, yes).await;
 
 		let status = format!("{tenant}/configurator/status");
-		assert_eq!(
-			owner.get(outside, &status).await["bootstrap_required"],
-			true
-		);
+		let before = owner.get(outside, &status).await;
+		assert_eq!(before["ready"], false);
 		let model: ModelConfig = serde_json::from_value(json!({
 			"provider": "openai_compatible", "model_id": "sample", "endpoint": endpoint,
 			"context_window": 65_536, "provider_max_output_tokens": 1_024,
@@ -121,12 +153,15 @@ async fn world() -> World {
 			state.register_model(person, "Sample".into(), model, None, now)
 		})
 		.await;
-		assert_eq!(owner.get(outside, &status).await["ready"], true);
+		// A Model answers here once an administrator says so.
+		assert_eq!(owner.get(outside, &status).await["ready"], false);
+		let choice = json!({"model_id": model.id});
+		let chosen = format!("{tenant}/configurator/model");
+		let set = owner.json(outside, "PUT", &chosen, choice).await;
+		assert_eq!(set["engine"], json!({"label": "Sample", "payer": "tenant"}));
+		assert_eq!(owner.get(outside, &status).await, set);
 		let sessions = format!("{tenant}/configurator/sessions");
-		let new = json!({
-			"title": "Setup",
-			"selected_engine": {"kind": "internal_model", "model_id": model.id},
-		});
+		let new = json!({"title": "Setup"});
 		let session = owner.post(outside, &sessions, new).await;
 		assert_eq!(owner.get(outside, &sessions).await[0], session["session"]);
 		let messages = format!(
@@ -230,8 +265,10 @@ async fn a_turn_goes_on_without_its_reader_and_a_refused_prompt_opens_no_stream(
 	test_root(async |outside| {
 		let sessions = format!("{}/configurator/sessions", world.tenant);
 		let status = format!("{}/configurator/status", world.tenant);
+		let model = format!("{}/configurator/model", world.tenant);
 		for (method, path) in [
-			("GET", sessions.as_str()),
+			("PUT", model.as_str()),
+			("GET", &sessions),
 			("POST", &sessions),
 			("GET", world.session()),
 			("GET", &status),
@@ -349,31 +386,12 @@ async fn neither_a_key_nor_a_decision_of_a_person_passes_through_the_model() {
 	.await;
 }
 
-/// The Registry still offers the Model, and only the credential tells that the sign-in has ended.
+/// The Registry still offers the plan, and only the credential tells that the sign-in has ended.
 #[tokio::test]
-async fn a_plan_that_needs_reconnection_leaves_the_turn_to_the_deployments_model() {
+async fn no_other_account_pays_before_a_person_agreed() {
 	let world = world().await;
 	let store = &world.owner.store;
 	let person = world.owner.person;
-	let endpoint = world.engine.server.url();
-	let system = app::configurator::SystemModel {
-		id: Uuid::new_v4(),
-		label: "Aidash".into(),
-		definition: serde_json::from_value(json!({
-			"provider": "openai_compatible", "model_id": "sample", "endpoint": endpoint,
-			"context_window": 65_536, "provider_max_output_tokens": 1_024,
-			"modalities": ["text"], "cost": {}, "streaming": false,
-		}))
-		.unwrap(),
-	};
-	let parts = Parts {
-		models: Models {
-			store: store.clone(),
-			deployment: Some(Arc::new(store.keyless.clone().unwrap())),
-		},
-		trials: registry::plugin_trial_host(store).unwrap(),
-		model: Some(system.clone()),
-	};
 	test_root(async |outside| {
 		let now = chrono::Utc::now();
 		let first = app::tenants::first_login(outside, store, person, now);
@@ -404,50 +422,136 @@ async fn a_plan_that_needs_reconnection_leaves_the_turn_to_the_deployments_model
 			})
 			.await
 			.unwrap();
-		let astra = store
-			.transact_tenant(outside, tenant, |state, now| {
-				let draft = app::registry::ModelDraft {
-					slug: "gpt-6.3-astra".into(),
-					label: "Astra".into(),
-					source: app::registry::ModelSource::ChatgptPlan,
-				};
-				state.save_model(person, &draft, now)
-			})
-			.await
-			.unwrap();
-		let engine = |model_id| aidash_domain::AgentEngine::InternalModel { model_id };
-		let configurator = parts.configurator(store);
-		let status = configurator.status(outside, tenant, person).await.unwrap();
-		let labels: Vec<_> = status.available_engines.iter().map(|o| &o.label).collect();
-		assert_eq!(labels, ["Aidash", "Astra"]);
-
-		let new = NewSession {
-			title: None,
-			selected_engine: Some(engine(astra.id)),
-		};
-		let opened = configurator.open(outside, tenant, person, new).await;
-		let session = opened.unwrap().session.id;
-		world.engine.plan(&[], "I can still help.");
-		let prompt = NewPrompt {
-			prompt: "Hello".into(),
-			selected_engine: Some(engine(astra.id)),
-		};
-		let answer = configurator
-			.say(outside, tenant, person, session, prompt, &Unwatched)
-			.await
-			.unwrap();
-		assert_eq!(answer.body, "I can still help.");
-
-		// No Agent of a Workspace can be given that model.
-		let refused = store
-			.transact_tenant(outside, tenant, |state, _| {
-				let registry = &state.registry;
-				registry
-					.admit_engine(&state.tenant, state.offering, None, &engine(system.id))
-					.map(drop)
-			})
+		let at = |tail: &str| format!("/api/tenants/{tenant}/{tail}");
+		let owner = &world.owner;
+		let draft = json!({"name": "Claude", "provider": "anthropic"});
+		let made = owner.post(outside, &at("connections"), draft).await;
+		let secret = at(&format!(
+			"connections/{}/secret",
+			made["id"].as_str().unwrap()
+		));
+		owner
+			.post(outside, &secret, json!({"credential": KEY}))
 			.await;
-		assert!(matches!(refused, Err(app::Error::NotFound(_))));
+		let status = owner.get(outside, &at("configurator/status")).await;
+		assert_eq!(status["engine"]["payer"], "chatgpt_plan");
+
+		let sessions = at("configurator/sessions");
+		let session = owner.post(outside, &sessions, json!({})).await;
+		let messages = format!(
+			"{sessions}/{}/messages",
+			session["session"]["id"].as_str().unwrap()
+		);
+		let hello = json!({"prompt": "Hello"});
+		let detail = owner.post(outside, &messages, hello).await;
+		let answer = detail["messages"].as_array().unwrap().last().unwrap();
+		let card = &answer["action_cards"][0];
+		assert_eq!(card["kind"], "approve_payer");
+		assert_eq!(card["reason"], "disconnected");
+		assert_eq!(card["to"]["payer"], "anthropic");
+		assert_eq!(detail["session"]["approved_payers"], json!([]));
+
+		// Only what was asked for can be approved.
+		let other = json!({"approve": "openrouter"});
+		assert_eq!(owner.refused(outside, "POST", &messages, other).await, 409);
+
+		let parts = Parts::new(store).unwrap();
+		let configurator = Configurator {
+			models: &Greets,
+			..parts.configurator(store)
+		};
+		let id = session["session"]["id"].as_str().unwrap().parse().unwrap();
+		let approve = EnginePayer::Anthropic;
+		let approval = NewPrompt::Approval { approve };
+		let answer = configurator
+			.say(outside, tenant, person, id, approval, &Unwatched)
+			.await
+			.unwrap();
+		assert_eq!(answer.body, "Hello.");
+		let path = messages.strip_suffix("/messages").unwrap();
+		let detail = owner.get(outside, path).await;
+		assert_eq!(detail["session"]["approved_payers"], json!(["anthropic"]));
+		let authors: Vec<_> = detail["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|message| message["author_kind"].as_str().unwrap())
+			.collect();
+		assert_eq!(
+			authors,
+			["person", "configurator", "system", "configurator"]
+		);
+	})
+	.await;
+}
+
+/// So it is on Cloud and Dedicated, where this process may read no key of a Tenant.
+#[tokio::test]
+async fn a_key_that_a_broker_keeps_pays_for_answers() {
+	let mut world = world().await;
+	let tenant: TenantId = world.tenant.rsplit('/').next().unwrap().parse().unwrap();
+	let connection = test_root(async |outside| {
+		let automatic = json!({"model_id": null});
+		let choice = format!("{}/configurator/model", world.tenant);
+		world.owner.json(outside, "PUT", &choice, automatic).await;
+		let connections = format!("{}/connections", world.tenant);
+		let draft = json!({"name": "Claude", "provider": "anthropic"});
+		let made = world.owner.post(outside, &connections, draft).await;
+		let id = made["id"].as_str().unwrap();
+		let secret = format!("{connections}/{id}/secret");
+		let key = json!({"credential": KEY});
+		world.owner.post(outside, &secret, key).await;
+		ConnectionId::from(id.parse::<Uuid>().unwrap())
+	})
+	.await;
+	let answer = (json!({"type": "text", "text": "Hello."}), "end_turn");
+	let anthropic = BrokeredAnthropic::install(&mut world.owner.store, tenant, vec![answer]).await;
+	test_root(async |outside| {
+		let status = format!("{}/configurator/status", world.tenant);
+		let status = world.owner.get(outside, &status).await;
+		assert_eq!(
+			status["engine"],
+			json!({"label": "Claude Opus 5.6", "payer": "anthropic"})
+		);
+		let answer = world.say(outside, "Hello").await;
+		assert_eq!(answer["body"], "Hello.", "{answer}");
+	})
+	.await;
+	anthropic.assert_forwarded(
+		tenant,
+		connection,
+		1,
+		|subject| matches!(subject, SecretSubject::Configurator(turn) if turn.tenant_id == tenant),
+	);
+	let sent = anthropic.server.all_calls()[0]
+		.body_json::<Value>()
+		.unwrap();
+	assert_eq!(sent["model"], "claude-opus-5-6");
+	assert!(!sent.to_string().contains(KEY));
+}
+
+#[tokio::test]
+async fn the_deployments_model_comes_before_the_one_of_the_tenant() {
+	let world = world().await;
+	let store = &world.owner.store;
+	let tenant: TenantId = world.tenant.rsplit('/').next().unwrap().parse().unwrap();
+	test_root(async |outside| {
+		let lent = app::registry::LentModel::new("Aidash", "anthropic", "claude-opus-5-6").unwrap();
+		let change = Some((lent, KEY.to_owned().into()));
+		store.lend_model(outside, tenant, change).await.unwrap();
+		let path = format!("{}/configurator/status", world.tenant);
+		let status = world.owner.get(outside, &path).await;
+		assert_eq!(
+			status["engine"],
+			json!({"label": "Aidash", "payer": "deployment"})
+		);
+		assert_eq!(status["deployment_model"], "Aidash");
+		assert!(status["tenant_model_id"].is_string());
+		assert!(!status.to_string().contains(KEY));
+
+		store.lend_model(outside, tenant, None).await.unwrap();
+		let status = world.owner.get(outside, &path).await;
+		assert_eq!(status["engine"]["payer"], "tenant");
 	})
 	.await;
 }

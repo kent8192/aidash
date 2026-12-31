@@ -33,10 +33,10 @@ export type Reads = {
   messages: Message[] | undefined;
 };
 /** The reads that say something about this Task as it stands. */
-export function neededReads(
+export const neededReads = (
   task: TaskDetail,
   candidates: CompletionCandidate[] | undefined,
-): Record<keyof Reads, boolean> {
+): Record<keyof Reads, boolean> => {
   const open = isOpen(task);
   return {
     approvals: true,
@@ -48,10 +48,10 @@ export function neededReads(
       open &&
       task.runs.some(({ wait_reason }) => wait_reason === "human_question"),
   };
-}
+};
 
 /** Everything the Task waits for a person to settle, the oldest first. */
-export function cardsOf(task: TaskDetail, reads: Reads): Card[] {
+export const cardsOf = (task: TaskDetail, reads: Reads): Card[] => {
   const open = isOpen(task);
   const cards: Card[] = openApprovals(reads.approvals ?? [])
     .filter(
@@ -115,13 +115,13 @@ export function cardsOf(task: TaskDetail, reads: Reads): Card[] {
       });
   }
   return cards.sort((left, right) => left.since.localeCompare(right.since));
-}
+};
 /** The card that the person came for. */
-export function cardNamed(
+export const cardNamed = (
   cards: readonly Card[],
   id: string | undefined,
-): Card | undefined {
+): Card | undefined => {
   return id === undefined
     ? undefined
     : cards.find(({ ids }) => ids.includes(id));
-}
+};

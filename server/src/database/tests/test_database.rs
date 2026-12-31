@@ -249,3 +249,17 @@ pub(crate) fn database() -> DatabaseFuture {
 	.boxed()
 	.shared()
 }
+
+/// What the login of this role can reach. A Worker reaches less than the server does.
+pub(crate) async fn pool_of(
+	db: &DatabaseFixture,
+	login: &str,
+	connections: u32,
+) -> crate::database::native::Pool {
+	crate::database::runtime::connect(&with_login(&db.url, login), connections)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap()
+		.into()
+}

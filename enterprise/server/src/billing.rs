@@ -12,6 +12,7 @@ use aidash_server::{
 	http::{Actor, Reply, Request},
 	lock_tenant,
 	models::{Identities, TenantMembers, Tenants},
+	store::clock,
 };
 use chrono::{DateTime, Utc};
 use reinhardt::{
@@ -212,7 +213,11 @@ pub async fn handle(
 			outside,
 			&DatabaseScope::Tenant(tenant.get()),
 			async move |tx| {
-				let now = lock_tenant(tx, tenant).await?;
+				// Only a change competes with the Runs of the Tenant for its row.
+				let now = match change {
+					Some(_) => lock_tenant(tx, tenant).await?,
+					None => clock(tx).await?,
+				};
 				let missing = || Error::NotFound("Tenant".into());
 				let role: TenantRole = TenantMembers::objects()
 					.filter(TenantMembers::field_tenant_id().eq(tenant.get()))

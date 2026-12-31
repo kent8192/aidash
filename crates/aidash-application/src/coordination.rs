@@ -11,7 +11,7 @@ use aidash_domain::{
 	ids::{AttemptId, ConnectionId, IdentityId, OperationId},
 	offering::Offering,
 	task::{
-		AgentRef, Goal, NewTask,
+		Actor, AgentRef, Goal, NewTask,
 		help::HelpRequest,
 		specialist::{Specialist, TaskResources},
 	},
@@ -56,6 +56,24 @@ pub struct WorkspaceState {
 	pub memory: crate::memory::Memory,
 	pub reservations: BTreeMap<AttemptId, Reservation>,
 	pub inference_usage: BTreeMap<AttemptId, InferenceUsage>,
+}
+
+/// Who a [`Principal`](aidash_domain::identity::Principal) is now, as one transaction read them.
+///
+/// Decide with it before the next wait. A Worker renews the lease of its Run meanwhile, so what is
+/// handed on across a wait is the `Principal`, which is read again.
+pub enum Current {
+	Person(Access),
+	Run(Box<TaskRun>, RunAuthority),
+}
+
+impl Current {
+	pub fn actor(&self) -> Actor<'_> {
+		match self {
+			Self::Person(access) => Actor::Person(*access),
+			Self::Run(run, authority) => Actor::Run(run, authority),
+		}
+	}
 }
 
 /// Private data belongs in task_runs.context_state, never in another Run's input.

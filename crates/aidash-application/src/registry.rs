@@ -13,7 +13,7 @@ use aidash_domain::{
 	model::ModelConfig,
 	offering::Offering,
 	plan_connections::Scope,
-	provider_credentials::Provider,
+	provider_credentials::{Grant, Provider},
 	registry::{Entry, rules},
 	task::{
 		AgentRef,
@@ -47,15 +47,48 @@ pub(crate) fn is_host_agent(id: &str) -> bool {
 	[GOAL_JUDGE, DREAMING].contains(&id)
 }
 
+/// The provider that a Connection for model calls names.
+pub fn inference_provider(name: &str) -> Option<Provider> {
+	let name = if name == "gemini" { "google" } else { name };
+	Provider::credential(name).ok()
+}
+
 /// The host that takes model calls of a known provider.
 pub fn inference_host(provider: &str) -> Option<&'static str> {
-	match provider {
-		"openrouter" => Some("openrouter.ai"),
-		"anthropic" => Some("api.anthropic.com"),
-		"openai" => Some("api.openai.com"),
-		"google" | "gemini" => Some("generativelanguage.googleapis.com"),
-		_ => None,
+	match inference_provider(provider)? {
+		Provider::Openrouter => Some("openrouter.ai"),
+		Provider::Anthropic => Some("api.anthropic.com"),
+		Provider::Openai => Some("api.openai.com"),
+		Provider::Google => Some("generativelanguage.googleapis.com"),
+		Provider::Chatgpt => None,
 	}
+}
+
+/// Whether the maker of a model takes calls at `host`, which a key that a person pasted pays for.
+pub fn is_makers_host(host: &str) -> bool {
+	Provider::DIRECT
+		.iter()
+		.any(|maker| inference_host(maker.id()) == Some(host))
+}
+
+/// How Aidash calls the model that `provider` names `slug`. Endpoints and grants are its own to
+/// choose, never a client's.
+pub fn definition(provider: Provider, slug: &str) -> Result<ModelConfig> {
+	let grant = match provider.grant() {
+		Grant::ProviderCredential => "provider_credential",
+		Grant::PlanConnection => "plan_connection",
+	};
+	Ok(serde_json::from_value(json!({
+		"model_id": slug.trim(),
+		"provider": provider.id(),
+		"endpoint": provider.base_url(),
+		grant: provider.id(),
+		"modalities": ["text"],
+		"context_window": 128_000,
+		// The reasoning of a model that always thinks counts toward this bound.
+		"provider_max_output_tokens": if provider.is_direct() { 64_000 } else { 16_384 },
+		"cost": {},
+	}))?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -91,6 +124,17 @@ impl TenantConnection {
 
 	pub fn is_active(&self) -> bool {
 		self.state == ConnectionState::Active && self.scope.revoked_at.is_none()
+	}
+
+	/// The service refused the key. Nothing is sent with it any more, and the Runs that need it
+	/// wait until an Administrator [connects](TenantState::connect) it again.
+	///
+	/// `asked` is when the call began. What a person gave after that is not what was refused.
+	pub fn refused(&mut self, asked: DateTime<Utc>, now: DateTime<Utc>) {
+		if self.is_active() && self.updated_at <= asked {
+			self.state = ConnectionState::NeedsReconnection;
+			self.updated_at = now;
+		}
 	}
 
 	/// The host that gets the key for a call of a model.
@@ -176,6 +220,41 @@ pub enum Payer<'a> {
 	Nobody,
 }
 
+/// A model that the operator of the deployment gives to the Configurator of one Tenant and pays for.
+/// Host Access sets it, and the key stays with the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LentModel {
+	/// What people call it.
+	pub label: String,
+	pub provider: Provider,
+	pub slug: String,
+}
+
+impl LentModel {
+	pub fn new(label: &str, provider: &str, slug: &str) -> Result<Self> {
+		check_name("The model of the Configurator", label)?;
+		let provider = Provider::credential(provider)?;
+		aidash_domain::provider_credentials::validate_model_id(slug)?;
+		Ok(Self {
+			label: label.trim().into(),
+			provider,
+			slug: slug.into(),
+		})
+	}
+
+	pub fn definition(&self) -> Result<ModelConfig> {
+		definition(self.provider, &self.slug)
+	}
+}
+
+/// The models that operators set for the Tenant Configurator (ADR 0292).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperatorModels {
+	pub deployment: Option<LentModel>,
+	/// A Model of the Tenant, which an administrator chose.
+	pub tenant: Option<Uuid>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Registry {
 	pub connections: BTreeMap<ConnectionId, TenantConnection>,
@@ -187,6 +266,7 @@ pub struct Registry {
 	pub enabled_plugins: BTreeSet<PluginId>,
 	/// Always empty in a Shared Tenant.
 	pub subscriptions: BTreeSet<Subscription>,
+	pub operator: OperatorModels,
 }
 
 impl Registry {
@@ -364,7 +444,8 @@ pub enum ModelSource {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelDraft {
-	/// The provider's own name for the model, such as `openai/gpt-5.2`.
+	/// The provider's own name for the model: `openai/gpt-6.3-astra` at OpenRouter,
+	/// `gpt-6.3-astra` at OpenAI.
 	pub slug: String,
 	/// What people call it. An existing Model of this name is changed.
 	pub label: String,
@@ -372,27 +453,21 @@ pub struct ModelDraft {
 }
 
 impl ModelDraft {
-	/// Endpoints and credentials are Aidash's to choose, never a client's.
-	pub fn definition(&self) -> Result<ModelConfig> {
+	/// The Connection that pays says whose API takes the calls.
+	pub fn definition(&self, registry: &Registry) -> Result<ModelConfig> {
 		let provider = match self.source {
-			ModelSource::Connection { .. } => Provider::Openrouter,
 			ModelSource::ChatgptPlan => Provider::Chatgpt,
+			ModelSource::Connection { connection_id } => {
+				let connection = registry.connection(connection_id)?;
+				inference_provider(&connection.provider).ok_or_else(|| {
+					Error::Invalid(format!(
+						"Aidash calls no models of {}, the service of Connection {}",
+						connection.provider, connection.name
+					))
+				})?
+			}
 		};
-		let mut config = json!({
-			"model_id": self.slug.trim(),
-			"provider": provider.id(),
-			"endpoint": provider.base_url(),
-			"modalities": ["text"],
-			"context_window": 128_000,
-			"provider_max_output_tokens": 16_384,
-			"cost": {},
-		});
-		let grant = match self.source {
-			ModelSource::Connection { .. } => "provider_credential",
-			ModelSource::ChatgptPlan => "plan_connection",
-		};
-		config[grant] = json!(provider.id());
-		Ok(serde_json::from_value(config)?)
+		definition(provider, &self.slug)
 	}
 
 	fn connection(&self) -> Option<ConnectionId> {
@@ -614,19 +689,20 @@ impl TenantState {
 		Ok(())
 	}
 
-	/// The service refused the key. Nothing is sent with it any more, and the Runs that need it
-	/// wait until an Administrator [connects](Self::connect) it again.
-	pub fn connection_refused(&mut self, id: ConnectionId, now: DateTime<Utc>) -> Result<()> {
+	/// See [`TenantConnection::refused`].
+	pub fn connection_refused(
+		&mut self,
+		id: ConnectionId,
+		asked: DateTime<Utc>,
+		now: DateTime<Utc>,
+	) -> Result<()> {
 		self.registry.connection(id)?;
 		let connection = self
 			.registry
 			.connections
 			.get_mut(&id)
 			.expect("just read the Connection");
-		if connection.is_active() {
-			connection.state = ConnectionState::NeedsReconnection;
-			connection.updated_at = now;
-		}
+		connection.refused(asked, now);
 		Ok(())
 	}
 
@@ -680,6 +756,7 @@ impl TenantState {
 				.map_err(aidash_domain::Error::from)?;
 		}
 		definition.validate_provider_grant()?;
+		definition.validate_direct_usage()?;
 		definition.validate_plan_usage()?;
 		definition.validate_provider_route()?;
 		definition.validate_wire_api()?;
@@ -725,7 +802,10 @@ impl TenantState {
 		now: DateTime<Utc>,
 	) -> Result<TenantModel> {
 		self.administrates(person)?;
-		let (name, definition) = (draft.label.trim().to_owned(), draft.definition()?);
+		let (name, definition) = (
+			draft.label.trim().to_owned(),
+			draft.definition(&self.registry)?,
+		);
 		let Some(id) = self.registry.model_named(&name).map(|model| model.id) else {
 			return self.register_model(person, name, definition, draft.connection(), now);
 		};
@@ -750,6 +830,26 @@ impl TenantState {
 			.get_mut(&id)
 			.expect("just read the Model")
 			.enabled = false;
+		if self.registry.operator.tenant == Some(id) {
+			self.registry.operator.tenant = None;
+		}
+		Ok(())
+	}
+
+	/// Let a Model of the Tenant answer in the Configurator, or leave that to the accounts that are
+	/// connected.
+	pub fn set_configurator_model(
+		&mut self,
+		person: IdentityId,
+		model: Option<Uuid>,
+	) -> Result<()> {
+		self.administrates(person)?;
+		if let Some(model_id) = model {
+			let engine = AgentEngine::InternalModel { model_id };
+			self.registry
+				.check_engine(&self.tenant, self.offering, &engine)?;
+		}
+		self.registry.operator.tenant = model;
 		Ok(())
 	}
 

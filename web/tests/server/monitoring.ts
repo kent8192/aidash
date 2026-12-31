@@ -44,11 +44,11 @@ const isOpen = ({ status }: Api.Task) =>
   status === "active" || status === "waiting_for_human";
 
 /** The alerts that still hold, as this person sees them. */
-export function alertsOf(
+export const alertsOf = (
   shelf: Shelf,
   me: string,
   { role }: Pick<InTenant, "role">,
-): Api.RunAlert[] {
+): Api.RunAlert[] => {
   return shelf.alerts.flatMap((alert) => {
     const task = shelf.tasks.find(({ id }) => id === alert.task_id);
     const run = task?.runs.find(({ id }) => id === alert.run_id);
@@ -57,7 +57,7 @@ export function alertsOf(
       isOpen(task) && (role !== "member" || task.requester_identity_id === me);
     return [{ ...alert, task_title: task.title, may_act }];
   });
-}
+};
 
 const MINUTE = 60_000;
 const bucketMinutes = (window: number) =>
@@ -74,7 +74,7 @@ const most = <T>(rows: T[], much: (row: T) => number): T | undefined =>
     undefined,
   );
 
-function monitoring(call: Call): Api.WorkspaceMonitoring {
+const monitoring = (call: Call): Api.WorkspaceMonitoring => {
   const { shelf, role } = here(call);
   const { measured } = shelf;
   const asked = Number(call.query.get("window_minutes") ?? 360);
@@ -174,7 +174,7 @@ function monitoring(call: Call): Api.WorkspaceMonitoring {
       };
     }),
   };
-}
+};
 
 export const monitoringRoutes: Routes = {
   [`GET ${ws}/monitoring`]: monitoring,

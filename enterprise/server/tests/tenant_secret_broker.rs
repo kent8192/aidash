@@ -43,7 +43,7 @@ use aidash_domain::{
 	workspace_secrets::WorkspaceSecret,
 };
 use aidash_gcp::capability::{
-	run_use::{RunCredential, RunUse},
+	run_use::{CredentialUse, LentCredential, TurnUse},
 	secret_calls::SecretCallsAdapter,
 	secret_issuer::SecretIssuerConfiguration,
 };
@@ -96,6 +96,8 @@ struct Lease {
 	run: RunAuthority,
 	/// The Workspaces that the Connections of the secrets are for.
 	workspaces: Mutex<ConnectionWorkspaceScope>,
+	/// The message that the Configurator is writing, and the credential that pays for it.
+	answer: Mutex<Option<(Uuid, LentCredential)>>,
 }
 
 impl Lease {
@@ -133,8 +135,14 @@ impl Lease {
 
 #[async_trait]
 impl aidash_broker::RunAuthority for Lease {
-	async fn current(&self, asked: RunUse) -> bool {
-		matches!(asked.credential, RunCredential::Secret(_))
+	async fn current(&self, asked: CredentialUse) -> bool {
+		let asked = match asked {
+			CredentialUse::Run(asked) => asked,
+			CredentialUse::Turn(TurnUse { turn, credential }) => {
+				return *self.answer.lock().unwrap() == Some((turn.turn, credential));
+			}
+		};
+		matches!(asked.credential, LentCredential::Secret(_))
 			&& self
 				.workspaces
 				.lock()
@@ -158,12 +166,16 @@ struct Version {
 
 #[derive(Clone)]
 struct FakeStore {
-	tenant_id: TenantId,
+	/// Whose secrets it keeps.
+	tenant_id: Arc<Mutex<TenantId>>,
 	versions: Arc<Mutex<BTreeMap<String, BTreeMap<String, Version>>>>,
 	reads: Arc<AtomicUsize>,
 	store_unavailable: Arc<AtomicBool>,
 }
 impl FakeStore {
+	fn tenant(&self) -> TenantId {
+		*self.tenant_id.lock().unwrap()
+	}
 	fn put_payload(&self, resource: &str, version: &str, payload: Vec<u8>) {
 		self.versions
 			.lock()
@@ -199,7 +211,7 @@ impl SecretStore for FakeStore {
 		format!("projects/1234/secrets/aidash-test-cred-{id}")
 	}
 	async fn create(&self, _: &mut OutsideTx, tenant_id: TenantId, id: Uuid) -> Result<(), Error> {
-		assert_eq!(tenant_id, self.tenant_id);
+		assert_eq!(tenant_id, self.tenant());
 		self.versions
 			.lock()
 			.unwrap()
@@ -213,7 +225,7 @@ impl SecretStore for FakeStore {
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String, Error> {
-		assert_eq!(tenant_id, self.tenant_id);
+		assert_eq!(tenant_id, self.tenant());
 		let mut versions = self.versions.lock().unwrap();
 		let entry = versions.entry(resource.into()).or_default();
 		let number = entry.len() + 1;
@@ -233,7 +245,7 @@ impl SecretStore for FakeStore {
 		tenant_id: TenantId,
 		resource: &str,
 	) -> Result<Vec<String>, Error> {
-		assert_eq!(tenant_id, self.tenant_id);
+		assert_eq!(tenant_id, self.tenant());
 		Ok(self
 			.versions
 			.lock()
@@ -254,7 +266,7 @@ impl SecretStore for FakeStore {
 		tenant_id: TenantId,
 		version: &str,
 	) -> Result<(), Error> {
-		assert_eq!(tenant_id, self.tenant_id);
+		assert_eq!(tenant_id, self.tenant());
 		for versions in self.versions.lock().unwrap().values_mut() {
 			if let Some(entry) = versions.get_mut(version) {
 				entry.enabled = false;
@@ -268,7 +280,7 @@ impl SecretStore for FakeStore {
 		tenant_id: TenantId,
 		version: &str,
 	) -> Result<(), Error> {
-		assert_eq!(tenant_id, self.tenant_id);
+		assert_eq!(tenant_id, self.tenant());
 		for versions in self.versions.lock().unwrap().values_mut() {
 			if let Some(entry) = versions.get_mut(version) {
 				entry.payload.clear();
@@ -283,7 +295,7 @@ impl SecretStore for FakeStore {
 		tenant_id: TenantId,
 		resource: &str,
 	) -> Result<(), Error> {
-		assert_eq!(tenant_id, self.tenant_id);
+		assert_eq!(tenant_id, self.tenant());
 		self.versions.lock().unwrap().remove(resource);
 		Ok(())
 	}
@@ -293,7 +305,7 @@ impl SecretStore for FakeStore {
 		tenant_id: TenantId,
 		id: Uuid,
 	) -> Result<(), Error> {
-		assert_eq!(tenant_id, self.tenant_id);
+		assert_eq!(tenant_id, self.tenant());
 		self.versions
 			.lock()
 			.unwrap()
@@ -314,7 +326,7 @@ impl SecretStore for FakeStore {
 		hosts: &[String],
 		value: &SecretString,
 	) -> Result<String, Error> {
-		assert_eq!(tenant_id, self.tenant_id);
+		assert_eq!(tenant_id, self.tenant());
 		let sealed = sealed::seal(hosts, value.expose_secret())
 			.map_err(|_| Error::Invalid("invalid sealed Tenant secret payload".into()))?;
 		let mut versions = self.versions.lock().unwrap();
@@ -339,7 +351,7 @@ impl SealedSecretSource for FakeStore {
 		secret: &str,
 		version: &str,
 	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
-		if tenant_id != self.tenant_id {
+		if tenant_id != self.tenant() {
 			return Err(KeyMaterialError::Unavailable);
 		}
 		self.reads.fetch_add(1, Ordering::SeqCst);
@@ -577,6 +589,7 @@ async fn upstream_handler(State(state): State<Arc<Upstream>>, request: Request) 
 	state.calls.fetch_add(1, Ordering::SeqCst);
 	let method = request.method().as_str().to_owned();
 	let path = request.uri().path().to_owned();
+	let model_answer = managed::answer_of_a_maker(request.uri());
 	let headers = request.headers().clone();
 	let body = to_bytes(request.into_body(), 1024 * 1024)
 		.await
@@ -588,6 +601,9 @@ async fn upstream_handler(State(state): State<Arc<Upstream>>, request: Request) 
 		headers: headers.clone(),
 		body: body.clone(),
 	});
+	if let Some(answer) = model_answer {
+		return answer;
+	}
 	if path == "/v1/mcp" && method == "GET" {
 		return StatusCode::METHOD_NOT_ALLOWED.into_response();
 	}
@@ -694,9 +710,10 @@ impl Harness {
 			state: Mutex::new(state),
 			run: participants[0],
 			workspaces: Mutex::new(ConnectionWorkspaceScope::AllWorkspaces),
+			answer: Mutex::new(None),
 		});
 		let store = FakeStore {
-			tenant_id: lease.tenant(),
+			tenant_id: Arc::new(Mutex::new(lease.tenant())),
 			versions: Default::default(),
 			reads: Default::default(),
 			store_unavailable: Default::default(),
@@ -711,7 +728,7 @@ impl Harness {
 				secret_prefix: "aidash-test-tsec-".into(),
 				audience: AUDIENCE.into(),
 				issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
-				webhook_issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
+				server_issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
 				requests_per_second: 100.0,
 				burst: 100,
 				timeout: Duration::from_secs(5),
@@ -1493,7 +1510,7 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 		jti: Uuid::new_v4(),
 		kid: KID.into(),
 		tenant_id: h.lease.tenant(),
-		workspace_id: h.lease.run.workspace_id.get(),
+		workspace_id: Some(h.lease.run.workspace_id.get()),
 		provider: "openrouter".into(),
 		credential: Uuid::new_v4(),
 		version: "1".into(),

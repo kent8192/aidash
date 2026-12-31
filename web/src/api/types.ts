@@ -19,6 +19,8 @@ export type Session = {
   /** The Personal Tenant that Aidash made at the first sign-in. */
   default_tenant_id: string;
   default_workspace_id: string;
+  /** The External Agents that this deployment can run. Others are not offered. */
+  harnesses: AgentHarness[];
 };
 
 // Tenants ------------------------------------------------------------------
@@ -294,11 +296,16 @@ export type NewSkill = {
 };
 export type SkillPatch = Partial<NewSkill>;
 
-export type PluginSource =
+/** Where an administrator can add a package from. */
+export type NewPluginSource =
   | { kind: "marketplace"; plugin_id: string; version: string }
   /** The URL names a commit, so the package cannot change underneath. */
   | { kind: "github"; url: string }
   | { kind: "artifact"; artifact_id: string; version: number };
+export type PluginSource =
+  | NewPluginSource
+  /** Written with the Configurator. The Registry has the only copy. */
+  | { kind: "authored"; digest: string };
 /** A part of a package: a Skill by its directory, a server by its name. */
 export type PluginComponent =
   | "manifest"
@@ -366,7 +373,7 @@ export type Plugin = {
   updated_at: string;
 };
 export type NewPlugin = {
-  source: PluginSource;
+  source: NewPluginSource;
   /** Where an `artifact` source was published. Its bytes are copied over. */
   workspace_id?: string;
 };
@@ -1182,26 +1189,46 @@ export type Usage = {
 
 // Tenant Configurator -------------------------------------------------------
 
-/** An engine the Configurator itself can run on. */
-export type ConfiguratorEngineOption = {
-  engine: AgentEngine;
-  /** What people call it, such as a Model's name. */
+/** Who pays for an answer, in the order in which Aidash asks them. */
+export type ConfiguratorPayer =
+  | "deployment"
+  | "tenant"
+  | "chatgpt_plan"
+  | "anthropic"
+  | "google"
+  | "openai"
+  | "openrouter";
+/** The model that answers, and who pays for it. Aidash chooses it. */
+export type ConfiguratorEngine = {
+  /** What people call the model. */
   label: string;
+  payer: ConfiguratorPayer;
 };
+/** Why whoever paid until now does not any more. */
+export type ConfiguratorPayerLoss =
+  | "usage_limit"
+  | "disconnected"
+  | "refused"
+  | "unavailable";
 export type ConfiguratorStatus = {
   ready: boolean;
-  /** No engine is usable yet, so the first provider has to be set up. */
-  bootstrap_required: boolean;
   tenant_kind: TenantKind;
-  available_engines: ConfiguratorEngineOption[];
-  default_engine: ConfiguratorEngineOption | null;
+  /** What answers the next prompt. */
+  engine: ConfiguratorEngine | null;
+  /** The model that the operator of the deployment lends to this Tenant. */
+  deployment_model: string | null;
+  /** The Model that an administrator set for the Configurator. */
+  tenant_model_id: string | null;
 };
+/** `null` leaves the choice to the accounts that are connected. */
+export type ConfiguratorModelChoice = { model_id: string | null };
 export type ConfiguratorSession = {
   id: string;
   tenant_id: string;
   title: string;
   created_by: string;
-  selected_engine: AgentEngine | null;
+  /** Who may pay here when whoever comes before them cannot. */
+  approved_payers: ConfiguratorPayer[];
   created_at: string;
   updated_at: string;
 };
@@ -1256,6 +1283,13 @@ export type ConfiguratorActionCard =
       target_id: string;
       label: string;
     }
+  /** Agree that `to` pays in this session when `from` cannot. */
+  | {
+      kind: "approve_payer";
+      from: ConfiguratorPayer;
+      to: ConfiguratorEngine;
+      reason: ConfiguratorPayerLoss;
+    }
   | { kind: "bootstrap_connection" };
 export type ConfiguratorMessage = {
   id: string;
@@ -1263,6 +1297,8 @@ export type ConfiguratorMessage = {
   sequence: number;
   author_kind: "person" | "configurator" | "system";
   author_id: string | null;
+  /** What answered last in it. */
+  engine: ConfiguratorEngine | null;
   body: string;
   tool_calls: ConfiguratorToolCall[];
   diffs: ConfiguratorDiff[];
@@ -1273,14 +1309,11 @@ export type ConfiguratorSessionDetail = {
   session: ConfiguratorSession;
   messages: ConfiguratorMessage[];
 };
-export type NewConfiguratorSession = {
-  title?: string;
-  selected_engine?: AgentEngine;
-};
-export type NewConfiguratorMessage = {
-  prompt: string;
-  selected_engine?: AgentEngine;
-};
+export type NewConfiguratorSession = { title?: string };
+/** A prompt, or the answer to an `approve_payer` card. */
+export type NewConfiguratorMessage =
+  | { prompt: string }
+  | { approve: ConfiguratorPayer };
 
 // Live preview --------------------------------------------------------------
 

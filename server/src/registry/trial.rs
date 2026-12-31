@@ -336,13 +336,13 @@ impl TrialEnvironment for Environment {
 	async fn isolate(
 		&self,
 		outside: &mut OutsideTx,
-		by: By<'_>,
+		by: By,
 		scope: SessionScope,
 		package: &AgentPluginRef,
 		files: &[PluginFile],
 		calls: &[TrialCall],
 	) -> app::Result<Isolation> {
-		let reader = Reader::of(by)?;
+		let reader = Reader::from(by);
 		let mut slot = self.trial.lock().await;
 		if slot.is_some() {
 			return Err(denied().into());

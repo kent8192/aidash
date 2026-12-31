@@ -6,14 +6,14 @@ import { dotTone } from "./patterns";
  * How a whole is taken up, as a thin bar. The numbers stand beside it in
  * text, so it stays silent for screen readers.
  */
-export function ShareBar({
+export const ShareBar = ({
   parts,
   className,
 }: {
   /** Shares between 0 and 1, from the left. */
   parts: readonly { share: number; tone: StatusTone; faded?: boolean }[];
   className?: string;
-}) {
+}) => {
   return (
     <span
       aria-hidden
@@ -31,4 +31,4 @@ export function ShareBar({
       ))}
     </span>
   );
-}
+};

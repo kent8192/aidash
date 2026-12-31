@@ -25,14 +25,14 @@ import { engineDraft, EngineFields } from "./engine-fields";
  * One more peer for the Workspaces of a Tenant, or the next version of one.
  * An Agent on an internal Model and one on an External Agent are made alike.
  */
-export function AgentDialog({
+export const AgentDialog = ({
   agent,
   close,
 }: {
   /** The Agent to change; without one the dialog makes a new one. */
   agent?: Agent;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(agentCopy);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -168,4 +168,4 @@ export function AgentDialog({
       </form>
     </Modal>
   );
-}
+};

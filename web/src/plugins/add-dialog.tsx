@@ -2,7 +2,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client";
 import { queries, refreshRegistry } from "../api/queries";
-import type { Artifact, NewPlugin, Plugin, PluginSource } from "../api/types";
+import type {
+  Artifact,
+  NewPlugin,
+  NewPluginSource,
+  Plugin,
+} from "../api/types";
 import { FilterTabs } from "../components/filter-tabs";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
 import { formClass, Hint, pairClass } from "../components/patterns";
@@ -75,11 +80,11 @@ const text = localized(
   },
 );
 
-type Kind = PluginSource["kind"];
+type Kind = NewPluginSource["kind"];
 const kinds: readonly Kind[] = ["github", "marketplace", "artifact"];
 
 /** Pins one exact copy from any source, so that it can be tested. */
-export function AddPluginDialog({
+export const AddPluginDialog = ({
   from,
   added,
   close,
@@ -88,7 +93,7 @@ export function AddPluginDialog({
   from: PluginSearch;
   added: (plugin: Plugin) => void;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { tenant, workspace } = useTenant();
@@ -99,7 +104,7 @@ export function AddPluginDialog({
   const [task, setTask] = useState(from.task ?? "");
   const [artifact, setArtifact] = useState(from.artifact ?? "");
   const [version, setVersion] = useState(from.version ?? 0);
-  const sources: Record<Kind, PluginSource | null> = {
+  const sources: Record<Kind, NewPluginSource | null> = {
     github: isPinnedGithubUrl(url.trim())
       ? { kind: "github", url: url.trim() }
       : null,
@@ -230,7 +235,7 @@ export function AddPluginDialog({
       </form>
     </Modal>
   );
-}
+};
 
 type ChosenVersion = {
   artifact: string;
@@ -238,7 +243,7 @@ type ChosenVersion = {
   chooseArtifact: (id: string, newest: number) => void;
   chooseVersion: (version: number) => void;
 };
-function ArtifactFields({
+const ArtifactFields = ({
   ws,
   task,
   chooseWorkspace,
@@ -249,7 +254,7 @@ function ArtifactFields({
   task: string;
   chooseWorkspace: (id: string) => void;
   chooseTask: (id: string) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const { workspaces } = useTenant();
   // What is not open to this person cannot be read, or copied, either.
@@ -303,15 +308,15 @@ function ArtifactFields({
       )}
     </>
   );
-}
+};
 
-function FolderFields({
+const FolderFields = ({
   artifacts,
   artifact,
   version,
   chooseArtifact,
   chooseVersion,
-}: ChosenVersion & { artifacts: Artifact[] }) {
+}: ChosenVersion & { artifacts: Artifact[] }) => {
   const copy = useCopy(text);
   const folders = groupArtifacts(
     artifacts.filter((entry) => entry.files_manifest !== null),
@@ -358,4 +363,4 @@ function FolderFields({
       </Field>
     </div>
   );
-}
+};

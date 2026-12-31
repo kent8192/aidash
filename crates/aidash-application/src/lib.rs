@@ -157,7 +157,7 @@ pub enum Error {
 	},
 	#[error("Kubernetes observations unavailable; check service account and API connectivity")]
 	OrchestrationUnavailable,
-	#[error("OpenRouter returned {status}: {reason}")]
+	#[error("the model provider returned {status}: {reason}")]
 	ProviderRejected { status: u16, reason: String },
 	/// A streamed response produced no data within the stall timeout.
 	#[error("model provider stream stalled")]
@@ -209,18 +209,18 @@ pub enum Error {
 	/// A stored Agent definition or Binding snapshot pins a retired or omitted Exposure policy.
 	#[error("EXPOSURE_RETIRED: {0}")]
 	ExposureRetired(String),
-	/// The Workspace Secret broker could not serve the call. A person cannot repair
+	/// The broker that keeps the stored secrets could not serve the call. A person cannot repair
 	/// this: the message names no broker reason, only the Deployment Administrator-side fault
 	/// and the correlation the broker logged.
 	#[error(
-		"Workspace Secret calls are unavailable because of a Deployment Administrator issue (correlation: {})",
+		"Calls with a stored secret are unavailable because of a Deployment Administrator issue (correlation: {})",
 		correlation.as_deref().unwrap_or("none")
 	)]
 	BrokerUnavailable { correlation: Option<String> },
-	/// The Workspace Secret broker refused the call as its Deployment Administrator configured it.
+	/// The broker that keeps the stored secrets refused the call as its Deployment Administrator configured it.
 	/// The reason stays in server logs; the caller sees only the correlation.
 	#[error(
-		"Workspace Secret calls were refused because of a Deployment Administrator issue (correlation: {})",
+		"Calls with a stored secret were refused because of a Deployment Administrator issue (correlation: {})",
 		correlation.as_deref().unwrap_or("none")
 	)]
 	BrokerRejected { correlation: Option<String> },
@@ -275,6 +275,11 @@ impl Error {
 				.to_string(),
 			_ => self.to_string(),
 		}
+	}
+
+	/// Whether the provider does not know the key that a model call came with. No time cures that.
+	pub fn refuses_the_key(&self) -> bool {
+		matches!(self, Self::ProviderRejected { status: 401, .. })
 	}
 
 	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {

@@ -246,6 +246,10 @@ STEPS = [
            why="registry/tests.rs registers and invokes a Script on a test Runner")
       for method, body in [("PATCH", {"description": "Counts"}), ("DELETE", None)]),
     Step("GET " + TENANT + "/configurator/status", "The owner asks for the Configurator"),
+    Step("PUT " + TENANT + "/configurator/model", "The owner sets its Model", body={"model_id": "{{model}}"},
+         checks='expect(body.engine).to.eql({label: "Sonnet", payer: "tenant"});'),
+    Step("PUT " + TENANT + "/configurator/model", "The owner leaves it to the accounts again", body={"model_id": None},
+         checks="expect(body.tenant_model_id).to.equal(null);"),
     Step("GET " + TENANT + "/configurator/sessions", "The owner lists the conversations"),
     Step("POST " + TENANT + "/configurator/sessions", "The owner begins a conversation", body={"title": "Set up"},
          save={"session": "body.session.id"}),

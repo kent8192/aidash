@@ -15,13 +15,13 @@ type Preferences = ReturnType<typeof useTheme> & {
   setLocale: (locale: Locale) => void;
 };
 const PreferencesContext = createContext<Preferences | null>(null);
-export function usePreferences(): Preferences {
+export const usePreferences = (): Preferences => {
   const value = useContext(PreferencesContext);
   if (!value) throw new Error("usePreferences needs a PreferencesProvider");
   return value;
-}
+};
 /** Language and theme of this browser; they hold before and after sign-in. */
-export function PreferencesProvider({ children }: { children: ReactNode }) {
+export const PreferencesProvider = ({ children }: { children: ReactNode }) => {
   const [locale, setLocale] = useState<Locale>(storedLocale);
   const { preference, theme, setPreference } = useTheme();
   useEffect(() => {
@@ -37,4 +37,4 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
       <LocaleContext value={locale}>{children}</LocaleContext>
     </PreferencesContext>
   );
-}
+};

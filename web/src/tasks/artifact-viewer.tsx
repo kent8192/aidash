@@ -55,13 +55,13 @@ const text = localized(
 );
 
 /** One exact version: its content, a download and where it came from. */
-export function ArtifactViewer({
+export const ArtifactViewer = ({
   artifact: ref,
   close,
 }: {
   artifact: ArtifactRef;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const { t } = useI18n();
   const { workspace, administers } = useWorkspace();
@@ -146,15 +146,15 @@ export function ArtifactViewer({
       </SheetContent>
     </Sheet>
   );
-}
+};
 
-function Preview({
+const Preview = ({
   artifact,
   bytes,
 }: {
   artifact: Artifact;
   bytes: ArrayBuffer;
-}) {
+}) => {
   const client = useQueryClient();
   const { workspace } = useWorkspace();
   const { artifacts } = useTask();
@@ -179,9 +179,9 @@ function Preview({
       onDownload={(file) => saveFile(file.bytes, file.fileName, file.mediaType)}
     />
   );
-}
+};
 
-function ArtifactFacts({ artifact }: { artifact: Artifact }) {
+const ArtifactFacts = ({ artifact }: { artifact: Artifact }) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { runName } = useTask();
@@ -223,4 +223,4 @@ function ArtifactFacts({ artifact }: { artifact: Artifact }) {
       )}
     </>
   );
-}
+};

@@ -19,30 +19,30 @@ export class AidashError extends Error {
   }
 }
 
-function required(value: string | undefined, name: string): string {
+const required = (value: string | undefined, name: string): string => {
   if (typeof value !== "string" || !value.trim() || value.includes("\0")) {
     throw new TypeError(`${name} is required`);
   }
   return value;
-}
+};
 
-function version(value: number): number {
+const version = (value: number): number => {
   if (!Number.isSafeInteger(value) || value < 1) {
     throw new TypeError("version must be a positive integer");
   }
   return value;
-}
+};
 
-function segment(value: string): string {
+const segment = (value: string): string => {
   required(value, "path segment");
   if (value === "." || value === ".." || /[/\\%]/.test(value)) {
     throw new TypeError("expected one path segment");
   }
   return encodeURIComponent(value);
-}
+};
 
 /** Read runner metadata separately from untrusted JSON on stdin. */
-export function scriptContext() {
+export const scriptContext = () => {
   return Object.freeze({
     workspace_id: required(
       Deno.env.get("AIDASH_WORKSPACE_ID"),
@@ -51,15 +51,15 @@ export function scriptContext() {
     operation_id: Deno.env.get("AIDASH_OPERATION_ID") ?? null,
     run_id: Deno.env.get("AIDASH_RUN_ID") ?? null,
   });
-}
+};
 export type ScriptContext = ReturnType<typeof scriptContext>;
 
-function recordData(value: Record<string, unknown>) {
+const recordData = (value: Record<string, unknown>) => {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError("Record data must be an object");
   }
   return value;
-}
+};
 
 /** One invocation, one Workspace. Retry writes with the same key and payload. */
 export class WorkspaceClient {

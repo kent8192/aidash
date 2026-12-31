@@ -57,7 +57,7 @@ const ConfiguratorPanel = lazy(() =>
   })),
 );
 
-function WaitingCount({ count }: { count: number }) {
+const WaitingCount = ({ count }: { count: number }) => {
   return (
     <span
       aria-hidden
@@ -66,9 +66,9 @@ function WaitingCount({ count }: { count: number }) {
       {count > 99 ? "99+" : count}
     </span>
   );
-}
+};
 /** Says a label that has no room beside its icon. */
-function RailTip({
+const RailTip = ({
   label,
   hint,
   children,
@@ -76,7 +76,7 @@ function RailTip({
   label: string;
   hint?: string;
   children: ReactElement;
-}) {
+}) => {
   return (
     <Tooltip>
       <TooltipTrigger asChild>{children}</TooltipTrigger>
@@ -86,15 +86,15 @@ function RailTip({
       </TooltipContent>
     </Tooltip>
   );
-}
+};
 /** Keeps focus inside a flyout without ringing its first control. */
-function focusPanel(event: Event) {
+const focusPanel = (event: Event) => {
   event.preventDefault();
   (event.currentTarget as HTMLElement).focus();
-}
+};
 
 /** Application frame: rail, header, phone menu and the main landmark. */
-export function AppShell({ children }: { children: ReactNode }) {
+export const AppShell = ({ children }: { children: ReactNode }) => {
   const copy = useCopy(shellCopy);
   const { tenant, workspace, administers } = useTenant();
   const { groups, screens, several } = useScreens();
@@ -468,4 +468,4 @@ export function AppShell({ children }: { children: ReactNode }) {
       </Sheet>
     </div>
   );
-}
+};

@@ -1,23 +1,23 @@
 import type { Page } from "@playwright/test";
 
 /** Switches the language the way a person does, in the account menu. */
-export async function selectDashboardLanguage(
+export const selectDashboardLanguage = async (
   page: Page,
   locale: "ja-JP" | "en-US",
-) {
+) => {
   await page.getByRole("button", { name: /^(Account|アカウント)$/ }).click();
   await page.getByTestId("language-selector").selectOption(locale);
   await page.keyboard.press("Escape");
-}
+};
 
 /**
  * Shows the dashboard of a real server to the person whom `token` belongs to,
  * without an identity provider and a browser session.
  */
-export async function installBearerDashboard(
+export const installBearerDashboard = async (
   page: Page,
   token: string,
-): Promise<void> {
+): Promise<void> => {
   await page.route("**/api/**", (route) =>
     route.continue({
       headers: {
@@ -26,4 +26,4 @@ export async function installBearerDashboard(
       },
     }),
   );
-}
+};

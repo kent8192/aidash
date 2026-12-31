@@ -9,9 +9,9 @@ export type LivePreviewState =
   | "stopped"
   | "unknown";
 
-export function livePreviewState(
+export const livePreviewState = (
   value: string | null | undefined,
-): LivePreviewState {
+): LivePreviewState => {
   switch (value) {
     case "starting":
     case "running":
@@ -21,11 +21,11 @@ export function livePreviewState(
     default:
       return "unknown";
   }
-}
+};
 
-export function livePreviewStateKey(state: LivePreviewState): CopyKey {
+export const livePreviewStateKey = (state: LivePreviewState): CopyKey => {
   return `livePreviewState_${state}`;
-}
+};
 export const livePreviewTone: Record<LivePreviewState, StatusTone> = {
   starting: "neutral",
   running: "success",
@@ -35,19 +35,19 @@ export const livePreviewTone: Record<LivePreviewState, StatusTone> = {
 };
 
 /** A Live preview can be viewed while it still serves or is about to serve. */
-export function livePreviewIsActive(state: LivePreviewState): boolean {
+export const livePreviewIsActive = (state: LivePreviewState): boolean => {
   return state === "starting" || state === "running" || state === "stale";
-}
+};
 
 /** Only a serving preview can be shown; "starting" has no port yet. */
-export function livePreviewIsViewable(state: LivePreviewState): boolean {
+export const livePreviewIsViewable = (state: LivePreviewState): boolean => {
   return state === "running" || state === "stale";
-}
+};
 
 /** Plain-language reason key for a stopped Live preview. */
-export function livePreviewStopReasonKey(
+export const livePreviewStopReasonKey = (
   reason: string | null | undefined,
-): CopyKey {
+): CopyKey => {
   switch (reason) {
     case "idle":
       return "livePreviewStop_idle";
@@ -68,36 +68,36 @@ export function livePreviewStopReasonKey(
     default:
       return "livePreviewStop_unknown";
   }
-}
+};
 
 /** Seconds until the absolute limit, rounded up and never negative. */
-export function remainingSeconds(expiresAt: string, nowMs: number): number {
+export const remainingSeconds = (expiresAt: string, nowMs: number): number => {
   const expires = Date.parse(expiresAt);
   if (!Number.isFinite(expires)) return 0;
   return Math.max(0, Math.ceil((expires - nowMs) / 1000));
-}
+};
 
-export function formatDuration(totalSeconds: number): string {
+export const formatDuration = (totalSeconds: number): string => {
   const seconds = Math.max(0, Math.floor(totalSeconds));
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);
   const rest = seconds % 60;
   return `${hours}:${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
-}
+};
 
 /** Show Stop only while the server says this viewer can stop the Live preview. */
-export function mayStopLivePreview(
+export const mayStopLivePreview = (
   mayStop: boolean,
   state: LivePreviewState,
-): boolean {
+): boolean => {
   return mayStop && livePreviewIsActive(state);
-}
+};
 
 /** Ticket errors for a Live preview. */
-export function livePreviewTicketErrorKey(error: unknown): CopyKey {
+export const livePreviewTicketErrorKey = (error: unknown): CopyKey => {
   const status = statusOf(error);
   if (status === 403) return "filePreviewNoAccessNow";
   if (status === 404) return "livePreviewTicketGone";
   if (status === 409 || status === 503) return "filePreviewPreviewUnavailable";
   return "filePreviewTicketError";
-}
+};

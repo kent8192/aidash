@@ -46,10 +46,10 @@ type Summary = {
   badges?: ReactNode;
   note?: string;
 };
-function useSummary(
+const useSummary = (
   entry: RegistryEntry,
   supply: EngineSupply | undefined,
-): Summary {
+): Summary => {
   const agents = useCopy(agentCopy);
   const plugins = useCopy(pluginCopy);
   const connections = useCopy(connectionCopy);
@@ -157,9 +157,9 @@ function useSummary(
       };
     }
   }
-}
+};
 
-function Details({ entry }: { entry: RegistryEntry }) {
+const Details = ({ entry }: { entry: RegistryEntry }) => {
   switch (entry.kind) {
     case "agents":
       return <AgentDetails agent={entry.item} />;
@@ -178,10 +178,10 @@ function Details({ entry }: { entry: RegistryEntry }) {
     case "plan":
       return <PlanDetails />;
   }
-}
+};
 
 /** Anything in the Registry as one row that opens where it stands. */
-export function EntryRow({
+export const EntryRow = ({
   entry,
   supply,
   named,
@@ -197,7 +197,7 @@ export function EntryRow({
   changed: boolean;
   open: boolean;
   toggle: () => void;
-}) {
+}) => {
   const copy = useCopy(registryCopy);
   const { mark, aside, badges, note } = useSummary(entry, supply);
   return (
@@ -229,14 +229,14 @@ export function EntryRow({
       <Details entry={entry} />
     </FoldRow>
   );
-}
+};
 
 const runText = localized(
   { run: "Run", runNamed: (script: string) => `Run ${script}` },
   { run: "実行", runNamed: (script) => `${script} を実行` },
 );
 /** Runs a Script by hand. It needs a Workspace whose data it works with. */
-function RunButton({ script }: { script: Script }) {
+const RunButton = ({ script }: { script: Script }) => {
   const copy = useCopy(runText);
   const { workspaces } = useTenant();
   const [running, setRunning] = useState(false);
@@ -256,4 +256,4 @@ function RunButton({ script }: { script: Script }) {
       {running && <RunDialog script={script} close={() => setRunning(false)} />}
     </>
   );
-}
+};

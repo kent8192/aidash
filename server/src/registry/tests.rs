@@ -170,11 +170,7 @@ async fn sdk_credentials_expire_with_the_call_and_never_grant_undeclared_effects
 				.is_err()
 		);
 		store.settle(&request, id, receipt(id)).await.unwrap();
-		let access = store
-			.transact(outside, ws, |s, _| s.access(owner))
-			.await
-			.unwrap();
-		let by = Actor::Person(access);
+		let by = Principal::Person(owner);
 		let registrar = in_tenant(&store, outside, ws, |state, _| state.access(owner)).await;
 		let (_, mut next) = store.version(&request).await.unwrap();
 		next.id = Uuid::now_v7();
@@ -237,11 +233,7 @@ fn input(method: &str, body: serde_json::Value) -> Request {
 async fn record_replay_keeps_the_original_answer_and_patch_checks_its_observed_version() {
 	let (_fixture, store, ws, owner) = workspace().await;
 	test_root(async |outside| {
-		let access = store
-			.transact(outside, ws, |state, _| state.access(owner))
-			.await
-			.unwrap();
-		let by = Actor::Person(access);
+		let by = Principal::Person(owner);
 		let collection = input(
 			"POST",
 			json!({
@@ -339,7 +331,7 @@ async fn a_check_does_not_enable_the_package_and_only_one_data_writer_advances_a
 			.transact(outside, ws, |state, _| state.access(owner))
 			.await
 			.unwrap();
-		let by = Actor::Person(access);
+		let by = Principal::Person(owner);
 		let registrar = in_tenant(&store, outside, ws, |state, _| state.access(owner)).await;
 		let registry = By::Tenant(registrar);
 		let files = vec![
@@ -511,23 +503,16 @@ async fn runner_proxy_auth_reaches_the_workspace_api_with_only_the_running_scrip
 	result.unwrap();
 }
 
-async fn participant(
+pub(crate) async fn participant(
 	store: &Store,
 	outside: &mut OutsideTx,
 	ws: WorkspaceId,
 	owner: IdentityId,
+	name: &str,
 	uses: aidash_domain::task::specialist::WorkingSet,
 ) -> RunAuthority {
 	use aidash_domain::task::{GoalText, NewTask};
-	let agent = hire_with(
-		store,
-		outside,
-		ws,
-		"alpha",
-		"Prepare a Plugin package",
-		uses,
-	)
-	.await;
+	let agent = hire_with(store, outside, ws, name, "Prepare a Plugin package", uses).await;
 	store
 		.transact(outside, ws, |state, now| {
 			let task = state.start_task(
@@ -550,14 +535,23 @@ async fn participant(
 		.unwrap()
 }
 
-async fn publish(
+pub(crate) async fn publish(
 	store: &Store,
 	outside: &mut OutsideTx,
 	ws: WorkspaceId,
 	owner: IdentityId,
 	files: &[aidash_domain::agent_plugin::PluginFile],
 ) -> aidash_domain::Artifact {
-	let author = participant(store, outside, ws, owner, Default::default()).await;
+	let author = participant(store, outside, ws, owner, "alpha", Default::default()).await;
+	publish_as(store, outside, author, files).await
+}
+
+pub(crate) async fn publish_as(
+	store: &Store,
+	outside: &mut OutsideTx,
+	author: RunAuthority,
+	files: &[aidash_domain::agent_plugin::PluginFile],
+) -> aidash_domain::Artifact {
 	let mut tar = tar::Builder::new(vec![]);
 	let mut manifest = vec![];
 	for file in files {
@@ -624,10 +618,6 @@ print("{}")
 "#;
 	let (_fixture, store, ws, person) = workspace().await;
 	test_root(async |outside| {
-		let by = store
-			.transact(outside, ws, |s, _| s.access(person))
-			.await
-			.unwrap();
 		let data = input(
 			"POST",
 			json!({"slug":"samples","label":"Samples","rules":[]}),
@@ -636,7 +626,7 @@ print("{}")
 			&store,
 			outside,
 			ws,
-			Actor::Person(by),
+			Principal::Person(person),
 			None,
 			&["collections"],
 			&data,
@@ -717,7 +707,7 @@ async fn a_run_script_cannot_switch_accounts_or_acquire_an_undeclared_service() 
         };
         let reports=create(outside,"reports").await;
         let other=create(outside,"other").await;
-        let auth=participant(&store,outside,ws,person,aidash_domain::task::specialist::WorkingSet{
+        let auth=participant(&store,outside,ws,person,"alpha",aidash_domain::task::specialist::WorkingSet{
             connections:[reports.into(),other.into()].into(), ..Default::default()
         }).await;
         request.caller=ScriptCaller::Run(auth);
@@ -758,7 +748,7 @@ async fn remote_trial_binds_the_port_exact_arguments_and_disposal_to_one_session
         ];
         let access=store.transact(outside,ws,|state,_|state.access(person)).await.unwrap();
         let registrar=in_tenant(&store,outside,ws,|state,_|state.access(person)).await;
-        let by=By::Workspace(ws,Actor::Person(access));
+        let by=By::Workspace(ws,Principal::Person(person));
         let artifact=Box::pin(publish(&store,outside,ws,person,&files)).await;
         let source=PluginSource::Artifact{artifact_id:artifact.id,version:artifact.version};
         let plugin=app::plugins::pin(outside,&store,registrar,source,Some(access)).await.unwrap();
@@ -811,4 +801,96 @@ async fn remote_trial_binds_the_port_exact_arguments_and_disposal_to_one_session
         assert!(managed_source.route().await.is_err());
         assert_eq!(broker.calls.lock().unwrap().len(), 1);
     }).await;
+}
+
+/// A package with one Skill and no server, so that testing it needs no Runner.
+pub(crate) fn skill_package() -> Vec<aidash_domain::agent_plugin::PluginFile> {
+	use aidash_domain::agent_plugin::{PLUGIN_SCHEMA, PluginFile};
+	vec![
+		PluginFile {
+			path: "plugin.json".into(),
+			bytes: json!({"$schema":PLUGIN_SCHEMA,"name":"probe","version":"1.0.0"})
+				.to_string()
+				.into_bytes(),
+		},
+		PluginFile {
+			path: "skills/probe/SKILL.md".into(),
+			bytes: b"---\nname: probe\ndescription: Search docs.\n---\n\nCall search.\n".to_vec(),
+		},
+	]
+}
+
+/// Regression: a check that took longer than one lease was refused, although the Worker had renewed
+/// the lease meanwhile.
+#[tokio::test]
+async fn a_plugin_check_outlives_the_lease_that_it_started_with() {
+	use aidash_domain::agent_plugin::{AgentPluginRef, PluginFile, check::TrialCall};
+	use app::{
+		plugins::PluginTrialHost,
+		ports::tools::{PluginSessions, SessionScope},
+	};
+	use async_trait::async_trait;
+	use std::sync::Arc;
+
+	struct Slow {
+		store: Store,
+		run: RunAuthority,
+		is_renewed: bool,
+	}
+	#[async_trait]
+	impl PluginTrialHost for Slow {
+		async fn isolate(
+			&self,
+			outside: &mut OutsideTx,
+			by: By,
+			scope: SessionScope,
+			package: &AgentPluginRef,
+			files: &[PluginFile],
+			calls: &[TrialCall],
+		) -> app::Result<Arc<dyn PluginSessions>> {
+			if self.is_renewed {
+				lease(&self.store, outside, self.run, 60).await;
+			}
+			tokio::time::sleep(Duration::from_millis(5_100)).await;
+			trial::host(&self.store)?
+				.isolate(outside, by, scope, package, files, calls)
+				.await
+		}
+	}
+	async fn lease(store: &Store, outside: &mut OutsideTx, run: RunAuthority, seconds: i64) {
+		store
+			.transact(outside, run.workspace_id, move |state, now| {
+				state.heartbeat(run, chrono::Duration::seconds(seconds), now)
+			})
+			.await
+			.unwrap();
+	}
+
+	let (_fixture, store, ws, owner) = workspace().await;
+	test_root(async |outside| {
+		let run = participant(&store, outside, ws, owner, "alpha", Default::default()).await;
+		let version = publish_as(&store, outside, run, &skill_package())
+			.await
+			.reference();
+		for is_renewed in [true, false] {
+			lease(&store, outside, run, 5).await;
+			let host = Slow {
+				store: store.clone(),
+				run,
+				is_renewed,
+			};
+			let result =
+				app::plugins::check_artifact(outside, &store, &host, run, version, vec![]).await;
+			if is_renewed {
+				let report = result.unwrap();
+				assert!(report.passed(), "{:?}", report.problems);
+			} else {
+				assert!(
+					matches!(result, Err(app::Error::ToolRefused(_))),
+					"{result:?}"
+				);
+			}
+		}
+	})
+	.await;
 }

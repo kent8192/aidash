@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { selfHostedPlanConnections } from "@slots/plan-connections";
+import { useHarnesses } from "../agents/use-harnesses";
 import { keepOnly, queries } from "../api/queries";
 import type { Task, TenantSummary, Workspace } from "../api/types";
 import { Alert, Dot, Loading } from "../components/patterns";
@@ -42,29 +43,34 @@ import { useScreens } from "./use-screens";
 const SHOWN = 10;
 
 /** Finds Tasks, screens and Registry items in every place of this person. */
-export function Finder({
+export const Finder = ({
   open,
   onOpenChange,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-}) {
+}) => {
   const client = useQueryClient();
-  const { tenant, workspace } = useTenant();
+  const { tenant, workspace, workspaces } = useTenant();
   const place = workspace?.id ?? null;
-  // What the search read elsewhere goes away with it.
+  // What the search read in other Tenants goes away with it.
   useEffect(() => {
-    if (!open) keepOnly(client, { tenant: tenant.id, workspace: place });
-  }, [client, open, tenant.id, place]);
+    if (!open)
+      keepOnly(client, {
+        tenant: tenant.id,
+        workspace: place,
+        tenantWorkspaces: new Set(workspaces.map(({ id }) => id)),
+      });
+  }, [client, open, tenant.id, place, workspaces]);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <Search close={() => onOpenChange(false)} />
     </Dialog>
   );
-}
+};
 
 /** Up and Down move between the search box and the results under it. */
-function moveFocus(event: KeyboardEvent<HTMLElement>) {
+const moveFocus = (event: KeyboardEvent<HTMLElement>) => {
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
   const stops = [
     ...event.currentTarget.querySelectorAll<HTMLElement>("input, a"),
@@ -74,9 +80,9 @@ function moveFocus(event: KeyboardEvent<HTMLElement>) {
   if (!next) return;
   event.preventDefault();
   next.focus();
-}
+};
 
-function Search({ close }: { close: () => void }) {
+const Search = ({ close }: { close: () => void }) => {
   const copy = useCopy(shellCopy);
   const { t } = useI18n();
   const [text, setText] = useState("");
@@ -108,15 +114,16 @@ function Search({ close }: { close: () => void }) {
       </div>
     </DialogContent>
   );
-}
+};
 
-function Results({ text, close }: { text: string; close: () => void }) {
+const Results = ({ text, close }: { text: string; close: () => void }) => {
   const copy = useCopy(shellCopy);
   const registryWords = useCopy(registryCopy);
   const libraryWords = useCopy(libraryCopy);
   const { tenant, tenants, workspace, administers } = useTenant();
   const { places } = usePlaces();
   const { screens, several } = useScreens();
+  const harnesses = useHarnesses();
   const typed = text.trim() !== "";
   const finds = matcher(text);
 
@@ -158,7 +165,11 @@ function Results({ text, close }: { text: string; close: () => void }) {
       .flatMap(({ data }) => data ?? []);
     if (usesPersonalSignIn(place.kind))
       entries.push(
-        ...personalEntries([], selfHostedPlanConnections ? null : undefined),
+        ...personalEntries(
+          [],
+          harnesses,
+          selfHostedPlanConnections ? null : undefined,
+        ),
       );
     return typed
       ? findEntries(entries, text).map((entry) => ({ entry, place }))
@@ -343,27 +354,27 @@ function Results({ text, close }: { text: string; close: () => void }) {
       )}
     </>
   );
-}
+};
 
-function Aside({ children }: { children: ReactNode }) {
+const Aside = ({ children }: { children: ReactNode }) => {
   return (
     <span className="max-w-[45%] shrink-0 truncate text-[11px] text-faint">
       {children}
     </span>
   );
-}
+};
 /** A part of a screen, with the screen it is on. */
-function Where({ of, children }: { of: string; children: ReactNode }) {
+const Where = ({ of, children }: { of: string; children: ReactNode }) => {
   return (
     <>
       <span className="min-w-0 flex-1 truncate">{children}</span>
       <Aside>{of}</Aside>
     </>
   );
-}
+};
 
 /** One kind of result, as far as there is room for it. */
-function Found<T>({
+const Found = <T,>({
   name,
   items,
   children,
@@ -371,7 +382,7 @@ function Found<T>({
   name: string;
   items: T[];
   children: (item: T) => ReactNode;
-}) {
+}) => {
   const copy = useCopy(shellCopy);
   const id = useId();
   if (items.length === 0) return null;
@@ -387,4 +398,4 @@ function Found<T>({
       )}
     </div>
   );
-}
+};

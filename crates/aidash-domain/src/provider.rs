@@ -221,10 +221,12 @@ impl InputFormat {
 		*self == Self::Chat
 	}
 
-	/// Plan Connections and OpenRouter routes that declare the Responses API
-	/// use its request framing for accounting (ADR 0083, ADR 0103).
+	/// Plan Connections, OpenAI's own API and OpenRouter routes that declare
+	/// the Responses API use its request framing for accounting (ADR 0083,
+	/// ADR 0103).
 	pub fn for_model(model: &crate::model::ModelConfig) -> Self {
 		let responses = model.uses_plan_connection()
+			|| model.direct_provider() == Some(crate::provider_credentials::Provider::Openai)
 			|| model.wire_api == Some(crate::model::WireApi::Responses);
 		if responses {
 			Self::Responses

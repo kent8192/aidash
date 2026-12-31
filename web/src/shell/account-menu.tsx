@@ -26,26 +26,26 @@ import { serverCopy, ServersDialog } from "./server-list";
 import { menuItem } from "./styles";
 
 /** The first letters of up to two words, such as `KS` for "Kana Sato". */
-function initials(name: string): string {
+const initials = (name: string): string => {
   const words = name.trim().split(/[\s._@-]+/u);
   return words
     .slice(0, 2)
     .map((word) => [...word][0] ?? "")
     .join("")
     .toUpperCase();
-}
-export function usePersonName(): string {
+};
+export const usePersonName = (): string => {
   const { session } = useSession();
   const copy = useCopy(shellCopy);
   return session.display_name ?? session.email ?? copy.unknownPerson;
-}
-export function AccountAvatar({
+};
+export const AccountAvatar = ({
   name,
   large = false,
 }: {
   name: string;
   large?: boolean;
-}) {
+}) => {
   return (
     <span
       aria-hidden
@@ -57,9 +57,9 @@ export function AccountAvatar({
       {initials(name)}
     </span>
   );
-}
+};
 
-function Group({
+const Group = ({
   label,
   icon: Icon,
   children,
@@ -67,7 +67,7 @@ function Group({
   label: string;
   icon: typeof Languages;
   children: ReactNode;
-}) {
+}) => {
   return (
     <div className="grid gap-1.5 border-t border-border px-2 py-2.5">
       <span className="flex items-center gap-1.5 text-[11px] text-faint">
@@ -77,12 +77,12 @@ function Group({
       {children}
     </div>
   );
-}
+};
 
 const preferences = ["dark", "light", "system"] as const;
 
 /** The server that the desktop app works with, and the way to another one. */
-function ServerGroup({ manage }: { manage: () => void }) {
+const ServerGroup = ({ manage }: { manage: () => void }) => {
   const copy = useCopy(serverCopy);
   const servers = useServers();
   if (!servers?.active) return null;
@@ -127,13 +127,13 @@ function ServerGroup({ manage }: { manage: () => void }) {
       </div>
     </Group>
   );
-}
+};
 
 /**
  * Account menu body: who is signed in, the way to other people, language,
  * theme and log-out.
  */
-export function AccountPanel({ onNavigate }: { onNavigate: () => void }) {
+export const AccountPanel = ({ onNavigate }: { onNavigate: () => void }) => {
   const copy = useCopy(shellCopy);
   const tenantWords = useCopy(tenantCopy);
   const { tenants } = useTenant();
@@ -246,4 +246,4 @@ export function AccountPanel({ onNavigate }: { onNavigate: () => void }) {
       {dialog === "servers" && <ServersDialog close={close} />}
     </div>
   );
-}
+};

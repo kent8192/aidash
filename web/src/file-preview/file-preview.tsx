@@ -28,14 +28,14 @@ export interface FilePreviewRendererProps extends FilePreviewVersion {
  * The one dispatcher for file previews. Every branch either renders the file or
  * explains why it is not shown here; none shows bytes that are no text as text.
  */
-export function FilePreviewRenderer({
+export const FilePreviewRenderer = ({
   bytes,
   mediaType,
   fileName,
   resolveRelativePath,
   onDownload,
   className,
-}: FilePreviewRendererProps) {
+}: FilePreviewRendererProps) => {
   const version: FilePreviewVersion = { bytes, mediaType, fileName };
   const kind = classifyFilePreview(fileName, mediaType);
 
@@ -132,14 +132,14 @@ export function FilePreviewRenderer({
         </div>
       );
   }
-}
+};
 
-function VideoFilePreview({
+const VideoFilePreview = ({
   bytes,
   mediaType,
   fileName,
   className,
-}: FilePreviewVersion & { className?: string }) {
+}: FilePreviewVersion & { className?: string }) => {
   const [url, setUrl] = useState<string>();
   useEffect(() => {
     let live = true;
@@ -169,4 +169,4 @@ function VideoFilePreview({
       className={cn("max-h-[70vh] w-full rounded-md object-contain", className)}
     />
   );
-}
+};

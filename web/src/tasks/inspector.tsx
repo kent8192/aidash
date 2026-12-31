@@ -57,7 +57,7 @@ const text = localized(
 );
 
 /** What the Task is for, what it produced and what it used up. */
-export function TaskInspector() {
+export const TaskInspector = () => {
   return (
     <>
       <GoalSection />
@@ -65,9 +65,9 @@ export function TaskInspector() {
       <SpendingSection />
     </>
   );
-}
+};
 
-function GoalSection() {
+const GoalSection = () => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { workspace, identity } = useWorkspace();
@@ -129,9 +129,9 @@ function GoalSection() {
       )}
     </InspectorSection>
   );
-}
+};
 
-function SpendingSection() {
+const SpendingSection = () => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { task } = useTask();
@@ -176,4 +176,4 @@ function SpendingSection() {
       </Disclosure>
     </InspectorSection>
   );
-}
+};

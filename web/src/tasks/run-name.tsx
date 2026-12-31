@@ -3,7 +3,13 @@ import { cn } from "../lib/utils";
 import { useTask } from "./context";
 
 /** A Run by its name, with the mark of the engine that does its work. */
-export function RunName({ id, className }: { id: string; className?: string }) {
+export const RunName = ({
+  id,
+  className,
+}: {
+  id: string;
+  className?: string;
+}) => {
   const { runName, engineOf } = useTask();
   const engineName = useEngineName();
   const engine = engineOf(id);
@@ -22,4 +28,4 @@ export function RunName({ id, className }: { id: string; className?: string }) {
       <span className="min-w-0 truncate">{runName(id)}</span>
     </span>
   );
-}
+};

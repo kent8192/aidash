@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Button } from "./ui/button";
 
 /** Rows of a form that a person adds, changes and removes. */
-export function useRows<T extends object>(first: () => T[]) {
+export const useRows = <T extends object>(first: () => T[]) => {
   const [rows, setRows] = useState(first);
   return {
     rows,
@@ -15,9 +15,9 @@ export function useRows<T extends object>(first: () => T[]) {
     remove: (index: number) =>
       setRows((known) => known.filter((_, at) => at !== index)),
   };
-}
+};
 
-export function AddRow({ label, add }: { label: string; add: () => void }) {
+export const AddRow = ({ label, add }: { label: string; add: () => void }) => {
   return (
     <Button
       type="button"
@@ -30,9 +30,9 @@ export function AddRow({ label, add }: { label: string; add: () => void }) {
       {label}
     </Button>
   );
-}
+};
 
-export function RemoveRow({
+export const RemoveRow = ({
   label,
   disabled,
   remove,
@@ -40,7 +40,7 @@ export function RemoveRow({
   label: string;
   disabled?: boolean;
   remove: () => void;
-}) {
+}) => {
   return (
     <Button
       type="button"
@@ -53,4 +53,4 @@ export function RemoveRow({
       <Trash2 aria-hidden />
     </Button>
   );
-}
+};

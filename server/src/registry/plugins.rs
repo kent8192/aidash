@@ -78,18 +78,20 @@ async fn pinned(tx: &mut Tx, tenant: TenantId, id: PluginId) -> Result<Plugins> 
 		.ok_or_else(|| absent("Plugin"))
 }
 
-/// The Plugin, the Workspace and what the Agent's Runs keep there, while `actor` may use it.
+/// The Plugin, the Workspace and what the Agent's Runs keep there, while `by` may use it.
 async fn stored(
 	tx: &mut Tx,
-	actor: Principal,
+	by: Principal,
 	key: DataKey<'_>,
 	now: DateTime<Utc>,
 ) -> Result<StoredData> {
 	let ws = key.workspace_id;
-	let owner = actor.check(tx, ws, now).await?;
+	let by = participant(tx, ws, by, now).await?;
 	let workspace = tenants::read_workspace(tx, ws).await?;
 	let plugin = unpack(&pinned(tx, workspace.tenant_id, key.plugin_id).await?)?;
-	if key.agent_id.is_empty() || matches!(actor, Principal::Run(_)) && owner != key.agent_id {
+	if key.agent_id.is_empty()
+		|| matches!(&by, Current::Run(run, _) if run.agent_id != key.agent_id)
+	{
 		return Err(denied());
 	}
 	let data = Data::objects()
@@ -109,6 +111,7 @@ async fn stored(
 			updated_at: r.updated_at,
 		});
 	Ok(StoredData {
+		by,
 		workspace,
 		plugin,
 		data,
@@ -229,35 +232,22 @@ impl PluginRepository for Store {
 			.await
 	}
 
+	async fn admit(&self, outside: &mut OutsideTx, run: RunAuthority) -> app::Result<()> {
+		self.read_workspace(outside, run.workspace_id, move |state, now| {
+			state.reader(run, now).map(drop)
+		})
+		.await
+	}
+
 	async fn artifact(
 		&self,
 		outside: &mut OutsideTx,
 		workspace: WorkspaceId,
-		by: Actor<'_>,
+		by: Principal,
 		version: ArtifactVersionRef,
 	) -> app::Result<(Artifact, Vec<PluginFile>)> {
-		let actor = Principal::of(by, workspace)?;
-		let artifact = self
-			.transact(outside, workspace, move |state, now| {
-				match actor {
-					Principal::Person(person) => {
-						state.access(person)?;
-					}
-					Principal::Run(auth) => {
-						state.participant(auth, now)?;
-					}
-				}
-				state
-					.tasks
-					.values()
-					.filter(|task| !task.withdrawn.contains(&version))
-					.flat_map(|task| &task.artifacts)
-					.find(|item| item.reference() == version && item.workspace_id == workspace)
-					.cloned()
-					.ok_or_else(|| app::Error::NotFound("Artifact version".into()))
-			})
-			.await?;
-		let bytes = crate::tasks::content(self, outside, &artifact).await?;
+		let (artifact, bytes) =
+			crate::tasks::read_version(self, outside, workspace, by, version).await?;
 		let files = archive(&bytes)?;
 		PluginSource::of_artifact(workspace, &artifact, &files)?;
 		Ok((artifact, files))
@@ -324,8 +314,8 @@ impl PluginRepository for Store {
 		.await
 	}
 
-	async fn get(&self, by: By<'_>, id: PluginId) -> app::Result<TenantPlugin> {
-		let reader = Reader::of(by)?;
+	async fn get(&self, by: By, id: PluginId) -> app::Result<TenantPlugin> {
+		let reader = Reader::from(by);
 		alone(self, move |store, outside| {
 			Box::pin(async move {
 				reader
@@ -338,8 +328,8 @@ impl PluginRepository for Store {
 		.await
 	}
 
-	async fn list(&self, by: By<'_>) -> app::Result<Vec<TenantPlugin>> {
-		let reader = Reader::of(by)?;
+	async fn list(&self, by: By) -> app::Result<Vec<TenantPlugin>> {
+		let reader = Reader::from(by);
 		alone(self, move |store, outside| {
 			Box::pin(async move {
 				reader
@@ -359,10 +349,10 @@ impl PluginRepository for Store {
 	async fn pinned_files(
 		&self,
 		outside: &mut OutsideTx,
-		by: By<'_>,
+		by: By,
 		plugin: &TenantPlugin,
 	) -> app::Result<Vec<PluginFile>> {
-		let row = Reader::of(by)?
+		let row = Reader::from(by)
 			.read(self, outside, async |tx, tenant| {
 				if tenant != plugin.tenant_id {
 					return Err(denied());
@@ -457,18 +447,19 @@ impl PluginRepository for Store {
 		.await
 	}
 
-	async fn data(&self, by: Actor<'_>, key: DataKey<'_>) -> app::Result<StoredData> {
+	async fn data(&self, by: Principal, key: DataKey<'_>) -> app::Result<StoredData> {
 		let ws = key.workspace_id;
-		let actor = Principal::of(by, ws)?;
 		let (agent_id, plugin_id) = (key.agent_id.to_owned(), key.plugin_id);
-		independent(self, ws, move |tx, now| {
+		alone(self, move |store, outside| {
 			Box::pin(async move {
 				let key = DataKey {
 					workspace_id: ws,
 					plugin_id,
 					agent_id: &agent_id,
 				};
-				stored(tx, actor, key, now).await
+				Ok(store
+					.look(outside, ws, async |tx, now| stored(tx, by, key, now).await)
+					.await?)
 			})
 		})
 		.await
@@ -476,12 +467,11 @@ impl PluginRepository for Store {
 
 	async fn compare_and_save(
 		&self,
-		by: Actor<'_>,
+		by: Principal,
 		expected: i64,
 		data: &PluginData,
 	) -> app::Result<()> {
 		let ws = data.workspace_id;
-		let actor = Principal::of(by, ws)?;
 		if data.files().is_none() || expected.checked_add(1) != Some(data.version) {
 			return Err(app::Error::Invalid("invalid Plugin data".into()));
 		}
@@ -493,7 +483,7 @@ impl PluginRepository for Store {
 					plugin_id: next.plugin_id,
 					agent_id: &next.agent_id,
 				};
-				let StoredData { plugin, data, .. } = stored(tx, actor, key, now).await?;
+				let StoredData { plugin, data, .. } = stored(tx, by, key, now).await?;
 				if !plugin.enabled || !plugin.keeps_data || plugin.saved_by.is_none() {
 					return Err(denied());
 				}
@@ -610,7 +600,7 @@ pub(super) async fn registry(
 pub(super) async fn route(
 	store: &Store,
 	ws: WorkspaceId,
-	by: Actor<'_>,
+	by: Principal,
 	path: &[&str],
 	req: &Request,
 ) -> Result<Value> {

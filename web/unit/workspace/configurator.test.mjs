@@ -6,8 +6,8 @@ import {
   commandOf,
   currentEngine,
   diffLines,
-  engineKey,
   hasPromptAfter,
+  isAsked,
   isCode,
   lastSequence,
   mainArgument,
@@ -37,7 +37,8 @@ const said = (sequence, given = {}) => ({
   session_id: uuid(1400),
   sequence,
   author_kind: "configurator",
-  author_id: null,
+  author_id: owner,
+  engine: null,
   body: "Done.",
   tool_calls: [],
   diffs: [],
@@ -47,6 +48,9 @@ const said = (sequence, given = {}) => ({
 });
 const asked = (sequence, given = {}) =>
   said(sequence, { author_kind: "person", author_id: owner, ...given });
+/** How the server writes down that a person let another account pay. */
+const approved = (sequence, given = {}) =>
+  said(sequence, { author_kind: "system", author_id: owner, ...given });
 const diff = (given = {}) => ({
   tool_call_id: null,
   target_kind: "agent",
@@ -89,33 +93,49 @@ test("a slash offers what can follow, until the command is written out", () => {
   assert.equal(commandOf("the /agent"), undefined);
 });
 
-test("a session goes on with its engine while that one is there", () => {
-  const model = { kind: "internal_model", model_id: uuid(45) };
-  const claude = {
-    kind: "external_acp",
-    harness: "claude_code",
-    model: null,
-    connection_id: null,
+test("a session names who answers, and an approved payer while the first cannot", () => {
+  const plan = { label: "GPT-6.3 Astra", payer: "chatgpt_plan" };
+  const key = { label: "Claude Opus 5.6", payer: "anthropic" };
+  const session = (approved_payers) => configuratorSession({ approved_payers });
+  const answered = {
+    session: session(["anthropic"]),
+    messages: [asked(1), said(2, { engine: key }), asked(3)],
   };
-  const [first, second] = [model, claude].map((engine) => ({
-    label: "x",
-    engine,
-  }));
-  const status = {
-    ready: true,
-    bootstrap_required: false,
-    available_engines: [first, second],
-    default_engine: first,
-  };
-  assert.equal(currentEngine(status, null), first);
-  assert.equal(currentEngine(status, { ...claude }), second);
-  assert.equal(currentEngine(status, { ...claude, model: "opus" }), first);
-  assert.notEqual(
-    engineKey(claude),
-    engineKey({ ...claude, connection_id: uuid(42) }),
+  assert.equal(currentEngine({ engine: plan }, undefined), plan);
+  assert.equal(currentEngine({ engine: plan }, answered), key);
+  // Without the approval, the next prompt is the first payer's again.
+  assert.equal(
+    currentEngine({ engine: plan }, { ...answered, session: session([]) }),
+    plan,
   );
-  const empty = { ...status, available_engines: [], default_engine: null };
-  assert.equal(currentEngine(empty, claude), null);
+  // Whoever answered before the plan went away has nothing to pay any more.
+  const former = { ...answered, messages: [said(2, { engine: plan })] };
+  assert.equal(
+    currentEngine(
+      { engine: key },
+      { ...former, session: session(["chatgpt_plan"]) },
+    ),
+    key,
+  );
+  assert.equal(currentEngine({ engine: null }, answered), null);
+});
+
+test("an approval counts as asked, and the system's own words as an answer", () => {
+  assert.equal(isAsked(asked(1)), true);
+  assert.equal(isAsked(approved(1)), true);
+  assert.equal(isAsked(said(1)), false);
+  const words = said(4, { author_kind: "system", author_id: null });
+  assert.equal(isAsked(words), false);
+
+  const messages = [
+    asked(1),
+    said(2),
+    approved(3, { created_at: minutes(-1) }),
+  ];
+  assert.equal(waitingSince(messages, NOW), NOW - 60_000);
+  assert.equal(hasPromptAfter(messages, 2), true);
+  assert.equal(hasAnswerAfter(messages, 2), false);
+  assert.equal(hasAnswerAfter([...messages, words], 2), true);
 });
 
 test("the last session used comes first", () => {

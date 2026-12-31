@@ -8,7 +8,11 @@ const COMMANDS: [(&str, ListKind, &str); 7] = [
 	("model", ListKind::Models, "`model_upsert`"),
 	("skill", ListKind::Skills, "`skill_upsert`"),
 	("agent", ListKind::Agents, "`agent_upsert`"),
-	("plugin", ListKind::Plugins, "`plugin_register_and_test`"),
+	(
+		"plugin",
+		ListKind::Plugins,
+		"`plugin_register_and_test`, after `plugin_files_write` for a new one",
+	),
 	("script", ListKind::Scripts, "`script_upsert`"),
 	("connection", ListKind::Connections, "`connection_draft`"),
 	(

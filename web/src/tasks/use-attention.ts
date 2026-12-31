@@ -5,13 +5,13 @@ import { cardsOf, neededReads, type Card, type Reads } from "./attention-model";
 import { useTask } from "./context";
 
 /** What the open Task waits for a person to settle. */
-export function useAttention(): {
+export const useAttention = (): {
   cards: Card[];
   /** Whether the list is whole, and not just what has arrived so far. */
   complete: boolean;
   /** Asks again for what could not be read; `null` when nothing failed. */
   retry: (() => void) | null;
-} {
+} => {
   const { workspace } = useWorkspace();
   const { task, open } = useTask();
   const approvals = useQuery(queries.approvals(workspace.id));
@@ -51,4 +51,4 @@ export function useAttention(): {
           }
         : null,
   };
-}
+};

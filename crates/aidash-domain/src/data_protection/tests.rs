@@ -75,6 +75,11 @@ fn switches_not_the_level_govern_plan_connections_and_keyless_endpoints(#[case] 
 	assert!(allowed.permits(Destination::WorkspaceKeyless).is_ok());
 	assert!(allowed.permits(Destination::DeploymentHosted).is_ok());
 	assert!(allowed.permits(Destination::WorkspaceTool).is_ok());
+	// The maker of a model promises no more than not to train on the content.
+	assert_eq!(
+		allowed.permits(Destination::DirectProvider).is_ok(),
+		level <= Level::NoTraining
+	);
 	let forbidden = DataProtection {
 		level,
 		forbid_plan_connections: true,

@@ -1,9 +1,13 @@
 //! Transactional adapters for downstream contract tests. No process-global state.
 use crate::{
 	Error, OutsideTx, Result,
-	configurator::{ConfiguratorRepository, ConfiguratorSession, Conversation, Person},
+	configurator::{
+		AuthorKind, ConfiguratorMessage, ConfiguratorRepository, ConfiguratorSession, Conversation,
+		Entry, Person, Turn,
+	},
 	coordination::{Spending, WorkspaceState},
 	ports::{TenantRepository, WorkerScan, WorkspaceRepository},
+	provider_access::ConfiguratorTurn,
 	registry::INFERENCE,
 	tenants::{TenantDirectory, TenantState},
 };
@@ -685,4 +689,56 @@ pub fn usable_connections(state: &WorkspaceState) -> BTreeSet<ConnectionId> {
 		.copied()
 		.filter(|id| state.connection(*id).is_ok())
 		.collect()
+}
+
+/// An answer that the Configurator is making for `person`, in a session of its own.
+pub async fn unfinished_answer(
+	repository: &impl ConfiguratorRepository,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	person: IdentityId,
+) -> Result<ConfiguratorTurn> {
+	let turn = ConfiguratorTurn {
+		session: Uuid::new_v4(),
+		message: Uuid::new_v4(),
+	};
+	repository
+		.open_session(outside, tenant, move |_, now| {
+			Ok(ConfiguratorSession {
+				id: turn.session,
+				tenant_id: tenant,
+				title: String::new(),
+				created_by: person,
+				approved_payers: BTreeSet::new(),
+				created_at: now,
+				updated_at: now,
+			})
+		})
+		.await?;
+	repository
+		.transact_session(
+			outside,
+			tenant,
+			turn.session,
+			move |_, conversation, now| {
+				conversation.messages.push(Entry {
+					message: ConfiguratorMessage {
+						id: turn.message,
+						session_id: turn.session,
+						sequence: 0,
+						author_kind: AuthorKind::Configurator,
+						author_id: Some(person),
+						engine: None,
+						body: String::new(),
+						tool_calls: Vec::new(),
+						diffs: Vec::new(),
+						action_cards: Vec::new(),
+						created_at: now,
+					},
+					turn: Some(Turn::default()),
+				});
+				Ok(turn)
+			},
+		)
+		.await
 }

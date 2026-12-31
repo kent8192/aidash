@@ -34,7 +34,7 @@ const text = localized(
  * which the server reads from the session. The desktop app signs in through
  * the system browser, so its people have to start from a page there.
  */
-export function AccountEntries({ provider }: AccountEntriesProps) {
+export const AccountEntries = ({ provider }: AccountEntriesProps) => {
   const servers = useServers();
   if (provider !== "gcip") return null;
   return (
@@ -46,9 +46,9 @@ export function AccountEntries({ provider }: AccountEntriesProps) {
       )}
     </div>
   );
-}
+};
 
-function SetUp() {
+const SetUp = () => {
   const copy = useCopy(text);
   return (
     <button
@@ -66,9 +66,9 @@ function SetUp() {
       {copy.setUp}
     </button>
   );
-}
+};
 
-function InBrowser({ origin }: { origin: string }) {
+const InBrowser = ({ origin }: { origin: string }) => {
   const copy = useCopy(text);
   const [open, setOpen] = useState(false);
   const id = useId();
@@ -93,4 +93,4 @@ function InBrowser({ origin }: { origin: string }) {
       )}
     </>
   );
-}
+};

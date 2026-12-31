@@ -6,7 +6,7 @@ import { desktopWorld } from "../scene.mjs";
 const secret = () => randomBytes(32).toString("base64url");
 
 /** Synthetic broker/API only. No Google account or deployment secrets are used. */
-export async function startFixture(sharedLabel) {
+export const startFixture = async (sharedLabel) => {
   const world = desktopWorld(sharedLabel);
   const pending = new Map();
   const codes = new Map();
@@ -154,4 +154,4 @@ export async function startFixture(sharedLabel) {
         server.closeAllConnections();
       }),
   };
-}
+};

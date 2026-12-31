@@ -19,7 +19,13 @@ const text = localized(
 );
 
 /** A value to hand to someone else, or to enter in another service. */
-export function CopyField({ label, value }: { label: string; value: string }) {
+export const CopyField = ({
+  label,
+  value,
+}: {
+  label: string;
+  value: string;
+}) => {
   const copy = useCopy(text);
   const write = async () => {
     try {
@@ -51,4 +57,4 @@ export function CopyField({ label, value }: { label: string; value: string }) {
       </Button>
     </div>
   );
-}
+};

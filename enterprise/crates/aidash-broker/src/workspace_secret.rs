@@ -6,6 +6,7 @@
 //! It never accepts a secret, destination or Workspace from the request, and it
 //! uses a different identity from the Key Material role.
 use crate::{Bucket, CredentialVersion, Lease, RunAuthority, upstream::Upstream};
+use aidash_application::registry::is_makers_host;
 use aidash_capability::{
 	KeyMaterialError, PublicKeys,
 	workspace_secret::{Attach, SealedSecretSource, SecretClaims, SecretSubject, sealed},
@@ -14,7 +15,7 @@ use aidash_domain::{
 	TenantId,
 	keyless::{Destination, PermittedOrigins},
 };
-use aidash_gcp::capability::run_use::{RunCredential, RunUse};
+use aidash_gcp::capability::run_use::{CredentialUse, LentCredential, RunUse, TurnUse};
 use axum::{
 	Router,
 	body::{Body, Bytes},
@@ -59,8 +60,9 @@ pub struct WorkspaceSecretConfig {
 	pub secret_prefix: String,
 	pub audience: String,
 	pub issuers: BTreeMap<String, String>,
-	/// Only the server issuer has authority to verify incoming webhooks.
-	pub webhook_issuers: BTreeMap<String, String>,
+	/// The server's among them. It alone verifies webhooks and speaks for the Tenant
+	/// Configurator, which runs in no Worker.
+	pub server_issuers: BTreeMap<String, String>,
 	pub requests_per_second: f64,
 	pub burst: u32,
 	pub timeout: Duration,
@@ -82,9 +84,9 @@ impl WorkspaceSecretConfig {
 				.bytes()
 				.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 			&& !self.issuers.is_empty()
-			&& !self.webhook_issuers.is_empty()
+			&& !self.server_issuers.is_empty()
 			&& self
-				.webhook_issuers
+				.server_issuers
 				.iter()
 				.all(|(key, issuer)| self.issuers.get(key) == Some(issuer))
 			&& self
@@ -391,6 +393,11 @@ async fn forward(State(broker): State<Arc<WorkspaceSecretBroker>>, request: Requ
 	guard.entry.version = claims.version.clone();
 	guard.entry.subject = subject_kind(&claims.sub).into();
 	let jti = Some(claims.jti);
+	if matches!(claims.sub, SecretSubject::Configurator(_))
+		&& !broker.config.server_issuers.contains_key(&claims.kid)
+	{
+		return guard.error(StatusCode::UNAUTHORIZED, BROKER_REJECTED, jti);
+	}
 	// A name is resolved and checked by `PublicDns` at connect time, but an IP
 	// literal never reaches the resolver, so the same domain rule decides it
 	// before any connection. The broker permits no private origins.
@@ -418,27 +425,32 @@ async fn forward(State(broker): State<Arc<WorkspaceSecretBroker>>, request: Requ
 	if !broker.rate_limit(&claims) {
 		return guard.error(StatusCode::TOO_MANY_REQUESTS, RATE_LIMITED, jti);
 	}
-	let lease = match claims.sub {
-		SecretSubject::Run(run) => Some(Lease::new(
-			&broker.authority,
-			RunUse {
-				run,
-				credential: if connection {
-					RunCredential::Connection(claims.secret_id)
-				} else {
-					RunCredential::Secret(claims.secret_id)
-				},
-			},
-		)),
+	let credential = if connection {
+		LentCredential::Connection(claims.secret_id)
+	} else {
+		LentCredential::Secret(claims.secret_id)
+	};
+	let asked = match claims.sub {
+		SecretSubject::Run(run) => Some(CredentialUse::Run(RunUse { run, credential })),
+		SecretSubject::Configurator(turn) => {
+			Some(CredentialUse::Turn(TurnUse { turn, credential }))
+		}
 		SecretSubject::Operation { .. } | SecretSubject::Workbench { .. } => None,
 	};
-	if !Lease::current(&lease).await {
-		return guard.error(StatusCode::FORBIDDEN, BROKER_REJECTED, jti);
-	}
 	let Some(host) = origin_host(&claims.destination.origin) else {
 		return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
 	};
+	// The key of a model maker is there for Runs and for answers of the Configurator. No signer
+	// may spend it for a call that nobody can be asked about.
+	let unasked = asked.is_none() && is_makers_host(&host);
 	guard.entry.host = host;
+	if unasked {
+		return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
+	}
+	let lease = asked.map(|asked| Lease::new(&broker.authority, asked));
+	if !Lease::current(&lease).await {
+		return guard.error(StatusCode::FORBIDDEN, BROKER_REJECTED, jti);
+	}
 	let secret = if connection {
 		let Some(connections) = &broker.connections else {
 			return guard.error(StatusCode::SERVICE_UNAVAILABLE, BROKER_UNAVAILABLE, jti);
@@ -727,6 +739,7 @@ fn origin_host(origin: &str) -> Option<String> {
 pub(crate) fn subject_kind(subject: &SecretSubject) -> &'static str {
 	match subject {
 		SecretSubject::Run(_) => "run",
+		SecretSubject::Configurator(_) => "configurator",
 		SecretSubject::Operation { .. } => "operation",
 		SecretSubject::Workbench { .. } => "workbench",
 	}

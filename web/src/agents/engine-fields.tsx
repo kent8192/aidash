@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { useState } from "react";
 import { queries, registry } from "../api/queries";
 import type { AgentEngine, AgentHarness, EngineKind } from "../api/types";
 import { Choice } from "../components/choice";
@@ -13,6 +14,7 @@ import { Field, useCopy } from "../ui";
 import { agentCopy } from "./copy";
 import { engineKinds, harnessNames, payingConnections } from "./engine";
 import { EngineMark, useEngineName } from "./engine-mark";
+import { useHarnesses } from "./use-harnesses";
 
 /** What the fields hold, whichever engine it belongs to. */
 type EngineDraft = {
@@ -21,7 +23,7 @@ type EngineDraft = {
   model: string;
   connection_id: string;
 };
-export function engineDraft(engine?: AgentEngine): EngineDraft {
+export const engineDraft = (engine?: AgentEngine): EngineDraft => {
   const empty = { model_id: "", model: "", connection_id: "" };
   if (!engine) return { kind: "internal_model", ...empty };
   if (engine.kind === "internal_model")
@@ -32,7 +34,7 @@ export function engineDraft(engine?: AgentEngine): EngineDraft {
     model: engine.model ?? "",
     connection_id: engine.connection_id ?? "",
   };
-}
+};
 
 const vendors: Record<AgentHarness, string> = {
   claude_code: "Anthropic",
@@ -41,20 +43,26 @@ const vendors: Record<AgentHarness, string> = {
 };
 
 /** Which engine an Agent runs on, and what that engine needs to work. */
-export function EngineFields({
+export const EngineFields = ({
   draft,
   setDraft,
 }: {
   draft: EngineDraft;
   setDraft: (change: (draft: EngineDraft) => EngineDraft) => void;
-}) {
+}) => {
   const copy = useCopy(agentCopy);
   const name = useEngineName();
+  const runnable: readonly EngineKind[] = ["internal_model", ...useHarnesses()];
+  // What the Agent already runs on stays in sight, even where it cannot run.
+  const [first] = useState(draft.kind);
+  const kinds = engineKinds.filter(
+    (kind) => kind === first || runnable.includes(kind),
+  );
   return (
     <Group legend={copy.engine}>
       <Hint>{copy.engineBody}</Hint>
       <div className="grid gap-2 sm:grid-cols-2">
-        {engineKinds.map((kind) => (
+        {kinds.map((kind) => (
           <Choice
             key={kind}
             name="engine"
@@ -75,6 +83,10 @@ export function EngineFields({
       </div>
       {draft.kind === "internal_model" ? (
         <InternalFields draft={draft} setDraft={setDraft} />
+      ) : !runnable.includes(draft.kind) ? (
+        <Notice tone="warning">
+          {copy.unsupported(harnessNames[draft.kind])}
+        </Notice>
       ) : (
         <ExternalFields
           harness={draft.kind}
@@ -84,11 +96,11 @@ export function EngineFields({
       )}
     </Group>
   );
-}
+};
 
 type Fields = Parameters<typeof EngineFields>[0];
 
-function ToConnections() {
+const ToConnections = () => {
   const copy = useCopy(agentCopy);
   const { tenant } = useTenant();
   return (
@@ -101,9 +113,9 @@ function ToConnections() {
       {copy.toConnections}
     </Link>
   );
-}
+};
 
-function InternalFields({ draft, setDraft }: Fields) {
+const InternalFields = ({ draft, setDraft }: Fields) => {
   const copy = useCopy(agentCopy);
   const { tenant } = useTenant();
   const models = useQuery(registry.models(tenant.id));
@@ -139,13 +151,13 @@ function InternalFields({ draft, setDraft }: Fields) {
       }}
     </Loaded>
   );
-}
+};
 
-function ExternalFields({
+const ExternalFields = ({
   harness,
   draft,
   setDraft,
-}: Fields & { harness: AgentHarness }) {
+}: Fields & { harness: AgentHarness }) => {
   const copy = useCopy(agentCopy);
   const { tenant } = useTenant();
   const personal = usesPersonalSignIn(tenant.kind);
@@ -229,4 +241,4 @@ function ExternalFields({
       }}
     </Loaded>
   );
-}
+};

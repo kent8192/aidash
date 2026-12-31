@@ -1,25 +1,30 @@
 //! Bind each attempt to the engine its Run may use now, before resolving any credential. Never put
 //! a key in an Agent's instructions or history.
 use super::{Runtime, tools};
-use crate::Store;
+use crate::{Store, identity};
 use aidash_application::{
 	Error, OutsideTx, Result,
 	coordination::{InferenceRoute, WorkspaceState},
+	model_calls::PlanRetry,
 	plugins::{Caller, PluginRepository},
-	ports::{NoProgress, WorkspaceRepository},
+	ports::{InferenceProgressSink, ModelProvider, NoProgress, WorkspaceRepository},
 	provider_access::{Access, Context, CredentialAccess, KeylessAccess, ProviderAccess, Source},
 	registry::{Payer, Subscription, TenantModel},
 };
+use aidash_capability::workspace_secret::SecretSubject;
 use aidash_domain::{
-	AgentEngine, ForbiddenReason, RunKind, TaskRun,
+	AgentEngine, ForbiddenReason, RunAuthority, RunKind, TaskRun, TenantId,
 	agent_plugin::{self, AgentPluginRef, LoadedPlugin, PluginFile},
-	ids::{AttemptId, PluginId},
+	identity::Principal,
+	ids::{AttemptId, ConnectionId, PluginId},
 	keyless::PermittedOrigins,
-	provider::InputFormat,
-	task::Actor,
+	provider::{InputFormat, ModelRequest, ModelResponse},
+	provider_credentials::Provider,
 };
 use aidash_harness::{Binding, Invocation, ToolOutcome};
+use aidash_integrations::inference::CapabilityIssuer;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
 pub(crate) fn origins() -> Result<KeylessAccess> {
@@ -56,11 +61,10 @@ fn model<'a>(state: &'a WorkspaceState, run: &TaskRun) -> Result<&'a TenantModel
 pub(crate) async fn plugin_package(
 	store: &Store,
 	outside: &mut OutsideTx,
-	run: &TaskRun,
+	auth: RunAuthority,
 	id: PluginId,
 ) -> Result<(LoadedPlugin, Vec<PluginFile>)> {
-	let auth = run.authority();
-	let by = Caller::Workspace(run.workspace_id, Actor::Run(run, &auth));
+	let by = Caller::Workspace(auth.workspace_id, Principal::Run(auth));
 	// The Registry shows a caller nothing but what belongs to the Tenant of the Workspace.
 	let plugin = PluginRepository::get(store, by, id).await?;
 	if plugin.id != id || !plugin.enabled || plugin.saved_by.is_none() {
@@ -74,33 +78,89 @@ pub(crate) async fn plugin_package(
 	Ok((loaded, files))
 }
 
+/// Tells the Tenant when a provider does not know the key of a Connection. The Runs that need it
+/// then wait until somebody connects it again, and nothing more is sent with the key.
+struct KeyWatch {
+	store: Store,
+	tenant: TenantId,
+	connection: ConnectionId,
+	bound_at: DateTime<Utc>,
+	provider: Arc<dyn ModelProvider>,
+}
+
+#[async_trait]
+impl ModelProvider for KeyWatch {
+	async fn infer(
+		&self,
+		outside: &mut OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+	) -> Result<ModelResponse> {
+		self.infer_attempt(outside, request, progress, &mut PlanRetry::default())
+			.await
+	}
+
+	async fn admit(&self, outside: &mut OutsideTx, retry: &mut PlanRetry) -> Result<()> {
+		self.provider.admit(outside, retry).await
+	}
+
+	async fn infer_attempt(
+		&self,
+		outside: &mut OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut PlanRetry,
+	) -> Result<ModelResponse> {
+		let answer = self
+			.provider
+			.infer_attempt(outside, request, progress, retry)
+			.await;
+		if answer.as_ref().is_err_and(Error::refuses_the_key) {
+			let told = self
+				.store
+				.connection_refused(outside, self.tenant, self.connection, self.bound_at)
+				.await;
+			// The Run has to settle its call all the same.
+			if let Err(error) = told {
+				tracing::warn!(tenant = %self.tenant, connection = %self.connection, %error,
+					"A refused key could not be marked");
+			}
+		}
+		answer
+	}
+}
+
 /// A distribution supplies its KMS-backed signer and metadata repository at startup.
 /// The broker path has no local key material reader and cannot fall back to one.
 pub(crate) static BROKER: std::sync::OnceLock<CredentialAccess> = std::sync::OnceLock::new();
 
 pub fn install_credential_broker(
-	endpoint: String,
-	issuer: String,
-	audience: String,
-	byok_project: String,
-	signer: Arc<dyn aidash_capability::TokenSigner>,
+	issuer: CapabilityIssuer,
 	repository: Arc<dyn aidash_application::provider_credentials::Repository>,
 ) -> Result<()> {
-	let issuer = aidash_integrations::inference::CapabilityIssuer::new(
-		endpoint,
-		issuer,
-		audience,
-		byok_project,
-		signer,
-	)?;
 	BROKER
-		.set(CredentialAccess {
-			keyless: origins()?,
-			repository,
-			reader: None,
-			issuer: Some(Arc::new(issuer)),
-		})
+		.set(brokered(issuer, repository)?)
 		.map_err(|_| Error::Conflict("Credential Broker is already configured".into()))
+}
+
+/// Model calls whose key only a Credential Broker can read.
+pub fn brokered(
+	issuer: CapabilityIssuer,
+	repository: Arc<dyn aidash_application::provider_credentials::Repository>,
+) -> Result<CredentialAccess> {
+	Ok(CredentialAccess {
+		keyless: origins()?,
+		repository,
+		reader: None,
+		issuer: Some(Arc::new(issuer)),
+	})
+}
+
+/// Whether the key behind `source` came from its provider when a person signed in there. Only the
+/// Credential Broker keeps those. What a person pasted is a secret of the Tenant, which
+/// [`identity::model_access`] spends.
+pub(crate) fn is_issued(source: &Source) -> bool {
+	matches!(source, Source::Tenant { provider } if Provider::authorized(provider).is_some())
 }
 
 struct AccessPolicy {
@@ -166,7 +226,7 @@ impl ProviderAccess for AccessPolicy {
 				}
 			})
 			.await?;
-		if matches!(source, Source::Tenant { .. })
+		if is_issued(source)
 			&& let Some(broker) = BROKER.get()
 		{
 			broker.check(outside, context, endpoint, source).await?;
@@ -186,7 +246,7 @@ impl ProviderAccess for AccessPolicy {
 		source: &Source,
 	) -> Result<Access> {
 		self.check(outside, context, endpoint, source).await?;
-		match source {
+		let provider = match source {
 			Source::Keyless => {
 				return self
 					.keyless
@@ -194,33 +254,24 @@ impl ProviderAccess for AccessPolicy {
 					.await;
 			}
 			Source::Plan { .. } => return Err(denied()),
-			Source::Tenant { .. } => {
-				if let Some(broker) = BROKER.get() {
-					return broker.resolve(outside, context, endpoint, source).await;
-				}
-			}
+			Source::Tenant { provider } => provider,
+		};
+		if is_issued(source)
+			&& let Some(broker) = BROKER.get()
+		{
+			return broker.resolve(outside, context, endpoint, source).await;
 		}
-		let url = reqwest::Url::parse(endpoint).map_err(|_| denied())?;
-		if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
-			return Err(denied());
-		}
-		let destination = url.host_str().ok_or_else(denied)?;
-		let (host, bearer) = crate::identity::credential(
+		let run = aidash_integrations::inference::run_subject(context)?;
+		identity::model_access(
 			&self.store,
 			outside,
 			context.tenant_id,
 			self.route.connection_id.ok_or_else(denied)?,
-			destination,
+			provider,
+			endpoint,
+			SecretSubject::Run(run),
 		)
-		.await?;
-		if host != destination {
-			return Err(denied());
-		}
-		Ok(Access {
-			endpoint: endpoint.to_owned(),
-			bearer,
-			keyless: None,
-		})
+		.await
 	}
 }
 
@@ -249,7 +300,7 @@ impl aidash_harness::Runtime for Runtime {
 		attempt: AttemptId,
 	) -> Result<Binding> {
 		let auth = run.authority();
-		let (tenant, model, plan, definition, mut instructions) = self
+		let (tenant, bound_at, model, plan, definition, mut instructions) = self
 			.store
 			.read_workspace(outside, auth.workspace_id, move |state, now| {
 				let run = state.admit(auth, now)?;
@@ -289,7 +340,7 @@ impl aidash_harness::Runtime for Runtime {
 						));
 					}
 				}
-				Ok((state.tenant.id, model, plan, definition, instructions))
+				Ok((state.tenant.id, now, model, plan, definition, instructions))
 			})
 			.await?;
 		let mut plugins = Vec::new();
@@ -297,7 +348,8 @@ impl aidash_harness::Runtime for Runtime {
 		if run.role_kind == RunKind::Participant {
 			for id in &definition.agent.uses.plugins {
 				let plugin_id: PluginId = id.parse().map_err(|_| denied())?;
-				let (plugin, _) = match plugin_package(&self.store, outside, run, plugin_id).await {
+				let (plugin, _) = match plugin_package(&self.store, outside, auth, plugin_id).await
+				{
 					Ok(package) => package,
 					// An Administrator turned it off, or removed it.
 					Err(Error::NotFound(_)) => continue,
@@ -312,7 +364,7 @@ impl aidash_harness::Runtime for Runtime {
 					));
 				}
 				plugin_mcp_tools.extend(
-					super::pod_tools::list_plugin_mcp_tools(&self.store, outside, run, plugin_id)
+					super::pod_tools::list_plugin_mcp_tools(&self.store, outside, auth, plugin_id)
 						.await?,
 				);
 			}
@@ -357,12 +409,22 @@ impl aidash_harness::Runtime for Runtime {
 				route: route.clone(),
 				keyless: self.keyless.clone(),
 			};
-			aidash_integrations::inference::provider(
+			let provider = aidash_integrations::inference::provider(
 				self.clients.clone(),
 				model.definition.clone(),
 				Arc::new(policy),
 				context,
-			)?
+			)?;
+			match route.connection_id {
+				Some(connection) => Arc::new(KeyWatch {
+					store: self.store.clone(),
+					tenant,
+					connection,
+					bound_at,
+					provider,
+				}),
+				None => provider,
+			}
 		};
 		Ok(Binding {
 			route,
@@ -392,3 +454,6 @@ impl aidash_harness::Runtime for Runtime {
 		crate::acp::take_turn(&self.store, outside, turn).await
 	}
 }
+
+#[cfg(test)]
+mod tests;

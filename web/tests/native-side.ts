@@ -13,10 +13,10 @@ export const nativeCalls = (native: Native, name: string) =>
   native.asked.filter((command) => command.name === name);
 
 /** Opens every later document of `page` as the app does, at one server. */
-export async function insideDesktop(
+export const insideDesktop = async (
   page: Page,
   origin: string,
-): Promise<Native> {
+): Promise<Native> => {
   const home = { id: "home", name: "Home", origin };
   const native: Native = {
     settings: { profiles: [home], selected: home.id },
@@ -71,4 +71,4 @@ export async function insideDesktop(
     });
   });
   return native;
-}
+};

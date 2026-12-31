@@ -20,10 +20,10 @@ const dialog = (page: Page, name: string) => page.getByRole("dialog", { name });
 const switcher = (page: Page) =>
   page.getByRole("button", { name: /^Change Workspace/ });
 /** Opens a Workspace the way a person does. */
-async function moveTo(page: Page, name: RegExp) {
+const moveTo = async (page: Page, name: RegExp) => {
   await switcher(page).click();
   await page.getByRole("dialog").getByRole("link", { name }).click();
-}
+};
 
 test.describe("signing in", () => {
   test.use({ leavesFor: "id.example.test" });

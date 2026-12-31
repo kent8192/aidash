@@ -1,4 +1,5 @@
 //! Responses API transport for ChatGPT plans and OpenRouter Provider Credentials.
+//! OpenAI's own API reads its stream here as well (see [`super::direct`]).
 //!
 //! Plan usage requires `stream: true` and `store: false` and keeps no
 //! conversation state, so every request carries the whole projected context
@@ -22,6 +23,7 @@ use aidash_domain::{
 		ContentPart, ModelRequest, ModelResponse, ToolCall,
 		progress::{InferenceProgress, MAX_PROGRESS_ITEM_BYTES},
 		usage::{ProviderCost, ReportedUsage},
+		wire::ResponsesRoute,
 	},
 };
 use async_trait::async_trait;
@@ -405,7 +407,7 @@ impl ResponsesProvider {
 				)));
 			}
 		}
-		let salt = salt_line(self, request)?;
+		let salt = salt_line(self.cache_salt.as_ref(), request)?;
 		// Plan usage keeps a Run's requests on the machine that holds its cache
 		// only when each one names the Run in a `session-id` header. A body
 		// `prompt_cache_key` alone changed nothing in the #1188 measurements;
@@ -434,7 +436,7 @@ impl ResponsesProvider {
 			&aidash_domain::provider::wire::ResponsesWireControls {
 				model: &self.config.model_id,
 				salt: salt.as_deref(),
-				is_plan: true,
+				route: ResponsesRoute::Plan,
 				provider_tools: &request.provider_tools,
 				reasoning_passback: self.config.reasoning_passback(),
 				reasoning_effort: self.config.reasoning_effort,
@@ -518,7 +520,13 @@ impl ResponsesProvider {
 				metrics::histogram!("aidash_model_response_headers_seconds")
 					.record(started.elapsed().as_secs_f64());
 				if response.status().is_success() {
-					return Ok(Ok(read_stream(response, progress, stall, false).await));
+					return Ok(Ok(read_stream(
+						response,
+						progress,
+						stall,
+						ResponsesRoute::Plan,
+					)
+					.await));
 				}
 				let status = response.status().as_u16();
 				let body = crate::response::json::<Value>(response, 16_384).await.ok();
@@ -644,7 +652,7 @@ impl ResponsesProvider {
 			.as_mut()
 			.expect("inference context")
 			.provider_tools = provider_tools.clone();
-		let salt = salt_line(self, request)?;
+		let salt = salt_line(self.cache_salt.as_ref(), request)?;
 		let session = super::routing_session(self.cache_salt.as_ref(), request)?;
 		let media_routes = super::verified_routes(
 			outside,
@@ -674,7 +682,7 @@ impl ResponsesProvider {
 			&aidash_domain::provider::wire::ResponsesWireControls {
 				model: &self.config.model_id,
 				salt: salt.as_deref(),
-				is_plan: false,
+				route: ResponsesRoute::OpenRouter,
 				provider_tools: &provider_tools,
 				reasoning_passback: false,
 				reasoning_effort: self.config.reasoning_effort,
@@ -763,7 +771,7 @@ impl ResponsesProvider {
 					.await);
 				}
 				if streaming {
-					read_stream(response, progress, stall, true).await
+					read_stream(response, progress, stall, ResponsesRoute::OpenRouter).await
 				} else {
 					parse_response(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?)
 				}
@@ -822,21 +830,21 @@ fn responses_controls_envelope(
 /// Resolve the Workspace Cache Salt line before any provider traffic: a deployment
 /// without the requested key version sends nothing rather than an unsalted
 /// request.
-fn salt_line(provider: &ResponsesProvider, request: &ModelRequest) -> Result<Option<String>> {
+pub(super) fn salt_line(
+	keys: Option<&CacheSaltKeys>,
+	request: &ModelRequest,
+) -> Result<Option<String>> {
 	request
 		.cache_scope
 		.as_ref()
 		.map(|scope| {
-			provider
-				.cache_salt
-				.as_ref()
-				.ok_or_else(|| {
-					Error::Invalid(format!(
-						"Cache Salt Key v{} is not configured on this deployment",
-						scope.key_version
-					))
-				})?
-				.line(scope)
+			keys.ok_or_else(|| {
+				Error::Invalid(format!(
+					"Cache Salt Key v{} is not configured on this deployment",
+					scope.key_version
+				))
+			})?
+			.line(scope)
 		})
 		.transpose()
 }
@@ -852,11 +860,11 @@ fn parse_response(body: &[u8]) -> Result<ModelResponse> {
 	let cost = super::provider_cost(body);
 	match value["status"].as_str() {
 		Some("incomplete") => incomplete(&value, cost, true),
-		Some("failed") => Err(openrouter_stream_failure(
+		Some("failed") => Err(key_stream_failure(
 			value.get("error"),
 			value.get("error_type"),
 		)),
-		_ if value.get("error").is_some_and(Value::is_object) => Err(openrouter_stream_failure(
+		_ if value.get("error").is_some_and(Value::is_object) => Err(key_stream_failure(
 			value.get("error"),
 			value.get("error_type"),
 		)),
@@ -866,7 +874,7 @@ fn parse_response(body: &[u8]) -> Result<ModelResponse> {
 
 /// Token metrics match the Chat Completions path: a billed response counts,
 /// a failure with no reported usage does not.
-fn record_token_metrics(result: &Result<ModelResponse>, family: &'static str) {
+pub(super) fn record_token_metrics(result: &Result<ModelResponse>, family: &'static str) {
 	if let Some(usage) = super::billed_usage(result) {
 		for (direction, tokens) in [
 			("input", usage.reported.input_tokens),
@@ -886,12 +894,13 @@ fn record_token_metrics(result: &Result<ModelResponse>, family: &'static str) {
 	}
 }
 
-async fn read_stream(
+pub(super) async fn read_stream(
 	mut response: reqwest::Response,
 	progress: &dyn InferenceProgressSink,
 	stall: std::time::Duration,
-	openrouter: bool,
+	route: ResponsesRoute,
 ) -> Result<ModelResponse> {
+	let openrouter = route == ResponsesRoute::OpenRouter;
 	let untyped = !response
 		.headers()
 		.contains_key(reqwest::header::CONTENT_TYPE);
@@ -907,19 +916,15 @@ async fn read_stream(
 			return Err(Error::upstream(
 				Service::ModelProvider,
 				"call model provider",
-				if openrouter {
-					"Responses API answered without an event stream"
-				} else {
+				if route == ResponsesRoute::Plan {
 					"ChatGPT plan usage answered without an event stream"
+				} else {
+					"Responses API answered without an event stream"
 				},
 			));
 		}
 	}
-	let mut assembler = if openrouter {
-		Assembler::openrouter(progress, MAX_RESPONSE_BYTES)
-	} else {
-		Assembler::new(progress, MAX_RESPONSE_BYTES)
-	};
+	let mut assembler = Assembler::new(progress, MAX_RESPONSE_BYTES, route);
 	let mut last_data = tokio::time::Instant::now();
 	while !assembler.done() {
 		let chunk = tokio::time::timeout_at(last_data + stall, response.chunk())
@@ -942,8 +947,8 @@ async fn read_stream(
 pub(crate) struct Assembler<'a> {
 	progress: &'a dyn InferenceProgressSink,
 	limit: usize,
-	/// OpenRouter reports usage cost and uses its own failure table.
-	openrouter: bool,
+	/// OpenRouter reports usage cost, and a plan has its own failure table.
+	route: ResponsesRoute,
 	line: Vec<u8>,
 	pending_cr: bool,
 	at_start: bool,
@@ -956,19 +961,15 @@ pub(crate) struct Assembler<'a> {
 }
 
 impl<'a> Assembler<'a> {
-	pub(crate) fn new(progress: &'a dyn InferenceProgressSink, limit: usize) -> Self {
-		Self::with_mode(progress, limit, false)
-	}
-
-	pub(crate) fn openrouter(progress: &'a dyn InferenceProgressSink, limit: usize) -> Self {
-		Self::with_mode(progress, limit, true)
-	}
-
-	fn with_mode(progress: &'a dyn InferenceProgressSink, limit: usize, openrouter: bool) -> Self {
+	pub(crate) fn new(
+		progress: &'a dyn InferenceProgressSink,
+		limit: usize,
+		route: ResponsesRoute,
+	) -> Self {
 		Self {
 			progress,
 			limit,
-			openrouter,
+			route,
 			line: Vec::new(),
 			pending_cr: false,
 			at_start: true,
@@ -1093,9 +1094,10 @@ impl<'a> Assembler<'a> {
 			)
 		})?;
 		let kind = event["type"].as_str().unwrap_or_default();
+		let openrouter = self.route == ResponsesRoute::OpenRouter;
 		// OpenRouter also emits `response.content_part.delta` for text.
 		let text_delta = kind == "response.output_text.delta"
-			|| (self.openrouter && kind == "response.content_part.delta");
+			|| (openrouter && kind == "response.content_part.delta");
 		let output_delta = text_delta
 			|| kind == "response.function_call_arguments.delta"
 			|| (kind.starts_with("response.reasoning") && kind.ends_with(".delta"));
@@ -1152,49 +1154,42 @@ impl<'a> Assembler<'a> {
 			// OpenRouter names its terminal success event `response.done` in
 			// parts of its documentation; accept both spellings.
 			"response.completed" => {
-				let cost = self
-					.openrouter
+				let cost = openrouter
 					.then(|| super::response_provider_cost(data))
 					.flatten();
-				self.finished = Some(completed_with_cost(
-					&event["response"],
-					cost,
-					self.openrouter,
-				));
+				self.finished = Some(completed_with_cost(&event["response"], cost, openrouter));
 			}
-			"response.done" if self.openrouter => {
-				let cost = self
-					.openrouter
+			"response.done" if openrouter => {
+				let cost = openrouter
 					.then(|| super::response_provider_cost(data))
 					.flatten();
 				self.finished = Some(completed_with_cost(&event["response"], cost, true));
 			}
 			"response.incomplete" => {
 				let response = &event["response"];
-				let cost = self
-					.openrouter
+				let cost = openrouter
 					.then(|| super::response_provider_cost(data))
 					.flatten();
-				self.finished = Some(incomplete(response, cost, self.openrouter));
+				self.finished = Some(incomplete(response, cost, openrouter));
 			}
 			"response.failed" => {
 				let error = event.pointer("/response/error").cloned();
-				self.finished = Some(Err(if self.openrouter {
-					openrouter_stream_failure(error.as_ref(), event.pointer("/response/error_type"))
-				} else {
+				self.finished = Some(Err(if self.route == ResponsesRoute::Plan {
 					stream_failure(error.as_ref())
+				} else {
+					key_stream_failure(error.as_ref(), event.pointer("/response/error_type"))
 				}));
 			}
 			"error" => {
-				self.finished = Some(Err(if self.openrouter {
-					openrouter_stream_failure(event.get("error").or(Some(&event)), None)
-				} else {
+				self.finished = Some(Err(if self.route == ResponsesRoute::Plan {
 					stream_failure(
 						event
 							.get("error")
 							.filter(|error| error.is_object())
 							.or(Some(&event)),
 					)
+				} else {
+					key_stream_failure(event.get("error").or(Some(&event)), None)
 				}));
 			}
 			// Lifecycle, reasoning and other events are liveness only.
@@ -1273,10 +1268,10 @@ fn stream_failure(error: Option<&Value>) -> Error {
 	}
 }
 
-/// An OpenRouter failure that arrived after the stream opened. It is mapped
-/// like a rejected request, but nothing is replayed because progress was
-/// already shown.
-fn openrouter_stream_failure(error: Option<&Value>, error_type: Option<&Value>) -> Error {
+/// A failure that arrived after the stream of a call with an API key opened. It
+/// is mapped like a rejected request, but nothing is replayed because progress
+/// was already shown.
+fn key_stream_failure(error: Option<&Value>, error_type: Option<&Value>) -> Error {
 	let mut body = error.map(|error| json!({"error": error}));
 	// A failed Responses object carries OpenRouter's canonical `error_type`
 	// beside `error`. Move it where Chat places it so both wires classify alike.
@@ -1309,7 +1304,7 @@ fn openrouter_stream_failure(error: Option<&Value>, error_type: Option<&Value>) 
 				Some("context_length_exceeded") => 400,
 				Some("payload_too_large") => 413,
 				_ => match code.and_then(Value::as_str) {
-					Some("rate_limit_exceeded") => 429,
+					Some("rate_limit_exceeded" | "insufficient_quota") => 429,
 					Some(code) if code.ends_with("_unavailable") => 503,
 					_ if body.as_ref().is_some_and(super::context_overflow) => 400,
 					_ => 502,

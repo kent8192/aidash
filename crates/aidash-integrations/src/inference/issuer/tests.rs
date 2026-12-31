@@ -1,8 +1,22 @@
 use super::*;
 use crate::inference::{call_context, discovery_context, run_context};
-use aidash_capability::{InMemorySigner, PublicKeys, RunSubject, SignError};
+use aidash_application::provider_access::ConfiguratorTurn;
+use aidash_capability::{InMemorySigner, PublicKeys, RunSubject, SignError, TurnSubject};
 use aidash_domain::provider_credentials::{Provider, State};
 use secrecy::ExposeSecret;
+
+/// The answer of the Configurator that `run` would be, with everything else as it was.
+fn as_turn(run: &Context) -> Context {
+	Context {
+		workspace_id: None,
+		run: None,
+		turn: Some(ConfiguratorTurn {
+			session: Uuid::new_v4(),
+			message: Uuid::new_v4(),
+		}),
+		..run.clone()
+	}
+}
 
 fn issuer(signer: Arc<dyn TokenSigner>) -> CapabilityIssuer {
 	CapabilityIssuer::new(
@@ -104,7 +118,7 @@ async fn broker_authenticates_the_same_run_attempt_for_discovery_and_chat() {
 			.unwrap();
 		assert_eq!(claims.sub, expected);
 		assert_eq!(claims.tenant_id, credential.tenant_id);
-		assert_eq!(claims.workspace_id, run.workspace_id.get());
+		assert_eq!(claims.workspace_id, Some(run.workspace_id.get()));
 		assert_eq!(claims.credential, credential.id);
 		assert_eq!(claims.version, "19");
 		assert_eq!(claims.data_protection, DataProtectionRequirement::Zdr);
@@ -144,7 +158,6 @@ async fn mismatched_grants_are_refused_before_signing_and_signer_failure_returns
 	wrong_pin.pinned_version = Some(format!("{}/versions/latest", credential.secret_resource));
 	let mut other_tenant = credential.clone();
 	other_tenant.tenant_id = Uuid::new_v4().into();
-	// A Configurator's turn has no Workspace that a token could name.
 	let mut no_workspace = valid.clone();
 	no_workspace.workspace_id = None;
 	no_workspace.run = None;
@@ -167,4 +180,107 @@ async fn mismatched_grants_are_refused_before_signing_and_signer_failure_returns
 		));
 	})
 	.await;
+}
+
+#[tokio::test]
+async fn the_server_signs_for_the_configurator_and_for_nothing_else() {
+	let signer = Arc::new(InMemorySigner::new("server".into(), [9; 32]));
+	let mut keys = PublicKeys::default();
+	keys.insert(signer.kid().into(), signer.public_key());
+	let worker = issuer(signer.clone());
+	let server = issuer(signer).for_configurator();
+	let call = Uuid::new_v4();
+	let (run, credential) = request(call);
+	let chat = as_turn(&run);
+	let turn = chat.turn.unwrap();
+	let discovery = discovery_context(&chat, "anthropic/model").unwrap();
+	OutsideTx::test_root(async |outside| {
+		for (scope, operation) in [(&discovery, Operation::Discovery), (&chat, Operation::Chat)] {
+			let access = server.mint(outside, scope, &credential).await.unwrap();
+			let now = chrono::Utc::now().timestamp() as u64;
+			let token = access.bearer.expose_secret();
+			let claims = keys
+				.verify_configurator(token, "worker", "test", now)
+				.unwrap();
+			assert_eq!(
+				claims.sub,
+				TokenSubject::Configurator(TurnSubject {
+					tenant_id: credential.tenant_id,
+					session: turn.session,
+					turn: turn.message,
+					call,
+				})
+			);
+			assert_eq!(claims.workspace_id, None);
+			assert_eq!(claims.credential, credential.id);
+			assert_eq!(claims.ops, [operation]);
+			// Nobody can take it for a call of a Run.
+			assert!(keys.verify(token, "worker", "test", now).is_err());
+		}
+
+		let maintenance = Context {
+			run: None,
+			maintenance: Some(Maintenance::ScriptTool),
+			inference: run.inference.clone().map(|scope| Inference {
+				cache_breakpoints: false,
+				extended_cache_ttl: false,
+				..scope
+			}),
+			..run.clone()
+		};
+		assert!(
+			worker
+				.mint(outside, &maintenance, &credential)
+				.await
+				.is_ok()
+		);
+		let mut unbounded = chat.clone();
+		unbounded.inference.as_mut().unwrap().max_output_tokens = None;
+		let mut embedding = chat.clone();
+		let scope = embedding.inference.as_mut().unwrap();
+		scope.operations = vec![Operation::Embeddings];
+		(scope.cache_breakpoints, scope.extended_cache_ttl) = (false, false);
+		let in_a_workspace = Context {
+			workspace_id: run.workspace_id,
+			..chat.clone()
+		};
+		let of_a_run = Context {
+			turn: chat.turn,
+			..run.clone()
+		};
+		let unpinned = Context {
+			provider_credential_id: None,
+			..chat.clone()
+		};
+		for (issuer, context) in [
+			(&server, &run),
+			(&server, &maintenance),
+			(&server, &unbounded),
+			(&server, &embedding),
+			(&server, &in_a_workspace),
+			(&server, &of_a_run),
+			(&server, &unpinned),
+			(&worker, &chat),
+			(&worker, &of_a_run),
+		] {
+			assert!(matches!(
+				issuer.mint(outside, context, &credential).await,
+				Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+			));
+		}
+	})
+	.await;
+}
+
+/// The admitted model and the reservation of an answer hold for each of its calls.
+#[test]
+fn an_answer_keeps_its_model_and_its_call() {
+	let (run, _) = request(Uuid::new_v4());
+	let turn = as_turn(&run);
+	assert!(discovery_context(&turn, "anthropic/other").is_err());
+	let mut uncounted = turn.clone();
+	uncounted.inference.as_mut().unwrap().call = None;
+	assert!(discovery_context(&uncounted, "anthropic/model").is_err());
+	let scope = discovery_context(&turn, "anthropic/model").unwrap();
+	assert_eq!(scope.inference.unwrap().call, run.inference.unwrap().call);
 }

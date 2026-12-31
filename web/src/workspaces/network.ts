@@ -19,16 +19,16 @@ export const packageRegistries = [
   "index.rubygems.org",
 ];
 
-export function modeOf({ allow_all, hosts }: AllowedHosts): NetworkMode {
+export const modeOf = ({ allow_all, hosts }: AllowedHosts): NetworkMode => {
   return allow_all ? "all" : hosts.length > 0 ? "allowlist" : "none";
-}
+};
 /** One host per line, each of them once and in lower case as the server keeps it. */
-export function parseHosts(text: string): string[] {
+export const parseHosts = (text: string): string[] => {
   const hosts = text.split("\n").map((line) => line.trim().toLowerCase());
   return [...new Set(hosts.filter(Boolean))];
-}
+};
 /** A host name, or `*.` before one; never a scheme, port or path. */
-export function isHost(entry: string): boolean {
+export const isHost = (entry: string): boolean => {
   const name = entry.replace(/^\*\./, "");
   return (
     name.length <= 253 &&
@@ -36,16 +36,19 @@ export function isHost(entry: string): boolean {
       .split(".")
       .every((label) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
   );
-}
-export function networkOf(mode: NetworkMode, text: string): AllowedHosts {
+};
+export const networkOf = (mode: NetworkMode, text: string): AllowedHosts => {
   return {
     allow_all: mode === "all",
     hosts: mode === "allowlist" ? parseHosts(text) : [],
   };
-}
-export function sameNetwork(left: AllowedHosts, right: AllowedHosts): boolean {
+};
+export const sameNetwork = (
+  left: AllowedHosts,
+  right: AllowedHosts,
+): boolean => {
   return (
     left.allow_all === right.allow_all &&
     left.hosts.join("\n") === right.hosts.join("\n")
   );
-}
+};

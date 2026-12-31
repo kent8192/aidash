@@ -1,0 +1,83 @@
+use super::*;
+use crate::{
+	database::{test_database::pool_of, test_root},
+	testing::{connect, in_tenant, tenant_of, workspace},
+};
+use aidash_application::registry::{ConnectionState, INFERENCE};
+use chrono::TimeDelta;
+use uuid::Uuid;
+
+/// A provider that answers every call with this status.
+struct Refuses(u16);
+
+#[async_trait]
+impl ModelProvider for Refuses {
+	async fn infer(
+		&self,
+		_: &mut OutsideTx,
+		_: ModelRequest,
+		_: &dyn InferenceProgressSink,
+	) -> Result<ModelResponse> {
+		Err(Error::ProviderRejected {
+			status: self.0,
+			reason: "upstream rejected the request".into(),
+		})
+	}
+}
+
+/// Without this a Run goes on asking with a key that nobody knows, and no person hears of it.
+#[rstest::rstest]
+#[case::the_key(401, 0, ConnectionState::NeedsReconnection)]
+#[case::the_model(404, 0, ConnectionState::Active)]
+#[case::a_key_that_was_replaced_meanwhile(401, 1, ConnectionState::Active)]
+#[tokio::test]
+async fn a_key_that_a_provider_refuses_is_not_sent_again(
+	#[case] status: u16,
+	#[case] seconds_before_the_key: i64,
+	#[case] state: ConnectionState,
+) {
+	let (database, store, ws, _) = workspace().await;
+	let mut worker = store.clone();
+	worker.pool = pool_of(&database, "aidash_worker", 2).await;
+	test_root(async |outside| {
+		let connection = ConnectionId::from(Uuid::new_v4());
+		connect(
+			&store,
+			outside,
+			ws,
+			connection,
+			"api.anthropic.com",
+			INFERENCE,
+		)
+		.await;
+		let key_given_at = in_tenant(&store, outside, ws, move |tenant, _| {
+			Ok(tenant.registry.connection(connection)?.updated_at)
+		})
+		.await;
+		let watch = KeyWatch {
+			tenant: tenant_of(&store, outside, ws).await,
+			store: worker.clone(),
+			connection,
+			bound_at: key_given_at - TimeDelta::seconds(seconds_before_the_key),
+			provider: Arc::new(Refuses(status)),
+		};
+		let answer = watch
+			.infer_attempt(
+				outside,
+				ModelRequest::default(),
+				&NoProgress,
+				&mut PlanRetry::default(),
+			)
+			.await;
+		assert!(
+			matches!(answer, Err(Error::ProviderRejected { status: told, .. }) if told == status)
+		);
+		let now = in_tenant(&store, outside, ws, move |tenant, _| {
+			Ok(tenant.registry.connection(connection)?.state)
+		})
+		.await;
+		assert_eq!(now, state);
+	})
+	.await;
+	worker.pool.close().await;
+}

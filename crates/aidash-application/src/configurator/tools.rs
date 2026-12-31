@@ -1,7 +1,7 @@
 //! What the Configurator can do. [`catalog`] is all of it, whichever engine asks.
 use super::{
 	ActionCard, Configurator, ConfiguratorDiff, ConfiguratorRepository, PurgeTarget, TargetKind,
-	administrator, view,
+	administrator, drafts::DraftChange, view,
 };
 use crate::{
 	Error, OutsideTx, Result,
@@ -13,8 +13,8 @@ use crate::{
 	workspaces::Settings,
 };
 use aidash_domain::{
-	PluginSource, TenantId, WorkspaceAccessMode, WorkspaceId, WorkspaceSlug,
-	agent_plugin::check::TrialCall,
+	PluginSource, TenantId, TenantPlugin, WorkspaceAccessMode, WorkspaceId, WorkspaceSlug,
+	agent_plugin::{CheckReport, check::TrialCall},
 	egress::AllowedHosts,
 	ids::{DutyId, IdentityId, PluginId},
 	provider::ToolSpec,
@@ -91,11 +91,13 @@ tools! {
 	/// Read other tables, run something in isolation or change a Workspace.
 	OutsideCall {
 		"registry_list" => List(ListArguments):
-			"Look up what the Tenant has, with the ids that the other tools take. With `name` one item comes in full, such as the instructions of an Agent or the code of a Script.",
+			"Look up what the Tenant has, with the ids that the other tools take. With `name` one item comes in full, such as the instructions of an Agent, the code of a Script or the files of a Plugin.",
 		"script_upsert" => Script(ScriptArguments):
 			"Test a Script tool in isolation and save it if all test cases pass. A Script of the same name gets a new version.",
+		"plugin_files_write" => PluginDraft(DraftChange):
+			"Write files of an Agent Plugin, with its Skills and MCP servers, into a draft of this conversation. Nobody can use a draft. As soon as it can be tested, this answers a `source` for `plugin_register_and_test`. Never write a Secret into a file.",
 		"plugin_register_and_test" => Plugin(PluginArguments):
-			"Copy an Agent Plugin into the Registry and test the copy in isolation. Agents can use it only after `plugin_set_enabled`.",
+			"Test an Agent Plugin in isolation and keep a copy of it in the Registry. A draft is kept only if it passes. Agents can use the Plugin only after `plugin_set_enabled`.",
 		"plugin_set_enabled" => PluginSwitch(PluginSwitch):
 			"Let Agents use a Plugin of the Registry, or stop that.",
 		"workspace_update" => WorkspaceUpdate(WorkspaceChange):
@@ -244,6 +246,7 @@ pub(super) struct ScriptArguments {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PluginArguments {
+	/// Where the Plugin comes from. An `authored` one is a draft of this conversation.
 	source: PluginSource,
 	/// Where an Artifact is. The other kinds of source have no Workspace.
 	#[serde(default)]
@@ -529,12 +532,20 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		outside: &mut OutsideTx,
 		tenant: TenantId,
 		person: IdentityId,
+		session: Uuid,
 		call: OutsideCall,
 	) -> Result<Effect> {
 		match call {
+			OutsideCall::PluginDraft(change) => {
+				self.write_plugin(outside, tenant, person, session, change)
+					.await
+			}
 			OutsideCall::List(wanted) => self.list(outside, tenant, person, wanted).await,
 			OutsideCall::Script(new) => self.save_script(outside, tenant, person, new).await,
-			OutsideCall::Plugin(new) => self.test_plugin(outside, tenant, person, new).await,
+			OutsideCall::Plugin(new) => {
+				self.test_plugin(outside, tenant, person, session, new)
+					.await
+			}
 			OutsideCall::PluginSwitch(PluginSwitch { plugin_id, enabled }) => {
 				let by = self.access(outside, tenant, person).await?;
 				let former = self.plugins.get(Caller::Tenant(by), plugin_id).await?;
@@ -567,8 +578,22 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		let by = self.access(outside, tenant, person).await?;
 		let items: Vec<Value> = match kind {
 			ListKind::Plugins => {
-				let rows = self.plugins.list(Caller::Tenant(by)).await?;
-				rows.iter().map(view::plugin).collect()
+				let mut rows = self.plugins.list(Caller::Tenant(by)).await?;
+				// Packages can share a name. People mean the one that came last.
+				rows.sort_by_key(|row| std::cmp::Reverse((row.created_at, row.id)));
+				if let Some(named) = &name
+					&& let Some(row) = rows
+						.iter()
+						.find(|row| row.package.name.as_str() == named.trim())
+				{
+					let files = self
+						.plugins
+						.pinned_files(outside, Caller::Tenant(by), row)
+						.await?;
+					vec![view::plugin_with(row, &files)]
+				} else {
+					rows.iter().map(view::plugin).collect()
+				}
 			}
 			ListKind::Scripts => newest(self.scripts.list(by).await?)
 				.iter()
@@ -581,7 +606,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 					Default::default()
 				};
 				self.repository
-					.transact_tenant(outside, tenant, move |state, _| {
+					.read_tenant(outside, tenant, move |state, _| {
 						administrator(state, person)?;
 						let registry = &state.registry;
 						Ok(match kind {
@@ -698,9 +723,40 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		outside: &mut OutsideTx,
 		tenant: TenantId,
 		person: IdentityId,
+		session: Uuid,
 		new: PluginArguments,
 	) -> Result<Effect> {
 		let by = self.access(outside, tenant, person).await?;
+		let known = self.plugins.list(Caller::Tenant(by)).await?;
+		let tested = match &new.source {
+			// The Registry may have the very files already, from here or from elsewhere.
+			PluginSource::Authored { digest } => {
+				match known.iter().find(|row| row.package.digest == *digest) {
+					Some(row) => Some(row.id),
+					None => {
+						let files = self.drafted(outside, by, session, digest).await?;
+						let (kept, report) = plugins::author(
+							outside,
+							self.plugins,
+							self.trials,
+							by,
+							&files,
+							new.trial,
+						)
+						.await?;
+						return Ok(match kept {
+							Some(row) => plugin_tested(None, &row, &report),
+							None => Effect::told(json!({
+								"message": "The draft did not pass, so the Registry has no copy of it. Repair the files and test the new source.",
+								"passed": false,
+								"report": report,
+							})),
+						});
+					}
+				}
+			}
+			_ => None,
+		};
 		let from = match new.workspace_id {
 			Some(id) => Some(
 				self.repository
@@ -709,40 +765,26 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 			),
 			None => None,
 		};
-		let known = self.plugins.list(Caller::Tenant(by)).await?;
-		let plugin = plugins::pin(outside, self.plugins, by, new.source, from).await?;
+		let id = match tested {
+			Some(id) => id,
+			None => {
+				plugins::pin(outside, self.plugins, by, new.source, from)
+					.await?
+					.id
+			}
+		};
 		let report = plugins::test(
 			outside,
 			self.plugins,
 			self.trials,
 			by,
-			plugin.id,
+			id,
 			Needs::Everything(new.trial),
 		)
 		.await?;
-		let row = self.plugins.get(Caller::Tenant(by), plugin.id).await?;
-		let mut effect = Effect::changed(
-			TargetKind::Plugin,
-			plugin.id.to_string(),
-			&row.package.name.to_string(),
-			known
-				.iter()
-				.find(|known| known.id == plugin.id)
-				.map(view::plugin)
-				.as_ref(),
-			&view::plugin(&row),
-		);
-		effect.result = json!({
-			"message": if report.passed() {
-				"The copy in the Registry passed. Agents can use it once it is enabled."
-			} else {
-				"The copy is in the Registry, but it did not pass."
-			},
-			"id": plugin.id,
-			"passed": report.passed(),
-			"report": report,
-		});
-		Ok(effect)
+		let row = self.plugins.get(Caller::Tenant(by), id).await?;
+		let former = known.iter().find(|known| known.id == id);
+		Ok(plugin_tested(former, &row, &report))
 	}
 
 	async fn update_workspace(
@@ -755,7 +797,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		let slug = change.slug;
 		let id = self
 			.repository
-			.transact_tenant(outside, tenant, |state, _| {
+			.read_tenant(outside, tenant, |state, _| {
 				administrator(state, person)?;
 				state
 					.workspaces
@@ -787,6 +829,31 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 			})
 			.await
 	}
+}
+
+fn plugin_tested(
+	former: Option<&TenantPlugin>,
+	row: &TenantPlugin,
+	report: &CheckReport,
+) -> Effect {
+	let mut effect = Effect::changed(
+		TargetKind::Plugin,
+		row.id.to_string(),
+		row.package.name.as_str(),
+		former.map(view::plugin).as_ref(),
+		&view::plugin(row),
+	);
+	effect.result = json!({
+		"message": if report.passed() {
+			"The copy in the Registry passed. Agents can use it once it is enabled."
+		} else {
+			"The copy is in the Registry, but it did not pass."
+		},
+		"id": row.id,
+		"passed": report.passed(),
+		"report": report,
+	});
+	effect
 }
 
 /// The newest version of each Script.

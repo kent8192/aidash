@@ -67,13 +67,13 @@ const text = localized(
 );
 
 /** Whether an enabled Plugin keeps data, and what its Agents have saved. */
-export function PluginDataDialog({
+export const PluginDataDialog = ({
   plugin,
   close,
 }: {
   plugin: Plugin;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { tenant, administers } = useTenant();
@@ -110,16 +110,16 @@ export function PluginDataDialog({
       </Section>
     </Modal>
   );
-}
+};
 
 /** What one Agent saved in one Workspace, one of each at a time. */
-function SavedVersions({
+const SavedVersions = ({
   plugin,
   agents,
 }: {
   plugin: string;
   agents: Agent[];
-}) {
+}) => {
   const copy = useCopy(text);
   const { workspaces, workspace } = useTenant();
   const joined = orderWorkspaces(
@@ -165,9 +165,9 @@ function SavedVersions({
       />
     </>
   );
-}
+};
 
-function SavedData({
+const SavedData = ({
   ws,
   plugin,
   agent,
@@ -175,7 +175,7 @@ function SavedData({
   ws: string;
   plugin: string;
   agent: string;
-}) {
+}) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const client = useQueryClient();
@@ -268,4 +268,4 @@ function SavedData({
       )}
     </Loaded>
   );
-}
+};

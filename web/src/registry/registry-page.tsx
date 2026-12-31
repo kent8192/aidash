@@ -3,6 +3,7 @@ import { Boxes, MessageSquareCode, Plus } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { AgentDialog } from "../agents/agent-dialog";
 import { harnessNames } from "../agents/engine";
+import { useHarnesses } from "../agents/use-harnesses";
 import { SkillDialog } from "../agents/skill-dialog";
 import type { RegistryKind } from "../api/queries";
 import type { Plugin } from "../api/types";
@@ -48,7 +49,7 @@ import {
 import { useRegistry } from "./use-registry";
 
 /** Everything that the Tenant keeps for its Agents, in one list. */
-export function RegistryPage() {
+export const RegistryPage = () => {
   const copy = useCopy(registryCopy);
   const shell = useCopy(shellCopy);
   const { tenant, tenants, workspaces, administers } = useTenant();
@@ -58,6 +59,7 @@ export function RegistryPage() {
   const { entries, supply, lists } = useRegistry();
   const [query, setQuery] = useState("");
   const [adding, setAdding] = useState<RegistryKind>();
+  const harnesses = useHarnesses();
   const show = (next: Partial<RegistrySearch>) =>
     void navigate({
       search: (known) => ({ ...known, ...next }),
@@ -110,7 +112,9 @@ export function RegistryPage() {
               <p className="font-medium text-foreground">{copy.shared}</p>
               <p>
                 {copy.sharedBody(
-                  Object.values(harnessNames).join(copy.separator),
+                  harnesses
+                    .map((harness) => harnessNames[harness])
+                    .join(copy.separator),
                 )}
               </p>
             </Notice>
@@ -158,10 +162,10 @@ export function RegistryPage() {
       )}
     </>
   );
-}
+};
 
 /** Why the list under the search box has no rows. */
-function NothingShown({
+const NothingShown = ({
   kind,
   query,
   entries,
@@ -171,7 +175,7 @@ function NothingShown({
   query: string;
   entries: RegistryEntry[];
   action: ReactNode;
-}) {
+}) => {
   const copy = useCopy(registryCopy);
   if (findEntries(entries, query, kind).length > 0) return null;
   return kind && findEntries(entries, "", kind).length === 0 ? (
@@ -179,13 +183,13 @@ function NothingShown({
   ) : (
     <Hint role="status">{copy.nothingFound}</Hint>
   );
-}
+};
 
 const headingClass =
   "px-1.5 py-2 text-xs font-semibold text-muted-foreground bg-background";
 
 /** The rows, with what keeps something from working before all others. */
-function EntryList({
+const EntryList = ({
   entries,
   supply,
   kind,
@@ -197,7 +201,7 @@ function EntryList({
   kind: RegistryKind | undefined;
   item: string | undefined;
   open: (id: string | undefined) => void;
-}) {
+}) => {
   const copy = useCopy(registryCopy);
   const changed = useChangedItems();
   if (entries.length === 0) return null;
@@ -233,16 +237,16 @@ function EntryList({
     ...entries.filter((entry) => !urgent.includes(entry)).map(row),
   ];
   return <RowList>{rows}</RowList>;
-}
+};
 
 /** Adds something: by asking the Configurator, or with a form. */
-function AddButton({
+const AddButton = ({
   kind,
   start,
 }: {
   kind: RegistryKind | undefined;
   start: (chosen: RegistryKind) => void;
-}) {
+}) => {
   const copy = useCopy(registryCopy);
   const [menu, setMenu] = useState(false);
   if (kind)
@@ -289,19 +293,19 @@ function AddButton({
       </PopoverContent>
     </Popover>
   );
-}
+};
 
 /**
  * The form for whatever is being added. There is one for the whole screen,
  * because the button in an empty list goes away with the first item.
  */
-function Adding({
+const Adding = ({
   kind,
   close,
 }: {
   kind: RegistryKind | undefined;
   close: () => void;
-}) {
+}) => {
   const search = useSearch({ from: "/signed-in/t/$tenant/registry" });
   const navigate = useNavigate({ from: "/t/$tenant/registry" });
   const [added, setAdded] = useState<Plugin>();
@@ -333,4 +337,4 @@ function Adding({
       {added && <TestDialog plugin={added} close={() => setAdded(undefined)} />}
     </>
   );
-}
+};

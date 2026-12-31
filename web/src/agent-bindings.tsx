@@ -88,12 +88,12 @@ const text = localized<{
 
 const field = "default_tools";
 /** The default tools whose box the person cleared in the submitted form. */
-export function removedDefaults(form: FormData): string[] {
+export const removedDefaults = (form: FormData): string[] => {
   const kept = form.getAll(field);
   return defaults.filter((tool) => !kept.includes(tool));
-}
+};
 /** One box for each default tool, checked unless the Agent goes without it. */
-export function DefaultTools({ removed = [] }: { removed?: string[] }) {
+export const DefaultTools = ({ removed = [] }: { removed?: string[] }) => {
   const copy = useCopy(text);
   return (
     <fieldset className="grid min-w-0 gap-3">
@@ -114,4 +114,4 @@ export function DefaultTools({ removed = [] }: { removed?: string[] }) {
       </div>
     </fieldset>
   );
-}
+};

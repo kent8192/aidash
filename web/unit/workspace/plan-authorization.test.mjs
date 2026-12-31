@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { watchAuthorization } from "../../src/plan-authorization.ts";
 
-function fixture(t, handlers = {}) {
+const fixture = (t, handlers = {}) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
   const events = [];
   const exchanges = [];
@@ -41,12 +41,12 @@ function fixture(t, handlers = {}) {
       expired: () => events.push("expired"),
     },
   );
-  async function advance(ms = 2000) {
+  const advance = async (ms = 2000) => {
     t.mock.timers.tick(ms);
     await new Promise((resolve) => setImmediate(resolve));
-  }
+  };
   return { events, exchanges, flow, advance, completed };
-}
+};
 
 for (const first of ["paste", "receipt"]) {
   test(`a slow ${first} blocks the competing completion`, async (t) => {

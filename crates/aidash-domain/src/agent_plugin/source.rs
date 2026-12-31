@@ -1,8 +1,9 @@
 //! Where a Plugin copy came from. Whatever the source is, it names one copy for good, and the copy
 //! is loaded, checked and pinned in the same way (ADR 0289).
-use super::{AgentPluginRef, PluginFile, load};
+use super::{AgentPluginRef, PluginFile, load, tree_digest};
 use crate::artifact::{Artifact, ArtifactFile, ArtifactVersionRef};
 use crate::ids::{ArtifactId, TenantId, WorkspaceId};
+use crate::registry::rules::valid_digest;
 use crate::workspace::Access;
 use crate::{Error, ForbiddenReason, Result};
 use schemars::JsonSchema;
@@ -35,9 +36,18 @@ pub enum PluginSource {
 		artifact_id: ArtifactId,
 		version: i32,
 	},
+	/// Files that an Administrator wrote with the Tenant Configurator. `digest` is the one of the
+	/// package: the files are nowhere but in the Registry, so the same files are the same source.
+	Authored { digest: String },
 }
 
 impl PluginSource {
+	pub fn authored(files: &[PluginFile]) -> Self {
+		Self::Authored {
+			digest: tree_digest(files),
+		}
+	}
+
 	/// The package that `artifact` holds, to whoever is in `workspace`. `files` have to be exactly
 	/// the ones it was published with: a file that was lost or changed on the way is no part of
 	/// that version.
@@ -98,7 +108,13 @@ impl PluginSource {
 			Self::Artifact { version, .. } if *version < 1 => {
 				Err(invalid("Artifact versions start at 1"))
 			}
-			Self::Github { .. } | Self::Marketplace { .. } | Self::Artifact { .. } => Ok(()),
+			Self::Authored { digest } if !valid_digest(digest) => Err(invalid(
+				"an authored source is sha256: and 64 lowercase hex digits",
+			)),
+			Self::Github { .. }
+			| Self::Marketplace { .. }
+			| Self::Artifact { .. }
+			| Self::Authored { .. } => Ok(()),
 		}
 	}
 }
@@ -152,6 +168,7 @@ impl fmt::Display for PluginSource {
 				artifact_id,
 				version,
 			} => write!(f, "artifact://{artifact_id}/{version}"),
+			Self::Authored { digest } => write!(f, "authored://{digest}"),
 		}
 	}
 }
@@ -195,7 +212,7 @@ pub(super) fn invalid(reason: &str) -> Error {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::agent_plugin::{PLUGIN_SCHEMA, tree_digest};
+	use crate::agent_plugin::PLUGIN_SCHEMA;
 	use crate::ids::{ExecutionGeneration, RunId, TaskId};
 	use chrono::DateTime;
 	use rstest::rstest;

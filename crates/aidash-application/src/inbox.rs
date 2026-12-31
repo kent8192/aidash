@@ -83,7 +83,7 @@ pub async fn inbox(
 	let mut items = Vec::new();
 	for (tenant, _) in directory.identity_tenants(outside, person).await? {
 		let found = repository
-			.transact_tenant(outside, tenant.id, |state, _| state.attention(person))
+			.read_tenant(outside, tenant.id, |state, _| state.attention(person))
 			.await;
 		items.extend(still_open(found)?);
 		let workspaces = still_open(
@@ -94,7 +94,7 @@ pub async fn inbox(
 		for (workspace, is_member) in workspaces {
 			if is_member {
 				let found = repository
-					.transact(outside, workspace.id, |state, now| {
+					.read_workspace(outside, workspace.id, |state, now| {
 						state.attention(person, now)
 					})
 					.await;

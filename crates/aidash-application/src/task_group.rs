@@ -566,6 +566,41 @@ where
 	.expect("default cleanup owner has no supervisor")
 }
 
+/// Spawn a child root that runs to its end even if the caller is cancelled or
+/// its supervisor drains, because it holds the only copy of something, such as
+/// a rotated single-use token. Whoever drains the caller waits for it.
+///
+/// Its own supervisor never drains, so the children it needs to finish are
+/// still admitted after the caller's supervisor was sealed. A deadline of the
+/// caller ends the caller's wait, not this work.
+pub fn spawn_shielded_root<T>(
+	outside: &mut OutsideTx,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> IsolatedHandle<T>
+where
+	T: Send + 'static,
+{
+	outside.assert_current_task("spawn_shielded_root");
+	let registered = register_child(Some(&DrainSupervisor::new(1)), CancelPolicy::AwaitCleanup)
+		.expect("a fresh supervisor is open");
+	let parent = drain::current_disposal_hold();
+	let hold = registered.lease.as_ref().map(|lease| match &parent {
+		Some(parent) => lease.hold_with_parent(parent.clone()),
+		None => lease.hold(),
+	});
+	spawn_registered(
+		Inherited {
+			deadlines: None,
+			..Inherited::by_child(None)
+		},
+		registered,
+		(hold, parent),
+		lend_root(outside.root_check(), move |child, _cancel| work(child)),
+	)
+}
+
 /// Spawn an isolated child task with explicit Visibility Epoch and surviving
 /// abort-cleanup owner registration.
 pub fn try_spawn_isolated_with_context<F>(

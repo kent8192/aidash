@@ -31,6 +31,10 @@ pub(super) fn migration() -> Migration {
 					name: "tenant_models_name_key".into(),
 					columns: vec!["tenant_id".into(), "name".into()],
 				},
+				Constraint::Unique {
+					name: "tenant_models_tenant_id_key".into(),
+					columns: vec!["tenant_id".into(), "id".into()],
+				},
 				Constraint::ForeignKey {
 					name: "tenant_models_tenant_fkey".into(),
 					columns: vec!["tenant_id".into()],

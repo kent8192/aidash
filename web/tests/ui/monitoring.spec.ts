@@ -224,8 +224,19 @@ test.describe("with Runs that look stuck", () => {
     const failing = alert(page, "Tool keeps failing: Critic");
     await failing.getByRole("button", { name: "Ask Agent" }).click();
     const dialog = page.getByRole("dialog", { name: "Ask Critic" });
-    await dialog.getByLabel("Question").fill("What do you need?");
-    await dialog.getByRole("button", { name: "Send question" }).click();
+    const thread = dialog.getByRole("log", { name: "Messages with Critic" });
+    await expect(thread).toContainText("Paper 3 has no control group.");
+    // The Task is not open here, and its other Runs have their names still.
+    await expect(thread).toContainText("@Reader 1 did you check the appendix?");
+    const input = dialog.getByRole("textbox", { name: "Message" });
+    await expect(input).toHaveAttribute("placeholder", "Message @Critic…");
+    await input.fill("What do you need?");
+    await input.press("Enter");
+    await expect(thread.getByRole("article").last()).toContainText(
+      "@Critic What do you need?",
+    );
+    await expect(input).toHaveValue("");
+    await dialog.getByRole("button", { name: "Close" }).click();
     await expect(dialog).toHaveCount(0);
     expect(
       sentTo(world, "POST /api/workspaces/:ws/tasks/:task/messages"),

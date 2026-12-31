@@ -13,7 +13,7 @@ type Start =
   /** Something can do the work, but no Agent uses it yet. */
   | { kind: "make_agent"; engine: AgentEngine }
   | { kind: "set_up"; repair: Repair | null };
-export function startOf({
+export const startOf = ({
   agents,
   picked,
   supply,
@@ -22,7 +22,7 @@ export function startOf({
   /** Ids of the Agents that the person picked. Without any, all take part. */
   picked: string[];
   supply: EngineSupply;
-}): Start {
+}): Start => {
   const able = (some: Agent[]) =>
     some.filter(({ engine }) => engineObstacle(engine, supply) === null);
   const chosen = agents.filter(({ id }) => picked.includes(id));
@@ -42,4 +42,4 @@ export function startOf({
   return engine
     ? { kind: "make_agent", engine }
     : { kind: "set_up", repair: repairOf(agents, supply) };
-}
+};

@@ -8,8 +8,9 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { harnesses, harnessNames } from "../agents/engine";
+import { harnessNames } from "../agents/engine";
 import { EngineMark } from "../agents/engine-mark";
+import { useHarnesses } from "../agents/use-harnesses";
 import { api } from "../api/client";
 import { queries, refreshRegistry, registry } from "../api/queries";
 import type {
@@ -25,6 +26,7 @@ import { Input } from "../components/ui/input";
 import { AgentSignIn } from "../connections/agent-sign-in";
 import { signInCopy } from "../connections/copy";
 import {
+  bestModelOf,
   newModel,
   providerLimitNote,
   workingConnections,
@@ -35,7 +37,13 @@ import { SecretForm } from "../connections/secret-form";
 import { useTenant } from "../tenants/context";
 import { usesPersonalSignIn } from "../tenants/model";
 import { Field, localized, useCopy } from "../ui";
-import { freeName, providers, type ProviderId, type Repair } from "./model";
+import {
+  inferenceConnection,
+  providers,
+  renewable,
+  type ProviderId,
+  type Repair,
+} from "./model";
 
 const text = localized(
   {
@@ -47,7 +55,7 @@ const text = localized(
     renew: (connection: string) => `Update key for ${connection}`,
     renewBody: "The current credential is no longer valid",
     shared:
-      "In a Shared Tenant, all internal Models and External Agents bill through Registry API keys or gateways. Personal subscriptions are never used.",
+      "In a Shared Tenant, everything bills through Registry API keys or gateways. Personal subscriptions are never used.",
     signedIn: (name: string) => `Connected to ${name}.`,
     go: (name: string) => `Continue with ${name}`,
     provider: "Provider",
@@ -69,7 +77,7 @@ const text = localized(
     renew: (connection) => `${connection} のキーを更新`,
     renewBody: "登録済みの認証情報が失効しています",
     shared:
-      "共有テナントでは、内部モデルと外部エージェントの双方がレジストリの API キーまたはゲートウェイを使用します。個人契約は使用されません。",
+      "共有テナントでは、すべてレジストリの API キーまたはゲートウェイで課金されます。個人契約は使用されません。",
     signedIn: (name) => `${name} に接続済みです。`,
     go: (name) => `${name} で続行`,
     provider: "プロバイダ",
@@ -90,7 +98,7 @@ type Way = AgentHarness | "renew" | "key";
  * Gets the first engine of a Tenant to work, right where one is missing. A
  * Shared Tenant takes no person's own sign-in, so only a key is left there.
  */
-export function EngineSetup({
+export const EngineSetup = ({
   repair = null,
   ready,
 }: {
@@ -98,12 +106,13 @@ export function EngineSetup({
   repair?: Repair | null;
   /** Runs once there is an engine to go on with. */
   ready: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const words = useCopy(signInCopy);
   const { tenant } = useTenant();
   const id = useId();
   const personal = usesPersonalSignIn(tenant.kind);
+  const harnesses = useHarnesses();
   const broken = repair?.kind === "credential" ? repair.connection : null;
   const ways: Way[] = [
     ...(broken ? (["renew"] as const) : []),
@@ -177,15 +186,15 @@ export function EngineSetup({
       )}
     </div>
   );
-}
+};
 
-function OwnSignIn({
+const OwnSignIn = ({
   harness,
   ready,
 }: {
   harness: AgentHarness;
   ready: () => void;
-}) {
+}) => {
   const { tenant } = useTenant();
   const profiles = useQuery(queries.profiles(tenant.id));
   return (
@@ -199,10 +208,10 @@ function OwnSignIn({
       )}
     </Loaded>
   );
-}
+};
 
 /** Goes on by itself after a new sign-in, and asks before it takes an old one. */
-function SignInStep({
+const SignInStep = ({
   harness,
   profile,
   ready,
@@ -210,7 +219,7 @@ function SignInStep({
   harness: AgentHarness;
   profile: ExternalAgentProfile | null;
   ready: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const name = harnessNames[harness];
   const active = profile?.state === "active";
@@ -233,42 +242,54 @@ function SignInStep({
       </div>
     );
   return <AgentSignIn harness={harness} profile={profile} />;
-}
+};
 
-function KeyForm({ ready }: { ready: () => void }) {
+export const KeyForm = ({
+  ready,
+  keyOnly = false,
+}: {
+  ready: () => void;
+  /** For the Configurator, which finds the best model of a maker by itself. */
+  keyOnly?: boolean;
+}) => {
   const copy = useCopy(text);
   const limitNote = useCopy(providerLimitNote);
   const client = useQueryClient();
   const { tenant } = useTenant();
+  const harnesses = useHarnesses();
   const id = useId();
   const [chosen, setChosen] = useState<ProviderId>(providers[0].id);
   const provider =
     providers.find((entry) => entry.id === chosen) ?? providers[0];
   const connections = useQuery(registry.connections(tenant.id));
-  const internal = provider.pays === "internal_model";
+  /** The External Agent that needs nothing but the key, where one can run. */
+  const payer = ({ harness }: (typeof providers)[number]) =>
+    harness && harnesses.includes(harness) ? harness : null;
+  const internal = !keyOnly && !payer(provider);
   // An internal Model takes two steps. A Connection whose Model was refused
-  // stays, so the next attempt only names another Model.
-  const [made, setMade] = useState<Connection>();
+  // stays, so the next attempt at this provider only names another Model.
+  const [made, setMade] = useState<Connection[]>([]);
   const kept = internal
-    ? (made ??
-      workingConnections(connections.data ?? []).find(
+    ? [...made, ...workingConnections(connections.data ?? [])].find(
         (connection) => connection.provider.toLowerCase() === provider.id,
-      ))
+      )
     : undefined;
   const save = useMutation({
     mutationFn: async (form: FormData) => {
-      const connection =
-        kept ??
-        (await api.connections.create(tenant.id, {
-          name: freeName(provider.name, connections.data ?? []),
-          provider: provider.id,
-          destinations: [provider.host],
-          operations: ["inference"],
-          workspace_scope: { kind: "all" },
-          credential: String(form.get("credential")).trim(),
-        }));
+      const store = () => {
+        const credential = String(form.get("credential")).trim();
+        const known = connections.data ?? [];
+        const broken = renewable(provider, known);
+        return broken
+          ? api.connections.setSecret(tenant.id, broken.id, { credential })
+          : api.connections.create(tenant.id, {
+              ...inferenceConnection(provider, known),
+              credential,
+            });
+      };
+      const connection = kept ?? (await store());
       if (!internal) return;
-      setMade(connection);
+      setMade((earlier) => [connection, ...earlier]);
       await api.models.create(
         tenant.id,
         newModel(form, { kind: "connection", connection_id: connection.id }),
@@ -280,13 +301,19 @@ function KeyForm({ ready }: { ready: () => void }) {
     onSettled: () =>
       refreshRegistry(client, tenant.id, "connections", "models"),
   });
+  // For the Configurator, OpenRouter is a sign-in of its own.
+  const offered = providers.filter(({ id }) => !keyOnly || id !== "openrouter");
+  const engineOf = (entry: (typeof providers)[number]) => {
+    const harness = payer(entry);
+    return harness ? harnessNames[harness] : copy.internal;
+  };
   return (
     <div className="grid min-w-0 gap-3">
       <fieldset className="grid gap-2 sm:grid-cols-2">
         <legend className="mb-1.5 text-xs font-medium text-muted-foreground">
           {copy.provider}
         </legend>
-        {providers.map((entry) => (
+        {offered.map((entry) => (
           <Choice
             key={entry.id}
             name={`${id}-provider`}
@@ -299,11 +326,9 @@ function KeyForm({ ready }: { ready: () => void }) {
               save.reset();
             }}
           >
-            {copy.runs(
-              entry.pays === "internal_model"
-                ? copy.internal
-                : harnessNames[entry.pays],
-            )}
+            {keyOnly
+              ? bestModelOf(entry.id)?.label
+              : copy.runs(engineOf(entry))}
           </Choice>
         ))}
       </fieldset>
@@ -329,7 +354,7 @@ function KeyForm({ ready }: { ready: () => void }) {
             />
           </Field>
         )}
-        {internal && <ModelFields />}
+        {internal && <ModelFields provider={provider.id} />}
         <FormFooter
           label={copy.save}
           pending={save.isPending}
@@ -350,4 +375,4 @@ function KeyForm({ ready }: { ready: () => void }) {
       </Hint>
     </div>
   );
-}
+};

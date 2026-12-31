@@ -18,59 +18,47 @@ import type { World } from "./world.ts";
 const configurator = `${tenant}/configurator`;
 const session = `${configurator}/sessions/:session`;
 
-const vendors: Record<string, { harness: Api.AgentHarness; label: string }> = {
-  anthropic: { harness: "claude_code", label: "Claude Code" },
-  openai: { harness: "codex", label: "Codex" },
-  google: { harness: "antigravity", label: "Antigravity" },
-};
-/** Everything that works now and could run the Configurator. */
-function engines({ registry }: InTenant): Api.ConfiguratorEngineOption[] {
-  const active = registry.connections.filter(({ state }) => state === "active");
-  const models = registry.models.filter(({ source }) =>
-    source?.kind === "connection"
-      ? active.some(({ id }) => id === source.connection_id)
-      : !source || registry.plan?.state === "active",
-  );
+/** The best model of each account, in the order in which they are asked. */
+const accounts = [
+  ["anthropic", "Claude Opus 5.6"],
+  ["google", "Gemini 4 Neon"],
+  ["openai", "GPT-6.3 Astra"],
+  ["openrouter", "Claude Opus 5.6"],
+] as const satisfies readonly (readonly [Api.ConfiguratorPayer, string])[];
+/** Everybody who could pay for an answer now, the first one first. */
+const engines = ({ registry, tenant }: InTenant): Api.ConfiguratorEngine[] => {
+  const { lent, model_id } = registry.configurator;
+  const set = registry.models.find(({ id }) => id === model_id);
+  const plan = tenant.kind === "personal" && registry.plan?.state === "active";
   return [
-    ...models.map(
-      ({ id, label }): Api.ConfiguratorEngineOption => ({
-        engine: { kind: "internal_model", model_id: id },
-        label,
-      }),
+    ...(lent ? [{ label: lent, payer: "deployment" as const }] : []),
+    ...(set ? [{ label: set.label, payer: "tenant" as const }] : []),
+    ...(plan
+      ? [{ label: "GPT-6.3 Astra", payer: "chatgpt_plan" as const }]
+      : []),
+    ...accounts.flatMap(([payer, label]) =>
+      registry.connections.some(
+        ({ provider, state, operations, workspace_scope }) =>
+          provider === payer &&
+          state === "active" &&
+          operations.includes("inference") &&
+          workspace_scope.kind === "all",
+      )
+        ? [{ label, payer }]
+        : [],
     ),
-    ...registry.profiles
-      .filter(({ state }) => state === "active")
-      .map(
-        ({ harness }): Api.ConfiguratorEngineOption => ({
-          engine: {
-            kind: "external_acp",
-            harness,
-            model: null,
-            connection_id: null,
-          },
-          label: Object.values(vendors).find(
-            (vendor) => vendor.harness === harness,
-          )!.label,
-        }),
-      ),
-    ...active.flatMap(({ id, provider }): Api.ConfiguratorEngineOption[] => {
-      const vendor = vendors[provider];
-      return vendor
-        ? [
-            {
-              engine: {
-                kind: "external_acp",
-                harness: vendor.harness,
-                model: null,
-                connection_id: id,
-              },
-              label: vendor.label,
-            },
-          ]
-        : [];
-    }),
   ];
-}
+};
+const status = (open: InTenant): Api.ConfiguratorStatus => {
+  const [engine = null] = engines(open);
+  return {
+    ready: engine !== null,
+    tenant_kind: open.tenant.kind,
+    engine,
+    deployment_model: open.registry.configurator.lent,
+    tenant_model_id: open.registry.configurator.model_id,
+  };
+};
 
 const openSession = (call: Call) =>
   found(
@@ -81,18 +69,20 @@ const openSession = (call: Call) =>
 type TurnEvent = { event: string; data: unknown };
 
 /** Plays one turn: what it does to the world, and what it tells meanwhile. */
-function play(
+const play = (
   world: World,
   open: Api.ConfiguratorSessionDetail,
   prompt: string,
-): { events: TurnEvent[]; message: Api.ConfiguratorMessage } {
+  engine: Api.ConfiguratorEngine,
+): { events: TurnEvent[]; message: Api.ConfiguratorMessage } => {
   const events: TurnEvent[] = [];
   const message: Api.ConfiguratorMessage = {
     id: newId(world),
     session_id: open.session.id,
     sequence: open.messages.length,
     author_kind: "configurator",
-    author_id: null,
+    author_id: open.session.created_by,
+    engine,
     body: "",
     tool_calls: [],
     diffs: [],
@@ -134,25 +124,23 @@ function play(
   }
   message.created_at = stamp(world);
   return { events: [...events, { event: "message", data: message }], message };
-}
+};
 
 export const configuratorRoutes: Routes = {
-  [`GET ${configurator}/status`]: (call) => {
+  [`GET ${configurator}/status`]: (call) => status(asAdministrator(call)),
+  [`PUT ${configurator}/model`]: (call) => {
     const open = asAdministrator(call);
-    const available_engines = engines(open);
-    return {
-      ready: available_engines.length > 0,
-      bootstrap_required: available_engines.length === 0,
-      tenant_kind: open.tenant.kind,
-      available_engines,
-      default_engine: available_engines[0] ?? null,
-    } satisfies Api.ConfiguratorStatus;
+    const { model_id } = call.body as Api.ConfiguratorModelChoice;
+    if (model_id !== null)
+      found(open.registry.models.find(({ id }) => id === model_id));
+    open.registry.configurator.model_id = model_id;
+    return status(open);
   },
   [`GET ${configurator}/sessions`]: (call) =>
     asAdministrator(call).registry.sessions.map(({ session }) => session),
   [`POST ${configurator}/sessions`]: (call) => {
     const { registry, tenant } = asAdministrator(call);
-    const { title, selected_engine } = call.body as Api.NewConfiguratorSession;
+    const { title } = call.body as Api.NewConfiguratorSession;
     const at = stamp(call.world);
     const made: Api.ConfiguratorSessionDetail = {
       session: {
@@ -160,7 +148,7 @@ export const configuratorRoutes: Routes = {
         tenant_id: tenant.id,
         title: title ?? "",
         created_by: call.me,
-        selected_engine: selected_engine ?? null,
+        approved_payers: [],
         created_at: at,
         updated_at: at,
       },
@@ -173,24 +161,44 @@ export const configuratorRoutes: Routes = {
   [`POST ${session}/messages`]: (call) => {
     const { world, me, body } = call;
     const open = openSession(call);
-    const { prompt, selected_engine } = body as Api.NewConfiguratorMessage;
-    if (engines(asAdministrator(call)).length === 0)
-      refuse(409, "bootstrap_required");
-    if (selected_engine) open.session.selected_engine = selected_engine;
-    open.session.title ||= prompt.split("\n")[0].slice(0, 80);
-    open.messages.push({
-      id: newId(world),
-      session_id: open.session.id,
-      sequence: open.messages.length,
-      author_kind: "person",
-      author_id: me,
-      body: prompt,
-      tool_calls: [],
-      diffs: [],
-      action_cards: [],
-      created_at: stamp(world),
-    });
-    const { events, message } = play(world, open, prompt);
+    const said = body as Api.NewConfiguratorMessage;
+    const able = engines(asAdministrator(call));
+    const write = (author_kind: "person" | "system", body: string) =>
+      open.messages.push({
+        id: newId(world),
+        session_id: open.session.id,
+        sequence: open.messages.length,
+        author_kind,
+        author_id: me,
+        engine: null,
+        body,
+        tool_calls: [],
+        diffs: [],
+        action_cards: [],
+        created_at: stamp(world),
+      });
+    let engine: Api.ConfiguratorEngine | undefined;
+    if ("approve" in said) {
+      const asks = open.messages
+        .at(-1)
+        ?.action_cards.some(
+          (card) =>
+            card.kind === "approve_payer" && card.to.payer === said.approve,
+        );
+      engine = able.find(({ payer }) => asks && payer === said.approve);
+      if (!engine) refuse(409, "NOTHING_TO_APPROVE");
+      open.session.approved_payers.push(said.approve);
+      write("system", `Approved: ${said.approve} pays from here.`);
+    } else {
+      [engine] = able;
+      if (!engine) refuse(409, "NOTHING_CAN_ANSWER");
+      open.session.title ||= said.prompt.split("\n")[0].slice(0, 80);
+      write("person", said.prompt);
+    }
+    const prompt = open.messages
+      .filter(({ author_kind }) => author_kind === "person")
+      .at(-1)!.body;
+    const { events, message } = play(world, open, prompt, engine);
     open.messages.push(message);
     open.session.updated_at = message.created_at;
     if (!world.streams || !wantsStream(call)) return open;

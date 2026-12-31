@@ -36,10 +36,10 @@ export const costWords: Record<Locale, CostWords> = {
  * turn whose requests carry the cost. A lost answer may have cost something, so
  * it is unknown, as the sums count it.
  */
-export function attemptCost(
+export const attemptCost = (
   { payment, state, actual_nanocredits: actual }: UsageAttempt,
   locale: Locale,
-): string {
+): string => {
   const words = costWords[locale];
   if (actual !== null) return formatCredits(actual, locale);
   if (state === "rejected") return formatCredits(0, locale);
@@ -47,15 +47,15 @@ export function attemptCost(
   if (payment === "included") return words.included;
   // The requests of a `per_request` turn carry its cost, each on its own.
   return payment === "metered" ? words.unknown : "—";
-}
+};
 /**
  * What calls cost together, in one line. Without any known cost it names the
  * calls that have none, and does not claim that they were free.
  */
-export function spendingLine(
+export const spendingLine = (
   { spent_nanocredits, included_calls, unknown_cost_calls }: Spending,
   locale: Locale,
-): string {
+): string => {
   const words = costWords[locale];
   const uncounted = (
     [
@@ -71,17 +71,17 @@ export function spendingLine(
       : []),
     ...uncounted,
   ].join(" · ");
-}
+};
 
 /** Whether a receipt may still tell what an attempt cost. */
-function isOpen({ state }: UsageAttempt): boolean {
+const isOpen = ({ state }: UsageAttempt): boolean => {
   return state === "dispatched" || state === "unknown";
-}
+};
 /** Attempts that no receipt has settled yet come first, newest first. */
-export function orderAttempts(attempts: UsageAttempt[]): UsageAttempt[] {
+export const orderAttempts = (attempts: UsageAttempt[]): UsageAttempt[] => {
   return [...attempts].sort(
     (left, right) =>
       Number(isOpen(right)) - Number(isOpen(left)) ||
       right.created_at.localeCompare(left.created_at),
   );
-}
+};

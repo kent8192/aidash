@@ -57,6 +57,11 @@ impl AgentPluginRef {
 				"the digest is not sha256: and 64 lowercase hex digits",
 			));
 		}
+		if let PluginSource::Authored { digest } = &self.source
+			&& *digest != self.digest
+		{
+			return Err(invalid("an authored source names the package itself"));
+		}
 		self.source.validate()
 	}
 }
