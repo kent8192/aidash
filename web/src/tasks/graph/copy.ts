@@ -337,7 +337,7 @@ export const graphCopy = localized<GraphCopy>(
       runs: "参加・離脱",
     },
     layersLabel: "表示レイヤー",
-    wireFadeLabel: "無効化した線の消去",
+    wireFadeLabel: "無効になった線が消去されるまでの時間",
     wireFadeOptions: {
       immediate: "直ちに消す",
       s30: "30秒後",

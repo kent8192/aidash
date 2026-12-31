@@ -377,7 +377,7 @@ for (const [language, copy] of Object.entries({
   },
   ja: {
     locale: "ja-JP",
-    label: "無効化した線の消去",
+    label: "無効になった線が消去されるまでの時間",
     keep: "すべて残す",
     minute: "1分後",
     now: "直ちに消す",
