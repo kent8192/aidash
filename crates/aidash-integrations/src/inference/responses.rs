@@ -321,9 +321,10 @@ impl ModelProvider for ResponsesProvider {
 		let until = retry.deadline().unwrap_or_else(|| now + timeout);
 		let deadline = until.saturating_duration_since(now);
 		if deadline.is_zero() {
-			return Err(Error::InferenceStalled);
+			return Err(Error::InferenceStalled.before_provider_dispatch());
 		}
 		let stall = self.config.stream_stall_timeout()?;
+		let dispatch = super::Dispatch::default();
 		outside
 			.deadline(deadline)
 			.run(async {
@@ -354,10 +355,18 @@ impl ModelProvider for ResponsesProvider {
 						&self.context,
 						&request.provider_tools,
 					)?;
-					self.infer_plan(outside, &mut request, progress, until, stall, retry)
-						.await
+					self.infer_plan(
+						outside,
+						&mut request,
+						progress,
+						&dispatch,
+						until,
+						stall,
+						retry,
+					)
+					.await
 				} else {
-					self.infer_openrouter(outside, &request, progress, deadline, stall)
+					self.infer_openrouter(outside, &request, progress, &dispatch, deadline, stall)
 						.await
 				}
 			})
@@ -368,18 +377,21 @@ impl ModelProvider for ResponsesProvider {
 					"call model provider",
 					"model inference timed out",
 				)
-			})?
-			.map_err(|error| super::name_input_too_large(error, &self.config))
+			})
+			.flatten()
+			.map_err(|error| dispatch.mark(super::name_input_too_large(error, &self.config)))
 	}
 }
 
 impl ResponsesProvider {
 	/// OpenAI's plan Responses API, with the Plan Connection refresh rules.
+	#[allow(clippy::too_many_arguments)]
 	async fn infer_plan(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		request: &mut ModelRequest,
 		progress: &dyn InferenceProgressSink,
+		dispatch: &super::Dispatch,
 		until: std::time::Instant,
 		stall: std::time::Duration,
 		retry: &mut aidash_application::model_calls::PlanRetry,
@@ -509,6 +521,7 @@ impl ResponsesProvider {
 		let started = std::time::Instant::now();
 		let outcome = outside
 			.exclusive(async || {
+				dispatch.begin();
 				let response = super::streaming_body::send_with_timeouts(
 					call,
 					upload_progress,
@@ -597,6 +610,7 @@ impl ResponsesProvider {
 		outside: &mut aidash_application::OutsideTx,
 		request: &ModelRequest,
 		progress: &dyn InferenceProgressSink,
+		dispatch: &super::Dispatch,
 		deadline: std::time::Duration,
 		stall: std::time::Duration,
 	) -> Result<ModelResponse> {
@@ -752,6 +766,7 @@ impl ResponsesProvider {
 		let started = std::time::Instant::now();
 		let result = outside
 			.exclusive(async || {
+				dispatch.begin();
 				let response = super::streaming_body::send_with_timeouts(
 					call,
 					upload_progress,

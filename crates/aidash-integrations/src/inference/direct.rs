@@ -105,12 +105,14 @@ impl ModelProvider for DirectProvider {
 	) -> Result<ModelResponse> {
 		let deadline = self.config.request_timeout()?;
 		let stall = self.config.stream_stall_timeout()?;
+		let dispatch = super::Dispatch::default();
 		outside
 			.deadline(deadline)
-			.run(self.send(outside, request, progress, deadline, stall))
+			.run(self.send(outside, request, progress, &dispatch, deadline, stall))
 			.await
-			.map_err(|_| broken("model inference timed out"))?
-			.map_err(|error| super::name_input_too_large(error, &self.config))
+			.map_err(|_| broken("model inference timed out"))
+			.flatten()
+			.map_err(|error| dispatch.mark(super::name_input_too_large(error, &self.config)))
 	}
 }
 
@@ -120,6 +122,7 @@ impl DirectProvider {
 		outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
+		dispatch: &super::Dispatch,
 		deadline: Duration,
 		stall: Duration,
 	) -> Result<ModelResponse> {
@@ -175,6 +178,7 @@ impl DirectProvider {
 		let started = std::time::Instant::now();
 		let result = outside
 			.exclusive(async || {
+				dispatch.begin();
 				let response =
 					streaming_body::send_with_timeouts(call, upload, true, stall, stall).await?;
 				metrics::histogram!("aidash_model_response_headers_seconds")

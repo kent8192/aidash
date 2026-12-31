@@ -89,10 +89,35 @@ pub fn require_parsed_arguments(response: ModelResponse) -> Result<ModelResponse
 	}
 }
 
+/// Whether the call ended before the provider could do any work for it. Beside
+/// the marked errors, these are the kinds that no adapter returns for a
+/// provider's reply: they come from this process, its stores or the broker.
+fn is_undispatched(error: &Error) -> bool {
+	use aidash_domain::plan_connections::Failure as Plan;
+	error.provider_dispatch_blocked()
+		|| matches!(
+			error,
+			Error::Plan(Plan::Unavailable(_) | Plan::NotConnected | Plan::PersonalTenantOnly)
+				| Error::Domain(_)
+				| Error::Invalid(_)
+				| Error::Conflict(_)
+				| Error::NotFound(_)
+				| Error::Unavailable(_)
+				| Error::Internal(_)
+				| Error::TemporaryDatabase(_)
+				| Error::ProviderUnbound { .. }
+				| Error::ProviderRouteUnavailable { .. }
+				| Error::DataProtectionRoute { .. }
+				| Error::MediaRouteUnavailable { .. }
+				| Error::BrokerUnavailable { .. }
+				| Error::BrokerRejected { .. }
+		)
+}
+
 pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
 	match result {
 		Ok(_) => Outcome::Accepted,
-		Err(error) if error.provider_dispatch_blocked() || error.provider_throttle().is_some() => {
+		Err(error) if is_undispatched(error) || error.provider_throttle().is_some() => {
 			Outcome::Refused
 		}
 		Err(
@@ -103,6 +128,8 @@ pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
 			| Error::ProviderRejected { .. }
 			| Error::ProviderInputTooLarge { .. }
 			| Error::BrokerRequestBodyTooLarge
+			// Raised before the call, or OpenAI's own refusal of it.
+			| Error::Plan(_)
 			| Error::Context(Failure::Refused)
 			| Error::TerminalResponse(Failure::Refused, _),
 		) => Outcome::Refused,
@@ -118,7 +145,7 @@ pub fn usage(result: &Result<ModelResponse>) -> UsageOutcome {
 			None if let Some(class) = error.input_rejection() => UsageOutcome::Rejected {
 				class: class.label().into(),
 			},
-			None if error.provider_dispatch_blocked() => UsageOutcome::not_dispatched(),
+			None if is_undispatched(error) => UsageOutcome::not_dispatched(),
 			None if outcome(result) == Outcome::Refused => UsageOutcome::Rejected {
 				class: "provider_refused".into(),
 			},
@@ -157,6 +184,59 @@ mod tests {
 		assert_eq!(usage(&sent), UsageOutcome::Unknown);
 		assert_eq!(usage(&held), UsageOutcome::not_dispatched());
 		assert_eq!(outcome(&held), Outcome::Refused);
+	}
+
+	/// A call refused before it was sent has no bill, and neither has one that
+	/// OpenAI's plan usage refused.
+	#[test]
+	fn a_call_that_was_never_answered_with_work_is_not_an_unknown_bill() {
+		use aidash_domain::plan_connections::{Failure as Plan, Unsupported};
+
+		for unsent in [
+			Error::Plan(Plan::NotConnected),
+			Error::Plan(Plan::PersonalTenantOnly),
+			Error::Unavailable("signing".into()),
+			Error::Invalid("no resolved ID".into()),
+			Error::ProviderUnbound {
+				provider: "openai".into(),
+			},
+			Error::BrokerUnavailable { correlation: None },
+			Error::TemporaryDatabase("connection lost".into()),
+		] {
+			let result = Err(unsent);
+			assert_eq!(usage(&result), UsageOutcome::not_dispatched(), "{result:?}");
+			assert_eq!(outcome(&result), Outcome::Refused, "{result:?}");
+		}
+		for refused in [
+			Plan::NeedsReconnection,
+			Plan::Ineligible,
+			Plan::UsageLimit,
+			Plan::Restricted,
+			Plan::Misconfigured,
+			Plan::Unsupported(Unsupported::Model),
+		] {
+			let result = Err(Error::Plan(refused));
+			assert_eq!(
+				usage(&result),
+				UsageOutcome::Rejected {
+					class: "provider_refused".into()
+				}
+			);
+			assert_eq!(outcome(&result), Outcome::Refused);
+		}
+		// These may follow a request that the provider worked on.
+		for sent in [
+			Error::upstream(
+				crate::upstream::Service::ModelProvider,
+				"call model provider",
+				"connection lost",
+			),
+			Error::InferenceStalled,
+		] {
+			let result = Err(sent);
+			assert_eq!(usage(&result), UsageOutcome::Unknown);
+			assert_eq!(outcome(&result), Outcome::Failed);
+		}
 	}
 
 	/// A caller without a next turn keeps failing on arguments that did not parse,

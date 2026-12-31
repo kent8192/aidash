@@ -707,6 +707,23 @@ pub fn plan_provider(
 	}))
 }
 
+/// Whether an attempt has started to send its request to the provider. Until
+/// then its failure proves that the provider did no work for it.
+#[derive(Default)]
+struct Dispatch(std::sync::atomic::AtomicBool);
+impl Dispatch {
+	fn begin(&self) {
+		self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+	}
+	fn mark(&self, error: Error) -> Error {
+		if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+			error
+		} else {
+			error.before_provider_dispatch()
+		}
+	}
+}
+
 #[async_trait]
 impl ModelProvider for OpenRouterProvider {
 	async fn infer(
@@ -718,6 +735,7 @@ impl ModelProvider for OpenRouterProvider {
 		let deadline = self.config.request_timeout()?;
 		let streaming = self.config.streaming();
 		let stall = self.config.stream_stall_timeout()?;
+		let dispatch = Dispatch::default();
 		outside
 			.deadline(deadline)
 			.run(async {
@@ -886,6 +904,7 @@ impl ModelProvider for OpenRouterProvider {
 				let started = std::time::Instant::now();
 				let result = outside
 					.exclusive(async || {
+						dispatch.begin();
 						let response = streaming_body::send_with_timeouts(
 							call,
 							upload_progress,
@@ -941,8 +960,9 @@ impl ModelProvider for OpenRouterProvider {
 					"call model provider",
 					"model inference timed out",
 				)
-			})?
-			.map_err(|error| name_input_too_large(error, &self.config))
+			})
+			.flatten()
+			.map_err(|error| dispatch.mark(name_input_too_large(error, &self.config)))
 	}
 }
 

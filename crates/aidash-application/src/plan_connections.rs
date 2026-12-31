@@ -57,6 +57,40 @@ const RETRY_WAITS: [std::time::Duration; 3] = [
 /// while reading or reconciling a connection snapshot.
 const MAX_SNAPSHOT_RELOADS: usize = 4;
 
+/// How long a call waits for the refresh that another call has under way. A
+/// refresh takes a few seconds; a stuck one holds its claim for
+/// [`REFRESH_LEASE_SECONDS`].
+const REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+const REFRESH_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+/// What must be left of an access token that is used while its replacement is
+/// being fetched, so that the request reaches OpenAI before the expiry.
+const ACCESS_LEEWAY_SECONDS: i64 = 15;
+
+/// One call's wait for a refresh that another call has under way.
+#[derive(Default)]
+struct RefreshWait {
+	until: Option<tokio::time::Instant>,
+	/// The connection's revision when it last waited.
+	revision: Option<i64>,
+}
+impl RefreshWait {
+	async fn pause(&mut self, row: &PlanConnection) -> Result<()> {
+		let now = tokio::time::Instant::now();
+		if *self.until.get_or_insert(now + REFRESH_WAIT) <= now {
+			return Err(plan_unavailable());
+		}
+		self.revision = Some(row.revision);
+		tokio::time::sleep(REFRESH_POLL).await;
+		Ok(())
+	}
+	/// Whether the connection changed since the last wait, so that a token
+	/// rejected before it is no longer the current one.
+	fn is_over(&self, row: &PlanConnection) -> bool {
+		self.revision
+			.is_some_and(|revision| revision != row.revision)
+	}
+}
+
 /// Fenced ownership token and monotonic generation for one refresh attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshClaim {
@@ -1539,7 +1573,9 @@ impl Service {
 
 	/// The access token for one call on the connection admission pinned.
 	/// Refreshes only when the token is about to expire, serialized durably
-	/// across all workers and instances via a fenced database claim.
+	/// across all workers and instances via a fenced database claim. During
+	/// another call's refresh it serves the old token while that still works,
+	/// and otherwise waits for the new one.
 	pub async fn bearer(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -1573,12 +1609,14 @@ impl Service {
 		mut force: bool,
 	) -> Result<SecretString> {
 		let mut reloads = 0usize;
+		let mut wait = RefreshWait::default();
 		loop {
 			let snapshot = self.snapshot(outside, owner).await?;
 			let mut row = snapshot
 				.row
 				.filter(|row| row.holds(pin))
 				.ok_or(Error::Plan(Failure::NotConnected))?;
+			force &= !wait.is_over(&row);
 			let active_claim = claim_is_active(snapshot.claim.as_ref(), snapshot.db_now);
 			if !active_claim {
 				match self
@@ -1620,7 +1658,8 @@ impl Service {
 				// reconnection and destroy its tokens, not only refuse the call.
 				Err(Failure::NeedsReconnection) if row.state == State::Active => {
 					if active_claim {
-						return Err(plan_unavailable());
+						wait.pause(&row).await?;
+						continue;
 					}
 					self.discard(outside, owner, row, State::NeedsReconnection, None, None)
 						.await?;
@@ -1628,6 +1667,13 @@ impl Service {
 				}
 				Err(failure) => return Err(Error::Plan(failure)),
 			};
+			let still_works = !force
+				&& (!row.needs_refresh(now)
+					|| row.access_expires_at > now + Duration::seconds(ACCESS_LEEWAY_SECONDS));
+			if active_claim && !still_works {
+				wait.pause(&row).await?;
+				continue;
+			}
 			// OpenAI may refuse a refresh before its `earliest_refresh_at`, and
 			// a refused refresh would end the grant: wait instead.
 			if force && !row.may_refresh(now) {
@@ -1637,7 +1683,10 @@ impl Service {
 				Ok(tokens) => tokens,
 				// Whoever holds the claim is replacing or deleting this version
 				// and records the outcome itself.
-				Err(Error::Invalid(_)) if active_claim => return Err(plan_unavailable()),
+				Err(Error::Invalid(_)) if active_claim => {
+					wait.pause(&row).await?;
+					continue;
+				}
 				// The Store rejects this pin for good: a discard destroyed its
 				// version but lost the transition, or its Master Key is gone.
 				// Record the reconnection instead of failing every call on it.
@@ -1670,11 +1719,8 @@ impl Service {
 				}
 				Err(error) => return Err(error),
 			};
-			if !force && !row.needs_refresh(now) {
+			if active_claim || (!force && !row.needs_refresh(now)) {
 				return Ok(tokens.access);
-			}
-			if active_claim {
-				return Err(plan_unavailable());
 			}
 			let lease = Duration::seconds(REFRESH_LEASE_SECONDS);
 			match self
@@ -1682,7 +1728,8 @@ impl Service {
 				.acquire_refresh_claim(outside, owner, pin, row.revision, lease)
 				.await?
 			{
-				ClaimOutcome::Busy => return Err(plan_unavailable()),
+				ClaimOutcome::Busy if still_works => return Ok(tokens.access),
+				ClaimOutcome::Busy => wait.pause(&row).await?,
 				ClaimOutcome::Moved => {
 					reloads += 1;
 					if reloads >= MAX_SNAPSHOT_RELOADS {
