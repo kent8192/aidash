@@ -1,7 +1,11 @@
 //! What a Run does to its shared Task, on either engine: the tools that change its participation,
 //! what ends its turn, and how it leaves. A tool's receipt and its change commit together.
 use crate::brief;
-use aidash_application::{Error, Result, coordination::WorkspaceState, work_claims::ClaimProgress};
+use aidash_application::{
+	Error, Result,
+	coordination::{TaskState, WorkspaceState},
+	work_claims::ClaimProgress,
+};
 use aidash_domain::{
 	AgentEngine, ArtifactVersionRef, CandidateId, RunAuthority, RunPhase, WaitReason,
 	agent_result::AgentResult,
@@ -224,6 +228,54 @@ pub(crate) fn let_go(state: &WorkspaceState, auth: RunAuthority) -> Result<bool>
 	Ok(run.execution_generation == auth.generation && run.phase != RunPhase::Running)
 }
 
+/// Whom a Run can invite, with what it needs to choose between them.
+fn discover(state: &WorkspaceState, task: &TaskState) -> Value {
+	let model = |engine: &AgentEngine| match engine {
+		AgentEngine::InternalModel { model_id } => {
+			state.registry.models.get(model_id).map(|model| {
+				if model.name.is_empty() {
+					model.definition.model_id.clone()
+				} else {
+					model.name.clone()
+				}
+			})
+		}
+		AgentEngine::ExternalAcp { model, .. } => model.clone(),
+	};
+	let agents: Vec<Value> = task
+		.agents
+		.iter()
+		.map(|pin| match state.registry.agents.get(pin) {
+			Some(agent) => json!({
+				"agent_id": pin.agent_id,
+				"agent_version": pin.agent_version,
+				"name": agent.definition.name,
+				"description": agent.description,
+				"engine": agent.definition.engine,
+				"model": model(&agent.definition.engine),
+				"uses": agent.definition.uses,
+			}),
+			// It left the Registry after the Task pinned it.
+			None => json!(pin),
+		})
+		.collect();
+	let specialists: Vec<Value> = task
+		.specialists
+		.iter()
+		.map(|(pin, specialist)| {
+			json!({
+				"agent_id": pin.agent_id,
+				"agent_version": pin.agent_version,
+				"name": specialist.name,
+				"engine": specialist.engine,
+				"model": model(&specialist.engine),
+				"uses": specialist.uses,
+			})
+		})
+		.collect();
+	json!({"agents": agents, "specialists": specialists})
+}
+
 /// Carry out a tool that works on the shared Task. `None` is for the [`Runtime`](crate::Runtime).
 pub(crate) fn carry_out(
 	state: &mut WorkspaceState,
@@ -295,10 +347,7 @@ pub(crate) fn carry_out(
 			)?;
 			serde_json::to_value(posted)?
 		}
-		BuiltinTool::AgentDiscover => {
-			let task = state.task(auth.task_id)?;
-			json!({"agents":task.agents,"specialists":task.specialists.keys().collect::<Vec<_>>()})
-		}
+		BuiltinTool::AgentDiscover => discover(state, state.task(auth.task_id)?),
 		BuiltinTool::SpecialistCreate => {
 			let Specialist {
 				agent,

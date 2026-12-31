@@ -97,7 +97,7 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		spec("retire", "Leave this Task.", ""),
 		spec(
 			"agent_discover",
-			"List available agents and their versions.",
+			"List the Agents and specialists you can invite, with their versions, names, models, engines and uses.",
 			"",
 		),
 		spec(
