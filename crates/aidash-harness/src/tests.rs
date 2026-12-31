@@ -3,6 +3,7 @@ mod long_runs;
 use super::*;
 
 mod notices;
+mod upgrade;
 use crate::{
 	agent::Progress,
 	execution::terminal::{self, OutcomeSink},
@@ -115,6 +116,8 @@ struct Environment {
 	read: Mutex<Option<Value>>,
 	invoked: Mutex<Vec<Invocation>>,
 	reconciled: Mutex<Vec<Invocation>>,
+	/// The next Worker that asks what became of a call ends before it learns it.
+	is_cut_off: AtomicBool,
 }
 #[async_trait]
 impl Runtime for Environment {
@@ -190,7 +193,13 @@ impl Runtime for Environment {
 	}
 	async fn reconcile(&self, _: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {
 		self.reconciled.lock().unwrap().push(invocation);
-		Ok(ToolOutcome::WaitingForEvent("receipt".into()))
+		if self.is_cut_off.swap(false, Ordering::SeqCst) {
+			return Err(Error::Unavailable("transport failed".into()));
+		}
+		Ok(match self.read.lock().unwrap().clone() {
+			Some(data) => ToolOutcome::Returned(AgentResult::Done { data }),
+			None => ToolOutcome::WaitingForEvent("receipt".into()),
+		})
 	}
 	async fn take_turn(&self, _: &mut OutsideTx, _: acp::Turn) -> Result<()> {
 		unreachable!("no External Agent works here")
@@ -607,7 +616,7 @@ async fn loss_between_invoke_and_receipt_reconciles_the_original_call_without_se
 	.await
 }
 
-/// Leave the open call as a Worker of a former version did, which wrote no generation with it.
+/// Leave the open call as a Worker of a former version did, which wrote nothing beside it.
 async fn as_opened_by_a_former_version(
 	fx: &Fixture,
 	outside: &mut OutsideTx,
@@ -618,15 +627,16 @@ async fn as_opened_by_a_former_version(
 		task_id,
 		run_id,
 	} = fx.space;
-	let generation = fx.runtime.invoked.lock().unwrap()[0].authority.generation;
+	let first = fx.runtime.invoked.lock().unwrap()[0].clone();
 	fx.repo
 		.transact(outside, workspace_id, |state, _| {
 			let kept = aidash_application::coordination::CONVERSATION;
 			let task = state.task_mut(task_id)?;
 			let mut progress: Value = task.kept(run_id, kept)?.unwrap();
-			let open = progress["invocation"].as_array_mut().unwrap();
-			assert_eq!(open.pop(), Some(json!(generation)));
-			assert_eq!(open.len(), 2);
+			let context = task.contexts.get_mut(&run_id).unwrap();
+			let more = context.as_object_mut().unwrap().remove("harness_more");
+			let tracked = json!([first.id, first.authority.generation]);
+			assert_eq!(more.unwrap()["tracked"], tracked);
 			change(&mut progress);
 			task.keep(run_id, kept, &progress)
 		})

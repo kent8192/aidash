@@ -36,38 +36,48 @@ pub(crate) use compaction::RETRIES;
 /// Where a Run's context keeps the conversation of Aidash's own loop.
 const CONTEXT: &str = aidash_application::coordination::CONVERSATION;
 
-/// The call that went to the Runtime, and when.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-enum OpenInvocation {
-	/// Opened in this generation, by a Worker that notes a command before it sends it to a Pod.
-	Tracked(Uuid, DateTime<Utc>, ExecutionGeneration),
-	/// Opened by a Worker of an earlier version, which made no such note. It stays like this when
-	/// another Worker takes the call over, because the command may have been sent all the same.
-	Legacy(Uuid, DateTime<Utc>),
+/// Where it keeps what this version adds to the conversation, see [`More`]. This has no more than a
+/// few kilobytes, so it comes with every look at a Workspace.
+const MORE: &str = "harness_more";
+
+/// What a Worker of 18d2af1c9ab does not know. During a rolling upgrade such a Worker can take the
+/// Run over and give it back. It refuses a conversation with a field that it does not know, and
+/// leaves everything beside the conversation as it is. So a new field goes in here, and what that
+/// Worker has made untrue is found by `as_of`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct More {
+	/// The lease that wrote this, and the steps of the Run then.
+	as_of: Option<(ExecutionGeneration, u64)>,
+	/// The call that a Worker of this version opened last, and in which generation. It notes a
+	/// command before it sends it to a Pod.
+	tracked: Option<(Uuid, ExecutionGeneration)>,
+	/// The version of the Cache Salt Key that the first call of the Run had.
+	cache_key: Option<u32>,
+	/// What the provider counted in the last prompt. `None` after older turns were folded.
+	prompt_tokens: Option<u64>,
+	/// Stands for the turns that are no longer in the history.
+	summary: Option<compaction::Summary>,
 }
 
-impl OpenInvocation {
-	fn id(self) -> Uuid {
-		match self {
-			Self::Tracked(id, ..) | Self::Legacy(id, _) => id,
+impl More {
+	/// Forget what may be untrue for the holder of `generation`, who finds the Run after `steps`.
+	fn check(&mut self, generation: ExecutionGeneration, steps: u64) {
+		let Some((last, counted)) = self.as_of else {
+			return;
+		};
+		// Every lease of this version writes this first. If one did not, its Worker may have sent the
+		// open command without a note.
+		if last != generation && last.next().ok() != Some(generation) {
+			self.tracked = None;
 		}
-	}
-
-	fn opened_at(self) -> DateTime<Utc> {
-		match self {
-			Self::Tracked(_, at, _) | Self::Legacy(_, at) => at,
-		}
-	}
-
-	fn started_in(self) -> Option<ExecutionGeneration> {
-		match self {
-			Self::Tracked(.., generation) => Some(generation),
-			Self::Legacy(..) => None,
+		if counted != steps {
+			self.prompt_tokens = None;
 		}
 	}
 }
 
+/// Exactly the fields that 18d2af1c9ab has, apart from [`More`].
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Progress {
@@ -75,7 +85,8 @@ pub(crate) struct Progress {
 	history: Vec<NativeMessage>,
 	bound: BTreeSet<String>,
 	calls: VecDeque<ToolCall>,
-	invocation: Option<OpenInvocation>,
+	/// The call that went to the Runtime, and when.
+	invocation: Option<(Uuid, DateTime<Utc>)>,
 	inference: Option<AttemptId>,
 	answer: Option<String>,
 	supplied: Vec<SourceItem>,
@@ -85,15 +96,8 @@ pub(crate) struct Progress {
 	// Only a new explicit call can populate this. The lookup itself happens
 	// with the next reservation so no result or index is stored for replay.
 	lookups: Vec<(usize, Lookup)>,
-	/// The version of the Cache Salt Key that the first call of the Run had.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	cache_key: Option<u32>,
-	/// What the provider counted in the last prompt. `None` after older turns were folded.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	prompt_tokens: Option<u64>,
-	/// Stands for the turns that are no longer in the history.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	summary: Option<compaction::Summary>,
+	#[serde(skip)]
+	more: More,
 }
 
 /// What a call gave back.
@@ -154,14 +158,18 @@ fn can_let_go(tool: BuiltinTool) -> bool {
 
 impl Progress {
 	pub fn load(state: &WorkspaceState, auth: RunAuthority) -> Result<Self> {
-		let saved = state.task(auth.task_id)?.kept(auth.run_id, CONTEXT)?;
-		Ok(saved.unwrap_or_default())
+		let task = state.task(auth.task_id)?;
+		let mut progress: Self = task.kept(auth.run_id, CONTEXT)?.unwrap_or_default();
+		progress.more = task.kept(auth.run_id, MORE)?.unwrap_or_default();
+		progress.more.check(auth.generation, progress.steps);
+		Ok(progress)
 	}
 
-	pub fn save(&self, state: &mut WorkspaceState, auth: RunAuthority) -> Result<()> {
-		state
-			.task_mut(auth.task_id)?
-			.keep(auth.run_id, CONTEXT, self)
+	pub fn save(&mut self, state: &mut WorkspaceState, auth: RunAuthority) -> Result<()> {
+		self.more.as_of = Some((auth.generation, self.steps));
+		let task = state.task_mut(auth.task_id)?;
+		task.keep(auth.run_id, CONTEXT, self)?;
+		task.keep(auth.run_id, MORE, &self.more)
 	}
 
 	pub fn scratch_gap(&mut self, restored: u64) {
@@ -395,9 +403,10 @@ impl Progress {
 	) -> Result<Action> {
 		let auth = run.authority();
 		let recovering = self.invocation.is_some();
-		let open = *self
-			.invocation
-			.get_or_insert_with(|| OpenInvocation::Tracked(Uuid::new_v4(), now, auth.generation));
+		let (id, _) = *self.invocation.get_or_insert_with(|| (Uuid::new_v4(), now));
+		if !recovering {
+			self.more.tracked = Some((id, auth.generation));
+		}
 		self.save(state, auth)?;
 		let step = self.next_step()?;
 		let investigating = (run.role_kind == RunKind::GoalJudge)
@@ -405,11 +414,14 @@ impl Progress {
 			.transpose()?;
 		Ok(Action::Invoke {
 			invocation: Box::new(Invocation {
-				id: open.id(),
+				id,
 				authority: auth,
 				call,
 				investigating,
-				started_in: open.started_in(),
+				started_in: self
+					.more
+					.tracked
+					.and_then(|(tracked, generation)| (tracked == id).then_some(generation)),
 			}),
 			recovering,
 			step,
@@ -477,10 +489,7 @@ impl Progress {
 			.calls
 			.pop_front()
 			.ok_or_else(|| Error::Conflict("no pending tool call".into()))?;
-		let started_at = self
-			.invocation
-			.take()
-			.map_or(now, OpenInvocation::opened_at);
+		let started_at = self.invocation.take().map_or(now, |(_, at)| at);
 		let kind = if source_bytes.is_some() {
 			RunActivityKind::SourceRead
 		} else if activity::concerns_the_others(&call.name) {
@@ -520,7 +529,7 @@ impl Progress {
 	) -> Result<Action> {
 		state.admit(auth, now)?;
 		let mut progress = Self::load(state, auth)?;
-		if progress.invocation.is_none_or(|open| open.id() != id) {
+		if progress.invocation.is_none_or(|(open, _)| open != id) {
 			return Err(Error::Conflict("tool result is stale".into()));
 		}
 		let (result, source_bytes, parting) = outcome.into_parts();
@@ -632,15 +641,19 @@ impl Progress {
 			.collect();
 		progress.bound = tools.iter().map(|t| t.name.clone()).collect();
 		let cache_scope = binding.cache_keys.as_ref().map(|keys| {
-			let key_version = keys.version(progress.cache_key);
-			progress.cache_key = Some(key_version);
+			let key_version = keys.version(progress.more.cache_key);
+			progress.more.cache_key = Some(key_version);
 			CacheScope {
 				workspace_id: auth.workspace_id,
 				key_version,
 			}
 		});
 		let task = brief::envelope(Source::Task, json!({"task_id":auth.task_id}), input);
-		let summary = progress.summary.as_ref().map(compaction::Summary::envelope);
+		let summary = progress
+			.more
+			.summary
+			.as_ref()
+			.map(compaction::Summary::envelope);
 		let request = ModelRequest {
 			instructions: format!(
 				"{}\n{}\n{}",
@@ -727,7 +740,7 @@ impl Progress {
 		response.sanitize_for_storage();
 		progress.lookups.clear();
 		progress.inference = None;
-		progress.prompt_tokens = response.reported.input_tokens;
+		progress.more.prompt_tokens = response.reported.input_tokens;
 		if response.tool_calls.is_empty() || kind == RunKind::Dreaming {
 			progress.answer = Some(response.text);
 		} else {

@@ -8,7 +8,7 @@ const SUMMARY_LIMIT: usize = 16 * 1024;
 
 impl Transport {
 	/// Ask for one tool, in a prompt of `tokens`.
-	fn ask(&self, call: ToolCall, tokens: Option<u64>) {
+	pub(super) fn ask(&self, call: ToolCall, tokens: Option<u64>) {
 		self.replies.lock().unwrap().push_back(Ok(ModelResponse {
 			tool_calls: vec![call],
 			usage_complete: true,
@@ -27,12 +27,12 @@ impl Transport {
 			.push_back(Err(Error::ContextOverflow));
 	}
 
-	fn requests(&self) -> Vec<ModelRequest> {
+	pub(super) fn requests(&self) -> Vec<ModelRequest> {
 		self.prompts.lock().unwrap().clone()
 	}
 }
 
-fn keys(current: u32, configured: impl IntoIterator<Item = u32>) -> Option<CacheKeys> {
+pub(super) fn keys(current: u32, configured: impl IntoIterator<Item = u32>) -> Option<CacheKeys> {
 	Some(CacheKeys {
 		current,
 		configured: configured.into_iter().collect::<BTreeSet<_>>(),
@@ -46,7 +46,7 @@ fn native(request: &ModelRequest) -> &NativeContext {
 	context
 }
 
-fn summary(request: &ModelRequest) -> Option<&Envelope> {
+pub(super) fn summary(request: &ModelRequest) -> Option<&Envelope> {
 	native(request)
 		.attachments
 		.iter()
@@ -57,23 +57,23 @@ fn messages(request: &ModelRequest) -> Vec<Value> {
 	request.input_body()["messages"].as_array().unwrap().clone()
 }
 
-fn bytes(request: &ModelRequest) -> usize {
+pub(super) fn bytes(request: &ModelRequest) -> usize {
 	request.input_body().to_string().len()
 }
 
-fn read(page: usize) -> ToolCall {
+pub(super) fn read(page: usize) -> ToolCall {
 	call("file_read", json!({"path": format!("pages/{page}.md")}))
 }
 
 /// Read `pages` files one after the other, each `size` bytes long.
-fn read_pages(fx: &Fixture, pages: usize, size: usize) {
+pub(super) fn read_pages(fx: &Fixture, pages: usize, size: usize) {
 	*fx.runtime.read.lock().unwrap() = Some(json!({"content": "x".repeat(size), "version": 3}));
 	for page in 0..pages {
 		fx.runtime.model.ask(read(page), Some(1_000));
 	}
 }
 
-async fn finish(fx: &Fixture, outside: &mut OutsideTx) -> Vec<ModelRequest> {
+pub(super) async fn finish(fx: &Fixture, outside: &mut OutsideTx) -> Vec<ModelRequest> {
 	fx.runtime.model.ask(call("retire", json!({})), None);
 	assert_eq!(
 		fx.run(outside, fx.space).await.unwrap(),

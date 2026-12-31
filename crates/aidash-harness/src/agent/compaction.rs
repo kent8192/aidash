@@ -61,7 +61,6 @@ const AFTER_REFUSAL: [(Keep, usize, usize); RETRIES] = [
 ];
 
 #[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Summary {
 	compactions: u64,
 	turns: u64,
@@ -292,7 +291,7 @@ impl Progress {
 	fn fold(&mut self, from: usize) {
 		let kept = self.history.split_off(from);
 		let old = std::mem::replace(&mut self.history, kept);
-		let summary = self.summary.get_or_insert_default();
+		let summary = self.more.summary.get_or_insert_default();
 		summary.absorb(&old);
 		summary.compactions += 1;
 		let answers: Vec<_> = old.into_iter().filter(is_human).collect();
@@ -302,7 +301,7 @@ impl Progress {
 		for (index, _) in &mut self.lookups {
 			*index -= gone;
 		}
-		self.prompt_tokens = None;
+		self.more.prompt_tokens = None;
 	}
 
 	/// Fold the older turns of a large conversation.
@@ -311,7 +310,7 @@ impl Progress {
 		let large = LARGE_PROMPT.min(context_window as u64 / 8 * 5);
 		let large_bytes = large as usize * BYTES_PER_TOKEN;
 		let bytes = size(&self.history);
-		if self.prompt_tokens.is_none_or(|tokens| tokens < large) && bytes < large_bytes {
+		if self.more.prompt_tokens.is_none_or(|tokens| tokens < large) && bytes < large_bytes {
 			return;
 		}
 		let from = self.kept_from(&ROUTINE);
@@ -334,7 +333,7 @@ impl Progress {
 	/// Make the conversation smaller than the one that a provider refused, for the `tried`th time
 	/// in this step. `false` if nothing is left to take away.
 	pub(super) fn shrink(&mut self, tried: usize) -> bool {
-		let whole = |progress: &Self| size(&progress.history) + size(&progress.summary);
+		let whole = |progress: &Self| size(&progress.history) + size(&progress.more.summary);
 		let before = whole(self);
 		for (keep, older, newest) in AFTER_REFUSAL.iter().skip(tried) {
 			let from = self.kept_from(keep);

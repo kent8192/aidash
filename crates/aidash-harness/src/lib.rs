@@ -78,8 +78,9 @@ pub struct Invocation {
 	/// Present only for a judge. Its sandbox may inspect these exact versions,
 	/// with no ability to publish or change the submitted work.
 	pub investigating: Option<CompletionCandidate>,
-	/// The generation whose Worker opened this call. `None` if that Worker had an earlier version,
-	/// which kept no note of a command that it sent to a Pod. The command may have run then.
+	/// The generation whose Worker opened this call. `None` if that Worker, or one that held the Run
+	/// since, can have had an earlier version, which kept no note of a command that it sent to a Pod.
+	/// The command may have run then.
 	pub started_in: Option<ExecutionGeneration>,
 }
 
