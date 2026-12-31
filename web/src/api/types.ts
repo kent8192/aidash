@@ -1212,8 +1212,6 @@ export type ConfiguratorPayerLoss =
   | "unavailable";
 export type ConfiguratorStatus = {
   ready: boolean;
-  /** Whether an account that the Tenant connects can pay for answers here. */
-  accepts_accounts: boolean;
   tenant_kind: TenantKind;
   /** What answers the next prompt. */
   engine: ConfiguratorEngine | null;

@@ -11,6 +11,7 @@ use aidash_domain::{
 	ids::{AttemptId, OperationId},
 	keyless::Destination,
 	provider::usage::UsageOutcome,
+	provider_credentials::Provider,
 };
 use hyper::HeaderMap;
 use std::sync::Mutex;
@@ -57,6 +58,16 @@ impl From<Harness> for ModelApi {
 }
 
 impl ModelApi {
+	/// The API that `provider` keeps for its own models.
+	pub fn of(provider: Provider) -> Option<Self> {
+		match provider {
+			Provider::Anthropic => Some(Self::Anthropic),
+			Provider::Openai => Some(Self::OpenAi),
+			Provider::Google => Some(Self::Google),
+			_ => None,
+		}
+	}
+
 	/// The `{provider}` of the gateway route.
 	pub const fn as_str(self) -> &'static str {
 		match self {

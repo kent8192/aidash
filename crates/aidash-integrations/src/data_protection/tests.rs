@@ -44,11 +44,10 @@ impl ProviderAccess for Current {
 				.unwrap()
 				.push(context.data_protection.requirement());
 		}
-		Ok(Access {
-			endpoint: self.endpoint.clone(),
-			bearer: "fixture".to_owned().into(),
-			keyless: None,
-		})
+		Ok(Access::direct(
+			self.endpoint.clone(),
+			"fixture".to_owned().into(),
+		))
 	}
 	async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
 		Ok(())

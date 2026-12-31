@@ -13,7 +13,10 @@ mod gemini;
 mod turn;
 
 use super::{CacheSaltKeys, MAX_RESPONSE_BYTES, responses, streaming_body};
-use crate::{Error, Result};
+use crate::{
+	Error, Result,
+	broker::{BrokerCode, BrokerFailure, SECRET_CALL},
+};
 use aidash_application::{
 	ports::{InferenceProgressSink, ModelProvider},
 	provider_access::{Access, Context, ProviderAccess, Source},
@@ -167,6 +170,7 @@ impl DirectProvider {
 			stream,
 		);
 		let in_history_exposure = request.in_history_exposure;
+		let is_forwarded = access.forwarded;
 		drop(request);
 		let started = std::time::Instant::now();
 		let result = outside
@@ -175,6 +179,12 @@ impl DirectProvider {
 					streaming_body::send_with_timeouts(call, upload, true, stall, stall).await?;
 				metrics::histogram!("aidash_model_response_headers_seconds")
 					.record(started.elapsed().as_secs_f64());
+				// What the broker refuses says nothing about the key.
+				if is_forwarded
+					&& let Some(failure) = BrokerFailure::from_headers(response.headers())
+				{
+					return Err(self.unforwarded(failure));
+				}
 				if !response.status().is_success() {
 					return Err(super::model_rejection_for_exposure(
 						response,
@@ -311,18 +321,36 @@ impl DirectProvider {
 		let endpoint = access.endpoint.trim_end_matches('/');
 		let client = self.clients.select(access)?;
 		let key = access.bearer.expose_secret();
-		Ok(match self.provider {
+		let call = match self.provider {
 			Provider::Anthropic => {
 				anthropic::headers(client.post(format!("{endpoint}/messages")), &self.config)
-					.header("x-api-key", sensitive(key)?)
 			}
-			Provider::Google => client
-				.post(gemini::url(endpoint, &self.config.model_id)?)
-				.header("x-goog-api-key", sensitive(key)?),
-			_ => client
-				.post(format!("{endpoint}/responses"))
-				.bearer_auth(key),
+			Provider::Google => client.post(gemini::url(endpoint, &self.config.model_id)?),
+			_ => client.post(format!("{endpoint}/responses")),
+		};
+		if access.forwarded {
+			return Ok(call.header(SECRET_CALL, sensitive(key)?));
+		}
+		Ok(match self.provider {
+			Provider::Anthropic => call.header("x-api-key", sensitive(key)?),
+			Provider::Google => call.header("x-goog-api-key", sensitive(key)?),
+			_ => call.bearer_auth(key),
 		})
+	}
+
+	/// The broker did not get the call to the provider, or not back.
+	fn unforwarded(&self, failure: BrokerFailure) -> Error {
+		match failure.code {
+			// Only a key that somebody pastes again cures this.
+			BrokerCode::SecretUnavailable => Error::ProviderUnbound {
+				provider: self.provider.id().into(),
+			},
+			// A model call waits for these like for an outage of the provider itself.
+			BrokerCode::Unavailable | BrokerCode::UpstreamUnreachable | BrokerCode::RateLimited => {
+				broken("the broker did not reach the provider")
+			}
+			BrokerCode::Rejected | BrokerCode::DestinationRefused => failure.into_error(),
+		}
 	}
 }
 

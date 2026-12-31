@@ -3,13 +3,14 @@
 // See enterprise/LICENSE.
 
 use super::*;
-use aidash_capability::{InMemorySigner, TokenSigner, TokenSubject, mint};
+use aidash_capability::{InMemorySigner, TokenSigner, mint};
 use async_trait::async_trait;
 use axum::{Json, routing::any};
 use futures_util::StreamExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tower::ServiceExt;
 mod cloud;
+mod configurator;
 mod secret;
 
 pub(super) const TENANT: TenantId = TenantId::new(uuid::Uuid::from_u128(800));
@@ -26,17 +27,32 @@ pub(super) fn test_run() -> aidash_capability::RunSubject {
 	}
 }
 
-/// The generation that holds the lease, and the Workspaces of the Connection's scope.
-pub(super) struct Authority(AtomicUsize, Mutex<Vec<uuid::Uuid>>);
+/// The generation that holds the lease, the Workspaces of the Connection's scope, and the answer
+/// that the Tenant Configurator is at, with the Connection that pays for it.
+pub(super) struct Authority(
+	AtomicUsize,
+	Mutex<Vec<uuid::Uuid>>,
+	Mutex<Option<(uuid::Uuid, uuid::Uuid)>>,
+);
 impl Default for Authority {
 	fn default() -> Self {
-		Self(AtomicUsize::new(1), Mutex::new(vec![WORKSPACE]))
+		Self(
+			AtomicUsize::new(1),
+			Mutex::new(vec![WORKSPACE]),
+			Mutex::new(None),
+		)
 	}
 }
 #[async_trait]
 impl RunAuthority for Authority {
-	async fn current(&self, asked: RunUse) -> bool {
-		let run = asked.run;
+	async fn current(&self, asked: CredentialUse) -> bool {
+		let run = match asked {
+			CredentialUse::Run(asked) => asked.run,
+			CredentialUse::Turn(TurnUse { turn, connection }) => {
+				return turn.tenant_id == TENANT
+					&& *self.2.lock().unwrap() == Some((turn.turn, connection));
+			}
+		};
 		run.tenant_id == TENANT
 			&& self.1.lock().unwrap().contains(&run.workspace_id)
 			&& run.task_id == uuid::Uuid::from_u128(802)
@@ -265,6 +281,7 @@ struct Fixture {
 	authority: Arc<Authority>,
 	broker: Arc<Broker>,
 	signer: InMemorySigner,
+	server_signer: InMemorySigner,
 	source: Arc<Source>,
 	logs: Arc<Logs>,
 	provider: Arc<ProviderState>,
@@ -300,6 +317,7 @@ impl Fixture {
 		let signer = InMemorySigner::new("kms/1".into(), [7; 32]);
 		let mut keys = PublicKeys::default();
 		keys.insert(signer.kid().into(), signer.public_key());
+		let server_signer = InMemorySigner::new("kms/server/1".into(), [8; 32]);
 		let source = Arc::new(Source::default());
 		let logs = Arc::new(Logs::default());
 		let authority = Arc::new(Authority::default());
@@ -310,6 +328,8 @@ impl Fixture {
 			logs.clone(),
 			authority.clone(),
 		)
+		.unwrap()
+		.with_configurator(configurator::signed_by(&server_signer))
 		.unwrap();
 		// Only this private test module can replace the code-defined Provider Catalog.
 		broker.catalog.insert("openrouter".into(), base);
@@ -317,6 +337,7 @@ impl Fixture {
 			broker: Arc::new(broker),
 			authority,
 			signer,
+			server_signer,
 			source,
 			logs,
 			provider,
@@ -340,7 +361,7 @@ impl Fixture {
 			jti: uuid::Uuid::new_v4(),
 			kid: self.signer.kid().into(),
 			tenant_id: TENANT,
-			workspace_id: WORKSPACE,
+			workspace_id: Some(WORKSPACE),
 			provider: "openrouter".into(),
 			credential: uuid::Uuid::from_u128(100),
 			version: "1".into(),
@@ -362,7 +383,18 @@ impl Fixture {
 		self.request_body(claims, method, uri, body).await
 	}
 	async fn request_body(&self, claims: &Claims, method: &str, uri: &str, body: Body) -> Response {
-		let token = mint(claims, &self.signer).await.unwrap();
+		self.request_signed(claims, &self.signer, method, uri, body)
+			.await
+	}
+	async fn request_signed(
+		&self,
+		claims: &Claims,
+		signer: &InMemorySigner,
+		method: &str,
+		uri: &str,
+		body: Body,
+	) -> Response {
+		let token = mint(claims, signer).await.unwrap();
 		self.broker
 			.clone()
 			.router()
@@ -1931,7 +1963,7 @@ async fn cache_expiry_and_token_bucket_refill_are_bounded() {
 		jti: uuid::Uuid::new_v4(),
 		kid: signer.kid().into(),
 		tenant_id: TENANT,
-		workspace_id: WORKSPACE,
+		workspace_id: Some(WORKSPACE),
 		provider: "openrouter".into(),
 		credential: uuid::Uuid::from_u128(100),
 		version: "1".into(),

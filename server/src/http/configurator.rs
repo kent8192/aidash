@@ -3,18 +3,22 @@
 use super::*;
 use crate::{
 	database::provider_io::try_isolated_root,
-	worker::{BROKER, origins},
+	worker::{is_issued, origins},
 };
 use aidash_application::{
 	self as app,
 	configurator::{
 		Configurator, ConfiguratorEvent, ConfiguratorMessage, ConfiguratorModels,
 		ConfiguratorProgressSink, EngineCall, ModelChoice, NewPrompt, NewSession, TurnPayer,
+		admit_call,
 	},
 	ports::{ModelProvider, TenantRepository},
-	provider_access::{Access, Context, Inference, KeylessAccess, ProviderAccess, Source},
+	provider_access::{
+		Access, Context, CredentialAccess, Inference, KeylessAccess, ProviderAccess, Source,
+	},
 	registry::Subscription,
 };
+use aidash_capability::workspace_secret::SecretSubject;
 use aidash_domain::{ForbiddenReason, TenantId, ids::ConnectionId, model::ModelConfig};
 use aidash_integrations::plugin_trial::IsolatedPluginTrialHost;
 use async_trait::async_trait;
@@ -64,32 +68,16 @@ impl TurnAccess {
 		};
 		self.store
 			.transact_tenant(outside, tenant_id, move |state, _| {
-				state.access(person)?.require_administrator(tenant_id)?;
-				if let Some(id) = connection {
-					let connection = state.registry.connection(id)?;
-					connection
-						.scope
-						.allows(app::registry::INFERENCE, &host)
-						.map_err(aidash_domain::Error::from)?;
-					if !connection.is_active() {
-						return Err(app::Error::ProviderUnbound {
-							provider: connection.provider.clone(),
-						});
-					}
-				}
-				Ok(())
+				admit_call(state, person, connection.map(|id| (id, host.as_str())))
 			})
 			.await
 	}
 
-	/// Whoever answers for the credential, where this process may not read it.
-	fn other(&self) -> Option<&dyn ProviderAccess> {
-		match self.call.payer {
-			TurnPayer::Connection { .. } => {
-				BROKER.get().map(|broker| broker as &dyn ProviderAccess)
-			}
-			TurnPayer::Deployment | TurnPayer::Subscription(_) | TurnPayer::Nobody => None,
-		}
+	/// The broker that keeps a key which this process may not read.
+	fn broker(&self, source: &Source) -> Option<&CredentialAccess> {
+		self.store.configurator_broker.as_deref().filter(|_| {
+			matches!(self.call.payer, TurnPayer::Connection { .. }) && is_issued(source)
+		})
 	}
 
 	fn keyless(&self) -> app::Result<KeylessAccess> {
@@ -100,9 +88,10 @@ impl TurnAccess {
 		origins()
 	}
 
-	fn connection(&self, source: &Source) -> app::Result<ConnectionId> {
+	/// The Connection that pays, and the provider whose key it has.
+	fn connection<'a>(&self, source: &'a Source) -> app::Result<(ConnectionId, &'a str)> {
 		match (source, &self.call.payer) {
-			(Source::Tenant { .. }, TurnPayer::Connection { id, .. }) => Ok(*id),
+			(Source::Tenant { provider }, TurnPayer::Connection { id, .. }) => Ok((*id, provider)),
 			_ => Err(refused()),
 		}
 	}
@@ -118,8 +107,8 @@ impl ProviderAccess for TurnAccess {
 		source: &Source,
 	) -> app::Result<()> {
 		self.admit(outside, context, endpoint).await?;
-		if let Some(other) = self.other() {
-			return other.check(outside, context, endpoint, source).await;
+		if let Some(broker) = self.broker(source) {
+			return broker.check(outside, context, endpoint, source).await;
 		}
 		if matches!(self.call.payer, TurnPayer::Nobody) {
 			return self
@@ -145,8 +134,8 @@ impl ProviderAccess for TurnAccess {
 		source: &Source,
 	) -> app::Result<Access> {
 		self.admit(outside, context, endpoint).await?;
-		if let Some(other) = self.other() {
-			return other.resolve(outside, context, endpoint, source).await;
+		if let Some(broker) = self.broker(source) {
+			return broker.resolve(outside, context, endpoint, source).await;
 		}
 		if matches!(self.call.payer, TurnPayer::Nobody) {
 			return self
@@ -159,28 +148,24 @@ impl ProviderAccess for TurnAccess {
 				.store
 				.lent_key(outside, context.tenant_id, endpoint)
 				.await?;
-			return Ok(Access {
-				endpoint: endpoint.to_owned(),
-				bearer,
-				keyless: None,
-			});
+			return Ok(Access::direct(endpoint.to_owned(), bearer));
 		}
-		let id = self.connection(source)?;
-		let url = reqwest::Url::parse(endpoint).map_err(|_| refused())?;
-		if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
-			return Err(refused());
-		}
-		let destination = url.host_str().ok_or_else(refused)?;
-		let (host, bearer) =
-			identity::credential(&self.store, outside, context.tenant_id, id, destination).await?;
-		if host != destination {
-			return Err(refused());
-		}
-		Ok(Access {
-			endpoint: endpoint.to_owned(),
-			bearer,
-			keyless: None,
-		})
+		let (id, provider) = self.connection(source)?;
+		// The call is nobody's Run, so it is one of the Tenant itself. Its turn was asked for above.
+		let subject = SecretSubject::Workbench {
+			tenant_id: context.tenant_id,
+			call: self.call.attempt.get(),
+		};
+		identity::model_access(
+			&self.store,
+			outside,
+			context.tenant_id,
+			id,
+			provider,
+			endpoint,
+			subject,
+		)
+		.await
 	}
 }
 
@@ -203,6 +188,7 @@ impl ConfiguratorModels for Models {
 			workspace_id: None,
 			run: None,
 			maintenance: None,
+			turn: Some(call.turn),
 			provider_credential_id: match &call.payer {
 				TurnPayer::Connection { id, .. } => Some(id.get()),
 				_ => None,

@@ -838,11 +838,8 @@ impl ProviderAccess for FakeAccess {
 		assert!(matches!(source, Source::Plan { provider } if provider == "chatgpt"));
 		let inference = context.inference.as_ref().unwrap();
 		assert_eq!(inference.model, "gpt-6.3-astra");
-		Ok(Access {
-			endpoint: self.endpoint.clone(),
-			bearer: format!("access-{}", self.generation.lock().unwrap()).into(),
-			keyless: None,
-		})
+		let token = format!("access-{}", self.generation.lock().unwrap());
+		Ok(Access::direct(self.endpoint.clone(), token.into()))
 	}
 	async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
 		unreachable!("inference never preflights a credential")
@@ -1546,11 +1543,10 @@ mod openrouter {
 					.push(inference.cache_breakpoints);
 			}
 			self.calls.fetch_add(1, Ordering::SeqCst);
-			Ok(Access {
-				endpoint: self.endpoint.clone(),
-				bearer: "workspace-openrouter-key".into(),
-				keyless: None,
-			})
+			Ok(Access::direct(
+				self.endpoint.clone(),
+				"workspace-openrouter-key".into(),
+			))
 		}
 		async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
 			unreachable!("inference never preflights a credential")

@@ -13,9 +13,11 @@ fn clients() -> Clients {
 
 fn access(keyless: Option<Destination>) -> Access {
 	Access {
-		endpoint: "https://embeddings.example/v1".into(),
-		bearer: SecretString::from(String::new()),
 		keyless,
+		..Access::direct(
+			"https://embeddings.example/v1".into(),
+			SecretString::from(String::new()),
+		)
 	}
 }
 

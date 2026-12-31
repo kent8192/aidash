@@ -47,12 +47,6 @@ pub(crate) fn is_host_agent(id: &str) -> bool {
 	[GOAL_JUDGE, DREAMING].contains(&id)
 }
 
-/// Whether a key of the Tenant can pay for the Configurator. Behind a Credential Broker, a call
-/// with such a key has to name the Run that makes it, and the Configurator is in none.
-pub fn configurator_takes_keys(offering: Offering) -> bool {
-	offering == Offering::SelfHosted
-}
-
 /// The provider that a Connection for model calls names.
 pub fn inference_provider(name: &str) -> Option<Provider> {
 	let name = if name == "gemini" { "google" } else { name };
@@ -754,12 +748,6 @@ impl TenantState {
 				.allows(INFERENCE, &endpoint_host(&definition.endpoint)?)
 				.map_err(aidash_domain::Error::from)?;
 		}
-		if definition.direct_provider().is_some() && self.offering != Offering::SelfHosted {
-			return Err(Error::Invalid(format!(
-				"the API key of {} runs Models on a self-hosted Deployment only",
-				definition.provider
-			)));
-		}
 		definition.validate_provider_grant()?;
 		definition.validate_direct_usage()?;
 		definition.validate_plan_usage()?;
@@ -853,13 +841,6 @@ impl TenantState {
 			let engine = AgentEngine::InternalModel { model_id };
 			self.registry
 				.check_engine(&self.tenant, self.offering, &engine)?;
-			if !configurator_takes_keys(self.offering)
-				&& matches!(self.registry.payer(&engine)?, Payer::Connection { .. })
-			{
-				return Err(Error::Invalid(
-					"On this server, a key of the Tenant cannot pay for the Configurator".into(),
-				));
-			}
 		}
 		self.registry.operator.tenant = model;
 		Ok(())

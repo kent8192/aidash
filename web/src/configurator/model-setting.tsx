@@ -47,8 +47,6 @@ export const ConfiguratorModelSection = () => {
   const { tenant } = useTenant();
   const status = useQuery(queries.configuratorStatus(tenant.id));
   const models = useQuery(registry.models(tenant.id));
-  // Where the operator alone can pay, there is nothing to set.
-  if (status.data?.accepts_accounts === false) return null;
   return (
     <Section title={copy.title} description={copy.body}>
       <Loaded query={status}>

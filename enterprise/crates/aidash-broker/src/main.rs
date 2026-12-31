@@ -4,13 +4,13 @@
 
 //! Cloud-only composition. No private signing key or provider key is configured here.
 use aidash_broker::{
-	Broker, CloudLogging, Config, RunAuthority,
+	Broker, CloudLogging, Config, ConfiguratorSigner, RunAuthority,
 	workspace_secret::{WorkspaceSecretBroker, WorkspaceSecretConfig},
 };
 use aidash_capability::PublicKeys;
 use aidash_gcp::capability::{
 	MetadataTokenSource, SecretManagerKeyMaterialSource, SecretManagerWorkspaceSecretSource,
-	connections::SecretManagerConnectionStore, run_use::RunUse,
+	connections::SecretManagerConnectionStore, run_use::CredentialUse,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -66,7 +66,7 @@ impl ServerAuthority {
 
 #[async_trait::async_trait]
 impl RunAuthority for ServerAuthority {
-	async fn current(&self, asked: RunUse) -> bool {
+	async fn current(&self, asked: CredentialUse) -> bool {
 		self.client
 			.post(self.endpoint.clone())
 			.bearer_auth(self.token.expose_secret())
@@ -103,6 +103,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 		Err(_) => Err("invalid broker role".into()),
 	}
 }
+/// The server's public keys have variables of their own. Among the Worker's, a broker that does not
+/// know the Tenant Configurator yet would let them speak for Runs.
+fn configurator() -> Result<Option<ConfiguratorSigner>, Box<dyn std::error::Error>> {
+	let set = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+	match (
+		set("AIDASH_CONFIGURATOR_PUBLIC_KEYS"),
+		set("AIDASH_CONFIGURATOR_ISSUER"),
+	) {
+		(Some(keys), Some(issuer)) => {
+			let keys: BTreeMap<String, String> = serde_json::from_str(&keys)
+				.map_err(|_| "invalid Configurator public key configuration")?;
+			Ok(Some(ConfiguratorSigner {
+				issuer,
+				keys: PublicKeys::from_pems(keys)?,
+			}))
+		}
+		(None, None) => Ok(None),
+		_ => Err("incomplete Configurator signer configuration".into()),
+	}
+}
 /// The default Key Material role.
 async fn key_material() -> Result<(), Box<dyn std::error::Error>> {
 	let project = env("AIDASH_BYOK_PROJECT_NUMBER")?;
@@ -124,14 +144,17 @@ async fn key_material() -> Result<(), Box<dyn std::error::Error>> {
 		&prefix,
 		Arc::new(MetadataTokenSource::new()?),
 	)?;
-	let broker = Arc::new(Broker::new(
+	let mut broker = Broker::new(
 		config,
 		PublicKeys::from_pems(keys)?,
 		Arc::new(source),
 		Arc::new(CloudLogging),
 		ServerAuthority::from_env()?,
-	)?);
-	serve(broker.router()).await
+	)?;
+	if let Some(signer) = configurator()? {
+		broker = broker.with_configurator(signer)?;
+	}
+	serve(Arc::new(broker).router()).await
 }
 /// The Tenant Secret role. It has its own prefix, audience, issuer map and
 /// public keys.
@@ -211,8 +234,8 @@ async fn serve(router: axum::Router) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(all(test, unix))]
 mod tests {
 	use super::*;
-	use aidash_capability::RunSubject;
-	use aidash_gcp::capability::run_use::RunCredential;
+	use aidash_capability::{RunSubject, TurnSubject};
+	use aidash_gcp::capability::run_use::{RunCredential, RunUse, TurnUse};
 	use tokio::io::{AsyncBufReadExt, BufReader};
 
 	#[tokio::test]
@@ -235,6 +258,15 @@ mod tests {
 			run,
 			credential: RunCredential::Connection(Uuid::new_v4()),
 		};
+		let answer = TurnUse {
+			turn: TurnSubject {
+				tenant_id: run.tenant_id,
+				session: Uuid::new_v4(),
+				turn: Uuid::new_v4(),
+				call: Uuid::new_v4(),
+			},
+			connection: Uuid::new_v4(),
+		};
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let endpoint = format!(
 			"http://{}/internal/broker/run-active",
@@ -243,10 +275,12 @@ mod tests {
 		let server = Router::new().route(
 			"/internal/broker/run-active",
 			post(
-				move |headers: HeaderMap, Json(sent): Json<RunUse>| async move {
+				move |headers: HeaderMap, Json(sent): Json<CredentialUse>| async move {
 					if headers["authorization"] != "Bearer fixture" {
 						StatusCode::UNAUTHORIZED
-					} else if sent == asked {
+					} else if [CredentialUse::Run(asked), CredentialUse::Turn(answer)]
+						.contains(&sent)
+					{
 						StatusCode::NO_CONTENT
 					} else {
 						StatusCode::OK
@@ -264,19 +298,30 @@ mod tests {
 			.is_err()
 		);
 		let authority = ServerAuthority::new(&endpoint, "fixture".into()).unwrap();
+		let asked = CredentialUse::Run(asked);
 		assert!(authority.current(asked).await);
+		assert!(authority.current(CredentialUse::Turn(answer)).await);
+		let credential = RunCredential::Connection(Uuid::new_v4());
 		for changed in [
-			RunUse {
+			CredentialUse::Run(RunUse {
 				run: RunSubject {
 					execution_generation: 2,
 					..run
 				},
-				..asked
-			},
-			RunUse {
-				credential: RunCredential::Connection(Uuid::new_v4()),
-				..asked
-			},
+				credential,
+			}),
+			CredentialUse::Run(RunUse { run, credential }),
+			CredentialUse::Turn(TurnUse {
+				connection: Uuid::new_v4(),
+				..answer
+			}),
+			CredentialUse::Turn(TurnUse {
+				turn: TurnSubject {
+					turn: Uuid::new_v4(),
+					..answer.turn
+				},
+				..answer
+			}),
 		] {
 			assert!(!authority.current(changed).await);
 		}

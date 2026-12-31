@@ -162,10 +162,10 @@ pub(crate) async fn connect(
 				},
 				name: format!("service {}", state.registry.connections.len() + 1),
 				// Aidash calls the models of services that it knows, and only of those.
-				provider: if host == "openrouter.ai" {
-					"openrouter"
-				} else {
-					"service"
+				provider: match host {
+					"openrouter.ai" => "openrouter",
+					"api.anthropic.com" => "anthropic",
+					_ => "service",
 				}
 				.into(),
 				account: None,

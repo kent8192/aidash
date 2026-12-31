@@ -28,6 +28,10 @@ fn a_secret_manager_store_is_served_by_its_credential_broker() {
 	assert!(bare.webhooks.is_none());
 	config["broker"] = broker("test");
 	assert!(cloud(&config, true).unwrap().unwrap().issuer.is_some());
+	// The server has no key of its own yet, and never signs with the Worker's.
+	assert!(cloud(&config, false).unwrap().unwrap().issuer.is_none());
+	config["tenant_secret_broker"] = tenant_broker();
+	assert!(cloud(&config, false).unwrap().unwrap().issuer.is_some());
 }
 
 #[rstest]

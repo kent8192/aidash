@@ -27,9 +27,7 @@ const accounts = [
 ] as const satisfies readonly (readonly [Api.ConfiguratorPayer, string])[];
 /** Everybody who could pay for an answer now, the first one first. */
 const engines = ({ registry, tenant }: InTenant): Api.ConfiguratorEngine[] => {
-  const { lent, model_id, accepts_accounts } = registry.configurator;
-  if (!accepts_accounts)
-    return lent ? [{ label: lent, payer: "deployment" }] : [];
+  const { lent, model_id } = registry.configurator;
   const set = registry.models.find(({ id }) => id === model_id);
   const plan = tenant.kind === "personal" && registry.plan?.state === "active";
   return [
@@ -55,7 +53,6 @@ const status = (open: InTenant): Api.ConfiguratorStatus => {
   const [engine = null] = engines(open);
   return {
     ready: engine !== null,
-    accepts_accounts: open.registry.configurator.accepts_accounts,
     tenant_kind: open.tenant.kind,
     engine,
     deployment_model: open.registry.configurator.lent,

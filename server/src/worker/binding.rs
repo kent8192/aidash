@@ -1,7 +1,7 @@
 //! Bind each attempt to the engine its Run may use now, before resolving any credential. Never put
 //! a key in an Agent's instructions or history.
 use super::{Runtime, tools};
-use crate::Store;
+use crate::{Store, identity};
 use aidash_application::{
 	Error, OutsideTx, Result,
 	coordination::{InferenceRoute, WorkspaceState},
@@ -11,15 +11,18 @@ use aidash_application::{
 	provider_access::{Access, Context, CredentialAccess, KeylessAccess, ProviderAccess, Source},
 	registry::{Payer, Subscription, TenantModel},
 };
+use aidash_capability::workspace_secret::SecretSubject;
 use aidash_domain::{
 	AgentEngine, ForbiddenReason, RunKind, TaskRun, TenantId,
 	agent_plugin::{self, AgentPluginRef, LoadedPlugin, PluginFile},
 	ids::{AttemptId, ConnectionId, PluginId},
 	keyless::PermittedOrigins,
 	provider::{InputFormat, ModelRequest, ModelResponse},
+	provider_credentials::Provider,
 	task::Actor,
 };
 use aidash_harness::{Binding, Invocation, ToolOutcome};
+use aidash_integrations::inference::CapabilityIssuer;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
@@ -133,28 +136,32 @@ impl ModelProvider for KeyWatch {
 pub(crate) static BROKER: std::sync::OnceLock<CredentialAccess> = std::sync::OnceLock::new();
 
 pub fn install_credential_broker(
-	endpoint: String,
-	issuer: String,
-	audience: String,
-	byok_project: String,
-	signer: Arc<dyn aidash_capability::TokenSigner>,
+	issuer: CapabilityIssuer,
 	repository: Arc<dyn aidash_application::provider_credentials::Repository>,
 ) -> Result<()> {
-	let issuer = aidash_integrations::inference::CapabilityIssuer::new(
-		endpoint,
-		issuer,
-		audience,
-		byok_project,
-		signer,
-	)?;
 	BROKER
-		.set(CredentialAccess {
-			keyless: origins()?,
-			repository,
-			reader: None,
-			issuer: Some(Arc::new(issuer)),
-		})
+		.set(brokered(issuer, repository)?)
 		.map_err(|_| Error::Conflict("Credential Broker is already configured".into()))
+}
+
+/// Model calls whose key only a Credential Broker can read.
+pub fn brokered(
+	issuer: CapabilityIssuer,
+	repository: Arc<dyn aidash_application::provider_credentials::Repository>,
+) -> Result<CredentialAccess> {
+	Ok(CredentialAccess {
+		keyless: origins()?,
+		repository,
+		reader: None,
+		issuer: Some(Arc::new(issuer)),
+	})
+}
+
+/// Whether the key behind `source` came from its provider when a person signed in there. Only the
+/// Credential Broker keeps those. What a person pasted is a secret of the Tenant, which
+/// [`identity::model_access`] spends.
+pub(crate) fn is_issued(source: &Source) -> bool {
+	matches!(source, Source::Tenant { provider } if Provider::authorized(provider).is_some())
 }
 
 struct AccessPolicy {
@@ -220,7 +227,7 @@ impl ProviderAccess for AccessPolicy {
 				}
 			})
 			.await?;
-		if matches!(source, Source::Tenant { .. })
+		if is_issued(source)
 			&& let Some(broker) = BROKER.get()
 		{
 			broker.check(outside, context, endpoint, source).await?;
@@ -240,7 +247,7 @@ impl ProviderAccess for AccessPolicy {
 		source: &Source,
 	) -> Result<Access> {
 		self.check(outside, context, endpoint, source).await?;
-		match source {
+		let provider = match source {
 			Source::Keyless => {
 				return self
 					.keyless
@@ -248,33 +255,24 @@ impl ProviderAccess for AccessPolicy {
 					.await;
 			}
 			Source::Plan { .. } => return Err(denied()),
-			Source::Tenant { .. } => {
-				if let Some(broker) = BROKER.get() {
-					return broker.resolve(outside, context, endpoint, source).await;
-				}
-			}
+			Source::Tenant { provider } => provider,
+		};
+		if is_issued(source)
+			&& let Some(broker) = BROKER.get()
+		{
+			return broker.resolve(outside, context, endpoint, source).await;
 		}
-		let url = reqwest::Url::parse(endpoint).map_err(|_| denied())?;
-		if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
-			return Err(denied());
-		}
-		let destination = url.host_str().ok_or_else(denied)?;
-		let (host, bearer) = crate::identity::credential(
+		let run = aidash_integrations::inference::run_subject(context)?;
+		identity::model_access(
 			&self.store,
 			outside,
 			context.tenant_id,
 			self.route.connection_id.ok_or_else(denied)?,
-			destination,
+			provider,
+			endpoint,
+			SecretSubject::Run(run),
 		)
-		.await?;
-		if host != destination {
-			return Err(denied());
-		}
-		Ok(Access {
-			endpoint: endpoint.to_owned(),
-			bearer,
-			keyless: None,
-		})
+		.await
 	}
 }
 

@@ -6,9 +6,7 @@
 use super::TurnPayer;
 use crate::{
 	Error,
-	registry::{
-		INFERENCE, Payer, Subscription, configurator_takes_keys, definition, inference_provider,
-	},
+	registry::{INFERENCE, Payer, Subscription, definition, inference_provider},
 	tenants::TenantState,
 };
 use aidash_domain::{
@@ -160,6 +158,7 @@ pub(super) fn is_of_the_engine(error: &Error) -> bool {
 			| Error::DataProtectionRoute { .. }
 			| Error::InferenceStalled
 			| Error::Upstream(_)
+			| Error::BrokerRejected { .. }
 			| Error::Port(_)
 	)
 }
@@ -248,10 +247,6 @@ pub(super) fn candidates(state: &TenantState) -> Vec<Candidate> {
 		.chain(of_the_tenant(state))
 		.chain(plan)
 		.chain(keys)
-		.filter(|candidate| {
-			configurator_takes_keys(state.offering)
-				|| !matches!(candidate.pays, TurnPayer::Connection { .. })
-		})
 		.collect()
 }
 

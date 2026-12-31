@@ -1152,7 +1152,7 @@ async fn provider_tokens_and_server_key_worker_issuers_are_refused() {
 		jti: uuid::Uuid::new_v4(),
 		kid: SERVER_KID.into(),
 		tenant_id: TENANT,
-		workspace_id: WORKSPACE,
+		workspace_id: Some(WORKSPACE),
 		provider: "openrouter".into(),
 		credential: uuid::Uuid::from_u128(1),
 		version: "1".into(),

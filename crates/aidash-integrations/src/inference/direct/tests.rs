@@ -26,7 +26,11 @@ impl InferenceProgressSink for Recorder {
 	}
 }
 
-struct FakeAccess(String);
+struct FakeAccess {
+	url: String,
+	/// The broker at `url` has the key.
+	is_forwarded: bool,
+}
 #[async_trait]
 impl ProviderAccess for FakeAccess {
 	async fn resolve(
@@ -38,9 +42,8 @@ impl ProviderAccess for FakeAccess {
 	) -> Result<Access> {
 		assert!(matches!(source, Source::Tenant { .. }));
 		Ok(Access {
-			endpoint: self.0.clone(),
-			bearer: KEY.into(),
-			keyless: None,
+			forwarded: self.is_forwarded,
+			..Access::direct(self.url.clone(), KEY.into())
 		})
 	}
 	async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
@@ -123,7 +126,10 @@ fn adapter(provider: Provider, model: &str, url: &str) -> DirectProvider {
 		.unwrap(),
 		config: config(provider, model),
 		provider,
-		access: Arc::new(FakeAccess(url.to_owned())),
+		access: Arc::new(FakeAccess {
+			url: url.to_owned(),
+			is_forwarded: false,
+		}),
 		context,
 		cache_salt: None,
 	}
@@ -880,4 +886,94 @@ fn events_may_cross_the_chunks_of_their_stream() {
 			.push(&[b'x'; 65], &mut reply)
 			.is_err()
 	);
+}
+
+/// Behind a broker the key never comes here. The token of the call goes in its own header, and the
+/// headers of the provider's key stay empty for the broker to fill.
+#[rstest::rstest]
+#[case(Provider::Anthropic, "claude-opus-5-6", "/base/messages")]
+#[case(
+	Provider::Google,
+	"gemini-4-neon",
+	"/base/models/gemini-4-neon:streamGenerateContent"
+)]
+#[case(Provider::Openai, "gpt-6.3-astra", "/base/responses")]
+#[tokio::test]
+async fn a_forwarded_call_carries_its_token_and_no_key(
+	#[case] provider: Provider,
+	#[case] model: &str,
+	#[case] path: &str,
+) {
+	let refusal = |status: StatusCode, broker: Option<&'static str>| {
+		let mut response = (status, Json(json!({"error": {"message": "no"}}))).into_response();
+		if let Some(code) = broker {
+			let code = header::HeaderValue::from_static(code);
+			response.headers_mut().insert("x-aidash-broker-error", code);
+		}
+		response
+	};
+	let server = Server::start(vec![
+		refusal(StatusCode::UNAUTHORIZED, None),
+		refusal(StatusCode::UNAUTHORIZED, Some("broker_rejected")),
+		refusal(StatusCode::NOT_FOUND, Some("secret_unavailable")),
+		refusal(StatusCode::FORBIDDEN, Some("secret_destination_refused")),
+		refusal(StatusCode::TOO_MANY_REQUESTS, Some("rate_limited")),
+		refusal(StatusCode::BAD_GATEWAY, Some("upstream_unreachable")),
+		refusal(StatusCode::SERVICE_UNAVAILABLE, Some("broker_unavailable")),
+	])
+	.await;
+	let mut adapter = adapter(provider, model, &server.url);
+	adapter.access = Arc::new(FakeAccess {
+		url: server.url.clone(),
+		is_forwarded: true,
+	});
+	let mut ends = Vec::new();
+	for _ in 0..7 {
+		let end = OutsideTx::test_root(async |outside| {
+			adapter.infer(outside, request(vec![]), &NoProgress).await
+		})
+		.await;
+		ends.push(end.unwrap_err());
+	}
+	// Only the provider's own answer says that it does not know the key.
+	assert!(ends[0].refuses_the_key(), "{}", ends[0]);
+	for end in &ends[1..] {
+		assert!(!end.refuses_the_key(), "{end}");
+	}
+	assert!(matches!(ends[1], Error::BrokerRejected { .. }));
+	assert!(
+		matches!(&ends[2], Error::ProviderUnbound { provider: unbound } if unbound == provider.id())
+	);
+	assert!(matches!(ends[3], Error::Invalid(_)));
+	for outage in &ends[4..] {
+		assert!(outage.is_external(), "{outage}");
+	}
+	for seen in server.seen.lock().unwrap().iter() {
+		assert_eq!(seen.uri.path(), path);
+		assert_eq!(seen.headers[SECRET_CALL], KEY);
+		for name in ["authorization", "x-api-key", "x-goog-api-key"] {
+			assert!(!seen.headers.contains_key(name), "{name}");
+		}
+	}
+}
+
+/// A direct answer cannot pass for one of a broker.
+#[tokio::test]
+async fn a_provider_cannot_speak_for_a_broker_that_is_not_there() {
+	let mut response = StatusCode::UNAUTHORIZED.into_response();
+	response.headers_mut().insert(
+		"x-aidash-broker-error",
+		header::HeaderValue::from_static("rate_limited"),
+	);
+	let server = Server::start(vec![response]).await;
+	let end = infer(
+		Provider::Anthropic,
+		"claude-opus-5-6",
+		&server,
+		request(vec![]),
+		&NoProgress,
+	)
+	.await
+	.unwrap_err();
+	assert!(end.refuses_the_key(), "{end}");
 }

@@ -7,7 +7,7 @@ use super::*;
 use aidash_application::{
 	ports::NoProgress,
 	provider_access::{
-		Context, CredentialAccess, Inference, KeylessAccess, MaintenancePurpose,
+		ConfiguratorTurn, Context, CredentialAccess, Inference, KeylessAccess, MaintenancePurpose,
 		Operation as CallOperation, ProviderAccess, Source as AccessSource,
 	},
 	provider_credentials::{Claim, ClaimOutcome, Repository},
@@ -164,6 +164,7 @@ struct Cloud {
 	repo: Repo,
 	signer: Arc<Signer>,
 	context: Context,
+	endpoint: String,
 	broker_calls: Arc<AtomicUsize>,
 	server: tokio::task::JoinHandle<()>,
 }
@@ -259,6 +260,8 @@ impl Cloud {
 			fixture.logs.clone(),
 			fixture.authority.clone(),
 		)
+		.unwrap()
+		.with_configurator(configurator::signed_by(&fixture.server_signer))
 		.unwrap();
 		broker.catalog = catalog;
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -291,7 +294,7 @@ impl Cloud {
 		let id = Uuid::now_v7();
 		repo.rows.lock().unwrap().insert(id, row(id, TENANT, "1"));
 		let issuer = CapabilityIssuer::new(
-			endpoint,
+			endpoint.clone(),
 			"worker".into(),
 			"environment".into(),
 			"byok".into(),
@@ -329,6 +332,7 @@ impl Cloud {
 			repo,
 			signer,
 			context,
+			endpoint,
 			broker_calls,
 			server,
 		}
@@ -1221,6 +1225,59 @@ async fn cloud_responses_deliver_signed_breakpoints_and_audio() {
 			r#"{"input_audio":{"data":"UklGRjAwMDBXQVZF","format":"wav"},"type":"input_audio"}"#
 		));
 	}
+}
+
+/// The server signs for it, not the Worker, and only while the answer is still going on.
+#[tokio::test]
+async fn the_tenants_openrouter_account_pays_for_an_answer_of_the_configurator() {
+	let c = Cloud::new(false).await;
+	let server = InMemorySigner::new(c.fixture.server_signer.kid().into(), [8; 32]);
+	let issuer = CapabilityIssuer::new(
+		c.endpoint.clone(),
+		"server".into(),
+		"environment".into(),
+		"byok".into(),
+		Arc::new(server),
+	)
+	.unwrap()
+	.for_configurator();
+	let access = Arc::new(CredentialAccess {
+		keyless: KeylessAccess::default(),
+		repository: Arc::new(c.repo.clone()),
+		reader: None,
+		issuer: Some(Arc::new(issuer)),
+	});
+	let turn = ConfiguratorTurn {
+		session: Uuid::now_v7(),
+		message: Uuid::now_v7(),
+	};
+	let context = Context {
+		workspace_id: None,
+		run: None,
+		turn: Some(turn),
+		..c.context.clone()
+	};
+	let account = context.provider_credential_id.unwrap();
+	*c.fixture.authority.2.lock().unwrap() = Some((turn.message, account));
+	let clients = clients(reqwest::Client::new());
+	let provider =
+		aidash_integrations::inference::provider(clients, c.config(), access, context).unwrap();
+	let ask = async || {
+		broker_root(async |outside| provider.infer(outside, Cloud::request(), &NoProgress).await)
+			.await
+	};
+	assert_eq!(ask().await.unwrap().text, "ok");
+	let bearers = c.fixture.provider.bearer.lock().unwrap().clone();
+	let key = format!("Bearer {CANARY}");
+	assert!(!bearers.is_empty() && bearers.iter().all(|bearer| *bearer == key));
+	assert!(c.signer.claims.lock().unwrap().is_empty());
+
+	*c.fixture.authority.2.lock().unwrap() = None;
+	ask().await.unwrap_err();
+	assert_eq!(
+		c.fixture.provider.bearer.lock().unwrap().len(),
+		bearers.len()
+	);
 }
 
 #[tokio::test]

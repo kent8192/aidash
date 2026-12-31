@@ -164,7 +164,7 @@ fn a_model_is_called_at_the_service_of_its_connection(
 	assert_eq!(saved.connection_id, Some(id));
 	for managed in [Offering::Cloud, Offering::Dedicated] {
 		state.offering = managed;
-		assert_eq!(state.save_model(owner, &model, NOW).is_err(), direct);
+		state.save_model(owner, &model, NOW).unwrap();
 	}
 }
 

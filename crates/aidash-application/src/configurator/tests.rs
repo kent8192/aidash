@@ -22,6 +22,7 @@ use aidash_domain::{
 	artifact::ArtifactVersionRef,
 	external_agent::Harness,
 	ids::PluginId,
+	offering::Offering,
 	plan_connections::Failure,
 	projection::native::{NativeMessage, check_model_turns},
 	provider::{
@@ -782,33 +783,174 @@ fn a_limited_key_pays_for_nothing_here(
 	let id = connect(&mut state, "anthropic", "Claude");
 	limit(&mut state, id);
 	assert_eq!(status_of(&state).ready, pays);
-	// Behind a Credential Broker no call with a Tenant's key can leave from here.
-	state.offering = aidash_domain::offering::Offering::Cloud;
-	let status = status_of(&state);
-	assert!(!status.ready && !status.accepts_accounts);
 	lend(&mut state);
 	assert!(status_of(&state).ready);
 }
 
+/// Who offers the deployment changes neither who may pay nor the order in which they are asked.
+#[rstest]
 #[tokio::test]
-async fn behind_a_broker_only_the_operator_can_get_it_to_work() {
+async fn a_key_of_the_tenant_pays_on_every_offering(
+	#[values(Offering::SelfHosted, Offering::Cloud, Offering::Dedicated)] offering: Offering,
+	#[values("anthropic", "google", "openai", "openrouter")] provider: &str,
+) {
+	let mut state = bare(TenantKind::Shared);
+	state.offering = offering;
+	let world = World::of(state);
+	OutsideTx::test_root(async |outside| {
+		let answer = world.turn(outside, "Hello", []).await;
+		assert_eq!(answer.action_cards, [ActionCard::BootstrapConnection]);
+
+		let provider = provider.to_owned();
+		change(&world, outside, move |state| {
+			connect(state, &provider, "Key");
+		})
+		.await;
+		let answer = world.turn(outside, "Hello", [says("Hello.")]).await;
+		assert_eq!(answer.body, "Hello.");
+		assert!(matches!(
+			&payers(&world)[..],
+			[TurnPayer::Connection { .. }]
+		));
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn a_model_with_a_key_of_the_tenant_can_be_set_behind_a_broker() {
 	let mut state = paid(bare(TenantKind::Shared));
-	state.offering = aidash_domain::offering::Offering::Cloud;
+	state.offering = Offering::Cloud;
 	let model = *state.registry.models.keys().next().unwrap();
 	let world = World::of(state);
 	OutsideTx::test_root(async |outside| {
-		let answer = world.turn(outside, "Make me an Agent", []).await;
-		assert_eq!(answer.author_kind, AuthorKind::System);
-		assert!(answer.body.contains("operator"), "{}", answer.body);
-		assert_eq!(answer.action_cards, []);
 		let choice = ModelChoice {
 			model_id: Some(model),
 		};
-		let set = world
+		let status = world
 			.configurator()
 			.choose_model(outside, world.tenant, world.owner, choice)
-			.await;
-		assert!(matches!(set, Err(Error::Invalid(_))));
+			.await
+			.unwrap();
+		assert_eq!(status.tenant_model_id, Some(model));
+		assert_eq!(
+			status.engine.map(|engine| engine.payer),
+			Some(EnginePayer::Tenant)
+		);
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn a_key_is_lent_only_to_the_answer_that_is_under_way() {
+	let mut state = bare(TenantKind::Shared);
+	let router = connect(&mut state, "openrouter", "Router");
+	let code = json!({"name": "Code", "provider": "github", "destinations": ["api.github.com"], "operations": [INFERENCE]});
+	let (owner, now) = (state.tenant.owner_identity_id, Utc::now());
+	let code = serde_json::from_value(code).unwrap();
+	let (code, _) = state.draft_connection(owner, code, now).unwrap();
+	state.connect(owner, code, None, now).unwrap();
+	let world = World::of(state);
+	OutsideTx::test_root(async |outside| {
+		let answer = world.turn(outside, "Hello", [says("Hello.")]).await;
+		let turn = ConfiguratorTurn {
+			session: answer.session_id,
+			message: answer.id,
+		};
+		assert_eq!(world.engine.calls.lock().unwrap()[0].turn, turn);
+		let ask = async |outside: &mut OutsideTx, turn, connection| {
+			admit_turn(&*world.repository, outside, world.tenant, turn, connection)
+				.await
+				.is_ok()
+		};
+		assert!(!ask(outside, turn, router).await, "it is over");
+		let began = running(&world, outside, turn, world.owner).await;
+		assert!(ask(outside, turn, router).await);
+
+		assert!(!ask(outside, turn, code).await, "it takes no model calls");
+		assert!(!ask(outside, turn, Uuid::new_v4().into()).await);
+		for other in [
+			ConfiguratorTurn {
+				session: Uuid::new_v4(),
+				..turn
+			},
+			ConfiguratorTurn {
+				message: Uuid::new_v4(),
+				..turn
+			},
+		] {
+			assert!(!ask(outside, other, router).await);
+		}
+		world.repository.set_time(began + TURN_LIMIT);
+		assert!(!ask(outside, turn, router).await, "it took too long");
+	})
+	.await;
+}
+
+/// Let the answer `turn` go on for `person`, as if its process were still at it.
+async fn running(
+	world: &World,
+	outside: &mut OutsideTx,
+	turn: ConfiguratorTurn,
+	person: IdentityId,
+) -> DateTime<Utc> {
+	world
+		.repository
+		.transact_session(
+			outside,
+			world.tenant,
+			turn.session,
+			move |_, conversation, _| {
+				let entry = conversation.entry(turn.message)?;
+				entry.message.author_id = Some(person);
+				entry.turn = Some(Turn::default());
+				Ok(entry.message.created_at)
+			},
+		)
+		.await
+		.unwrap()
+}
+
+#[rstest]
+#[case::its_person_became_a_member(|state: &mut TenantState, person, _| {
+	let owner = state.tenant.owner_identity_id;
+	state.assign_role(owner, person, TenantRole::Member, Utc::now()).unwrap();
+})]
+#[case::its_person_left(|state: &mut TenantState, person, _| {
+	state.members.remove(&person);
+})]
+#[case::the_connection_was_revoked(|state: &mut TenantState, _, id| {
+	state.registry.connections.get_mut(&id).unwrap().scope.revoked_at = Some(Utc::now());
+})]
+#[case::the_connection_lost_its_key(|state: &mut TenantState, _, id| {
+	state.registry.connections.get_mut(&id).unwrap().state = ConnectionState::Pending;
+})]
+#[case::the_connection_permits_no_model_calls(|state: &mut TenantState, _, id| {
+	state.registry.connections.get_mut(&id).unwrap().scope.operations = ["files.read".into()].into();
+})]
+#[tokio::test]
+async fn a_key_is_lent_no_more_when(
+	#[case] change_of: fn(&mut TenantState, IdentityId, ConnectionId),
+) {
+	let mut state = bare(TenantKind::Shared);
+	let router = connect(&mut state, "openrouter", "Router");
+	let person = add_member(&mut state, TenantRole::Administrator);
+	let world = World::of(state);
+	OutsideTx::test_root(async |outside| {
+		let answer = world.turn(outside, "Hello", [says("Hello.")]).await;
+		let turn = ConfiguratorTurn {
+			session: answer.session_id,
+			message: answer.id,
+		};
+		running(&world, outside, turn, person).await;
+		let ask = async |outside: &mut OutsideTx| {
+			admit_turn(&*world.repository, outside, world.tenant, turn, router).await
+		};
+		ask(outside).await.unwrap();
+		change(&world, outside, move |state| {
+			change_of(state, person, router);
+		})
+		.await;
+		ask(outside).await.unwrap_err();
 	})
 	.await;
 }
@@ -1171,7 +1313,6 @@ async fn without_an_engine_a_person_is_asked_to_connect_one() {
 			status(outside).await,
 			Status {
 				ready: false,
-				accepts_accounts: true,
 				tenant_kind: TenantKind::Personal,
 				engine: None,
 				deployment_model: None,

@@ -80,7 +80,7 @@ export const Configurator = ({
     wasReady.current = ready;
   }, [ready, status.data, input]);
 
-  const setUp = !ready && status.data?.accepts_accounts === true;
+  const setUp = status.data !== undefined && !ready;
   const cardInStream = messages.some(({ action_cards }) =>
     action_cards.some(({ kind }) => kind === "bootstrap_connection"),
   );
@@ -167,13 +167,7 @@ export const Configurator = ({
           change={state.setDraft}
           send={() => send(state.draft)}
           disabled={!ready || since !== null}
-          notice={
-            status.data && !ready
-              ? setUp
-                ? copy.notReady
-                : copy.operatorFirst
-              : undefined
-          }
+          notice={setUp ? copy.notReady : undefined}
         />
       </div>
     </>

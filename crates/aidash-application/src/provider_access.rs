@@ -20,6 +20,8 @@ pub struct Context {
 	pub workspace_id: Option<WorkspaceId>,
 	pub run: Option<RunAuthority>,
 	pub maintenance: Option<MaintenancePurpose>,
+	/// The answer of the Tenant Configurator that the call is for.
+	pub turn: Option<ConfiguratorTurn>,
 	/// Admission pins an ID, not a Secret Manager version or a mutable binding.
 	pub provider_credential_id: Option<Uuid>,
 	/// Approved per-invocation model and bounds; populated by the inference adapter.
@@ -38,10 +40,17 @@ impl Default for Context {
 			workspace_id: None,
 			run: None,
 			maintenance: None,
+			turn: None,
 			provider_credential_id: None,
 			inference: None,
 		}
 	}
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfiguratorTurn {
+	pub session: Uuid,
+	/// The message that the answer becomes.
+	pub message: Uuid,
 }
 #[derive(Debug, Clone)]
 pub struct Inference {
@@ -92,6 +101,30 @@ pub struct Access {
 	/// How a Keyless endpoint may connect (ADR 0036); `None` for a Provider
 	/// Catalog endpoint.
 	pub keyless: Option<Destination>,
+	/// `endpoint` is the Tenant Secret broker's, which adds the key to the call, and `bearer` is
+	/// the token of that one call (ADR 0095).
+	pub forwarded: bool,
+}
+impl Access {
+	/// `bearer` is what the endpoint itself asks for.
+	pub fn direct(endpoint: String, bearer: SecretString) -> Self {
+		Self {
+			endpoint,
+			bearer,
+			keyless: None,
+			forwarded: false,
+		}
+	}
+
+	/// The broker that keeps the key takes the call for the provider.
+	pub fn forwarded(route: crate::workspace_secrets::SecretRoute) -> Self {
+		Self {
+			endpoint: route.base.into(),
+			bearer: route.token,
+			keyless: None,
+			forwarded: true,
+		}
+	}
 }
 #[async_trait]
 pub trait ProviderAccess: Send + Sync {
@@ -273,9 +306,8 @@ impl ProviderAccess for KeylessAccess {
 			.data_protection
 			.permits(self.data_protection_destination(endpoint)?)?;
 		Ok(Access {
-			endpoint: endpoint.into(),
-			bearer: String::new().into(),
 			keyless: Some(destination),
+			..Access::direct(endpoint.into(), String::new().into())
 		})
 	}
 	/// Keyless access holds no Key Material and mints no token, so checking it
@@ -345,8 +377,13 @@ impl CredentialAccess {
 		String,
 	)> {
 		let provider = aidash_domain::provider_credentials::Provider::credential(provider)?;
+		let users = [
+			context.run.is_some(),
+			context.maintenance.is_some(),
+			context.turn.is_some(),
+		];
 		if context.tenant_id.get().is_nil()
-			|| context.run.is_some() && context.maintenance.is_some()
+			|| users.into_iter().filter(|is_one| *is_one).count() != 1
 			|| endpoint != provider.base_url()
 		{
 			return Err(Error::Invalid(
@@ -355,11 +392,9 @@ impl CredentialAccess {
 					.into(),
 			));
 		}
-		// Only the Configurator names neither, and it works in no Workspace. Its
-		// session checks its administrator before each call.
-		if context.workspace_id.is_some()
-			!= (context.run.is_some() || context.maintenance.is_some())
-		{
+		// The Configurator works in no Workspace. Its session checks its administrator before
+		// each call.
+		if context.workspace_id.is_some() == context.turn.is_some() {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if let Some(authority) = context.run {
@@ -438,11 +473,7 @@ impl ProviderAccess for CredentialAccess {
 		let bearer = reader
 			.read(outside, context.tenant_id, &row.secret_resource, &version)
 			.await?;
-		Ok(Access {
-			endpoint: row.provider.base_url().into(),
-			bearer,
-			keyless: None,
-		})
+		Ok(Access::direct(row.provider.base_url().into(), bearer))
 	}
 	async fn check(
 		&self,
@@ -536,11 +567,7 @@ impl ProviderAccess for PlanAccess {
 		let bearer = self.service.bearer(outside, &self.scope, &self.pin).await?;
 		// A refresh can outlive the lease that entered this call.
 		self.admitted(outside, context).await?;
-		Ok(Access {
-			endpoint: endpoint.into(),
-			bearer,
-			keyless: None,
-		})
+		Ok(Access::direct(endpoint.into(), bearer))
 	}
 	async fn plan_rejected(
 		&self,

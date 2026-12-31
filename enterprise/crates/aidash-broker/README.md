@@ -25,6 +25,18 @@ a secret and before dispatch. Only HTTP 204 authorizes the call. The broker
 rechecks active transfers every second and closes them if the server rejects
 the generation or cannot be reached. A check times out after two seconds.
 
+The Key Material role also answers the Tenant Configurator, which runs in the
+server and in no Workspace. The server signs those tokens with its own key.
+`AIDASH_CONFIGURATOR_PUBLIC_KEYS` (a JSON map from `kid` to PEM) and
+`AIDASH_CONFIGURATOR_ISSUER` name that key; set both or neither. The broker does
+not start if one of the keys is also in `AIDASH_CAPABILITY_PUBLIC_KEYS`. The key
+that verified a token decides its subject: the worker's speaks for Runs and
+maintenance, the server's for one answer of the Configurator. For such a token
+the broker posts the `TurnSubject` (Tenant, session, message and call) and the
+Connection to the same endpoint, at the same moments. The audit entry has a null
+`workspace_id`. Without the two variables every such token is
+`401 capability_unknown_kid`.
+
 Deploy the Broker before Workers start signing the new output policy
 ([ADR 0005](../../../docs/adr/0005-capability-tokens-are-the-only-broker-authentication.md)).
 Legacy numeric grants remain finite. A `ModelDefault` grant has no finite
@@ -380,10 +392,11 @@ Registry registration/import/Marketplace validation boundary and before use.
 BYOK model IDs use catalog path segments with a maximum of 256 bytes, checked
 by the same domain rule at Registry admission and capability minting.
 
-A Capability Token names a Workspace, so the Tenant Configurator, which works in
-none, cannot use a Connection behind a broker. An operator can give it a model of the
-Deployment, as described in
-[Provider credentials](../../../docs/provider-credentials.md#a-model-for-the-tenant-configurator).
+The server composes a second `CapabilityIssuer` for the Tenant Configurator. It
+names the endpoint and audience of `[provider_credentials.broker]` and signs with
+the issuer and key of `tenant_secret_broker`. Deploy the broker with the server's
+public key before a server that signs with it
+([ADR 0005](../../../docs/adr/0005-capability-tokens-are-the-only-broker-authentication.md)).
 
 Cloud Run uses internal ingress with its invoker IAM check disabled and default
 egress. Production defaults to 1 minimum instance; other environments use 0.

@@ -236,29 +236,6 @@ test("the panel says which model answers and who pays, and offers no choice", as
   expect(sentTo(world, say)).toEqual([{ prompt: "What is here?" }]);
 });
 
-test("where only the operator can pay, nobody is sent to connect an account", async ({
-  page,
-  world,
-}) => {
-  const own = world.registries[sharedTenant].configurator;
-  own.accepts_accounts = false;
-  await page.goto(`/t/${sharedTenant}/settings`);
-  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
-  await expect(page.getByLabel("Model", { exact: true })).toHaveCount(0);
-  await page.goto(opened);
-  await expect(panel(page)).toContainText(
-    "The server operator hasn't provided a model for the Configurator yet.",
-  );
-  await expect(
-    page.getByRole("region", {
-      name: "Connect an account to use the Configurator",
-    }),
-  ).toHaveCount(0);
-  own.lent = "House model";
-  await catchUp(page);
-  await expect(engineOf(page)).toHaveText("House model · Server operator");
-});
-
 test("another account pays only after the person agreed", async ({
   page,
   world,

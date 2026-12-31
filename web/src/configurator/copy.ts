@@ -36,7 +36,6 @@ export const configuratorCopy = localized<{
   keys: string;
   notReady: string;
   /** Where no account of the Tenant can pay. */
-  operatorFirst: string;
   commands: string;
   commandHelp: Record<Command, string>;
   commandGuide: Record<Exclude<Command, "workspace">, string>;
@@ -109,8 +108,6 @@ export const configuratorCopy = localized<{
     send: "Send",
     keys: "Enter to send · Shift+Enter for newline · / for commands",
     notReady: "Connect an account above to use the Configurator.",
-    operatorFirst:
-      "The server operator hasn't provided a model for the Configurator yet.",
     commands: "Slash commands",
     commandHelp: {
       model: "Register or update an internal Model",
@@ -237,8 +234,6 @@ export const configuratorCopy = localized<{
     keys: "Enter で送信 · Shift+Enter で改行 · / でコマンド一覧",
     notReady:
       "Configurator を使うには、上のカードからアカウントを接続してください。",
-    operatorFirst:
-      "サーバー運営者が Configurator 用のモデルをまだ提供していません。",
     commands: "コマンド一覧",
     commandHelp: {
       model: "内部モデルを登録・更新",

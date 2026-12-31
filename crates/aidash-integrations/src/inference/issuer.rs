@@ -18,7 +18,18 @@ use aidash_domain::{
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Whose signing key an issuer holds. Each key speaks for its own calls alone, and the broker
+/// refuses it for the other's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Signs {
+	/// The Worker's, for Runs and for maintenance.
+	Workspaces,
+	/// The server's, for the answers of the Tenant Configurator.
+	Configurator,
+}
+
 pub struct CapabilityIssuer {
+	signs: Signs,
 	endpoint: String,
 	issuer: String,
 	audience: String,
@@ -67,6 +78,7 @@ impl CapabilityIssuer {
 			));
 		}
 		Ok(Self {
+			signs: Signs::Workspaces,
 			endpoint,
 			issuer,
 			resource_prefix: format!("projects/{byok_project}/secrets/aidash-{audience}-cred-"),
@@ -75,12 +87,19 @@ impl CapabilityIssuer {
 		})
 	}
 
+	/// Of the server, which signs for the Tenant Configurator and for nothing else.
+	pub fn for_configurator(self) -> Self {
+		Self {
+			signs: Signs::Configurator,
+			..self
+		}
+	}
+
 	fn claims(&self, context: &Context, credential: &ProviderCredential) -> Result<Claims> {
-		// A token names one Workspace, so a Tenant Configurator's call has none.
-		let workspace_id = context.workspace_id.ok_or_else(wrong_scope)?.get();
+		let workspace_id = context.workspace_id.map(|id| id.get());
 		let provider = credential.provider.require_credential()?;
 		let resource = format!("{}{}", self.resource_prefix, credential.id);
-		if workspace_id.is_nil()
+		if workspace_id.is_some_and(|id| id.is_nil())
 			|| context.tenant_id.get().is_nil()
 			|| credential.tenant_id != context.tenant_id
 			|| credential.id.is_nil()
@@ -102,11 +121,21 @@ impl CapabilityIssuer {
 		let [operation] = scope.operations.as_slice() else {
 			return Err(wrong_scope());
 		};
-		let sub = match (context.run, context.maintenance) {
-			(Some(_), None) if context.provider_credential_id.is_some() => {
+		let is_pinned = context.provider_credential_id.is_some();
+		let sub = match (self.signs, context.run, context.maintenance, context.turn) {
+			(Signs::Workspaces, Some(_), None, None) if is_pinned => {
 				TokenSubject::Run(super::run_subject(context)?)
 			}
-			(None, Some(maintenance)) => {
+			(Signs::Configurator, None, None, Some(_)) if is_pinned => {
+				if !matches!(operation, Operation::Chat | Operation::Discovery)
+					|| scope.max_output_tokens.is_none()
+					|| !scope.provider_tools.is_empty()
+				{
+					return Err(wrong_scope());
+				}
+				TokenSubject::Configurator(super::turn_subject(context)?)
+			}
+			(Signs::Workspaces, None, Some(maintenance), None) => {
 				let permitted = match maintenance {
 					Maintenance::ScriptTool => {
 						matches!(operation, Operation::Chat | Operation::Discovery)
@@ -123,7 +152,7 @@ impl CapabilityIssuer {
 					return Err(wrong_scope());
 				}
 				TokenSubject::Maintenance {
-					workspace_id,
+					workspace_id: workspace_id.ok_or_else(wrong_scope)?,
 					maintenance,
 				}
 			}
@@ -222,11 +251,7 @@ impl TokenIssuer for CapabilityIssuer {
 			.exclusive(async || aidash_capability::mint(&claims, self.signer.as_ref()).await)
 			.await
 			.map_err(|_| Error::Unavailable("Capability Token signing unavailable".into()))?;
-		Ok(Access {
-			endpoint: self.endpoint.clone(),
-			bearer,
-			keyless: None,
-		})
+		Ok(Access::direct(self.endpoint.clone(), bearer))
 	}
 }
 

@@ -14,7 +14,7 @@ use aidash_domain::{
 	TenantId,
 	keyless::{Destination, PermittedOrigins},
 };
-use aidash_gcp::capability::run_use::{RunCredential, RunUse};
+use aidash_gcp::capability::run_use::{CredentialUse, RunCredential, RunUse};
 use axum::{
 	Router,
 	body::{Body, Bytes},
@@ -421,14 +421,14 @@ async fn forward(State(broker): State<Arc<WorkspaceSecretBroker>>, request: Requ
 	let lease = match claims.sub {
 		SecretSubject::Run(run) => Some(Lease::new(
 			&broker.authority,
-			RunUse {
+			CredentialUse::Run(RunUse {
 				run,
 				credential: if connection {
 					RunCredential::Connection(claims.secret_id)
 				} else {
 					RunCredential::Secret(claims.secret_id)
 				},
-			},
+			}),
 		)),
 		SecretSubject::Operation { .. } | SecretSubject::Workbench { .. } => None,
 	};

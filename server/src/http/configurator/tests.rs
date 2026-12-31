@@ -4,7 +4,7 @@ use crate::{
 	api_schema::conformance::conforms,
 	database::test_root,
 	http::tests::{Browser, workspace_of},
-	identity::People,
+	identity::{BrokeredAnthropic, People},
 	testing::{in_tenant, workspace},
 };
 use aidash_application::{configurator::EnginePayer, ports::InferenceProgressSink};
@@ -142,7 +142,6 @@ async fn world() -> World {
 		let status = format!("{tenant}/configurator/status");
 		let before = owner.get(outside, &status).await;
 		assert_eq!(before["ready"], false);
-		assert_eq!(before["accepts_accounts"], true);
 		let model: ModelConfig = serde_json::from_value(json!({
 			"provider": "openai_compatible", "model_id": "sample", "endpoint": endpoint,
 			"context_window": 65_536, "provider_max_output_tokens": 1_024,
@@ -484,6 +483,51 @@ async fn no_other_account_pays_before_a_person_agreed() {
 		);
 	})
 	.await;
+}
+
+/// So it is on Cloud and Dedicated, where this process may read no key of a Tenant.
+#[tokio::test]
+async fn a_key_that_a_broker_keeps_pays_for_answers() {
+	let mut world = world().await;
+	let tenant: TenantId = world.tenant.rsplit('/').next().unwrap().parse().unwrap();
+	let connection = test_root(async |outside| {
+		let automatic = json!({"model_id": null});
+		let choice = format!("{}/configurator/model", world.tenant);
+		world.owner.json(outside, "PUT", &choice, automatic).await;
+		let connections = format!("{}/connections", world.tenant);
+		let draft = json!({"name": "Claude", "provider": "anthropic"});
+		let made = world.owner.post(outside, &connections, draft).await;
+		let id = made["id"].as_str().unwrap();
+		let secret = format!("{connections}/{id}/secret");
+		let key = json!({"credential": KEY});
+		world.owner.post(outside, &secret, key).await;
+		ConnectionId::from(id.parse::<Uuid>().unwrap())
+	})
+	.await;
+	let answer = (json!({"type": "text", "text": "Hello."}), "end_turn");
+	let anthropic = BrokeredAnthropic::install(&mut world.owner.store, tenant, vec![answer]).await;
+	test_root(async |outside| {
+		let status = format!("{}/configurator/status", world.tenant);
+		let status = world.owner.get(outside, &status).await;
+		assert_eq!(
+			status["engine"],
+			json!({"label": "Claude Opus 5.6", "payer": "anthropic"})
+		);
+		let answer = world.say(outside, "Hello").await;
+		assert_eq!(answer["body"], "Hello.", "{answer}");
+	})
+	.await;
+	anthropic.assert_forwarded(
+		tenant,
+		connection,
+		1,
+		|subject| matches!(subject, SecretSubject::Workbench { tenant_id, .. } if *tenant_id == tenant),
+	);
+	let sent = anthropic.server.all_calls()[0]
+		.body_json::<Value>()
+		.unwrap();
+	assert_eq!(sent["model"], "claude-opus-5-6");
+	assert!(!sent.to_string().contains(KEY));
 }
 
 #[tokio::test]

@@ -60,6 +60,9 @@ pub struct Store {
 	pub(crate) volume_checks: Arc<std::sync::atomic::AtomicUsize>,
 	pub pool: Pool,
 	pub connection_broker: Option<Arc<dyn crate::identity::ConnectionBroker>>,
+	/// What the Tenant Configurator calls models with where a Credential Broker keeps the keys that
+	/// a provider issued. The Worker has its own.
+	pub configurator_broker: Option<Arc<app::provider_access::CredentialAccess>>,
 	pub webhook_secrets: Option<Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>,
 	pub limits: Option<Arc<dyn WorkspaceLimits>>,
 	pub sign_in: Option<Arc<dyn aidash_application::sign_in::Verifier>>,
@@ -92,6 +95,7 @@ impl Store {
 			webhook_secrets: None,
 			limits: None,
 			connection_broker: None,
+			configurator_broker: None,
 			sign_in: None,
 			revocations: Default::default(),
 			pool,

@@ -583,7 +583,10 @@ as `aidash-<id>-tsec` and reads `-tsec-`. The Tenant Secret service receives
 mapping each verification kid to the issuer its tokens must carry
 (`aidash-server` for the server key, `aidash-worker` for the worker key). The
 server configuration exports the bare Cloud Run URI; the Rust side appends
-`/v1/forward`.
+`/v1/forward`. The Credential Broker keeps the worker's keys in
+`AIDASH_CAPABILITY_PUBLIC_KEYS` and gets the server's apart from them, in
+`AIDASH_CONFIGURATOR_PUBLIC_KEYS` with `AIDASH_CONFIGURATOR_ISSUER`, because that
+key may speak for the Tenant Configurator only. This adds no IAM grant.
 
 ### Deploy pipeline boundary
 

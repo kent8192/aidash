@@ -9,16 +9,17 @@
 //! for them: a Secret or the hosts that one goes to, the signing secret of a webhook, and the
 //! deletion of a Workspace or of the Tenant.
 use crate::{
-	OutsideTx, Result,
+	Error, OutsideTx, Result,
 	coordination::Spending,
 	plugins::{PluginRepository, PluginTrialHost},
 	ports::{ModelProvider, TenantRepository, WorkspaceRepository},
-	registry::{self, Subscription},
+	provider_access::ConfiguratorTurn,
+	registry::{INFERENCE, Subscription, inference_host},
 	script_tools::{ScriptRepository, ScriptRunner},
 	tenants::TenantState,
 };
 use aidash_domain::{
-	TenantAccess, TenantId, TenantKind, WorkspaceId,
+	ForbiddenReason, TenantAccess, TenantId, TenantKind, WorkspaceId,
 	budgets::BudgetMonth,
 	ids::{AttemptId, ConnectionId, DutyId, IdentityId},
 	model::ModelConfig,
@@ -157,9 +158,6 @@ pub enum PurgeTarget {
 #[schemars(rename = "ConfiguratorStatus")]
 pub struct Status {
 	pub ready: bool,
-	/// Whether an account that the Tenant connects can pay for answers here. Where none can, only
-	/// the operator of the deployment can get the Configurator to work.
-	pub accepts_accounts: bool,
 	pub tenant_kind: TenantKind,
 	/// What answers the next prompt. Aidash chooses it, nobody else.
 	pub engine: Option<Engine>,
@@ -275,6 +273,13 @@ impl Entry {
 		body.push_str(text);
 	}
 
+	fn require_going_on(&self, now: DateTime<Utc>) -> Result<()> {
+		if !self.is_running() || now - self.message.created_at >= TURN_LIMIT {
+			return Err(Error::Conflict("This turn took too long.".into()));
+		}
+		Ok(())
+	}
+
 	/// End a turn whose process is gone.
 	fn end_lost(&mut self, now: DateTime<Utc>) {
 		if self.is_running() && now - self.message.created_at >= TURN_LIMIT {
@@ -379,6 +384,7 @@ pub struct EngineCall {
 	pub tenant_id: TenantId,
 	/// Whose turn it is.
 	pub person: IdentityId,
+	pub turn: ConfiguratorTurn,
 	pub attempt: AttemptId,
 	pub payer: TurnPayer,
 }
@@ -409,6 +415,57 @@ fn administrator(state: &TenantState, person: IdentityId) -> Result<TenantAccess
 	let access = state.access(person)?;
 	access.require_administrator(state.tenant.id)?;
 	Ok(access)
+}
+
+/// Whether a call for `person` may still leave, at `host` with the key of the Connection if one
+/// pays for it. Ask before each call.
+pub fn admit_call(
+	state: &TenantState,
+	person: IdentityId,
+	key: Option<(ConnectionId, &str)>,
+) -> Result<()> {
+	administrator(state, person)?;
+	let Some((id, host)) = key else {
+		return Ok(());
+	};
+	let connection = state.registry.connection(id)?;
+	connection
+		.scope
+		.allows(INFERENCE, host)
+		.map_err(aidash_domain::Error::from)?;
+	if !connection.is_active() {
+		return Err(Error::ProviderUnbound {
+			provider: connection.provider.clone(),
+		});
+	}
+	Ok(())
+}
+
+/// Whether `turn` is still under way and may spend the key of `connection` at its provider. No
+/// signature tells a broker either of them, so it asks before it lends the key.
+pub async fn admit_turn(
+	repository: &impl ConfiguratorRepository,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	turn: ConfiguratorTurn,
+	connection: ConnectionId,
+) -> Result<()> {
+	repository
+		.transact_session(
+			outside,
+			tenant,
+			turn.session,
+			move |state, conversation, now| {
+				let entry = conversation.entry(turn.message)?;
+				entry.require_going_on(now)?;
+				let refused = || Error::ForbiddenBecause(ForbiddenReason::WrongScope);
+				let person = entry.message.author_id.ok_or_else(refused)?;
+				let provider = &state.registry.connection(connection)?.provider;
+				let host = inference_host(provider).ok_or_else(refused)?;
+				admit_call(state, person, Some((connection, host)))
+			},
+		)
+		.await
 }
 
 impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configurator<'_, R> {
@@ -513,7 +570,6 @@ fn status_of(state: &TenantState) -> Status {
 	let operator = &state.registry.operator;
 	Status {
 		ready: engine.is_some(),
-		accepts_accounts: registry::configurator_takes_keys(state.offering),
 		tenant_kind: state.tenant.kind,
 		engine,
 		deployment_model: operator.deployment.as_ref().map(|lent| lent.label.clone()),

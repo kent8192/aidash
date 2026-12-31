@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-//! Only an Administrator's browser flow writes a provider Connection. A worker can
+//! Only an Administrator's browser flow writes a provider Connection. Whoever calls a model can
 //! recheck a Run and read the single Connection assigned to the model. It
 //! has no authority to enumerate, bind or change credentials or run cleanup.
 use aidash_application::{
@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use reinhardt::db::orm::Model;
 use uuid::Uuid;
 
-pub(super) struct Worker(pub Store);
+pub(super) struct Connections(pub Store);
 
 fn denied() -> Error {
 	Error::ForbiddenBecause(ForbiddenReason::NotGranted)
@@ -85,7 +85,7 @@ fn projection(
 }
 
 #[async_trait]
-impl Repository for Worker {
+impl Repository for Connections {
 	async fn check_run(&self, auth: RunAuthority) -> Result<()> {
 		let store = self.0.clone();
 		query(async move {

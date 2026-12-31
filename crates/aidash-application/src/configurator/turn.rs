@@ -6,8 +6,8 @@
 use super::{
 	ActionCard, AuthorKind, Configurator, ConfiguratorDiff, ConfiguratorEvent, ConfiguratorMessage,
 	ConfiguratorProgressSink, ConfiguratorRepository, ConfiguratorToolCall, Conversation,
-	EngineCall, EnginePayer, Entry, MAX_PROMPT_CHARS, NewPrompt, PayerLoss, TURN_LIMIT, ToolStatus,
-	Turn, TurnPayer, administrator,
+	EngineCall, EnginePayer, Entry, MAX_PROMPT_CHARS, NewPrompt, PayerLoss, ToolStatus, Turn,
+	TurnPayer, administrator,
 	commands::{self, Command},
 	drafts,
 	engines::{self, Candidate, EngineModel},
@@ -19,7 +19,7 @@ use crate::{
 	coordination::Spending,
 	model_calls::{self, PlanRetry},
 	ports::{InferenceProgressSink, TenantRepository, WorkspaceRepository},
-	registry::configurator_takes_keys,
+	provider_access::ConfiguratorTurn,
 	tenants::{TenantState, settle_workspaces},
 };
 use aidash_domain::{
@@ -226,17 +226,8 @@ impl Conversation {
 		};
 		let candidates = engines::candidates(state);
 		let Some(first) = candidates.first() else {
-			let (words, card) = if configurator_takes_keys(state.offering) {
-				(
-					"Nothing here can answer yet. Connect an account first.",
-					Some(ActionCard::BootstrapConnection),
-				)
-			} else {
-				(
-					"The operator of this server has not set a model for the Configurator yet.",
-					None,
-				)
-			};
+			let words = "Nothing here can answer yet. Connect an account first.";
+			let card = Some(ActionCard::BootstrapConnection);
 			return (self.reply(words.into(), card, now), Work::Nothing);
 		};
 		// Somebody who comes later in the order begins to pay only after a person agreed.
@@ -388,7 +379,7 @@ impl Conversation {
 		self.messages.last_mut().expect("just added")
 	}
 
-	fn entry(&mut self, id: Uuid) -> Result<&mut Entry> {
+	pub(super) fn entry(&mut self, id: Uuid) -> Result<&mut Entry> {
 		self.messages
 			.iter_mut()
 			.find(|entry| entry.message.id == id)
@@ -546,9 +537,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 				|state, conversation, now| {
 					administrator(state, person)?;
 					let entry = conversation.entry(id)?;
-					if !entry.is_running() || now - entry.message.created_at >= TURN_LIMIT {
-						return Err(Error::Conflict("This turn took too long.".into()));
-					}
+					entry.require_going_on(now)?;
 					change(state, entry, now)
 				},
 			)
@@ -701,7 +690,8 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 					.find(|candidate| candidate.payer > former.payer)
 					.map(|candidate| (candidate, 0));
 				let Some((candidate, model)) = further.or(next) else {
-					let card = (configurator_takes_keys(state.offering) && candidates.is_empty())
+					let card = candidates
+						.is_empty()
 						.then_some(ActionCard::BootstrapConnection);
 					entry.message.action_cards.extend(card.clone());
 					return Ok((None, card));
@@ -780,6 +770,10 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		EngineCall {
 			tenant_id: self.tenant,
 			person: self.person,
+			turn: ConfiguratorTurn {
+				session: self.session,
+				message: self.id,
+			},
 			attempt: Uuid::new_v4().into(),
 			payer: seat.payer.clone(),
 		}

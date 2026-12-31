@@ -7,7 +7,7 @@ mod plan;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{People, TestBroker};
+pub(crate) use tests::{BrokeredAnthropic, People, TestBroker};
 
 use crate::{
 	Error, Result, Store,
@@ -16,13 +16,16 @@ use crate::{
 };
 use aidash_application::{
 	self as app, OutsideTx,
-	workspace_secrets::{SecretCall, SecretRoute},
+	provider_access::Access,
+	workspace_secrets::{SecretCall, SecretRoute, endpoint_destination},
 };
 use aidash_capability::{RunSubject, workspace_secret::SecretSubject};
 use aidash_domain::{
-	TenantId,
+	ForbiddenReason, TenantId,
 	ids::{ConnectionId, IdentityId},
+	provider_credentials::Provider,
 };
+use aidash_integrations::egress::ModelApi;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use http::{HeaderValue, StatusCode};
@@ -227,6 +230,44 @@ pub(crate) async fn forward(
 		return Err(app::Error::ConnectionStoreUnavailable);
 	}
 	Ok(route)
+}
+
+/// How one model call spends the key that a person gave to `connection`: with the key itself, or
+/// through the broker that keeps it and adds it to the call. `subject` names the call to that
+/// broker. Whether the call may leave at all is for the caller to check.
+pub async fn model_access(
+	store: &Store,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	connection: ConnectionId,
+	provider: &str,
+	endpoint: &str,
+	subject: SecretSubject,
+) -> app::Result<Access> {
+	let refused = || app::Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged);
+	let url = Url::parse(endpoint).map_err(|_| refused())?;
+	if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
+		return Err(refused());
+	}
+	if store.connection_broker.is_some()
+		&& let Some(api) = Provider::credential(provider).ok().and_then(ModelApi::of)
+	{
+		let call = SecretCall {
+			destination: endpoint_destination(&format!("{}/", endpoint.trim_end_matches('/')))?,
+			methods: vec!["POST".into()],
+			attach: api.attach(),
+			subject,
+			max_response_bytes: None,
+		};
+		let route = forward(store, outside, tenant, connection, call).await?;
+		return Ok(Access::forwarded(route));
+	}
+	let destination = url.host_str().ok_or_else(refused)?;
+	let (host, key) = credential(store, outside, tenant, connection, destination).await?;
+	if host != destination {
+		return Err(refused());
+	}
+	Ok(Access::direct(endpoint.to_owned(), key))
 }
 
 pub(crate) async fn retire_connections(

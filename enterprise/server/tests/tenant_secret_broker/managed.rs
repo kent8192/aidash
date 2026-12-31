@@ -4,8 +4,9 @@
 
 use super::*;
 use aidash_application::{
-	ports::WorkspaceRepository as _,
-	registry::{ConnectionDraft, ConnectionState, TenantConnection},
+	ports::{NoProgress, WorkspaceRepository as _},
+	provider_access::{Access, Context, ProviderAccess, Source},
+	registry::{ConnectionDraft, ConnectionState, INFERENCE, TenantConnection},
 	sign_in::Repository as _,
 	tenants::{NewTenant, NewWorkspace, accept_invitation, change_tenant, create_shared},
 	test_support::keyless_model,
@@ -14,7 +15,9 @@ use aidash_capability::connection::ConnectionOperation;
 use aidash_domain::{
 	AgentEngine, ConnectionScope, ForbiddenReason, WorkspaceAccessMode, WorkspaceId,
 	identity::dashboard::SignIn,
-	ids::IdentityId,
+	ids::{ConnectionId, IdentityId},
+	provider::ModelRequest,
+	provider_credentials::Provider,
 	task::{AgentRef, GoalText, NewTask, TaskLimits, specialist::NewSpecialist},
 	tenant::InvitedRole,
 };
@@ -23,7 +26,7 @@ use aidash_gcp::capability::connections::ConnectionCallsAdapter;
 use aidash_server::{
 	database::scope::DatabaseScope,
 	http::Request as ServerRequest,
-	identity::ConnectionBroker,
+	identity::{ConnectionBroker, model_access},
 	models::{CredentialStoreResources as Resource, TenantConnections as Connection},
 };
 use chrono::Utc;
@@ -81,10 +84,8 @@ async fn setup(
 	let (tenant, first) = create_shared(outside, store, owner, new, Utc::now())
 		.await
 		.unwrap();
-	let manager = Arc::new(FakeStore {
-		tenant_id: tenant.id,
-		..h.store.clone()
-	});
+	*h.store.tenant_id.lock().unwrap() = tenant.id;
+	let manager = Arc::new(h.store.clone());
 	let oauth = ConnectionCallsAdapter::with_signer(
 		endpoint,
 		SecretIssuerConfiguration {
@@ -744,4 +745,160 @@ async fn the_credential_of_a_draft_does_not_open_it_to_more_workspaces() {
 		}
 	})
 	.await;
+}
+
+/// "Hello.", as each maker streams it from its own API.
+pub(super) fn answer_of_a_maker(uri: &axum::http::Uri) -> Option<Response> {
+	let events = match uri.path_and_query()?.as_str() {
+		"/v1/messages" => vec![
+			json!({"type":"message_start","message":{"id":"msg","model":"claude-opus-5-6",
+				"usage":{"input_tokens":20,"output_tokens":1}}}),
+			json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+			json!({"type":"content_block_delta","index":0,
+				"delta":{"type":"text_delta","text":"Hello."}}),
+			json!({"type":"content_block_stop","index":0}),
+			json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+				"usage":{"output_tokens":3}}),
+			json!({"type":"message_stop"}),
+		],
+		"/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse" => vec![
+			json!({"candidates":[{"content":{"role":"model","parts":[{"text":"Hello."}]},
+				"finishReason":"STOP"}],
+				"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":3}}),
+		],
+		"/v1/responses" => vec![json!({"type":"response.completed","response":{
+			"status":"completed",
+			"output":[{"type":"message","content":[{"type":"output_text","text":"Hello."}]}],
+			"usage":{"input_tokens":20,"output_tokens":3}}})],
+		_ => return None,
+	};
+	let events: String = events
+		.iter()
+		.map(|event| format!("data: {event}\n\n"))
+		.collect();
+	Some(([(header::CONTENT_TYPE, "text/event-stream")], events).into_response())
+}
+
+/// Spends the key of a Connection like the Tenant Configurator does for an answer.
+struct Answering {
+	store: aidash_server::Store,
+	connection: ConnectionId,
+}
+
+#[async_trait]
+impl ProviderAccess for Answering {
+	async fn resolve(
+		&self,
+		outside: &mut OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<Access, Error> {
+		let Source::Tenant { provider } = source else {
+			panic!("a key of the Tenant pays")
+		};
+		let subject = SecretSubject::Workbench {
+			tenant_id: context.tenant_id,
+			call: Uuid::new_v4(),
+		};
+		model_access(
+			&self.store,
+			outside,
+			context.tenant_id,
+			self.connection,
+			provider,
+			endpoint,
+			subject,
+		)
+		.await
+	}
+	async fn check(
+		&self,
+		_: &mut OutsideTx,
+		_: &Context,
+		_: &str,
+		_: &Source,
+	) -> Result<(), Error> {
+		unreachable!("inference never preflights a credential")
+	}
+}
+
+/// From the form where a person pastes the key to the API of its maker: the broker alone reads the
+/// key, and puts it where that API looks for it.
+#[rstest::rstest]
+#[case::anthropic(Provider::Anthropic, "claude-opus-5-6", "x-api-key", VALUE.into())]
+#[case::google(Provider::Google, "gemini-4-neon", "x-goog-api-key", VALUE.into())]
+#[case::openai(Provider::Openai, "gpt-6.3-astra", "authorization", format!("Bearer {VALUE}"))]
+#[tokio::test]
+async fn a_pasted_key_pays_its_maker_through_the_broker(
+	#[case] provider: Provider,
+	#[case] model: &str,
+	#[case] header: &str,
+	#[case] key: String,
+) {
+	let fixture = support::database().await;
+	let mut store = fixture.store.clone();
+	let h = Harness::new().await;
+	test_root(async |outside| {
+		let Managed {
+			owner,
+			tenant,
+			manager,
+			broker,
+			..
+		} = setup(&store, outside, &h, &h.broker_base).await;
+		let host = url::Url::parse(provider.base_url()).unwrap();
+		let create = request(
+			"POST",
+			json!({"name":"Models","provider":provider.id(),"credential":VALUE,
+				"operations":[INFERENCE],"destinations":[host.host_str()]}),
+		);
+		let created = broker
+			.manage(outside, owner, tenant, &["connections"], &create)
+			.await
+			.unwrap();
+		let connection = serde_json::from_value(answered(created)["id"].clone()).unwrap();
+		// This process holds no key that it could spend itself.
+		assert!(
+			broker
+				.credential(outside, tenant, connection, host.host_str().unwrap())
+				.await
+				.is_err()
+		);
+		store.connection_broker = Some(Arc::new(broker));
+		let model = serde_json::from_value(json!({
+			"provider":provider.id(),"model_id":model,"endpoint":provider.base_url(),
+			"provider_credential":provider.id(),"context_window":200_000,
+			"provider_max_output_tokens":4096,"modalities":["text"],"cost":{},
+		}))
+		.unwrap();
+		let context = Context {
+			data_protection: Default::default(),
+			tenant_id: tenant,
+			..Default::default()
+		};
+		let access = Arc::new(Answering { store, connection });
+		let clients = aidash_integrations::clients().unwrap();
+		let answer = aidash_integrations::inference::provider(clients, model, access, context)
+			.unwrap()
+			.infer(outside, ModelRequest::default(), &NoProgress)
+			.await
+			.unwrap();
+		assert_eq!(answer.text, "Hello.");
+		assert_eq!((answer.input_tokens, answer.output_tokens), (20, 3));
+		assert_eq!(manager.reads(), 1);
+	})
+	.await;
+	let seen = h.upstream.seen.lock().unwrap();
+	assert_eq!(seen.len(), 1);
+	assert_eq!(seen[0].headers[header], key);
+	for other in ["x-api-key", "x-goog-api-key", "authorization"] {
+		assert_eq!(seen[0].headers.contains_key(other), other == header);
+	}
+	assert!(!seen[0].headers.contains_key("x-aidash-secret-call"));
+	assert_eq!(
+		seen[0].headers.contains_key("anthropic-version"),
+		provider == Provider::Anthropic
+	);
+	assert!(!json!(h.logs.entries()).to_string().contains(VALUE));
 }

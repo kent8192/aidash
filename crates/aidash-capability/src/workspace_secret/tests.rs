@@ -63,7 +63,7 @@ fn provider_claims() -> Claims {
 		jti: Uuid::from_u128(4),
 		kid: KID.into(),
 		tenant_id: TENANT,
-		workspace_id: Uuid::from_u128(10),
+		workspace_id: Some(Uuid::from_u128(10)),
 		provider: "openrouter".into(),
 		credential: Uuid::from_u128(5),
 		version: "1".into(),

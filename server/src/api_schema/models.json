@@ -2882,7 +2882,6 @@
     "type": "object",
     "properties": {
       "ready": { "type": "boolean" },
-      "accepts_accounts": { "type": "boolean" },
       "tenant_kind": { "$ref": "#/components/schemas/TenantKind" },
       "engine": {
         "anyOf": [
@@ -2897,7 +2896,6 @@
     },
     "required": [
       "ready",
-      "accepts_accounts",
       "tenant_kind",
       "engine",
       "deployment_model",

@@ -15,6 +15,7 @@ pub(crate) fn capability_failure(status: u16, body: Option<&serde_json::Value>) 
 			| "capability_unknown_kid"
 			| "capability_expired"
 			| "capability_audience"
+			| "capability_tenant"
 			| "capability_workspace"
 			| "capability_credential"
 			| "capability_operation"
@@ -225,6 +226,7 @@ mod tests {
 			"unknown_kid",
 			"expired",
 			"audience",
+			"tenant",
 			"workspace",
 			"credential",
 			"operation",

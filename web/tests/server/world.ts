@@ -32,8 +32,6 @@ export type Registry = {
   configurator: {
     lent: string | null;
     model_id: string | null;
-    /** Not where only the operator can pay for it. */
-    accepts_accounts: boolean;
   };
   /** What the hosted edition says about the subscription. */
   billing: Billing | null;
@@ -162,7 +160,7 @@ export const newRegistry = (
     profiles: [],
     plan: null,
     sessions: [],
-    configurator: { lent: null, model_id: null, accepts_accounts: true },
+    configurator: { lent: null, model_id: null },
     billing: null,
     ...given,
   };

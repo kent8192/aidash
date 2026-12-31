@@ -4,11 +4,18 @@
 
 //! The broker asks about a signed Run and the credential it wants before it forwards
 //! traffic, even on a cache hit. An Administrator may have taken the Workspace off the
-//! Connection since. The Workspace transaction supplies the authoritative clock.
+//! Connection since. The Workspace transaction supplies the authoritative clock. About a signed
+//! answer of the Tenant Configurator it asks whether that is still under way.
 
-use aidash_application::{OutsideTx, egress::credentials_match, ports::WorkspaceRepository};
+use aidash_application::{
+	OutsideTx,
+	configurator::{ConfiguratorRepository, admit_turn},
+	egress::credentials_match,
+	ports::WorkspaceRepository,
+	provider_access::ConfiguratorTurn,
+};
 use aidash_domain::{ForbiddenReason, RunAuthority, TenantId, ids::ConnectionId};
-use aidash_gcp::capability::run_use::{RunCredential, RunUse};
+use aidash_gcp::capability::run_use::{CredentialUse, RunCredential, RunUse, TurnUse};
 use aidash_server::{
 	Error, Result, Store,
 	database::scope::DatabaseScope,
@@ -59,11 +66,11 @@ impl SecretConnections for Store {
 pub async fn run_active(store: &Store, outside: &mut OutsideTx, req: &Request) -> Result<Reply> {
 	let expected =
 		std::env::var("AIDASH_BROKER_AUTHORITY_TOKEN").map_err(|_| Error::Unauthorized)?;
-	check_run(store, outside, req, &expected).await
+	check(store, outside, req, &expected).await
 }
 
-async fn check_run(
-	store: &(impl WorkspaceRepository + SecretConnections),
+async fn check(
+	store: &(impl WorkspaceRepository + ConfiguratorRepository + SecretConnections),
 	outside: &mut OutsideTx,
 	req: &Request,
 	expected: &str,
@@ -79,9 +86,25 @@ async fn check_run(
 	{
 		return Err(Error::Unauthorized);
 	}
-	let invalid = || Error::Invalid("invalid broker Run subject".into());
-	let asked: RunUse = serde_json::from_slice(&req.body).map_err(|_| invalid())?;
-	active(store, outside, asked).await?;
+	let asked = serde_json::from_slice(&req.body)
+		.map_err(|_| Error::Invalid("invalid broker subject".into()))?;
+	match asked {
+		CredentialUse::Run(asked) => active(store, outside, asked).await?,
+		CredentialUse::Turn(TurnUse { turn, connection }) => {
+			let its_message = ConfiguratorTurn {
+				session: turn.session,
+				message: turn.turn,
+			};
+			admit_turn(
+				store,
+				outside,
+				turn.tenant_id,
+				its_message,
+				connection.into(),
+			)
+			.await?;
+		}
+	}
 	Ok(Reply::empty(StatusCode::NO_CONTENT))
 }
 
@@ -177,7 +200,8 @@ mod tests {
 		}
 	}
 
-	fn request(asked: RunUse) -> Request {
+	fn request(asked: impl Into<CredentialUse>) -> Request {
+		let asked: CredentialUse = asked.into();
 		let mut req = Request {
 			method: "POST".into(),
 			path: "/internal/broker/run-active".into(),
@@ -212,14 +236,14 @@ mod tests {
 		let repo = MemoryRepository::new(state.clone());
 		test_root(async |outside| {
 			let mut req = request(subject);
-			let answer = check_run(&repo, outside, &req, "fixture").await.unwrap();
+			let answer = check(&repo, outside, &req, "fixture").await.unwrap();
 			assert_eq!(answer.status, StatusCode::NO_CONTENT);
 			assert!(answer.body.is_empty());
 			let by_secret = RunUse {
 				credential: RunCredential::Secret(connection.get()),
 				..subject
 			};
-			check_run(&repo, outside, &request(by_secret), "fixture")
+			check(&repo, outside, &request(by_secret), "fixture")
 				.await
 				.unwrap();
 			for other in [
@@ -258,35 +282,35 @@ mod tests {
 				},
 			] {
 				assert!(
-					check_run(&repo, outside, &request(other), "fixture")
+					check(&repo, outside, &request(other), "fixture")
 						.await
 						.is_err()
 				);
 			}
 			for expected in ["", "fixture ", "other"] {
 				assert!(matches!(
-					check_run(&repo, outside, &req, expected).await,
+					check(&repo, outside, &req, expected).await,
 					Err(Error::Unauthorized)
 				));
 			}
 			req.headers
 				.append(AUTHORIZATION, HeaderValue::from_static("Bearer fixture"));
 			assert!(matches!(
-				check_run(&repo, outside, &req, "fixture").await,
+				check(&repo, outside, &req, "fixture").await,
 				Err(Error::Unauthorized)
 			));
 			req.headers.clear();
 			assert!(matches!(
-				check_run(&repo, outside, &req, "fixture").await,
+				check(&repo, outside, &req, "fixture").await,
 				Err(Error::Unauthorized)
 			));
 			let req = request(subject);
 			repo.set_time(now + Duration::hours(2));
-			assert!(check_run(&repo, outside, &req, "fixture").await.is_err());
+			assert!(check(&repo, outside, &req, "fixture").await.is_err());
 			state.tasks.get_mut(&auth.task_id).unwrap().grants[0].revoked_at = Some(now);
 			let revoked = MemoryRepository::new(state);
 			assert!(matches!(
-				check_run(&revoked, outside, &req, "fixture").await,
+				check(&revoked, outside, &req, "fixture").await,
 				Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 			));
 		})
@@ -348,5 +372,155 @@ mod tests {
 		credential: RunCredential,
 	) -> Result<()> {
 		super::active(repo, outside, RunUse { run, credential }).await
+	}
+
+	/// A broker asks about an answer with the same secret and at the same place as about a Run.
+	#[tokio::test]
+	async fn a_key_goes_to_an_answer_of_the_configurator_only_while_it_is_made() {
+		use aidash_application::{
+			configurator::{
+				AuthorKind, ConfiguratorMessage, ConfiguratorSession, Entry, TURN_LIMIT, Turn,
+			},
+			ports::TenantRepository,
+		};
+		use aidash_capability::TurnSubject;
+
+		let now = Utc::now();
+		let (mut state, active) = participants(1, now);
+		let (connection, _) = connect_model(&mut state, now);
+		let (tenant, person) = (state.tenant.id, state.tenant.owner_identity_id);
+		let repo = MemoryRepository::new(state);
+		test_root(async |outside| {
+			let session = repo
+				.open_session(outside, tenant, |_, now| {
+					Ok(ConfiguratorSession {
+						id: Uuid::new_v4(),
+						tenant_id: tenant,
+						title: String::new(),
+						created_by: person,
+						approved_payers: BTreeSet::new(),
+						created_at: now,
+						updated_at: now,
+					})
+				})
+				.await
+				.unwrap()
+				.id;
+			let message = Uuid::new_v4();
+			repo.transact_session(outside, tenant, session, move |_, conversation, now| {
+				conversation.messages.push(Entry {
+					message: ConfiguratorMessage {
+						id: message,
+						session_id: session,
+						sequence: 0,
+						author_kind: AuthorKind::Configurator,
+						author_id: Some(person),
+						engine: None,
+						body: String::new(),
+						tool_calls: Vec::new(),
+						diffs: Vec::new(),
+						action_cards: Vec::new(),
+						created_at: now,
+					},
+					turn: Some(Turn::default()),
+				});
+				Ok(())
+			})
+			.await
+			.unwrap();
+
+			let turn = TurnSubject {
+				tenant_id: tenant,
+				session,
+				turn: message,
+				call: Uuid::new_v4(),
+			};
+			let asked = TurnUse {
+				turn,
+				connection: connection.get(),
+			};
+			let ask = async |outside: &mut OutsideTx, asked: TurnUse| {
+				check(&repo, outside, &request(asked), "fixture").await
+			};
+			let answer = ask(outside, asked).await.unwrap();
+			assert_eq!(answer.status, StatusCode::NO_CONTENT);
+			assert!(matches!(
+				check(&repo, outside, &request(asked), "other").await,
+				Err(Error::Unauthorized)
+			));
+			for other in [
+				TurnSubject {
+					tenant_id: Uuid::new_v4().into(),
+					..turn
+				},
+				TurnSubject {
+					session: Uuid::new_v4(),
+					..turn
+				},
+				TurnSubject {
+					turn: Uuid::new_v4(),
+					..turn
+				},
+			] {
+				let other = TurnUse {
+					turn: other,
+					..asked
+				};
+				assert!(ask(outside, other).await.is_err());
+			}
+			let other = TurnUse {
+				connection: Uuid::new_v4(),
+				..asked
+			};
+			assert!(ask(outside, other).await.is_err());
+
+			repo.set_time(now + TURN_LIMIT + Duration::seconds(1));
+			assert!(ask(outside, asked).await.is_err(), "it took too long");
+			repo.set_time(now);
+			ask(outside, asked).await.unwrap();
+			repo.transact_tenant(outside, tenant, move |state, now| {
+				let connection = state.registry.connections.get_mut(&connection).unwrap();
+				connection.scope.revoked_at = Some(now);
+				Ok(())
+			})
+			.await
+			.unwrap();
+			assert!(
+				ask(outside, asked).await.is_err(),
+				"nobody lends it any more"
+			);
+			drop(active);
+		})
+		.await;
+	}
+
+	/// Neither subject can be read as the other, whatever a broker sends.
+	#[tokio::test]
+	async fn a_subject_is_of_a_run_or_of_an_answer_and_never_of_both() {
+		let (state, _) = participants(1, Utc::now());
+		let repo = MemoryRepository::new(state);
+		let id = Uuid::new_v4();
+		let turn = serde_json::json!({"tenant_id": id, "session": id, "turn": id, "call": id});
+		let run = serde_json::json!({"tenant_id": id, "workspace_id": id, "task_id": id, "run_id": id, "execution_generation": 1, "call": id});
+		let credential = serde_json::json!({"kind": "connection", "id": id});
+		test_root(async |outside| {
+			for body in [
+				serde_json::json!({"turn": turn, "run": run, "connection": id, "credential": credential}),
+				serde_json::json!({"turn": turn, "credential": credential}),
+				serde_json::json!({"run": run, "connection": id}),
+				serde_json::json!({"turn": run, "connection": id}),
+			] {
+				let mut req = request(TurnUse {
+					turn: serde_json::from_value(turn.clone()).unwrap(),
+					connection: id,
+				});
+				req.body = body.to_string().into();
+				assert!(matches!(
+					check(&repo, outside, &req, "fixture").await,
+					Err(Error::Invalid(_))
+				));
+			}
+		})
+		.await;
 	}
 }
