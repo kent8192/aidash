@@ -168,6 +168,29 @@ impl WorkspaceState {
 		Ok(id)
 	}
 
+	/// A Run edits a draft of its own Requester. The domain checks both and the new definition.
+	pub fn revise_duty(
+		&mut self,
+		auth: RunAuthority,
+		id: DutyId,
+		definition: Definition,
+		now: DateTime<Utc>,
+	) -> Result<&Duty> {
+		let run = self.participant(auth, now)?;
+		let task = &self.tasks[&auth.task_id].task;
+		let requester = self.access(task.requester_identity_id)?;
+		let mut duty = self
+			.duties
+			.duties
+			.get(&id)
+			.cloned()
+			.ok_or_else(|| Error::NotFound("Duty".into()))?;
+		duty.revise_draft(requester, task, run, &auth, definition, now)?;
+		let place = self.duties.duty_mut(id)?;
+		*place = duty;
+		Ok(place)
+	}
+
 	pub fn enable_duty(
 		&mut self,
 		person: IdentityId,

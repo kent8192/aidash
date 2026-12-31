@@ -583,20 +583,7 @@ async fn call(
 			let definition: DutyDefinition = field(&args, "definition")?;
 			store
 				.transact(outside, ws, move |state, now| {
-					state.participant(auth, now)?;
-					let duty = state
-						.duties
-						.duties
-						.get_mut(&duty_id)
-						.ok_or_else(|| Error::NotFound("Duty".into()))?;
-					if duty.status != aidash_domain::duties::DutyStatus::Draft {
-						return Err(Error::Conflict(
-							"Only a drafted disabled Duty can be updated by a Run".into(),
-						));
-					}
-					duty.definition = definition;
-					duty.updated_at = now;
-					Ok(json!(duty.clone()))
+					Ok(json!(state.revise_duty(auth, duty_id, definition, now)?))
 				})
 				.await?
 		}
@@ -954,6 +941,8 @@ async fn external(
 	})
 }
 
+#[cfg(test)]
+mod call_tests;
 #[cfg(test)]
 mod tests {
 	use super::*;
