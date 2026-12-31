@@ -115,7 +115,7 @@ jobs:
         if: steps.release_check.outputs.is_release == 'false'
         run: |
           python3 -m unittest scripts/test_static_checks.py
-          python3 scripts/test_bruno_contracts.py NativeCatalogProjectionTests.test_memory_typed_routes_never_fall_back_to_reviewed_transport_metadata
+          python3 scripts/test_bruno_contracts.py
           python3 -m unittest scripts/test_ci_scope.py scripts/test_ci_success_aggregate.py
       - name: Verify the offline Native cache protocol
         if: steps.release_check.outputs.is_release == 'false'
@@ -1100,9 +1100,6 @@ jobs:
     name: Bruno API contracts
     needs: [scope, build-server-release]
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_bruno == 'true'
-    env:
-      COMPOSE_FILE: tests/fixtures/compose.yaml
-      COMPOSE_PROJECT_NAME: aidash-bruno
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -1119,18 +1116,7 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
-      - name: Render and validate every route, scenario and sanitized evidence requirement
-        run: |
-          python3 scripts/bruno_contracts.py
-          python3 scripts/test_bruno_contracts.py
-      - name: Start real PostgreSQL and JetStream fixtures
-        run: |
-          AIDASH_TEST_PKI="$(mktemp -d)"
-          export AIDASH_TEST_PKI
-          echo "AIDASH_TEST_PKI=$AIDASH_TEST_PKI" >> "$GITHUB_ENV"
-          python3 scripts/workload_fixture.py "$AIDASH_TEST_PKI"
-          docker compose up --build -d --wait postgres nats
-      - name: Run every HTTP scenario through the native management server
+      - name: Hold the real server to its API definition
         env:
           AIDASH_RELEASE_DIR: ${{ github.workspace }}/ci-server-release
         run: npm exec --yes --package=@usebruno/cli@3.1.3 -- scripts/test-bruno-api.sh
@@ -1141,9 +1127,6 @@ jobs:
           include-hidden-files: true
           path: private/bruno/
           if-no-files-found: error
-      - name: Stop owned verification services
-        if: always()
-        run: docker compose down -v
   success:
     name: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null) && 'CI No-op (metadata edit)' || 'CI Success' }}
     needs:
