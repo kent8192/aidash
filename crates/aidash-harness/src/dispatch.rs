@@ -8,6 +8,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	budgets::{NewReservation, ReservationState, Reserved},
+	external_agent::Harness,
 	ids::AttemptId,
 	judgment::JudgmentRefusal,
 	provider::usage::UsageOutcome,
@@ -72,6 +73,7 @@ pub(crate) fn settle(
 		.route
 		.model
 		.clone();
+	let mut payload = payload(attempt);
 	let mut usage = ActivityUsage::default();
 	let status = outcome.as_str();
 	match outcome {
@@ -87,7 +89,13 @@ pub(crate) fn settle(
 				.as_ref()
 				.and_then(|identity| identity.reported_model.clone())
 			{
-				label = model;
+				payload.insert("reported_model".into(), json!(model));
+				// Rows are summed by label, so both ends of a call keep the name of the Registry.
+				// An External Agent that has not named its model yet is listed under its harness,
+				// and then the provider knows more.
+				if label.parse::<Harness>().is_ok() {
+					label = model;
+				}
 			}
 			state.record_usage(attempt, report, now)?;
 			usage.cost_nanocredits = state.reservations[&attempt].actual_nanocredits;
@@ -106,7 +114,7 @@ pub(crate) fn settle(
 			started_at: before.created_at,
 			finished_at: Some(now),
 			usage,
-			payload: payload(attempt),
+			payload,
 		},
 	)
 }
@@ -120,4 +128,62 @@ pub(crate) fn is_out_of_calls(error: &Error) -> bool {
 			ReceiptRefusal::Work(WorkRefusal::Judgment(JudgmentRefusal::AllowanceUsed { .. }))
 		)
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_application::test_support::participants;
+	use aidash_domain::{
+		budgets::{Payment, Purpose},
+		provider::usage::{ProviderIdentity, ReportedUsage},
+	};
+
+	/// Regression: one model was counted as "GPT-6.1 Terra" when a call began and as
+	/// "gpt-6.1-terra" when it ended.
+	#[test]
+	fn both_ends_of_a_call_have_the_label_of_the_registry() {
+		let now = Utc::now();
+		let (mut state, runs) = participants(1, now);
+		let auth = runs[0];
+		let attempt = AttemptId::from(uuid::Uuid::new_v4());
+		let reservation = NewReservation {
+			attempt_id: attempt,
+			tenant_id: state.tenant.id,
+			authority: auth,
+			purpose: Purpose::Participant,
+			request_digest: "b".repeat(64),
+			payment: Payment::Included,
+		};
+		let route = InferenceRoute {
+			model: "GPT-6.1 Terra".into(),
+			connection_id: None,
+		};
+		begin(&mut state, reservation, route, now).unwrap();
+		let report = ReportedUsage {
+			input_tokens: Some(900),
+			provider_identity: Some(ProviderIdentity {
+				reported_model: Some("gpt-6.1-terra".into()),
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		settle(&mut state, attempt, UsageOutcome::Completed(report), now).unwrap();
+
+		let rows = &state.tasks[&auth.task_id].activities;
+		let labels: Vec<_> = rows
+			.iter()
+			.map(|row| (row.activity_kind, row.label.as_str()))
+			.collect();
+		assert_eq!(
+			labels,
+			[
+				(RunActivityKind::DispatchStarted, "GPT-6.1 Terra"),
+				(RunActivityKind::DispatchFinished, "GPT-6.1 Terra"),
+			]
+		);
+		assert_eq!(rows[1].payload["attempt_id"], json!(attempt));
+		assert_eq!(rows[1].payload["reported_model"], "gpt-6.1-terra");
+		assert_eq!(rows[1].input_tokens, Some(900));
+	}
 }
