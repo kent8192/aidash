@@ -290,6 +290,53 @@ async fn stopping_a_pod_ends_only_the_commands_of_its_incarnation() {
 	assert_eq!(command_record(rig.root.path(), &kept)["status"], "running");
 }
 
+/// The result of an operation that no Pod ever got.
+fn result_of_another() -> Value {
+	let mut case = request("command_result");
+	case["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
+	case
+}
+
+/// A Worker that takes a Run over has to learn what the command of the last one did, whether or
+/// not the Pod of that one was replaced meanwhile.
+#[tokio::test]
+async fn a_replaced_generation_still_answers_for_its_commands() {
+	let (rig, id) = commanded().await;
+	rig.cluster.finish(&id);
+	let ended = ends_as(&rig, &id, "stopped").await;
+	refused(&rig.server, &result_of_another(), "command_not_found").await;
+
+	accepted(&rig.server, &request("pod_stop")).await;
+	accepted(&rig.server, &successor(&rig.cluster, "")).await;
+	let result = accepted(&rig.server, &request("command_result")).await;
+	assert_eq!(result["status"], ended["status"]);
+	assert_eq!(result["exit_code"], ended["exit_code"]);
+	refused(&rig.server, &result_of_another(), "command_not_found").await;
+
+	// Only what was recorded can be read. Nothing starts or changes there any more.
+	let mut late = request("command_submit");
+	late["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
+	refused(&rig.server, &late, "stale_generation").await;
+}
+
+/// Without the journal that saw the Pod start, nobody knows whether the command ran.
+#[tokio::test]
+async fn a_lost_journal_never_says_that_a_command_did_not_start() {
+	let (mut rig, _) = commanded().await;
+	end_runner(&mut rig).await;
+	let fresh = tempfile::tempdir().unwrap();
+	rig.server = Server::start(&rig.cluster, fresh.path()).await;
+	let result = request("command_result");
+	refused(&rig.server, &result, "command_conflict").await;
+	// The same Pod gets a new journal, which does not know the past either.
+	rig.running().await;
+	refused(&rig.server, &result, "command_conflict").await;
+	accepted(&rig.server, &request("pod_stop")).await;
+	refused(&rig.server, &result, "command_conflict").await;
+	accepted(&rig.server, &successor(&rig.cluster, "")).await;
+	refused(&rig.server, &result, "command_conflict").await;
+}
+
 /// A base update waits for a time-limited process, so its end has to be known.
 #[tokio::test]
 async fn a_time_limited_background_process_reports_its_deadline() {
@@ -498,7 +545,8 @@ async fn expired_command_ids_cannot_start_work_again() {
 		let submit = request("command_submit");
 		refused(&rig.server, &submit, "command_conflict").await;
 		assert!(!command(rig.root.path(), &id).exists());
-		refused(&rig.server, &request("command_result"), "command_not_found").await;
+		// It ran, so its result is unknown and not absent.
+		refused(&rig.server, &request("command_result"), "command_conflict").await;
 		end_runner(&mut rig).await;
 		rig.server = Server::start(&rig.cluster, rig.root.path()).await;
 		refused(&rig.server, &submit, "command_conflict").await;
@@ -529,7 +577,7 @@ async fn expired_python_cells_conflict_while_pre_start_refusals_stay_refused() {
 		assert!(!command(rig.root.path(), &id).exists());
 		let mut result_req = request("command_result");
 		result_req["body"]["operation_id"] = json!(id);
-		refused(&rig.server, &result_req, "command_not_found").await;
+		refused(&rig.server, &result_req, "command_conflict").await;
 		end_runner(&mut rig).await;
 		rig.server = Server::start(&rig.cluster, rig.root.path()).await;
 		refused(&rig.server, &cell, "command_conflict").await;

@@ -91,8 +91,9 @@ fn group(records: &[Row], request: &RecordQueryInput) -> Result<Vec<Value>> {
 		.collect()
 }
 
+/// It takes no lock, so it has to run in one snapshot, as [`Store::look`] gives.
 pub(super) async fn records(tx: &mut Tx, ws: WorkspaceId, req: &RecordQueryInput) -> Result<Value> {
-	let id = live(tx, ws, &req.collection).await?.id;
+	let id = find_live(tx, ws, &req.collection).await?.id;
 	let offset = req.offset.unwrap_or_default();
 	let limit = req.limit.unwrap_or(domain::DEFAULT_PAGE_LIMIT);
 	if let Some(record) = req.versions_of {

@@ -109,7 +109,7 @@ async fn current(
 		// Use the same access, Task and lease checks as a directly executing Run. A live lease
 		// alone is insufficient.
 		Principal::Run(authority) => {
-			let (state, _) = crate::store::load_unlocked(tx, ws).await?;
+			let (state, _) = crate::store::load_to_read(tx, ws).await?;
 			Current::Run(Box::new(admit(&state, authority, now)?.clone()), authority)
 		}
 	})
@@ -141,18 +141,18 @@ impl From<By> for Reader {
 
 impl Reader {
 	/// Run `work`, which writes nothing, in the scope that this reader has, with the Tenant whose
-	/// Registry it is. It takes no lock, and may run more than once.
+	/// Registry it is. It takes no lock, and sees one snapshot.
 	async fn read<T>(
 		self,
 		store: &Store,
 		outside: &mut OutsideTx,
-		work: impl for<'t> AsyncFnOnce(&'t mut Tx, TenantId) -> Result<T> + Clone,
+		work: impl for<'t> AsyncFnOnce(&'t mut Tx, TenantId) -> Result<T>,
 	) -> app::Result<T> {
 		match self {
 			Self::Tenant(access) => {
 				let tenant = access.tenant_id();
 				store
-					.tenant_tx(outside, tenant, async move |tx| {
+					.look_at_tenant(outside, tenant, async move |tx| {
 						tenants::tenant_access(tx, tenant, access.identity_id()).await?;
 						work(tx, tenant).await
 					})

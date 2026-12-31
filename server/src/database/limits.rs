@@ -601,6 +601,11 @@ impl Opening {
 	}
 }
 
+/// Makes a transaction read one snapshot and write nothing (ADR 0257). PostgreSQL requires it before
+/// any other statement.
+pub(super) const READ_ONLY_SNAPSHOT: &str =
+	"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+
 impl Bounded {
 	#[cfg(test)]
 	pub(super) fn pause_next_begin(&self, pause: TestBeginPause) {
@@ -646,15 +651,7 @@ impl Bounded {
 	/// snapshot (ADR 0257).
 	pub(super) async fn open_read_only(&self) -> DriverResult<Box<Remembering>> {
 		let mut opening = self.begin_physical(None).await?;
-		// PostgreSQL requires SET TRANSACTION before any other statement.
-		if let Err(error) = opening
-			.tx
-			.execute(
-				"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-				vec![],
-			)
-			.await
-		{
+		if let Err(error) = opening.tx.execute(READ_ONLY_SNAPSHOT, vec![]).await {
 			return Err(opening.abandon(error).await);
 		}
 		Ok(opening.remember())

@@ -321,7 +321,7 @@ impl Repository for Store {
 		// runs before every model call, so it does not wait for the others of the Tenant.
 		Ok(self
 			.look(outside, ws, async |tx, now| {
-				let (state, _) = Box::pin(crate::store::load_unlocked(tx, ws)).await?;
+				let (state, _) = Box::pin(crate::store::load_to_read(tx, ws)).await?;
 				let person = owner.owner_identity_id();
 				let owned = tenants::read_tenant(tx, tenant).await?;
 				Scope::of(&owned, person)

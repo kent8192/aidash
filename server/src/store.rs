@@ -80,8 +80,6 @@ pub struct Store {
 pub(crate) fn offering() -> Offering {
 	crate::bootstrap::build::current().extension.offering()
 }
-/// How often a read looks again without a lock before it waits for one.
-const UNLOCKED_READS: usize = 3;
 /// Enough for all Workspaces that one process works for at a time.
 const KNOWN_TENANTS: usize = 10_000;
 impl Store {
@@ -156,82 +154,42 @@ impl Store {
 		let scope = self.scope(outside, workspace).await?;
 		self.pool.atomic_with(outside, &scope, work).await
 	}
-	/// Run `read`, which writes nothing, in the scope of one Workspace without a lock. It is for
-	/// what a [`WorkspaceState`] does not have, and gets a time before everything that it reads.
+	/// Run `read` in the scope of one Workspace without a lock, so nobody who reads waits for the
+	/// Runs at work. It is for what a [`WorkspaceState`] does not have, and gets a time before
+	/// everything that it reads.
 	///
-	/// A part that a commit tore has to fail with [`Error::Internal`], as [`load_unlocked`] does.
-	/// Then `read` runs again, and in the end under the locks of the Tenant and the Workspace.
-	/// Whatever else it refuses is its answer.
+	/// Everything in it is of one snapshot: no commit comes between two of its reads. It cannot
+	/// write.
 	pub(crate) async fn look<T>(
 		&self,
 		outside: &mut OutsideTx,
 		workspace: WorkspaceId,
-		read: impl for<'t> AsyncFnOnce(&'t mut Tx, DateTime<Utc>) -> Result<T> + Clone,
+		read: impl for<'t> AsyncFnOnce(&'t mut Tx, DateTime<Utc>) -> Result<T>,
 	) -> Result<T> {
-		for _ in 0..UNLOCKED_READS {
-			// The compiler cannot show that a call through `AsyncFn` is `Send`.
-			let read = read.clone();
-			let seen = self
-				.workspace_tx(outside, workspace, async move |tx| {
-					let now = clock(tx).await?;
-					read(tx, now).await
-				})
-				.await;
-			match seen {
-				Err(Error::Internal(error)) => {
-					tracing::debug!(%workspace, %error, "a commit came between the parts of a read");
-				}
-				seen => return seen,
-			}
-		}
-		self.workspace_tx(outside, workspace, async move |tx| {
-			let tenant = tenants::workspace_tenant(tx, workspace).await?;
-			tenants::lock_tenant(tx, tenant).await?;
-			let now = lock_workspace(tx, workspace).await?;
-			read(tx, now).await
-		})
-		.await
+		let scope = self.scope(outside, workspace).await?;
+		self.pool
+			.atomic_read_only_with(outside, &scope, async move |tx| {
+				let now = clock(tx).await?;
+				read(tx, now).await
+			})
+			.await
 	}
-	/// Look at a Workspace without a lock and without writing anything, so nobody who reads waits
-	/// for the Runs at work. The conversations of the Runs are not there ([`load_to_read`]).
-	///
-	/// The tables are read one after the other. A commit in between can leave a row without the
-	/// one it belongs to, which `load` refuses. Then this looks again, and in the end under the
-	/// locks of [`WorkspaceRepository::transact`].
+	/// Look at a Workspace in the way of [`Self::look`]. The conversations of the Runs are not there
+	/// ([`load_to_read`]).
 	pub(crate) async fn read_workspace<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,
 		workspace: WorkspaceId,
 		read: impl FnOnce(&WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
-		for _ in 0..UNLOCKED_READS {
-			let seen = self
-				.workspace_tx(outside, workspace, async |tx| {
-					let (state, _) = load_to_read(tx, workspace).await?;
-					Ok((state, clock(tx).await?))
-				})
-				.await
-				.map_err(app::Error::from);
-			match seen {
-				Ok((state, now)) => return read(&state, now),
-				Err(error) if is_torn(&error) => {
-					tracing::debug!(%workspace, %error, "a commit came between the parts of a read");
-				}
-				Err(error) => return Err(error),
-			}
-		}
-		self.transact(outside, workspace, |state, now| read(state, now))
-			.await
-	}
-}
-/// Whether `load` may have failed only because the rows changed while it read them.
-fn is_torn(error: &app::Error) -> bool {
-	match error {
-		app::Error::NotFound(_) => true,
-		app::Error::Port(source) => {
-			matches!(source.downcast_ref(), Some(Error::Internal(_)))
-		}
-		_ => false,
+		let (state, now) = self
+			.look(outside, workspace, async |tx, _| {
+				let (state, _) = load_to_read(tx, workspace).await?;
+				// Whoever held a lease until the Workspace was read may have lost it since.
+				Ok((state, clock(tx).await?))
+			})
+			.await?;
+		read(&state, now)
 	}
 }
 pub(crate) struct Metadata {
@@ -292,17 +250,6 @@ async fn load_with(
 	let mut resources = resources::Metadata::default();
 	Box::pin(resources::load(tx, &mut state, &mut resources)).await?;
 	Ok((state, Metadata { tasks, resources }))
-}
-/// [`load_to_read`] for [`Store::look`]. A row that is missing there is one that a commit took between two
-/// of the reads.
-pub(crate) async fn load_unlocked(
-	tx: &mut Tx,
-	ws: WorkspaceId,
-) -> Result<(WorkspaceState, Metadata)> {
-	load_to_read(tx, ws).await.map_err(|error| match error {
-		Error::NotFound(what) => Error::Internal(format!("{what} is missing")),
-		other => other,
-	})
 }
 /// The Tenant, its people and its Registry are read here and never written.
 pub(crate) async fn save(

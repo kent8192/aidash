@@ -17,6 +17,9 @@ pub(crate) enum Gate {
 	/// The placement is live. While admission is closed this holds without
 	/// asking Kubernetes, so that running operations stay supervised.
 	Supervision,
+	/// Like `Supervision`, but the placement may also be one that a later generation
+	/// replaced. That lets a call read its journal, and renews no lease.
+	Journal,
 	/// The placement is live, also while admission is closed.
 	Placement,
 	/// The placement is live, and this Runner proved its sandbox.
@@ -89,17 +92,28 @@ impl Controller {
 		gate: Gate,
 	) -> Reply<(Bound, T)> {
 		same_space(&call)?;
-		let placement = if gate == Gate::Supervision && !self.admitted() {
+		let supervises = matches!(gate, Gate::Supervision | Gate::Journal);
+		let placement = if supervises && !self.admitted() {
 			let p = serde_json::to_value(&call.placement).map_err(|_| bad())?;
 			validate(&p, &task.to_string())?;
 			p
 		} else {
 			let p = accept(task, &call)?;
-			self.refuse_retired(&p)?;
-			let live = self.live_placement(&p).await?;
-			self.renew_lease(&p, call.lease_expires_at.unsigned_abs())
-				.await?;
-			live
+			match self.live_placement(&p).await {
+				Ok(live) => {
+					self.renew_lease(&p, call.lease_expires_at.unsigned_abs())
+						.await?;
+					live
+				}
+				Err(error)
+					if gate == Gate::Journal
+						&& *error.code() == Code::StaleGeneration
+						&& self.is_replaced(&p).await? =>
+				{
+					p
+				}
+				Err(error) => return Err(error),
+			}
 		};
 		if gate == Gate::Admission {
 			self.require_admission()?;
@@ -114,6 +128,16 @@ impl Controller {
 		Ok((bound, call.request))
 	}
 
+	/// Whether a later generation took the place of this one, so that nothing starts
+	/// in it any more.
+	async fn is_replaced(&self, p: &V) -> Reply<bool> {
+		match self.refuse_replaced(p).await {
+			Ok(_) => Ok(false),
+			Err(error) if *error.code() == Code::StaleGeneration => Ok(true),
+			Err(error) => Err(error),
+		}
+	}
+
 	pub(crate) fn require_admission(&self) -> Reply<()> {
 		if self.admitted() {
 			return Ok(());
@@ -126,6 +150,7 @@ impl Controller {
 	}
 
 	async fn live_placement(&self, p: &V) -> Reply<V> {
+		self.refuse_retired(p)?;
 		let (pod, claim) = self.held(p).await?;
 		let effective = match &pod {
 			Some(pod) => live::effective(pod, p)?,

@@ -13,7 +13,7 @@ use aidash_domain::{
 use reinhardt::{
 	db::{
 		backends::TransactionExecutor,
-		orm::{Model, execution::convert_values},
+		orm::{AtomicTransaction as Tx, Model, execution::convert_values},
 	},
 	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
@@ -64,14 +64,8 @@ pub(crate) async fn steps(
 	after: Option<Uuid>,
 ) -> crate::Result<(Vec<(Uuid, Value)>, Option<DateTime<Utc>>)> {
 	store
-		.workspace_tx(outside, ws, async |tx| {
-			let mut query = RunActivities::objects()
-				.filter(RunActivities::field_workspace_id().eq(ws.get()))
-				.filter(RunActivities::field_task_id().eq(task.get()));
-			if let Some(id) = after {
-				query = query.filter(RunActivities::field_id().gte(shortly_before(id)));
-			}
-			let rows = query.order_by(&["id"]).all_with_executor(tx).await?;
+		.look(outside, ws, async |tx, _| {
+			let steps = recorded(tx, ws, task, after).await?;
 			// orm-query-exception: an aggregate. Every open page asks each second, and a whole row
 			// brings the conversation of its Run.
 			let (sql, args) = Query::select()
@@ -81,13 +75,25 @@ pub(crate) async fn steps(
 				.and_where(Expr::col(Alias::new("task_id")).eq(Expr::value(task.get())))
 				.build(PostgresQueryBuilder);
 			let row = TransactionExecutor::fetch_one(tx, &sql, convert_values(args)).await?;
-			let changed = Row::from_backend(row).try_get("changed")?;
-			Ok((
-				rows.iter().map(|row| (row.id, step(row))).collect(),
-				changed,
-			))
+			Ok((steps, Row::from_backend(row).try_get("changed")?))
 		})
 		.await
+}
+
+async fn recorded(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	task: TaskId,
+	after: Option<Uuid>,
+) -> crate::Result<Vec<(Uuid, Value)>> {
+	let mut query = RunActivities::objects()
+		.filter(RunActivities::field_workspace_id().eq(ws.get()))
+		.filter(RunActivities::field_task_id().eq(task.get()));
+	if let Some(id) = after {
+		query = query.filter(RunActivities::field_id().gte(shortly_before(id)));
+	}
+	let rows = query.order_by(&["id"]).all_with_executor(tx).await?;
+	Ok(rows.iter().map(|row| (row.id, step(row))).collect())
 }
 
 /// A Task with its Goals and its Runs, each with the engine that executes it and with what it waits
@@ -123,17 +129,8 @@ struct Past {
 }
 
 impl Past {
-	async fn read(
-		store: &Store,
-		outside: &mut OutsideTx,
-		ws: WorkspaceId,
-		task: TaskId,
-	) -> crate::Result<Self> {
-		let rows = store
-			.workspace_tx(outside, ws, async |tx| {
-				crate::tasks_db::past(tx, ws.get(), task.get()).await
-			})
-			.await?;
+	async fn read(tx: &mut Tx, ws: WorkspaceId, task: TaskId) -> crate::Result<Self> {
+		let rows = crate::tasks_db::past(tx, ws.get(), task.get()).await?;
 		let mut past = Self {
 			times: BTreeMap::new(),
 			claims: Vec::new(),
@@ -147,7 +144,7 @@ impl Past {
 		Ok(past)
 	}
 
-	/// A Run that began after the Task was read is not in `task`, so each one there has a row.
+	/// Tell in a [`detail`] when each Run began and changed last.
 	fn date(&self, task: &mut Value) -> crate::Result<()> {
 		for run in task["runs"].as_array_mut().into_iter().flatten() {
 			let id: Uuid = serde_json::from_value(run["id"].clone())?;
@@ -168,7 +165,10 @@ pub(super) async fn date(
 	id: TaskId,
 	task: &mut Value,
 ) -> crate::Result<()> {
-	Past::read(store, outside, ws, id).await?.date(task)
+	let past = store
+		.look(outside, ws, async |tx, _| Past::read(tx, ws, id).await)
+		.await?;
+	past.date(task)
 }
 
 /// One Task as it is now.
@@ -180,16 +180,19 @@ pub(super) async fn read(
 	id: TaskId,
 ) -> crate::Result<Reply> {
 	let (person, run) = (actor.person, actor.run);
-	let mut view = store
-		.read_workspace(outside, ws, move |state, now| {
+	let view = store
+		.look(outside, ws, async |tx, _| {
+			let (state, _) = crate::store::load_to_read(tx, ws).await?;
+			let now = crate::store::clock(tx).await?;
 			state.access(person)?;
 			if let Some(auth) = run {
 				state.participant(auth, now)?;
 			}
-			detail(state, id, now)
+			let mut view = detail(&state, id, now)?;
+			Past::read(tx, ws, id).await?.date(&mut view)?;
+			Ok(view)
 		})
 		.await?;
-	date(store, outside, ws, id, &mut view).await?;
 	Reply::json(view)
 }
 
@@ -204,35 +207,45 @@ pub(super) async fn timeline(
 ) -> crate::Result<Reply> {
 	require_person(actor)?;
 	let person = actor.person;
-	let mut view = store
-		.read_workspace(outside, ws, move |state, now| {
-			state.access(person)?;
-			let messages = state.thread(person, id)?;
-			let messages = json!(messages);
-			let task = state.task(id)?;
-			let mut approvals = approvals::list(state, person, &approvals::names(state))?;
-			approvals.retain(|approval| approval["task_id"] == json!(id));
-			Ok(json!({
-				"task": detail(state, id, now)?,
-				"messages": messages,
-				"claims": task.claims,
-				"artifacts": artifacts::listed(task),
-				"candidates": task.candidates,
-				"judgments": task.judgments,
-				"approvals": approvals,
-			}))
-		})
+	let view = store
+		.look(outside, ws, async |tx, _| story(tx, person, ws, id).await)
 		.await?;
-	let (steps, _) = steps(store, outside, ws, id, None).await?;
+	Reply::json(view)
+}
+
+/// All of a [`timeline`]. Its parts fit together only if `tx` reads one snapshot.
+async fn story(
+	tx: &mut Tx,
+	person: IdentityId,
+	ws: WorkspaceId,
+	id: TaskId,
+) -> crate::Result<Value> {
+	let (state, _) = crate::store::load_to_read(tx, ws).await?;
+	let now = crate::store::clock(tx).await?;
+	state.access(person)?;
+	let messages = json!(state.thread(person, id)?);
+	let task = state.task(id)?;
+	let mut approvals = approvals::list(&state, person, &approvals::names(&state))?;
+	approvals.retain(|approval| approval["task_id"] == json!(id));
+	let mut shown = detail(&state, id, now)?;
+	let past = Past::read(tx, ws, id).await?;
+	past.date(&mut shown)?;
+	let steps = recorded(tx, ws, id, None).await?;
 	let mut steps: Vec<_> = steps.into_iter().map(|(_, step)| step).collect();
 	// They are shown by when they happened, which is not when they were recorded.
 	steps.sort_by(|a, b| a["started_at"].as_str().cmp(&b["started_at"].as_str()));
-	view["activities"] = json!(steps);
-	let past = Past::read(store, outside, ws, id).await?;
-	past.date(&mut view["task"])?;
-	// One entry for each grant that somebody else has had since. `claims` has the latest of each.
-	view["past_claims"] = json!(past.claims);
-	Reply::json(view)
+	Ok(json!({
+		"task": shown,
+		"messages": messages,
+		"claims": task.claims,
+		// One entry for each grant that somebody else has had since. `claims` has the latest of each.
+		"past_claims": past.claims,
+		"artifacts": artifacts::listed(task),
+		"candidates": task.candidates,
+		"judgments": task.judgments,
+		"approvals": approvals,
+		"activities": steps,
+	}))
 }
 
 /// What one step took in and gave out, for a person.
@@ -307,6 +320,69 @@ pub(super) async fn activity(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Regression for #2099: a Goal that was revised between two reads of a timeline appeared in one
+	/// part of it and not in the other.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_commit_between_two_reads_of_a_task_shows_in_none_of_them() {
+		use crate::{
+			database::test_root,
+			testing::{PATIENCE, rival, running, workspace},
+		};
+
+		let (_db, store, ws, person) = workspace().await;
+		let auth = test_root(async |outside| running(&store, outside, ws, person).await).await;
+		let id = auth.task_id;
+		let (other, mut locks) = (store.clone(), None);
+		let (start, started) = tokio::sync::oneshot::channel();
+		// Somebody else revises the Goal, and then holds the rows of the Tenant and the Workspace.
+		let change = tokio::spawn(async move {
+			started.await.unwrap();
+			test_root(async |outside| {
+				other
+					.transact(outside, ws, move |state, now| {
+						let goal = GoalText::parse("Read the other report.")?;
+						state.revise_goal(id, person, 1.try_into()?, goal, now)
+					})
+					.await
+					.unwrap();
+			})
+			.await;
+			rival(&other, ws).await
+		});
+		let (before, inside, state) = test_root(async |outside| {
+			store
+				.look(outside, ws, async |tx, _| {
+					let before = story(tx, person, ws, id).await?;
+					start.send(()).unwrap();
+					locks = Some(change.await.unwrap());
+					let inside = tokio::time::timeout(PATIENCE, story(tx, person, ws, id));
+					let inside = inside.await.expect("waited for a lock")?;
+					let (state, _) = crate::store::load_to_read(tx, ws).await?;
+					Ok((before, inside, state))
+				})
+				.await
+				.unwrap()
+		})
+		.await;
+		assert_eq!(inside["task"]["current_goal_revision"], 1);
+		assert_eq!(inside, before);
+		let task = state.task(id).unwrap();
+		assert_eq!(
+			(task.task.current_goal_revision.get(), task.goals.len()),
+			(1, 1)
+		);
+
+		let after = test_root(async |outside| {
+			let look = store.look(outside, ws, async |tx, _| story(tx, person, ws, id).await);
+			tokio::time::timeout(PATIENCE, look).await
+		})
+		.await;
+		let after = after.expect("waited for a lock").unwrap();
+		assert_eq!(after["task"]["current_goal_revision"], 2);
+		assert_eq!(after["task"]["goals"].as_array().unwrap().len(), 2);
+		locks.unwrap().rollback().await.unwrap();
+	}
 
 	#[test]
 	fn a_step_of_a_worker_whose_clock_is_behind_is_still_found() {

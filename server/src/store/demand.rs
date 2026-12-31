@@ -37,20 +37,12 @@ async fn look_at<T>(
 	ws: WorkspaceId,
 	look: impl Fn(&WorkspaceState, DateTime<Utc>) -> app::Result<T>,
 ) -> app::Result<Option<T>> {
-	let mut looks = 1;
-	let state = loop {
-		match load_to_read(tx, ws).await.map_err(app::Error::from) {
-			Ok((state, _)) => break state,
-			Err(app::Error::NotFound(what)) if ["Workspace", "Tenant"].contains(&&*what) => {
-				return Ok(None);
-			}
-			// A commit came between the tables. Every statement sees what is committed by then.
-			Err(error) if looks < UNLOCKED_READS && is_torn(&error) => {
-				tracing::debug!(workspace = %ws, %error, "a commit came between the parts of a scan");
-				looks += 1;
-			}
-			Err(error) => return Err(error),
+	let state = match load_to_read(tx, ws).await.map_err(app::Error::from) {
+		Ok((state, _)) => state,
+		Err(app::Error::NotFound(what)) if ["Workspace", "Tenant"].contains(&&*what) => {
+			return Ok(None);
 		}
+		Err(error) => return Err(error),
 	};
 	let now = clock(tx).await?;
 	Ok(Some(look(&state, now)?))
@@ -67,7 +59,7 @@ impl Store {
 		let scope = DatabaseScope::System(scan);
 		let found = self
 			.pool
-			.atomic_with(outside, &scope, async |tx| {
+			.atomic_read_only_with(outside, &scope, async |tx| {
 				// orm-query-exception: DISTINCT scheduler keys across the three sources.
 				let mut ids = BTreeSet::new();
 				for table in ["tasks", "duties", "uploads"] {
