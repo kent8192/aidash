@@ -7,7 +7,14 @@ import { alone } from "./cast";
 import { graphCopy } from "./copy";
 import type { LaneRow } from "./lanes";
 import { lookOf } from "./look";
-import { claimAt, isPending, joinedBy, presentAt, turnAt } from "./moment";
+import {
+  claimAt,
+  heldAt,
+  isPending,
+  joinedBy,
+  presentAt,
+  turnAt,
+} from "./moment";
 import type { Story, StoryNode } from "./story";
 import { last } from "./turns";
 import { workOf as nameOfWork, type Words } from "./words";
@@ -85,11 +92,8 @@ export function useLaneTip(story: Story, words: Words, axis: Axis) {
           state === "held" && row.node.born <= at ? runName(grant.holder) : "",
         );
       }
-      case "claims": {
-        const taken = joinedBy(row.nodes, at);
-        const held = taken.filter((node) => claimAt(node, at).state === "held");
-        return says(copy.claims, copy.held(held.length, taken.length));
-      }
+      case "claims":
+        return says(copy.claims, copy.held(heldAt(row.nodes, at).length));
       case "judge": {
         const judgment = row.judgments.find(
           ({ started_at, settled_at }) =>

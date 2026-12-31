@@ -7,6 +7,7 @@ import { crowdedTask } from "../crowded-task.ts";
 import {
   activity,
   artifact,
+  claim,
   consent,
   detail,
   firstRun,
@@ -262,6 +263,177 @@ test.describe("the graph of an open Task", () => {
     await expect.poll(box).toBeLessThan(before * 1.1);
   });
 });
+
+test.describe("the count of Work Claims", () => {
+  const words = {
+    en: {
+      locale: "en-US",
+      layers: "Visible graph layers",
+      tracks: "Execution timeline",
+      slider: "Timeline position",
+      pill: (held: number) => `Work Claims ${held}`,
+      group: (held: number) => `Work Claims (${held})`,
+      held: (held: number) => `${held} held`,
+    },
+    ja: {
+      locale: "ja-JP",
+      layers: "表示レイヤー",
+      tracks: "実行タイムライン",
+      slider: "タイムライン位置",
+      pill: (held: number) => `作業ロック ${held}`,
+      group: (held: number) => `作業ロック（${held}）`,
+      held: (held: number) => `${held} 件ロック中`,
+    },
+  };
+  for (const [language, copy] of Object.entries(words))
+    test(`is of those held at the moment shown (${language})`, async ({
+      page,
+      world,
+    }) => {
+      const shelf = busyTask(world);
+      // Two are held for one more minute; three are over already.
+      for (const held of shelf.claims) held.expires_at = minutes(1);
+      for (const [index, released_at] of [
+        minutes(-18),
+        minutes(-17),
+        null,
+      ].entries())
+        shelf.claims.push(
+          claim({
+            id: uuid(700 + index),
+            resource_key: `page-${index}`,
+            initial_granted_at: minutes(-20),
+            expires_at: minutes(-15),
+            released_at,
+          }),
+        );
+      await page.addInitScript(
+        (locale) => localStorage.setItem("aidash-locale", locale),
+        copy.locale,
+      );
+      await page.goto(address);
+      const lanes = page.getByRole("group", { name: copy.tracks });
+      const shows = async (held: number) => {
+        await expect(
+          page
+            .getByRole("group", { name: copy.layers })
+            .getByRole("button", { name: copy.pill(held), exact: true }),
+        ).toBeVisible();
+        await expect(
+          lanes.getByRole("button", { name: copy.group(held), exact: true }),
+        ).toBeVisible();
+        await expect(
+          lanes.getByText(copy.held(held), { exact: true }),
+        ).toBeVisible();
+      };
+      await shows(2);
+      // What the pointer rests on says the same as the end of its line.
+      const line = lanes.locator('[data-row="claims"]');
+      const { width, height } = (await line.boundingBox())!;
+      await line.hover({ position: { x: width - 4, y: height / 2 } });
+      await expect(page.getByText(copy.held(2), { exact: true })).toHaveCount(
+        2,
+      );
+      // Claims that come later do not count at an earlier moment.
+      await page.getByRole("slider", { name: copy.slider }).fill("60");
+      await shows(0);
+      await page.keyboard.press("Escape");
+      await page.reload();
+      await shows(2);
+      await page.clock.runFor(61_000);
+      await shows(0);
+    });
+
+  test("is the same for a cluster of them", async ({ page, world }) => {
+    // All of one kind, so that one cluster holds what the group counts.
+    const shelf = crowdedTask(world);
+    shelf.claims = shelf.claims.filter((each) => each.resource_kind === "part");
+    for (const each of shelf.claims)
+      if (Date.parse(each.expires_at) > Date.parse(minutes(0)))
+        each.expires_at = minutes(10);
+    await page.goto(address);
+    const lanes = page.getByRole("group", { name: "Execution timeline" });
+    const head = lanes.getByRole("button", { name: /^Work Claims \(\d+\)$/ });
+    const held = Number((await head.innerText()).match(/\d+/)?.[0]);
+    expect(held).toBeGreaterThan(0);
+    expect(held).toBeLessThan(world.shelves[sharedId].claims.length);
+    const cluster = node(page, `part, ${held} held`);
+    await cluster.press("Enter");
+    await expect(details(page)).toContainText(`${held} held`);
+    // The list has those that are over as well, so its title counts nothing.
+    await expect(
+      details(page).getByRole("heading", { name: "Grouped items" }),
+    ).toHaveText("Grouped items");
+  });
+});
+
+for (const [language, copy] of Object.entries({
+  en: {
+    locale: "en-US",
+    label: "Hide inactive lines",
+    keep: "Keep all",
+    minute: "After 1m",
+    now: "Immediately",
+  },
+  ja: {
+    locale: "ja-JP",
+    label: "無効化した線の消去",
+    keep: "すべて残す",
+    minute: "1分後",
+    now: "直ちに消す",
+  },
+}))
+  test(`lines go once what they stand for is over (${language})`, async ({
+    page,
+    world,
+  }) => {
+    const shelf = busyTask(world);
+    // One is held for long, one for another minute, and one is over.
+    shelf.claims[0].expires_at = minutes(20);
+    shelf.claims[1].expires_at = minutes(1);
+    shelf.claims[1].hard_cap_at = minutes(20);
+    shelf.claims.push(
+      claim({
+        id: uuid(700),
+        resource_key: "page-0",
+        initial_granted_at: minutes(-20),
+        expires_at: minutes(-15),
+        released_at: minutes(-18),
+      }),
+    );
+    await page.addInitScript(
+      (locale) => localStorage.setItem("aidash-locale", locale),
+      copy.locale,
+    );
+    await page.goto(address);
+    const lines = (layer: string) =>
+      page.locator(`.task-graph g.wire.layer-${layer}:not([display])`);
+    const choice = page.getByRole("combobox", { name: copy.label });
+    await expect(choice.locator("option:checked")).toHaveText(copy.minute);
+    await expect(lines("claims")).toHaveCount(2);
+    const joined = await lines("runs").count();
+    expect(joined).toBeGreaterThan(0);
+
+    await choice.selectOption({ label: copy.keep });
+    await expect(lines("claims")).toHaveCount(3);
+    expect(await lines("board").count()).toBeGreaterThan(0);
+    await choice.selectOption({ label: copy.now });
+    await expect(lines("claims")).toHaveCount(2);
+    await expect(lines("board")).toHaveCount(0);
+    await expect(lines("runs")).toHaveCount(joined);
+
+    // Nothing happens but that time goes by: the lease ends, then its line.
+    await choice.selectOption({ label: copy.minute });
+    await page.clock.runFor(70_000);
+    await expect(lines("claims")).toHaveCount(2);
+    await choice.selectOption({ label: copy.now });
+    await expect(lines("claims")).toHaveCount(1);
+    await choice.selectOption({ label: copy.minute });
+    await expect(lines("claims")).toHaveCount(2);
+    await page.clock.runFor(55_000);
+    await expect(lines("claims")).toHaveCount(1);
+    await expect(lines("runs")).toHaveCount(joined);
+  });
 
 test.describe("the graph of a Task that ended", () => {
   test.beforeEach(async ({ page, world }) => {

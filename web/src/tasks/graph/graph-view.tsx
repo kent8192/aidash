@@ -29,6 +29,7 @@ import { graphCopy } from "./copy";
 import { Details } from "./details";
 import { DetailsPlace } from "./details-place";
 import "./graph.css";
+import { wireFades, type WireFade } from "./fading";
 import type { Point } from "./layout";
 import { lookOf } from "./look";
 import {
@@ -115,6 +116,7 @@ function Graph({
 
   const [shown, setShown] = useState<ReadonlySet<Layer>>(() => new Set(layers));
   const [ghosts, setGhosts] = useState(false);
+  const [wireFade, setWireFade] = useState<WireFade>("m1");
   /** Whether details without a place of their own open above the screen. */
   const [raised, setRaised] = useState(picked !== null);
   const [known, setKnown] = useState(picked);
@@ -219,6 +221,7 @@ function Graph({
     moving: live || playing,
     shown,
     ghosts: ghosts && !live,
+    wireTtlMs: wireFades[wireFade],
     picked,
   };
   const latest =
@@ -244,8 +247,11 @@ function Graph({
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
       <Toolbar
         story={story}
+        at={at}
         shown={shown}
         toggle={toggle}
+        wireFade={wireFade}
+        setWireFade={setWireFade}
         view={{
           zoomBy: (factor) => view.current?.zoomBy(factor),
           fit: () => view.current?.fit(),

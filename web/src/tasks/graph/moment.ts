@@ -14,6 +14,7 @@ import type {
   QuestionNode,
   RunNode,
   Story,
+  StoryNode,
 } from "./story.ts";
 import { isAction, last, type Step, type Turn } from "./turns.ts";
 
@@ -136,6 +137,14 @@ export function joinedBy<Node extends { born: number }>(
   at: number,
 ): Node[] {
   return nodes.filter(({ born }) => born <= at);
+}
+
+/** The claims that somebody holds at that moment; none that comes later. */
+export function heldAt(nodes: readonly StoryNode[], at: number): ClaimNode[] {
+  return joinedBy(nodes, at).filter(
+    (node): node is ClaimNode =>
+      node.kind === "claim" && claimAt(node, at).state === "held",
+  );
 }
 
 /** What the Task as a whole is doing, in one word. */

@@ -7,6 +7,7 @@ import {
   lastOn,
   RUNS_APART,
 } from "../../src/tasks/graph/cast.ts";
+import { isFaded, overSince } from "../../src/tasks/graph/fading.ts";
 import {
   areaOf,
   boxOf,
@@ -130,6 +131,83 @@ test("a link knows the last thing that passed along it", () => {
   assert.equal(lastOn(link, first.at)?.at, first.at);
   assert.equal(lastOn(link, second.at - 0.5)?.id, first.id);
   assert.equal(lastOn(link, Infinity), link.events.at(-1));
+});
+
+const NOON = Date.parse("2026-01-01T12:00:00Z");
+/** A link and a story of nothing but what a test gives them. */
+const linkOf = (...events) => ({
+  events: events.map(([offset, verb, rest]) => ({
+    at: NOON + offset * MINUTE,
+    verb,
+    ...rest,
+  })),
+});
+const about = (...nodes) => ({
+  closed: null,
+  node: new Map(nodes.map((node) => [node.id, node])),
+});
+const overAt = (link, story, offset) => {
+  const since = overSince(link, story, NOON + offset * MINUTE);
+  return since === null ? null : (since - NOON) / MINUTE;
+};
+const until = (offset) => ({ grant: { until: NOON + offset * MINUTE } });
+
+test("a line of claims is over when the last of them is let go", () => {
+  const link = linkOf(
+    [0, "claimed", until(5)],
+    [1, "claimed", until(3)],
+    [3, "released", until(3)],
+    [5, "lapsed", until(5)],
+    [9, "claimed", until(12)],
+  );
+  assert.equal(overAt(link, about(), -1), null);
+  assert.equal(overAt(link, about(), 4), null);
+  assert.equal(overAt(link, about(), 5), 5);
+  assert.equal(overAt(link, about(), 8), 5);
+  assert.equal(overAt(link, about(), 9), null);
+  assert.equal(overAt(link, about(), 12), 12);
+});
+
+test("a line lasts as long as a Run, a question or a judgment goes on", () => {
+  const at = (offset) => offset && NOON + offset * MINUTE;
+  const story = about(
+    { id: "gone", kind: "run", ended: at(4) },
+    { id: "here", kind: "run", ended: null },
+    { id: "ask", kind: "question", settled: at(6) },
+    { id: "open", kind: "consent", settled: null },
+  );
+  const joined = [0, "joined", { to: "gone" }];
+  assert.equal(overAt(linkOf(joined), story, 3), null);
+  assert.equal(overAt(linkOf(joined), story, 7), 4);
+  // One of a cluster is enough.
+  const both = linkOf(joined, [1, "joined", { to: "here" }]);
+  assert.equal(overAt(both, story, 7), null);
+  assert.equal(overAt(linkOf([4, "left", { from: "gone" }]), story, 7), 4);
+  const asked = linkOf([1, "asked", { to: "ask" }]);
+  assert.equal(overAt(asked, story, 5), null);
+  assert.equal(overAt(asked, story, 7), 6);
+  const consent = linkOf([1, "needs_consent", { to: "open" }]);
+  assert.equal(overAt(consent, story, 99), null);
+  const judging = (settled_at) =>
+    linkOf([1, "judging", { judgment: { settled_at } }]);
+  assert.equal(overAt(judging(null), story, 9), null);
+  const settled = judging(new Date(at(8)).toISOString());
+  assert.equal(overAt(settled, story, 7), null);
+  // From the verdict on, not from when the judge began.
+  assert.equal(overAt(settled, story, 9), 8);
+  for (const verb of ["posted", "published", "submitted", "judged"])
+    assert.equal(overAt(linkOf([2, verb]), story, 3), 2);
+});
+
+test("a line that is over stays for the time chosen", () => {
+  const link = linkOf([0, "posted"]);
+  const faded = (elapsed, ttl) => isFaded(link, about(), NOON + elapsed, ttl);
+  assert.equal(faded(0, 0), true);
+  assert.equal(faded(59_999, MINUTE), false);
+  assert.equal(faded(MINUTE, MINUTE), true);
+  assert.equal(faded(1e9, null), false);
+  const held = linkOf([0, "claimed", until(5)]);
+  assert.equal(isFaded(held, about(), NOON + MINUTE, 0), false);
 });
 
 test("nothing covers anything else, and nothing leaves the picture", () => {

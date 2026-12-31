@@ -9,11 +9,14 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "../../components/ui/button";
+import { NativeSelect } from "../../components/ui/native-select";
 import { cn } from "../../lib/utils";
 import { useCopy } from "../../ui";
 import type { Canvas } from "./canvas";
 import { graphCopy } from "./copy";
+import { wireFades, type WireFade } from "./fading";
 import { tickAt } from "./marks";
+import { heldAt } from "./moment";
 import { speeds, type Playback, type PlaybackAction } from "./playback";
 import { layers, type Layer, type Story, type StoryEvent } from "./story";
 
@@ -24,13 +27,20 @@ export const pill =
 /** What the picture shows, and how large. It also explains the colours. */
 export function Toolbar({
   story,
+  at,
   shown,
   toggle,
+  wireFade,
+  setWireFade,
   view,
 }: {
   story: Story;
+  /** The moment that is shown. */
+  at: number;
   shown: ReadonlySet<Layer>;
   toggle: (layer: Layer) => void;
+  wireFade: WireFade;
+  setWireFade: (wireFade: WireFade) => void;
   view: Pick<Canvas, "zoomBy" | "fit">;
 }) {
   const copy = useCopy(graphCopy);
@@ -58,12 +68,30 @@ export function Toolbar({
             </svg>
             {copy.layers[layer]}
             <span className="font-mono text-[11px] font-normal text-faint tabular">
-              {story.events.filter((event) => event.layer === layer).length}
+              {layer === "claims"
+                ? heldAt(story.nodes, at).length
+                : story.events.filter((event) => event.layer === layer).length}
             </span>
           </button>
         ))}
       </div>
       <div className="ml-auto flex items-center gap-1">
+        <label className="mr-2 flex items-center gap-1.5 whitespace-nowrap text-xs text-faint">
+          {copy.wireFadeLabel}
+          <NativeSelect
+            aria-label={copy.wireFadeLabel}
+            value={wireFade}
+            onChange={(event) => setWireFade(event.target.value as WireFade)}
+            wrapperClassName="w-auto"
+            className="h-7 text-xs"
+          >
+            {Object.keys(wireFades).map((option) => (
+              <option key={option} value={option}>
+                {copy.wireFadeOptions[option as WireFade]}
+              </option>
+            ))}
+          </NativeSelect>
+        </label>
         <IconButton label={copy.zoomOut} onClick={() => view.zoomBy(1 / 1.4)}>
           <Minus aria-hidden />
         </IconButton>

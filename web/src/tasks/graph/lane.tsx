@@ -18,7 +18,7 @@ import type { Picked } from "./canvas";
 import { graphCopy } from "./copy";
 import { heights, LanePlot, TOOL_BAR } from "./lane-plot";
 import { toolSpansOf, workOf, type LaneRow } from "./lanes";
-import { claimAt, joinedBy, presentAt, runAt, turnAt } from "./moment";
+import { claimAt, heldAt, joinedBy, presentAt, runAt, turnAt } from "./moment";
 import type { Layer, RunNode, Story, StoryNode } from "./story";
 import { addUsed, last, usedAt } from "./turns";
 import { workOf as nameOfWork } from "./words";
@@ -70,12 +70,9 @@ export function Lane({
         presentAt({ runs: row.nodes }, at).present,
         joinedBy(row.nodes, at).length,
       );
-    if (row.kind !== "claims") return "";
-    const taken = joinedBy(row.nodes, at);
-    return copy.claimsGroup(
-      taken.filter((node) => claimAt(node, at).state === "held").length,
-      taken.length,
-    );
+    return row.kind === "claims"
+      ? copy.claimsGroup(heldAt(row.nodes, at).length)
+      : "";
   })();
   return (
     <div className={cn(columns, "items-center")}>
@@ -291,11 +288,8 @@ function LaneCells({
         const { state, grant } = claimAt(row.node, at);
         return state === "held" ? runName(grant.holder) : copy.free;
       }
-      case "claims": {
-        const taken = joinedBy(row.nodes, at);
-        const held = taken.filter((node) => claimAt(node, at).state === "held");
-        return copy.held(held.length, taken.length);
-      }
+      case "claims":
+        return copy.held(heldAt(row.nodes, at).length);
       default:
         return "";
     }
