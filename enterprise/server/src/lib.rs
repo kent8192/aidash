@@ -7,7 +7,7 @@
 
 use aidash_application::{OutsideTx, sign_in::Verifier};
 use aidash_domain::offering::Offering;
-use aidash_gcp::capability::{KmsTokenSigner, MetadataTokenSource};
+use aidash_gcp::capability::{KmsTokenSigner, MetadataTokenSource, caller::RUN_ACTIVE};
 use aidash_server::{
 	Error, Result, Store,
 	bootstrap::{Build, Extension},
@@ -101,7 +101,7 @@ impl Extension for Adapters {
 
 	fn install(&self, store: &mut Store) -> Result<()> {
 		store.limits = Some(Arc::new(billing::Limits));
-		provider_credentials::configure(store, env::args().nth(1).as_deref() == Some("worker"))
+		provider_credentials::configure(store, &env::args().nth(1).unwrap_or_default())
 	}
 
 	async fn authenticate(
@@ -123,11 +123,9 @@ impl Extension for Adapters {
 		req: &Request,
 	) -> Result<Option<Reply>> {
 		match (req.method.as_str(), req.path.as_str()) {
-			("POST", "/internal/broker/run-active") => {
-				provider_credentials::run_active(store, outside, req)
-					.await
-					.map(Some)
-			}
+			("POST", RUN_ACTIVE) => provider_credentials::run_active(store, outside, req)
+				.await
+				.map(Some),
 			("GET", "/auth/connections/callback") => {
 				let Some(gcip) = provider()? else {
 					return Ok(None);

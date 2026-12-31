@@ -178,6 +178,15 @@ variable "verification_versions" {
     error_message = "Verification must include the pinned numeric signing version."
   }
 }
+variable "authority_url" {
+  description = "Where this environment's server says whether a Run or an answer of the Tenant Configurator may still use a credential. Also the audience of the broker's ID token."
+  type        = string
+  default     = ""
+  validation {
+    condition     = !var.enabled || can(regex("^https://[a-z0-9][a-z0-9.-]*/internal/broker/run-active$", var.authority_url))
+    error_message = "An enabled broker asks this environment's server at https://<hostname>/internal/broker/run-active."
+  }
+}
 variable "ingress" {
   type    = string
   default = "INGRESS_TRAFFIC_INTERNAL_ONLY"

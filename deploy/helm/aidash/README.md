@@ -230,9 +230,12 @@ chart validates it (a Secret Manager Store with its BYOK project and Environment
 the fingerprint key referenced as `AIDASH_PROVIDER_FINGERPRINT_KEY`, and any
 broker whose audience is that Environment), renders
 `{"provider_credentials": ...}` into a ConfigMap and points
-`AIDASH_PROVIDER_CREDENTIAL_SETTINGS` at it. `tenant_secret_broker` names the
-server-side broker (endpoint, issuer, audience and the server signing key's
-version); its `audience` must be `<Environment>-tsec`, distinct from the
+`AIDASH_PROVIDER_CREDENTIAL_SETTINGS` at it. Each broker comes with the
+`service_account` it runs as: the server answers a broker's question about a Run
+only for an ID token that Google signed for that account and for
+`deployment.endpoint`, which must therefore be the public HTTPS address.
+`tenant_secret_broker` names the server-side broker (endpoint, issuer, audience
+and the server signing key's version); its `audience` must be `<Environment>-tsec`, distinct from the
 provider token audience. It is required for a Secret Manager Store when a broker
 is configured or `execution.egress.enabled` is set. Pass the all-null descriptor
 to override file settings with "no managed Store"; `null` renders nothing.

@@ -363,7 +363,12 @@ read-only Reinhardt settings source for migrations and the server. The descripto
 carries `fingerprint_key`, `store`, `broker` (the Key Material broker, with the
 worker's signing key) and `tenant_secret_broker` (the Tenant Secret broker, with
 the server's signing key; null when not configured). The server uses its key at
-the Key Material broker too, for the Tenant Configurator alone. The Tenant Secret broker's `audience` is `<environment>-tsec` so it
+the Key Material broker too, for the Tenant Configurator alone. Each broker also
+names the `service_account` it runs as. The server answers a broker's question
+whether a Run may still use a credential only for that account, which Google
+proves with an ID token for the server's public HTTPS address
+(`AIDASH_ENDPOINT`). A server with a broker does not start without such an
+address. The Tenant Secret broker's `audience` is `<environment>-tsec` so it
 can never match a provider token audience. BYOK-enabled runtime secrets must contain
 the stable `AIDASH_PROVIDER_FINGERPRINT_KEY` value; a missing or short value
 blocks startup. The key is never generated or changed during deployment. When

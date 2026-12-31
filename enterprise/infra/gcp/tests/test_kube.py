@@ -275,8 +275,8 @@ class RuntimeConfigurationTests(unittest.TestCase):
 
     def test_byok_descriptor_requires_a_stable_fingerprint_and_matching_broker(self):
         store = {"kind": "secret_manager", "byok_project_id": "aidash-byok-fixture", "environment_id": "pr-2"}
-        broker = {"endpoint": "https://broker", "issuer": "https://issuer", "audience": "pr-2", "kid": "1"}
-        tenant = {"endpoint": "https://tenant-broker", "issuer": "aidash-server", "audience": "pr-2-tsec", "kid": "2"}
+        broker = {"endpoint": "https://broker", "issuer": "https://issuer", "audience": "pr-2", "kid": "1", "service_account": "broker@fixture"}
+        tenant = {"endpoint": "https://tenant-broker", "issuer": "aidash-server", "audience": "pr-2-tsec", "kid": "2", "service_account": "tsec@fixture"}
         descriptor = {"fingerprint_key": {"env": "AIDASH_PROVIDER_FINGERPRINT_KEY"}, "store": store,
                       "broker": broker, "tenant_secret_broker": tenant}
         output = dict(OUTPUT, provider_credentials=descriptor)
@@ -532,8 +532,8 @@ class SealAndMigrationTests(unittest.TestCase):
 
         def provider(identity, tenant_secret_broker=True):
             store = {"kind": "secret_manager", "byok_project_id": "aidash-byok", "environment_id": identity}
-            broker = {"endpoint": f"https://{identity}-broker.example", "issuer": "worker", "audience": identity, "kid": "1"}
-            tenant = {"endpoint": f"https://{identity}-tsec.example", "issuer": "server", "audience": f"{identity}-tsec", "kid": "1"}
+            broker = {"endpoint": f"https://{identity}-broker.example", "issuer": "worker", "audience": identity, "kid": "1", "service_account": "broker@fixture"}
+            tenant = {"endpoint": f"https://{identity}-tsec.example", "issuer": "server", "audience": f"{identity}-tsec", "kid": "1", "service_account": "tsec@fixture"}
             return kube.provider_settings({"fingerprint_key": {"env": "AIDASH_PROVIDER_FINGERPRINT_KEY"}, "store": store,
                                            "broker": broker, "tenant_secret_broker": tenant if tenant_secret_broker else None}, external)
 

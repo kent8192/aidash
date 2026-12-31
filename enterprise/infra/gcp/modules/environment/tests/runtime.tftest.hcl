@@ -70,16 +70,18 @@ run "running_pool_and_workload_identities" {
     environment_id = "test"
     hostname       = "test.aidash.run"
     broker = {
-      endpoint = "https://broker.run.app/api/v1"
-      issuer   = "aidash"
-      audience = "test"
-      kid      = "kms-version"
+      endpoint        = "https://broker.run.app/api/v1"
+      issuer          = "aidash"
+      audience        = "test"
+      kid             = "kms-version"
+      service_account = "aidash-test-broker@aidash-fixture.iam.gserviceaccount.com"
     }
     tenant_secret_broker = {
-      endpoint = "https://tenant-broker.run.app"
-      issuer   = "aidash-server"
-      audience = "test-tsec"
-      kid      = "server-kms-version"
+      endpoint        = "https://tenant-broker.run.app"
+      issuer          = "aidash-server"
+      audience        = "test-tsec"
+      kid             = "server-kms-version"
+      service_account = "aidash-test-tsec@aidash-fixture.iam.gserviceaccount.com"
     }
     environment = {
       kind         = "test"

@@ -4,15 +4,18 @@
 
 //! Cloud-only composition. No private signing key or provider key is configured here.
 use aidash_broker::{
-	Broker, CloudLogging, Config, ConfiguratorSigner, RunAuthority,
+	Broker, CloudLogging, Config, ConfiguratorSigner, RunAuthority, Standing,
 	workspace_secret::{WorkspaceSecretBroker, WorkspaceSecretConfig},
 };
 use aidash_capability::PublicKeys;
 use aidash_gcp::capability::{
 	MetadataTokenSource, SecretManagerKeyMaterialSource, SecretManagerWorkspaceSecretSource,
-	connections::SecretManagerConnectionStore, run_use::CredentialUse,
+	caller::{IdentityTokenSource, MetadataIdentitySource, RUN_ACTIVE},
+	connections::SecretManagerConnectionStore,
+	run_use::CredentialUse,
 };
-use secrecy::{ExposeSecret, SecretString};
+use reqwest::StatusCode;
+use secrecy::ExposeSecret;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 fn env(name: &str) -> Result<String, &'static str> {
@@ -21,18 +24,21 @@ fn env(name: &str) -> Result<String, &'static str> {
 struct ServerAuthority {
 	client: reqwest::Client,
 	endpoint: url::Url,
-	token: SecretString,
+	identity: Arc<dyn IdentityTokenSource>,
 }
 
 impl ServerAuthority {
 	fn from_env() -> Result<Arc<Self>, &'static str> {
-		Self::new(
-			&env("AIDASH_BROKER_AUTHORITY_URL")?,
-			env("AIDASH_BROKER_AUTHORITY_TOKEN")?,
-		)
+		let endpoint = env("AIDASH_BROKER_AUTHORITY_URL")?;
+		let identity = MetadataIdentitySource::new(&endpoint)
+			.map_err(|_| "invalid broker identity configuration")?;
+		Self::new(&endpoint, Arc::new(identity))
 	}
 
-	fn new(endpoint: &str, token: String) -> Result<Arc<Self>, &'static str> {
+	fn new(
+		endpoint: &str,
+		identity: Arc<dyn IdentityTokenSource>,
+	) -> Result<Arc<Self>, &'static str> {
 		let endpoint = url::Url::parse(endpoint).map_err(|_| "invalid broker authority URL")?;
 		let loopback = match endpoint.host() {
 			Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -44,9 +50,7 @@ impl ServerAuthority {
 			|| endpoint.password().is_some()
 			|| endpoint.query().is_some()
 			|| endpoint.fragment().is_some()
-			|| endpoint.path() != "/internal/broker/run-active"
-			|| token.trim().is_empty()
-			|| token.trim() != token
+			|| endpoint.path() != RUN_ACTIVE
 		{
 			return Err("invalid broker authority configuration");
 		}
@@ -59,21 +63,45 @@ impl ServerAuthority {
 		Ok(Arc::new(Self {
 			client,
 			endpoint,
-			token: token.into(),
+			identity,
 		}))
 	}
 }
 
 #[async_trait::async_trait]
 impl RunAuthority for ServerAuthority {
-	async fn current(&self, asked: CredentialUse) -> bool {
-		self.client
+	async fn standing(&self, asked: CredentialUse) -> Standing {
+		let Ok(token) = self.identity.token().await else {
+			tracing::warn!("Google gave this broker no ID token for the server");
+			return Standing::Unanswered;
+		};
+		let answer = self
+			.client
 			.post(self.endpoint.clone())
-			.bearer_auth(self.token.expose_secret())
+			.bearer_auth(token.expose_secret())
 			.json(&asked)
 			.send()
-			.await
-			.is_ok_and(|r| r.status() == reqwest::StatusCode::NO_CONTENT)
+			.await;
+		let status = match answer {
+			Ok(answer) => answer.status(),
+			Err(error) => {
+				tracing::warn!(timeout = error.is_timeout(), "the server cannot be reached");
+				return Standing::Unanswered;
+			}
+		};
+		match status {
+			StatusCode::NO_CONTENT => Standing::Current,
+			StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => Standing::Unanswered,
+			status if status.is_server_error() => {
+				tracing::warn!(status = status.as_u16(), "the server gave no answer");
+				Standing::Unanswered
+			}
+			StatusCode::UNAUTHORIZED => {
+				tracing::error!("the server does not know this broker");
+				Standing::Over
+			}
+			_ => Standing::Over,
+		}
 	}
 }
 
@@ -234,18 +262,24 @@ async fn serve(router: axum::Router) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(all(test, unix))]
 mod tests {
 	use super::*;
-	use aidash_capability::{RunSubject, TurnSubject};
+	use aidash_capability::{RunSubject, SignError, TurnSubject};
 	use aidash_gcp::capability::run_use::{LentCredential, RunUse, TurnUse};
+	use axum::{Json, Router, http::HeaderMap, routing::post};
+	use secrecy::SecretString;
 	use tokio::io::{AsyncBufReadExt, BufReader};
+	use uuid::Uuid;
+
+	/// Google's token for the server, or none.
+	struct Identity(Option<&'static str>);
+	#[async_trait::async_trait]
+	impl IdentityTokenSource for Identity {
+		async fn token(&self) -> Result<SecretString, SignError> {
+			self.0.map(Into::into).ok_or(SignError)
+		}
+	}
 
 	#[tokio::test]
 	async fn only_a_no_content_reply_for_the_signed_subject_allows_dispatch() {
-		use axum::{
-			Json, Router,
-			http::{HeaderMap, StatusCode},
-			routing::post,
-		};
-		use uuid::Uuid;
 		let run = RunSubject {
 			tenant_id: Uuid::new_v4().into(),
 			workspace_id: Uuid::new_v4(),
@@ -289,18 +323,23 @@ mod tests {
 			),
 		);
 		let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-		assert!(ServerAuthority::new(&endpoint, " fixture".into()).is_err());
-		assert!(
-			ServerAuthority::new(
-				"http://example.org/internal/broker/run-active",
-				"fixture".into()
-			)
-			.is_err()
-		);
-		let authority = ServerAuthority::new(&endpoint, "fixture".into()).unwrap();
+		let authority =
+			|endpoint: &str, token| ServerAuthority::new(endpoint, Arc::new(Identity(token)));
+		for invalid in [
+			"http://example.org/internal/broker/run-active",
+			"https://example.org/internal/broker/run-active?",
+			"https://person@example.org/internal/broker/run-active",
+			"https://example.org/",
+		] {
+			assert!(authority(invalid, Some("fixture")).is_err());
+		}
+		let known = authority(&endpoint, Some("fixture")).unwrap();
 		let asked = CredentialUse::Run(asked);
-		assert!(authority.current(asked).await);
-		assert!(authority.current(CredentialUse::Turn(answer)).await);
+		assert_eq!(known.standing(asked).await, Standing::Current);
+		assert_eq!(
+			known.standing(CredentialUse::Turn(answer)).await,
+			Standing::Current
+		);
 		let credential = LentCredential::Connection(Uuid::new_v4());
 		for changed in [
 			CredentialUse::Run(RunUse {
@@ -323,15 +362,60 @@ mod tests {
 				..answer
 			}),
 		] {
-			assert!(!authority.current(changed).await);
+			assert_eq!(known.standing(changed).await, Standing::Over);
 		}
-		let other = ServerAuthority::new(&endpoint, "other".into()).unwrap();
-		assert!(!other.current(asked).await);
+		let other = authority(&endpoint, Some("other")).unwrap();
+		assert_eq!(other.standing(asked).await, Standing::Over);
+		let nameless = authority(&endpoint, None).unwrap();
+		assert_eq!(nameless.standing(asked).await, Standing::Unanswered);
 		handle.abort();
 		let _ = handle.await;
 		// Use a new client so a pooled socket cannot outlive the listener.
-		let offline = ServerAuthority::new(&endpoint, "fixture".into()).unwrap();
-		assert!(!offline.current(asked).await);
+		let offline = authority(&endpoint, Some("fixture")).unwrap();
+		assert_eq!(offline.standing(asked).await, Standing::Unanswered);
+	}
+
+	#[tokio::test]
+	async fn a_server_that_is_not_there_says_neither_yes_nor_no() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let endpoint = format!("http://{}{RUN_ACTIVE}", listener.local_addr().unwrap());
+		let answer = Arc::new(std::sync::Mutex::new(StatusCode::OK));
+		let shown = answer.clone();
+		let server = Router::new().route(
+			RUN_ACTIVE,
+			post(move || {
+				let status = *shown.lock().unwrap();
+				async move { status }
+			}),
+		);
+		tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+		let authority =
+			ServerAuthority::new(&endpoint, Arc::new(Identity(Some("fixture")))).unwrap();
+		let turn = TurnSubject {
+			tenant_id: Uuid::new_v4().into(),
+			session: Uuid::new_v4(),
+			turn: Uuid::new_v4(),
+			call: Uuid::new_v4(),
+		};
+		let credential = LentCredential::Secret(Uuid::new_v4());
+		let asked = CredentialUse::Turn(TurnUse { turn, credential });
+		for (status, standing) in [
+			(204, Standing::Current),
+			(200, Standing::Over),
+			(302, Standing::Over),
+			(400, Standing::Over),
+			(401, Standing::Over),
+			(403, Standing::Over),
+			(404, Standing::Over),
+			(408, Standing::Unanswered),
+			(429, Standing::Unanswered),
+			(500, Standing::Unanswered),
+			(502, Standing::Unanswered),
+			(503, Standing::Unanswered),
+		] {
+			*answer.lock().unwrap() = StatusCode::from_u16(status).unwrap();
+			assert_eq!(authority.standing(asked).await, standing, "{status}");
+		}
 	}
 
 	#[tokio::test]

@@ -77,6 +77,7 @@ module "credential_broker" {
   environment_kind             = var.environments[each.key].kind
   secret_prefix                = each.value.secret_prefix
   image                        = local.broker_image
+  authority_url                = "https://${local.hostnames[each.key]}/internal/broker/run-active"
   broker_service_account_email = each.value.broker_service_account_email
   signing_key_id               = each.value.signing_key_id
   signing_version              = each.value.signing_version
@@ -103,6 +104,7 @@ module "tenant_secret_broker" {
   environment_kind             = var.environments[each.key].kind
   secret_prefix                = "aidash-${each.key}-tsec-"
   image                        = local.broker_image
+  authority_url                = "https://${local.hostnames[each.key]}/internal/broker/run-active"
   broker_service_account_email = each.value.tenant_secret_broker_service_account_email
   signing_key_id               = each.value.tenant_secret_signing_key_id
   signing_version              = each.value.tenant_secret_signing_version

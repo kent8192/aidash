@@ -42,6 +42,8 @@ struct Broker {
 	issuer: String,
 	audience: String,
 	kid: String,
+	/// The account that the broker runs as. It asks the server in this name.
+	service_account: String,
 }
 
 impl Broker {
@@ -101,6 +103,8 @@ struct Cloud {
 	issuer: Option<CapabilityIssuer>,
 	calls: Option<connections::Calls>,
 	webhooks: Option<WebhookSecrets>,
+	/// The service accounts of the brokers.
+	callers: Vec<String>,
 }
 
 fn cloud(config: &Value, worker: bool) -> Result<Option<Cloud>> {
@@ -133,6 +137,11 @@ fn cloud(config: &Value, worker: bool) -> Result<Option<Cloud>> {
 		.map_err(|e| Error::Invalid(format!("invalid Credential Broker: {e}")))?;
 	let tenant: Option<Broker> = serde_json::from_value(tenant.clone())
 		.map_err(|e| Error::Invalid(format!("invalid Tenant Secret Broker: {e}")))?;
+	let callers = [&provider, &tenant]
+		.into_iter()
+		.flatten()
+		.map(|broker| broker.service_account.clone())
+		.collect();
 	let issuer = if let Some(broker) = &provider {
 		// Checked in either process, so that a mistake shows wherever it is made.
 		let of_the_worker = broker.provider(broker, &project, &environment)?;
@@ -177,6 +186,7 @@ fn cloud(config: &Value, worker: bool) -> Result<Option<Cloud>> {
 		issuer,
 		calls,
 		webhooks,
+		callers,
 	}))
 }
 
@@ -200,7 +210,8 @@ fn fingerprint_key(config: &Value) -> Result<Option<SecretString>> {
 	Ok(value)
 }
 
-pub fn configure(store: &mut Store, worker: bool) -> Result<()> {
+pub fn configure(store: &mut Store, command: &str) -> Result<()> {
+	let worker = command == "worker";
 	let Some(path) = env::var_os("AIDASH_PROVIDER_CREDENTIAL_SETTINGS") else {
 		return Ok(());
 	};
@@ -215,6 +226,13 @@ pub fn configure(store: &mut Store, worker: bool) -> Result<()> {
 		return Ok(());
 	};
 	let key = fingerprint_key(config)?;
+	// The other processes answer no broker, and may know the server by an inner address only.
+	if matches!(command, "server" | "serve") && !cloud.callers.is_empty() {
+		authority::admit(
+			&env::var("AIDASH_ENDPOINT").unwrap_or_default(),
+			cloud.callers,
+		)?;
+	}
 	if let Some(issuer) = cloud.issuer {
 		let repository = Arc::new(provider::Connections(store.clone()));
 		if worker {

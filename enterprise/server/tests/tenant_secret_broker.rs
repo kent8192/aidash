@@ -25,6 +25,7 @@ use aidash_application::{
 		SecretCalls, Service, endpoint_destination,
 	},
 };
+use aidash_broker::Standing;
 use aidash_broker::workspace_secret::{
 	SecretCallAudit, SecretCallSink, WorkspaceSecretBroker, WorkspaceSecretConfig,
 };
@@ -131,11 +132,7 @@ impl Lease {
 		let state = self.state.lock().unwrap();
 		run.tenant_id == state.tenant.id && state.participant(auth, chrono::Utc::now()).is_ok()
 	}
-}
-
-#[async_trait]
-impl aidash_broker::RunAuthority for Lease {
-	async fn current(&self, asked: CredentialUse) -> bool {
+	fn lends(&self, asked: CredentialUse) -> bool {
 		let asked = match asked {
 			CredentialUse::Run(asked) => asked,
 			CredentialUse::Turn(TurnUse { turn, credential }) => {
@@ -149,6 +146,17 @@ impl aidash_broker::RunAuthority for Lease {
 				.unwrap()
 				.permits(asked.run.workspace_id.into())
 			&& self.holds(asked.run)
+	}
+}
+
+#[async_trait]
+impl aidash_broker::RunAuthority for Lease {
+	async fn standing(&self, asked: CredentialUse) -> Standing {
+		if self.lends(asked) {
+			Standing::Current
+		} else {
+			Standing::Over
+		}
 	}
 }
 

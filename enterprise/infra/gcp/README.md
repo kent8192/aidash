@@ -481,8 +481,8 @@ managed descriptor uses `fingerprint_key = {env = "AIDASH_PROVIDER_FINGERPRINT_K
 and `store.kind = "secret_manager"`; the fingerprint reference stays outside the
 Registry-accessible `AIDASH_SECRET_*` namespace. Store-only environments use null
 `broker` and `tenant_secret_broker` descriptors; enabled brokers add their
-non-secret endpoint, issuer, audience and signing-key version to the same settings
-source. `tenant_secret_broker` is required when the Store is a Secret Manager
+non-secret endpoint, issuer, audience, signing-key version and service account to
+the same settings source. `tenant_secret_broker` is required when the Store is a Secret Manager
 Store and either `broker` is configured or `execution.egress.enabled` is set.
 
 The deploy identity's BYOK role contains only `resourcemanager.projects.get`,
@@ -560,6 +560,12 @@ server configuration exports the bare Cloud Run URI; the Rust side appends
 `AIDASH_CAPABILITY_PUBLIC_KEYS` and gets the server's apart from them, in
 `AIDASH_CONFIGURATOR_PUBLIC_KEYS` with `AIDASH_CONFIGURATOR_ISSUER`, because that
 key may speak for the Tenant Configurator only. This adds no IAM grant.
+
+Both services get `AIDASH_BROKER_AUTHORITY_URL`,
+`https://<environment hostname>/internal/broker/run-active`. They ask the server
+there whether a Run may still use a credential, over the public edge and with an
+ID token of their own service account, so there is no secret to store or rotate.
+The deny policy below keeps the deploy identity from making such a token.
 
 ### Deploy pipeline boundary
 

@@ -5,7 +5,7 @@
 //! hosts sealed with that version, attaches the value and streams the call.
 //! It never accepts a secret, destination or Workspace from the request, and it
 //! uses a different identity from the Key Material role.
-use crate::{Bucket, CredentialVersion, Lease, RunAuthority, upstream::Upstream};
+use crate::{Bucket, CredentialVersion, Lease, RunAuthority, Standing, upstream::Upstream};
 use aidash_application::registry::is_makers_host;
 use aidash_capability::{
 	KeyMaterialError, PublicKeys,
@@ -168,6 +168,20 @@ impl AuditGuard {
 	) -> Response {
 		self.status(status);
 		broker_error(status, code, jti)
+	}
+
+	/// The refusal, unless the server says that the credential may be used now.
+	async fn withheld(
+		&mut self,
+		lease: &Option<Lease>,
+		jti: Option<uuid::Uuid>,
+	) -> Option<Response> {
+		let (status, code) = match Lease::standing(lease).await {
+			Standing::Current => return None,
+			Standing::Over => (StatusCode::FORBIDDEN, BROKER_REJECTED),
+			Standing::Unanswered => (StatusCode::SERVICE_UNAVAILABLE, BROKER_UNAVAILABLE),
+		};
+		Some(self.error(status, code, jti))
 	}
 }
 
@@ -448,8 +462,8 @@ async fn forward(State(broker): State<Arc<WorkspaceSecretBroker>>, request: Requ
 		return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
 	}
 	let lease = asked.map(|asked| Lease::new(&broker.authority, asked));
-	if !Lease::current(&lease).await {
-		return guard.error(StatusCode::FORBIDDEN, BROKER_REJECTED, jti);
+	if let Some(refusal) = guard.withheld(&lease, jti).await {
+		return refusal;
 	}
 	let secret = if connection {
 		let Some(connections) = &broker.connections else {
@@ -544,8 +558,8 @@ async fn forward(State(broker): State<Arc<WorkspaceSecretBroker>>, request: Requ
 	};
 	// Axum streams the response body after the handler returns; the task that
 	// made the call reads it.
-	if !Lease::current(&lease).await {
-		return guard.error(StatusCode::FORBIDDEN, BROKER_REJECTED, jti);
+	if let Some(refusal) = guard.withheld(&lease, jti).await {
+		return refusal;
 	}
 	let upstream = match crate::broker_root(async |outside| {
 		Upstream::send(outside, call, deadline, lease).await

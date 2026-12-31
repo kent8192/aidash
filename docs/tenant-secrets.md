@@ -93,13 +93,16 @@ Configure the broker with `providerCredentials.settings.tenant_secret_broker`:
   "endpoint": "https://aidash-tenant-secret-broker-...run.app",
   "issuer": "aidash-server",
   "audience": "production-tsec",
-  "kid": "projects/.../cryptoKeys/tenant-secret/cryptoKeyVersions/1"
+  "kid": "projects/.../cryptoKeys/tenant-secret/cryptoKeyVersions/1",
+  "service_account": "aidash-production-tsec@....iam.gserviceaccount.com"
 }
 ```
 
 `endpoint` is the bare service URI; the server appends `/v1/forward`. The
 `audience` must be `<environment>-tsec`, distinct from the provider token
-audience. Without this setting, Tenant Secrets stay unavailable on Cloud and
+audience. `service_account` is the account that the broker runs as. The broker
+asks the server under that name whether a Run may still use the secret, so
+`deployment.endpoint` must be the server's public HTTPS address. Without this setting, Tenant Secrets stay unavailable on Cloud and
 Dedicated, and definitions that name one are refused at registration.
 
 ## External services

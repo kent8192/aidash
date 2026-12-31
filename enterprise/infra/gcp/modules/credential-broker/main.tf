@@ -119,6 +119,7 @@ resource "google_cloud_run_v2_service" "broker" {
             AIDASH_BROKER_REQUESTS_PER_SECOND = tostring(var.requests_per_second)
             AIDASH_BROKER_BURST               = tostring(var.burst)
             AIDASH_BROKER_TIMEOUT_SECS        = tostring(local.broker_deadline_secs)
+            AIDASH_BROKER_AUTHORITY_URL       = var.authority_url
           },
           local.inference_spool == null ? {} : {
             AIDASH_BROKER_SPOOL_DIR = local.inference_spool.path
@@ -150,6 +151,8 @@ output "worker_configuration" {
     issuer   = var.issuer
     audience = local.audience
     kid      = "${var.signing_key_id}/cryptoKeyVersions/${var.signing_version}"
+    // The server knows the broker by the account in its ID token.
+    service_account = var.broker_service_account_email
   } : null
 }
 output "server_configuration" {
@@ -159,6 +162,8 @@ output "server_configuration" {
     issuer   = var.issuer
     audience = local.audience
     kid      = "${var.signing_key_id}/cryptoKeyVersions/${var.signing_version}"
+    // The server knows the broker by the account in its ID token.
+    service_account = var.broker_service_account_email
   } : null
 }
 output "service_account" { value = local.enabled ? var.broker_service_account_email : null }

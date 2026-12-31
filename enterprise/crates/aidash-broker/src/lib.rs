@@ -31,7 +31,7 @@ pub mod connection;
 mod policy;
 pub mod workspace_secret;
 use authority::Lease;
-pub use authority::RunAuthority;
+pub use authority::{RunAuthority, Standing};
 mod upstream;
 mod webhook;
 
@@ -674,6 +674,17 @@ impl AuditGuard {
 		self.status(status);
 		safe_error(status, reason)
 	}
+	/// The refusal, unless the server says that the credential may be used now.
+	async fn withheld(&mut self, lease: &Option<Lease>) -> Option<Response> {
+		match Lease::standing(lease).await {
+			Standing::Current => None,
+			Standing::Over => Some(self.failure(Failure::ClaimViolation)),
+			Standing::Unanswered => Some(self.error(
+				StatusCode::SERVICE_UNAVAILABLE,
+				"credential authority unavailable",
+			)),
+		}
+	}
 }
 
 fn no_database(_: &'static str) {}
@@ -759,8 +770,8 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		TokenSubject::Maintenance { .. } => None,
 	};
 	let lease = asked.map(|asked| Lease::new(&broker.authority, asked));
-	if !Lease::current(&lease).await {
-		return guard.failure(Failure::ClaimViolation);
+	if let Some(refusal) = guard.withheld(&lease).await {
+		return refusal;
 	}
 	let key = match tokio::time::timeout_at(deadline, broker.key(&claims)).await {
 		Ok(Ok(k)) => k,
@@ -779,8 +790,8 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		if claims.data_protection == DataProtectionRequirement::Zdr
 			&& matches!(op, Operation::Chat | Operation::Embeddings)
 		{
-			if !Lease::current(&lease).await {
-				return Err(guard.failure(Failure::ClaimViolation));
+			if let Some(refusal) = guard.withheld(&lease).await {
+				return Err(refusal);
 			}
 			let Some(catalog) = broker
 				.zdr_catalog(
@@ -808,8 +819,8 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 			.bearer_auth(key.expose_secret())
 			.header(header::CONTENT_TYPE, "application/json")
 			.body(body);
-		if !Lease::current(&lease).await {
-			return Err(guard.failure(Failure::ClaimViolation));
+		if let Some(refusal) = guard.withheld(&lease).await {
+			return Err(refusal);
 		}
 		let mut upstream = match Upstream::send(outside, call, deadline, lease).await {
 			Some(Ok(upstream)) => upstream,

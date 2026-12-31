@@ -31,25 +31,65 @@ async fn browser_bound_routes_are_reachable_on_the_enterprise_server() {
 		.to_string(),
 	)
 	.unwrap();
+	let brokers = temp.path().join("provider-credentials.json");
+	let kid = |key| {
+		format!(
+			"projects/fixture/locations/us-central1/keyRings/capability/cryptoKeys/{key}/cryptoKeyVersions/1"
+		)
+	};
+	std::fs::write(
+		&brokers,
+		json!({"provider_credentials":{
+			"fingerprint_key":{"env":"AIDASH_PROVIDER_FINGERPRINT_KEY"},
+			"store":{"kind":"secret_manager","byok_project_id":"aidash-byok-fixture","environment_id":"test"},
+			"broker":{
+				"endpoint":"https://broker.run.app/api/v1","issuer":"aidash-worker","audience":"test","kid":kid("capability"),
+				"service_account":"aidash-test-broker@fixture.iam.gserviceaccount.com"
+			},
+			"tenant_secret_broker":{
+				"endpoint":"https://tenant-broker.run.app","issuer":"aidash-server","audience":"test-tsec","kid":kid("tenant-secret"),
+				"service_account":"aidash-test-tsec@fixture.iam.gserviceaccount.com"
+			}
+		}})
+		.to_string(),
+	)
+	.unwrap();
 	let addr = TcpListener::bind("127.0.0.1:0")
 		.unwrap()
 		.local_addr()
 		.unwrap();
-	let mut child = Command::new(env!("CARGO_BIN_EXE_aidash"))
-		.arg("server")
-		.env_clear()
-		.envs(aidash_test_infra::process_authority::environment(
-			&url,
-			temp.path(),
-		))
-		.env("DATABASE_URL", url)
-		.env("AIDASH_DEPLOYMENT_SETTINGS", settings)
-		.env("AIDASH_GCIP_SETTINGS", config)
-		.env("AIDASH_LISTEN", addr.to_string())
-		.env("AIDASH_BLOB_DIR", temp.path())
-		.kill_on_drop(true)
-		.spawn()
-		.unwrap();
+	let server = |endpoint: &str| {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_aidash"));
+		command
+			.arg("server")
+			.env_clear()
+			.envs(aidash_test_infra::process_authority::environment(
+				&url,
+				temp.path(),
+			))
+			.env("DATABASE_URL", &url)
+			.env("AIDASH_DEPLOYMENT_SETTINGS", &settings)
+			.env("AIDASH_GCIP_SETTINGS", &config)
+			.env("AIDASH_PROVIDER_CREDENTIAL_SETTINGS", &brokers)
+			.env("AIDASH_PROVIDER_FINGERPRINT_KEY", "f".repeat(32))
+			.env("AIDASH_ENDPOINT", endpoint)
+			.env("AIDASH_LISTEN", addr.to_string())
+			.env("AIDASH_BLOB_DIR", temp.path())
+			.kill_on_drop(true);
+		command
+	};
+	// Brokers ask the server at this address before they read a credential.
+	let unreachable = tokio::time::timeout(
+		Duration::from_secs(30),
+		server("http://aidash-server:8080").output(),
+	)
+	.await
+	.expect("a server that its brokers cannot ask must not start")
+	.unwrap();
+	assert!(!unreachable.status.success());
+	let error = String::from_utf8_lossy(&unreachable.stderr);
+	assert!(error.contains("public HTTPS address"), "{error}");
+	let mut child = server(origin).spawn().unwrap();
 	let base = format!("http://{addr}");
 	let client = Client::builder()
 		.no_proxy()
@@ -108,12 +148,16 @@ async fn browser_bound_routes_are_reachable_on_the_enterprise_server() {
 		.await
 		.unwrap();
 	assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
-	let internal = client
-		.post(format!("{base}/internal/broker/run-active"))
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(internal.status(), StatusCode::UNAUTHORIZED);
+	for token in [None, Some("fixture")] {
+		let mut asked = client.post(format!("{base}/internal/broker/run-active"));
+		if let Some(token) = token {
+			asked = asked.bearer_auth(token);
+		}
+		assert_eq!(
+			asked.send().await.unwrap().status(),
+			StatusCode::UNAUTHORIZED
+		);
+	}
 	// Exchange with local signing keys, then present the resulting session to the binary.
 	let auth = provider(Default::default());
 	let browser = Browser {

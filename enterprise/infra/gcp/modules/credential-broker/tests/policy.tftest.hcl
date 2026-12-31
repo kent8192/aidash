@@ -22,6 +22,7 @@ variables {
   broker_service_account_email = "aidash-production-broker@aidash-fixture.iam.gserviceaccount.com"
   signing_key_id               = "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/capability"
   image                        = "us-central1-docker.pkg.dev/aidash-fixture/aidash/broker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  authority_url                = "https://aidash.example/internal/broker/run-active"
 }
 run "seventeen_character_environment_forbidden" {
   command = plan
@@ -90,6 +91,13 @@ run "production" {
     error_message = "The broker must finish 30 seconds before the platform deadline."
   }
   assert {
+    condition = (
+      { for item in google_cloud_run_v2_service.broker[0].template[0].containers[0].env : item.name => item.value }["AIDASH_BROKER_AUTHORITY_URL"] == var.authority_url &&
+      output.worker_configuration.service_account == google_cloud_run_v2_service.broker[0].template[0].service_account
+    )
+    error_message = "The broker must know the server it asks, and the server the account that the broker runs as."
+  }
+  assert {
     condition     = google_cloud_run_v2_service.broker[0].template[0].service_account == var.broker_service_account_email && google_kms_crypto_key_iam_member.signer[0].role == "roles/cloudkms.signer" && google_kms_crypto_key_iam_member.signer[0].member == "serviceAccount:${var.runtime_service_account}"
     error_message = "Run as the bootstrap broker SA; the runtime can only sign."
   }
@@ -97,6 +105,30 @@ run "production" {
     condition     = google_cloud_run_v2_service.broker[0].template[0].max_instance_request_concurrency == 4 && google_cloud_run_v2_service.broker[0].template[0].containers[0].resources[0].limits["memory"] == "1Gi"
     error_message = "Media buffering requires bounded per-instance concurrency and explicit memory."
   }
+}
+run "broker_without_a_server_to_ask_forbidden" {
+  command = plan
+  variables {
+    enabled       = true
+    authority_url = ""
+  }
+  expect_failures = [var.authority_url]
+}
+run "clear_text_authority_forbidden" {
+  command = plan
+  variables {
+    enabled       = true
+    authority_url = "http://aidash.example/internal/broker/run-active"
+  }
+  expect_failures = [var.authority_url]
+}
+run "other_authority_path_forbidden" {
+  command = plan
+  variables {
+    enabled       = true
+    authority_url = "https://aidash.example/"
+  }
+  expect_failures = [var.authority_url]
 }
 run "empty_spool_forbidden" {
   command = plan
@@ -303,6 +335,13 @@ run "tenant_secrets" {
       "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/tenant-secret/cryptoKeyVersions/1" = "aidash-server"
     }
     error_message = "Duty webhook verification admits only the server signing key."
+  }
+  assert {
+    condition = (
+      { for item in google_cloud_run_v2_service.broker[0].template[0].containers[0].env : item.name => item.value }["AIDASH_BROKER_AUTHORITY_URL"] == var.authority_url &&
+      output.server_configuration.service_account == google_cloud_run_v2_service.broker[0].template[0].service_account
+    )
+    error_message = "The Tenant Secret broker asks the same server, under its own account."
   }
   assert {
     condition     = output.server_configuration.kid == "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/tenant-secret/cryptoKeyVersions/1" && output.server_configuration.issuer == "aidash-server" && output.server_configuration.audience == "production-tsec" && output.server_configuration.endpoint == "https://broker-fixture.run.app" && output.worker_configuration == null

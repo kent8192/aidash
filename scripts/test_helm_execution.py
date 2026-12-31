@@ -260,6 +260,33 @@ class ChartsTest(unittest.TestCase):
             with self.subTest(retired=retired), self.assertRaises(subprocess.CalledProcessError):
                 render(self.aidash, dict(self.base, **retired))
 
+    def test_a_pod_keeps_answering_until_its_service_stops_choosing_it(self):
+        # Closing the listener at once answers 502 to whoever is still sent to the stopping Pod.
+        values = dict(self.with_runner_storage, image={'repository': 'aidash', 'digest': 'sha256:' + 'a' * 64},
+                      execution={'sandboxImage': 'sandbox' + DIGEST,
+                                 'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST},
+                                 'guard': {'enabled': True, 'image': 'control' + DIGEST},
+                                 'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950}},
+                      preview={'enabled': True, 'domain': 'preview.fixture.example', 'inProcess': False},
+                      otelCollector={'enabled': True})
+        objects = render(self.aidash, values)
+        selectors = [value['spec']['selector'] for value in objects if value['kind'] == 'Service']
+        waiting, closing = set(), set()
+        for deployment in (value for value in objects if value['kind'] == 'Deployment'):
+            template = deployment['spec']['template']
+            labels = template['metadata']['labels']
+            if 'aidash.run/runner-role' in labels:
+                labels = {**labels, 'aidash.run/runner-role': 'leader'}  # The Runner sets it when it takes the lease.
+            if not any(selector.items() <= labels.items() for selector in selectors):
+                continue
+            sleeps = [container.get('lifecycle', {}).get('preStop', {}).get('sleep') for container in template['spec']['containers']]
+            name = deployment['metadata']['name'].removeprefix('fixture-').removeprefix('aidash-')
+            (waiting if {'seconds': 5} in sleeps else closing).add(name)
+        self.assertEqual(waiting, {'server', 'frontend', 'preview', 'egress'})
+        # Clients of NATS and the Collector connect again by themselves. The next Runner answers only
+        # once the lease of the last one has ended (ADR 0278), so waiting here would gain nothing.
+        self.assertEqual(closing, {'nats', 'otel-collector', 'execution-runner'})
+
     @staticmethod
     def container_env(objects, suffix):
         container = select(objects, 'Deployment', suffix)['spec']['template']['spec']['containers'][0]
@@ -952,7 +979,7 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(admitted['ports'], [{'protocol': 'TCP', 'port': 8080}])
         store = {'kind': 'secret_manager', 'byok_project_id': 'aidash-byok-1', 'environment_id': 'pr-1'}
         tenant = {'endpoint': 'https://tenant-broker.run.app', 'issuer': 'aidash-server',
-                  'audience': 'pr-1-tsec', 'kid': 'server-key-1'}
+                  'audience': 'pr-1-tsec', 'kid': 'server-key-1', 'service_account': 'tsec@fixture'}
         cloud = {'fingerprint_key': {'env': 'AIDASH_PROVIDER_FINGERPRINT_KEY'}, 'store': store,
                  'broker': None, 'tenant_secret_broker': tenant}
         render(self.aidash, dict(self.with_runner_storage, execution=execution, providerCredentials={'settings': cloud}))
@@ -965,10 +992,17 @@ class ChartsTest(unittest.TestCase):
 
     def test_managed_provider_and_gcip_settings_are_validated_and_mounted(self):
         store = {'kind': 'secret_manager', 'byok_project_id': 'aidash-byok-1', 'environment_id': 'pr-1'}
-        broker = {'endpoint': 'https://broker.run.app/api/v1', 'issuer': 'aidash-worker', 'audience': 'pr-1', 'kid': 'k1'}
-        tenant = {'endpoint': 'https://tenant-broker.run.app', 'issuer': 'aidash-server', 'audience': 'pr-1-tsec', 'kid': 's1'}
+        broker = {'endpoint': 'https://broker.run.app/api/v1', 'issuer': 'aidash-worker', 'audience': 'pr-1', 'kid': 'k1',
+                  'service_account': 'broker@fixture'}
+        tenant = {'endpoint': 'https://tenant-broker.run.app', 'issuer': 'aidash-server', 'audience': 'pr-1-tsec', 'kid': 's1',
+                  'service_account': 'tsec@fixture'}
         descriptor = {'fingerprint_key': {'env': 'AIDASH_PROVIDER_FINGERPRINT_KEY'}, 'store': store,
                       'broker': broker, 'tenant_secret_broker': tenant}
+
+        def of(environment):
+            return dict(descriptor, store=dict(store, environment_id=environment), broker=dict(broker, audience=environment),
+                        tenant_secret_broker=dict(tenant, audience=environment + '-tsec'))
+
         gcip = {'project_id': 'fixture', 'web_api_key': 'public', 'public_origin': 'https://pr-1.aidash.run',
                 'tenant_bindings': {'Pool-X': 'acme'}, 'session_idle_seconds': 3600}
         values = dict(self.base, deployment={'id': 'aidash://fixture', 'endpoint': 'https://pr-1.aidash.run'},
@@ -978,6 +1012,9 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(json.loads(self.mounted(objects, role, 'AIDASH_PROVIDER_CREDENTIAL_SETTINGS')),
                              {'provider_credentials': descriptor})
             self.assertEqual(json.loads(self.mounted(objects, role, 'AIDASH_GCIP_SETTINGS')), {'dashboard': {'gcip': gcip}})
+        # Every Environment that the controller accepts, and no other (below).
+        for environment in ('develop', 'test', 'production'):
+            render(self.aidash, dict(values, providerCredentials={'settings': of(environment)}))
         # A descriptor change restarts the Pods that read it at startup.
         rotated = render(self.aidash, dict(values, providerCredentials={'settings': dict(descriptor, tenant_secret_broker=dict(tenant, kid='s2'))}))
 
@@ -1005,12 +1042,15 @@ class ChartsTest(unittest.TestCase):
         invalid_descriptors = [
             dict(descriptor, extra=None),
             dict(descriptor, store=dict(store, kind='postgres')),
-            dict(descriptor, store=dict(store, environment_id='production')),
+            of('staging'), of('pr-0'), of('productions'),
             dict(descriptor, store=dict(store, byok_project_id='Bad_Project')),
             dict(descriptor, store=dict(store, master_key={'env': 'KEY'})),
             dict(descriptor, fingerprint_key={'file': '/key'}),
             dict(descriptor, broker=dict(broker, audience='develop')),
             dict(descriptor, broker=dict(broker, kid='')),
+            dict(descriptor, broker=dict(broker, service_account='')),
+            dict(descriptor, broker={key: value for key, value in broker.items() if key != 'service_account'}),
+            dict(descriptor, tenant_secret_broker={key: value for key, value in tenant.items() if key != 'service_account'}),
             dict(descriptor, tenant_secret_broker=None),
             dict(descriptor, tenant_secret_broker=dict(tenant, audience='pr-1')),
             dict(descriptor, tenant_secret_broker=dict(tenant, audience='develop-tsec')),

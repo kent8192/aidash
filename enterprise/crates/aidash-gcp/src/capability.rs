@@ -3,6 +3,7 @@
 // See enterprise/LICENSE.
 
 //! Google Cloud REST adapters. Signing and Key Material reads use separate identities.
+pub mod caller;
 pub mod connections;
 pub mod run_use;
 pub mod secret_calls;
@@ -462,9 +463,16 @@ impl SealedSecretSource for SecretManagerWorkspaceSecretSource {
 }
 
 async fn bounded_json<T: DeserializeOwned>(
-	mut response: reqwest::Response,
+	response: reqwest::Response,
 	limit: usize,
 ) -> Result<T, SignError> {
+	serde_json::from_slice(&bounded_body(response, limit).await?).map_err(|_| SignError)
+}
+
+async fn bounded_body(
+	mut response: reqwest::Response,
+	limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, SignError> {
 	if !response.status().is_success()
 		|| response.content_length().is_some_and(|n| n > limit as u64)
 	{
@@ -477,7 +485,7 @@ async fn bounded_json<T: DeserializeOwned>(
 		}
 		body.extend_from_slice(&chunk);
 	}
-	serde_json::from_slice(&body).map_err(|_| SignError)
+	Ok(body)
 }
 
 #[cfg(test)]

@@ -187,6 +187,14 @@ class CredentialBrokerTerraformTests(unittest.TestCase):
             self.assertTrue(next(iter(keys)).endswith("/cryptoKeyVersions/1"))
             self.assertFalse([name for name in env if name.startswith("AIDASH_CONFIGURATOR_")])
 
+    def test_both_brokers_ask_the_server_of_their_own_environment_without_a_secret(self):
+        services = [r["values"] for r in self.environment_states["identities_are_separated"] if r["type"] == "google_cloud_run_v2_service"]
+        self.assertEqual(len(services), 2)
+        for service in services:
+            env = {v["name"]: v["value"] for v in service["template"][0]["containers"][0]["env"]}
+            self.assertEqual(env["AIDASH_BROKER_AUTHORITY_URL"], "https://test.aidash.run/internal/broker/run-active")
+            self.assertFalse([name for name in env if "TOKEN" in name])
+
     def test_managed_rotation_updates_service_without_replacing_key_material(self):
         changes = self.lifecycle_plans["broker_rotation_plan"]
         material = {"google_kms_key_ring", "google_kms_crypto_key", "google_kms_crypto_key_version"}

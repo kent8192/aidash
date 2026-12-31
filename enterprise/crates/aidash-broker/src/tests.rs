@@ -27,12 +27,14 @@ pub(super) fn test_run() -> aidash_capability::RunSubject {
 	}
 }
 
-/// The generation that holds the lease, the Workspaces of the Connection's scope, and the answer
-/// that the Tenant Configurator is at, with the credential that pays for it.
+/// The generation that holds the lease, the Workspaces of the Connection's scope, the answer
+/// that the Tenant Configurator is at, with the credential that pays for it, and how many more
+/// questions the server answers.
 pub(super) struct Authority(
 	AtomicUsize,
 	Mutex<Vec<uuid::Uuid>>,
 	Mutex<Option<(uuid::Uuid, LentCredential)>>,
+	AtomicUsize,
 );
 impl Default for Authority {
 	fn default() -> Self {
@@ -40,12 +42,27 @@ impl Default for Authority {
 			AtomicUsize::new(1),
 			Mutex::new(vec![WORKSPACE]),
 			Mutex::new(None),
+			AtomicUsize::new(usize::MAX),
 		)
 	}
 }
 #[async_trait]
 impl RunAuthority for Authority {
-	async fn current(&self, asked: CredentialUse) -> bool {
+	async fn standing(&self, asked: CredentialUse) -> Standing {
+		let answers = self
+			.3
+			.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+				left.checked_sub(1)
+			});
+		match answers {
+			Err(_) => Standing::Unanswered,
+			Ok(_) if self.current(asked) => Standing::Current,
+			Ok(_) => Standing::Over,
+		}
+	}
+}
+impl Authority {
+	fn current(&self, asked: CredentialUse) -> bool {
 		let run = match asked {
 			CredentialUse::Run(asked) => asked.run,
 			CredentialUse::Turn(TurnUse { turn, credential }) => {
@@ -437,7 +454,13 @@ async fn takeover_cuts_an_idle_stream_and_rejects_the_old_signed_generation() {
 	assert_eq!(response.status(), 200);
 	let mut stream = response.into_body().into_data_stream();
 	assert!(stream.next().await.unwrap().is_ok());
+	// A server that starts again is silent for a while, and says neither yes nor no.
+	f.authority.3.store(0, Ordering::SeqCst);
+	tokio::time::timeout(Duration::from_millis(2500), f.provider.closed.notified())
+		.await
+		.unwrap_err();
 	f.authority.0.store(2, Ordering::SeqCst);
+	f.authority.3.store(usize::MAX, Ordering::SeqCst);
 	tokio::time::timeout(Duration::from_secs(4), f.provider.closed.notified())
 		.await
 		.unwrap();
@@ -451,6 +474,28 @@ async fn takeover_cuts_an_idle_stream_and_rejects_the_old_signed_generation() {
 	run.execution_generation = 2;
 	assert_eq!(f.request(&claims, "POST", path, chat()).await.status(), 200);
 	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_silent_server_opens_nothing_new() {
+	let f = Fixture::new().await;
+	let refused = async |answers: usize| {
+		f.authority.3.store(answers, Ordering::SeqCst);
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", chat())
+			.await;
+		assert_eq!(response.status(), 503);
+		assert_eq!(
+			json_body(response).await["error"]["class"],
+			"uncertain_failure"
+		);
+	};
+	refused(0).await;
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+	// It fell silent after the key was read.
+	refused(1).await;
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 1);
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
