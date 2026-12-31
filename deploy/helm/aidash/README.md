@@ -1,10 +1,9 @@
 # Aidash chart
 
 The default chart starts the application, PostgreSQL, JetStream and a migration Job.
-Provision the application Secret (`existingSecret`, default `aidash-workspace`)
-and an independently retained Home ledger for native memory. Set `deployment.id`
-to a stable `aidash://<name>` or keep the ID derived from the release namespace
-and name. All workloads in the release use the same ID.
+Provision the application Secret (`existingSecret`, default `aidash-workspace`).
+Set `deployment.id` to a stable `aidash://<name>` or keep the ID derived from the
+release namespace and name. All workloads in the release use the same ID.
 
 Start a fresh release with its own storage. The bundled PostgreSQL StatefulSet
 uses a new `workspace-data` claim and the `aidash_workspace` database. For an
@@ -59,10 +58,11 @@ with no persistent volume claims (ADR 0276, ADR 0278). Worker Pods scale
 horizontally across Cluster Nodes with KEDA without Pod
 co-location affinity. Configure `capabilities.storage` (`type: gcs` or `s3` with
 `bucket`) for Workspace-owned blobs and upload staging, and `memoryRecovery`
-(`backend: gcs` or `s3` with `bucket`) for the independently retained Home
-revocation ledger. NATS JetStream runs in `Memory` mode without a persistent
-volume claim, and database authentication selects `workload_certificate`,
-`cloud_sql_iam`, or `local` through `database.authMode` (ADR 0277).
+(`backend: gcs` or `s3` with `bucket`) for the Workspace Memory ledger, which no
+process reads or writes yet ([#2848](https://github.com/kent8192/aidash/issues/2848)).
+NATS JetStream runs in `Memory` mode without a persistent volume claim, and
+database authentication selects `workload_certificate`, `cloud_sql_iam`, or
+`local` through `database.authMode` (ADR 0277).
 
 ## Telemetry (OpenTelemetry)
 

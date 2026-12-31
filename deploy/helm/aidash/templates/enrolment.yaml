@@ -65,9 +65,6 @@ data:
     {{- $prefix := .Release.Name }}
     {{- with $settings.environmentRelease }}
     {{- $prefix = printf "%s-environment" . }}
-    {{- range $job := list "backup" "prune" }}
-    {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s-memory-%s" $.Release.Namespace $name $job) (dict "workload" "memory-recovery" "cell" $cell) }}
-    {{- end }}
     {{- end }}
     {{- $aliases := dict }}
     {{- $deps := list "nats" }}

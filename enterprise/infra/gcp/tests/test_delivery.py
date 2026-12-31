@@ -349,8 +349,6 @@ class AutomaticStagingTests(unittest.TestCase):
         cluster = FakeCluster([])
         output = {"hostname": "aidash.run", "runtime_secret": "production", "provider_credentials": None,
                   "workload_root": WORKLOAD_ROOT,
-                  "memory_recovery": {"required": True, "history_bucket": "production-history", "archive_bucket": "production-archives",
-                                      "backup_service_account": f"backup@{PROJECT}.iam.gserviceaccount.com", "prune_service_account": f"prune@{PROJECT}.iam.gserviceaccount.com"},
                   "server_service_account": f"server@{PROJECT}.iam.gserviceaccount.com",
                   "migration_service_account": f"mig@{PROJECT}.iam.gserviceaccount.com",
                   "egress_service_account": f"egress@{PROJECT}.iam.gserviceaccount.com",

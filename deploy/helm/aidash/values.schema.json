@@ -518,40 +518,7 @@
       "additionalProperties": false,
       "properties": {
         "backend": { "enum": ["", "gcs", "s3"] },
-        "bucket": { "type": "string" },
-        "protection": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "required": { "type": "boolean" },
-            "historyBucket": { "type": "string" },
-            "archiveBucket": { "type": "string" },
-            "backupSchedule": { "type": "string" },
-            "pruneSchedule": { "type": "string" },
-            "spoolMaxFiles": { "type": "integer", "minimum": 1 },
-            "spoolMaxBytes": { "type": "integer", "minimum": 1 },
-            "backupServiceAccount": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "annotations": {
-                  "type": "object",
-                  "additionalProperties": { "type": "string" }
-                }
-              }
-            },
-            "pruneServiceAccount": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "annotations": {
-                  "type": "object",
-                  "additionalProperties": { "type": "string" }
-                }
-              }
-            }
-          }
-        }
+        "bucket": { "type": "string" }
       }
     },
     "capabilities": {
@@ -756,9 +723,7 @@
             "worker": { "type": "string" },
             "egress": { "type": "string" },
             "preview": { "type": "string" },
-            "runner": { "type": "string" },
-            "memoryRecovery": { "type": "string" },
-            "memoryRecoveryPrune": { "type": "string" }
+            "runner": { "type": "string" }
           }
         }
       }

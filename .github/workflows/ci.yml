@@ -909,10 +909,10 @@ jobs:
       # kind rig storage that survives an engine restart, and its preflight (#1832).
       - run: python3 -m unittest discover -s scripts -p test_kind_scratch_volumes.py
       - run: python3 -m unittest discover -s scripts -p test_check_rig_scratch_storage.py
-      # Fixed-task evaluator (#122): deterministic corpus, oracles and guard rails; no Docker or credentials.
-      - run: python3 -m unittest discover -s scripts -p test_fixed_task_evaluation.py
-      # Matched projection campaign import, statistical gates and shared limits (#181).
-      - run: python3 -m unittest discover -s scripts -p 'test_projection_*.py'
+      # Offline measures of the prompt cache and of message projections; no Docker or credentials.
+      - run: python3 -m unittest discover -s scripts -p test_usage_metrics.py
+      - run: python3 -m unittest discover -s scripts -p test_prompt_cache_route_probe.py
+      - run: python3 -m unittest discover -s scripts -p test_projection_summary_replay.py
       # Runner contracts include both unittest classes and pytest fixture tests.
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:

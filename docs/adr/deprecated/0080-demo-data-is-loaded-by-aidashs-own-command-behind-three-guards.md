@@ -1,4 +1,11 @@
+---
+status: deprecated
+---
+
 # Demo data is loaded by Aidash's own command behind three guards
+
+> Retired on 2026-12-31 (#2847): the Workspace cutover ([ADR 0284](../0284-start-with-independent-workspaces-and-a-new-database.md)) removed the command, and the deployments, the checked-in
+> structure and the setting went with it. Every Environment starts with an empty database.
 
 Decided on 2026-10-20 for #432. Environments and local development should start with Demo data: several Demo Tenants with fictional subjects, Registry contents and Catalog Approvals, and the real people who should find themselves inside them. Production must never receive it.
 

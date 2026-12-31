@@ -6,6 +6,8 @@
 // database and IAM database users (ADR 0277).
 
 locals {
+  // The full project/environment hash avoids collisions after bounding the prefix.
+  bucket_prefix = "${substr(var.project_id, 0, 20)}-aidash-${substr(sha256("${var.project_id}/${local.name}"), 0, 16)}"
   database_name = "aidash_${replace(var.environment_id, "-", "_")}"
   // Cloud SQL PostgreSQL IAM service account usernames strip the .gserviceaccount.com suffix.
   cloudsql_role_accounts = {
@@ -16,10 +18,6 @@ locals {
     runner    = google_service_account.runner.email
     preview   = google_service_account.preview.email
   }
-  cloudsql_memory_job_accounts = local.memory_recovery_required ? {
-    for role, account in google_service_account.memory_jobs : "memory_${role}" => account.email
-  } : {}
-  cloudsql_project_iam_accounts = merge(local.cloudsql_role_accounts, local.cloudsql_memory_job_accounts)
   cloudsql_iam_users = {
     for role, email in local.cloudsql_role_accounts : role => trimsuffix(email, ".gserviceaccount.com")
   }
@@ -27,7 +25,7 @@ locals {
 
 resource "google_storage_bucket" "capabilities" {
   project                     = var.project_id
-  name                        = "${local.memory_bucket_prefix}-capabilities"
+  name                        = "${local.bucket_prefix}-capabilities"
   location                    = "US-CENTRAL1"
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
@@ -37,7 +35,7 @@ resource "google_storage_bucket" "capabilities" {
 
 resource "google_storage_bucket" "memory_ledger" {
   project                     = var.project_id
-  name                        = "${local.memory_bucket_prefix}-memory-ledger"
+  name                        = "${local.bucket_prefix}-memory-ledger"
   location                    = "US-CENTRAL1"
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
@@ -73,13 +71,6 @@ resource "google_storage_bucket_iam_member" "memory_ledger_writers" {
   member = "serviceAccount:${each.value.email}"
 }
 
-resource "google_storage_bucket_iam_member" "memory_ledger_job_readers" {
-  for_each = local.memory_recovery_required ? google_service_account.memory_jobs : {}
-  bucket   = google_storage_bucket.memory_ledger.name
-  role     = "roles/storage.objectViewer"
-  member   = "serviceAccount:${each.value.email}"
-}
-
 resource "google_sql_database" "environment" {
   count    = var.cloudsql != null ? 1 : 0
   project  = var.project_id
@@ -100,23 +91,15 @@ resource "google_sql_user" "workload" {
   database_roles = each.key == "migration" ? ["cloudsqlsuperuser"] : null
 }
 
-resource "google_sql_user" "memory_jobs" {
-  for_each = var.cloudsql != null && local.memory_recovery_required ? google_service_account.memory_jobs : {}
-  project  = var.project_id
-  instance = var.cloudsql.instance_name
-  name     = trimsuffix(each.value.email, ".gserviceaccount.com")
-  type     = "CLOUD_IAM_SERVICE_ACCOUNT"
-}
-
 resource "google_project_iam_member" "cloudsql_client" {
-  for_each = var.cloudsql != null ? local.cloudsql_project_iam_accounts : {}
+  for_each = var.cloudsql != null ? local.cloudsql_role_accounts : {}
   project  = var.project_id
   role     = "roles/cloudsql.client"
   member   = "serviceAccount:${each.value}"
 }
 
 resource "google_project_iam_member" "cloudsql_instance_user" {
-  for_each = var.cloudsql != null ? local.cloudsql_project_iam_accounts : {}
+  for_each = var.cloudsql != null ? local.cloudsql_role_accounts : {}
   project  = var.project_id
   role     = "roles/cloudsql.instanceUser"
   member   = "serviceAccount:${each.value}"
@@ -136,9 +119,7 @@ output "cloudsql" {
     private_ip      = var.cloudsql.private_ip
     database_name   = google_sql_database.environment[0].name
     iam_users = merge(local.cloudsql_iam_users, {
-      owner               = local.cloudsql_iam_users["migration"]
-      memoryRecovery      = try(trimsuffix(google_service_account.memory_jobs["backup"].email, ".gserviceaccount.com"), local.cloudsql_iam_users["migration"])
-      memoryRecoveryPrune = try(trimsuffix(google_service_account.memory_jobs["prune"].email, ".gserviceaccount.com"), local.cloudsql_iam_users["migration"])
+      owner = local.cloudsql_iam_users["migration"]
     })
   } : null
 }

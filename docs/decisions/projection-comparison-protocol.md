@@ -1,6 +1,7 @@
 # Matched Projection Version comparison protocol
 
 The compaction Decider portions of this historical protocol are superseded by ADR 0125.
+Its tools were [retired](../evaluation.md#retired-evaluators) on 2026-12-31.
 
 Design record for [Issue #181](https://github.com/kent8192/aidash/issues/181).
 The twelve decisions below were accepted in two design rounds on 2026-10-23.
@@ -176,7 +177,7 @@ Agreement on the ceiling alone does not start or authorize paid execution.
 
 ## Implementation facts to address
 
-- The [current evaluation framework](../evaluation.md) has a two-arm
+- The [current evaluation framework](https://github.com/kent8192/aidash/blob/b56b3d5fc7184c443532280edde9049210daf8f8/docs/evaluation.md) has a two-arm
   Legacy/Ordered projection comparison. Only two of the eight projection
   tasks are currently live-runnable; Native and actual compaction need
   additional coverage.

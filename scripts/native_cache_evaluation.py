@@ -15,8 +15,8 @@ import random
 import re
 import statistics
 
-from fixed_task_evaluation import (HIT_BASIS_POINTS, PREVIOUS_INPUT_BASIS_POINTS, prefix_metrics, pre_dispatch,
-                                   previous_input_pair, settled_attempts, settled_cache_evidence, validate_previous_inputs)
+from usage_metrics import (HIT_BASIS_POINTS, PREVIOUS_INPUT_BASIS_POINTS, prefix_metrics, pre_dispatch,
+                           previous_input_pair, settled_attempts, settled_cache_evidence, validate_previous_inputs)
 
 WORKLOADS = ("ocr", "long_coding", "short_coding", "research", "multi_agent",
              "exposure", "recovery", "goal")
@@ -48,7 +48,7 @@ def signature(value, size=64):
 
 
 def scorer_hash():
-    files = [Path(__file__), Path(__file__).with_name("fixed_task_evaluation.py")]
+    files = [Path(__file__), Path(__file__).with_name("usage_metrics.py")]
     return digest([hashlib.sha256(p.read_bytes()).hexdigest() for p in files])
 
 

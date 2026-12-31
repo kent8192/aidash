@@ -68,4 +68,4 @@ postgres_image="${AIDASH_CLUSTER_POSTGRES_IMAGE:-aidash-postgres:17-pgvector-0.8
 docker build -f deploy/postgres/Dockerfile -t "$postgres_image" .
 docker build -f deploy/nats/Dockerfile -t aidash-nats:2.12.15 .
 kind load docker-image "$backend_image" aidash-frontend:cluster-acceptance aidash-nats:2.12.15 "$postgres_image" --name "$cluster"
-python3 scripts/cluster_acceptance.py --kubeconfig "$KUBECONFIG" --distribution "$distribution" --image "$backend_image" --frontend-image aidash-frontend:cluster-acceptance --postgres-image "$postgres_image" --dashboard
+python3 scripts/cluster_acceptance.py --kubeconfig "$KUBECONFIG" --image "$backend_image" --frontend-image aidash-frontend:cluster-acceptance --postgres-image "$postgres_image"

@@ -6,6 +6,10 @@ isolated until you have reconciled access, edits, deletions, and source
 withdrawals with current records. Never serve a stale copy to recover
 availability.
 
+Compare the notes by hand. Aidash defines a ledger outside the database that
+would refuse a note deleted or withdrawn after the backup, but no process
+writes it or asks it yet ([#2848](https://github.com/kent8192/aidash/issues/2848)). Nothing schedules a copy of it.
+
 ## Restore the read path
 
 1. Check the Workspace ID on each restored note. Exclude deleted notes.

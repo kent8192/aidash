@@ -6,7 +6,7 @@
 
 This matrix links each memory requirement to its decision, owning Issue,
 implementation, evidence, and acceptance status. It is the reference for
-[architecture](architecture.md#memory-contracts), [memory recovery](memory-recovery.md),
+[architecture](architecture.md#memory-contracts), [memory recovery](operations/home-ledger-recovery.md),
 [memory evaluation](memory-evaluation.md), and the [Registry boundary](operations/registry-capabilities.md).
 
 Revision: `origin/develop/0.1.0` at `db6b210f6020f7600b44e7bb55091040b16db049`.

@@ -134,8 +134,7 @@ readOnly: true
 {{- $port := int ($db.port | default 5432) -}}
 {{- if eq $mode "cloud_sql_iam" -}}
 {{- $host := required "database.host is required when database.authMode is cloud_sql_iam" $db.host -}}
-{{- $roleKey := .iamUserKey | default (trimPrefix "aidash_" .role) -}}
-{{- if eq $roleKey "memory_recovery" -}}{{- $roleKey = "memoryRecovery" -}}{{- end -}}
+{{- $roleKey := trimPrefix "aidash_" .role -}}
 {{- $iamUser := index ($db.iamUsers | default dict) $roleKey -}}
 {{- $user := required (printf "database.iamUsers.%s is required when database.authMode is cloud_sql_iam" $roleKey) $iamUser -}}
 {{- printf "postgres://%s@%s:%d/%s?sslmode=require" (replace "@" "%40" $user) $host $port $config.databaseName -}}

@@ -28,8 +28,8 @@ LEASE_SECONDS = 30
 class ResearchModel(PeerModel):
     """Participants that race for one Work Claim, and a judge that reads what they submitted."""
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, *address):
+        super().__init__(*address)
         self.joined = 0
         self.holding = threading.Event()
         self.interrupted = threading.Event()
@@ -84,21 +84,59 @@ class BusyModel(PeerModel):
         return tool_call(f"read-{len(tool_results(messages))}", "message_read", {"view": "board"})
 
 
-def browser_environment(stack, person):
-    return {**os.environ, "AIDASH_E2E_URL": stack.base, "AIDASH_E2E_TOKEN": person.session.desktop_token(),
+def browser_environment(base, person):
+    return {**os.environ, "AIDASH_E2E_URL": base, "AIDASH_E2E_TOKEN": person.session.desktop_token(),
             "AIDASH_E2E_WORKSPACE": person.workspace}
 
 
-def start_in_dashboard(stack, person):
+def start_in_dashboard(base, person):
     """Start the golden path's Task in Chromium, and return it as the server answered."""
-    started = subprocess.run(["node", "web/scripts/start-goal.mjs"], cwd=ROOT, env=browser_environment(stack, person),
+    started = subprocess.run(["node", "web/scripts/start-goal.mjs"], cwd=ROOT, env=browser_environment(base, person),
                              stdout=subprocess.PIPE, text=True, check=True, timeout=180)
     return json.loads(started.stdout)
 
 
 def browser_specs(stack, person, *selection):
     subprocess.run(["npx", "playwright", "test", "--config", "playwright.config.ts", *selection], cwd=ROOT / "web",
-                   env=browser_environment(stack, person), check=True, timeout=1800)
+                   env=browser_environment(stack.base, person), check=True, timeout=1800)
+
+
+def published(person, path):
+    """The Run that published the report and still works on it, with the version that it published."""
+    task = person.api(path)
+    report = only(person.api(f"{path}/artifacts"), "Artifact version before the crash")
+    author = next(run for run in task["runs"] if run["id"] == report["author_run_id"])
+    assert author["phase"] == "running" and len(task["runs"]) == PARTICIPANTS, task["runs"]
+    return author, report
+
+
+def completed(person, path):
+    """The Task once its Goal is met, else None. Any other end fails the test."""
+    task = person.api(path)
+    assert task["status"] not in ("stopped", "failed", "waiting_for_human"), task
+    return task if task["status"] == "completed" else None
+
+
+def check_recovery(person, path, author, report, task):
+    """The same Run went on after its Worker's death, and nothing was published or submitted twice."""
+    recovered = next(run for run in task["runs"] if run["id"] == author["id"])
+    assert recovered["execution_generation"] > author["execution_generation"], recovered
+    roles = [run["role_kind"] for run in task["runs"]]
+    assert roles.count("participant") == PARTICIPANTS and roles.count("goal_judge") == 1, roles
+    assert only(person.api(f"{path}/artifacts"), "Artifact version") == report
+    claim = only(person.api(f"{path}/claims"), "Work Claim")
+    assert claim["holder_run_id"] == author["id"], claim
+    candidate = only(person.api(f"{path}/candidates"), "submission")
+    assert candidate["submitter_run_id"] == author["id"] and candidate["status"] == "accepted", candidate
+    assert task["deliverable_candidate_id"] == candidate["id"], task
+    judgment = only(person.api(f"{path}/judgments"), "judgment")
+    assert judgment["verdict"]["verdict"] == "accepted", judgment
+    return recovered
+
+
+def delivered(person, path):
+    return [message for message in person.api(f"{path}/messages")
+            if message["author_kind"] == "system" and message["body"] == FINDING]
 
 
 def golden_path(binary):
@@ -106,7 +144,7 @@ def golden_path(binary):
         ann = stack.person("ann")
         stack.agent(ann, model, "Researcher", "Compare what the Goal asks for and publish one report.")
         first = stack.worker(model, PARTICIPANTS)
-        task = start_in_dashboard(stack, ann)
+        task = start_in_dashboard(stack.base, ann)
         path = f"/api/workspaces/{ann.workspace}/tasks/{task['id']}"
 
         def held():
@@ -114,10 +152,7 @@ def golden_path(binary):
             assert first.poll() is None, first.log.read_text()[-4000:]
             return model.holding.is_set()
         wait_for(held, label="the published report")
-        before = ann.api(path)
-        report = only(ann.api(f"{path}/artifacts"), "Artifact version before the crash")
-        author = next(run for run in before["runs"] if run["id"] == report["author_run_id"])
-        assert author["phase"] == "running" and len(before["runs"]) == PARTICIPANTS, before["runs"]
+        author, report = published(ann, path)
         first.kill()
         first.wait(timeout=10)
         model.interrupted.set()
@@ -127,31 +162,14 @@ def golden_path(binary):
         def ended():
             model.check()
             assert second.poll() is None, second.log.read_text()[-4000:]
-            now = ann.api(path)
-            assert now["status"] not in ("stopped", "failed", "waiting_for_human"), now
-            return now if now["status"] == "completed" else None
+            return completed(ann, path)
         after = wait_for(ended, timeout=LEASE_SECONDS + 120, label="the met Goal")
 
-        recovered = next(run for run in after["runs"] if run["id"] == author["id"])
-        assert recovered["execution_generation"] > author["execution_generation"], recovered
-        roles = [run["role_kind"] for run in after["runs"]]
-        assert roles.count("participant") == PARTICIPANTS and roles.count("goal_judge") == 1, roles
-        assert only(ann.api(f"{path}/artifacts"), "Artifact version") == report
-        claim = only(ann.api(f"{path}/claims"), "Work Claim")
-        assert claim["holder_run_id"] == author["id"], claim
-        candidate = only(ann.api(f"{path}/candidates"), "submission")
-        assert candidate["submitter_run_id"] == author["id"] and candidate["status"] == "accepted", candidate
-        assert after["deliverable_candidate_id"] == candidate["id"], after
-        judgment = only(ann.api(f"{path}/judgments"), "judgment")
-        assert judgment["verdict"]["verdict"] == "accepted", judgment
-
-        def delivered():
-            return [message for message in ann.api(f"{path}/messages")
-                    if message["author_kind"] == "system" and message["body"] == FINDING]
-        only(wait_for(delivered, label="the delivered answer"), "delivered answer")
+        recovered = check_recovery(ann, path, author, report, after)
+        only(wait_for(lambda: delivered(ann, path), label="the delivered answer"), "delivered answer")
         browser_specs(stack, ann, "--grep", "@golden-path")
         model.check()
-        only(delivered(), "delivered answer")
+        only(delivered(ann, path), "delivered answer")
         print(f"Golden path passed: Task {task['id']} met its Goal after SIGKILL of Worker {first.pid}. Run {author['id']} "
               f"went from generation {author['execution_generation']} to {recovered['execution_generation']}.", flush=True)
 

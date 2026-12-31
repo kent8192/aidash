@@ -2,14 +2,13 @@
 
 The [v0.1.0 nonfunctional release requirements](operations/nonfunctional-release.md)
 define the proposed deployment, performance, recovery and alert acceptance
-boundaries. This orchestration scenario verifies a functional fixture; its
-replica defaults and four-task run are not approved scale or availability targets.
+boundaries. The replica defaults of the chart are not approved scale or
+availability targets.
 
-The Helm chart deploys one stable Aidash node as separate server and worker
-Deployments. Install the same chart twice for two independent nodes. Each node
-needs its own PostgreSQL database and node ID; every replica of that node uses
-the same database, identity, API credentials and Deployment Key.
-Pod names and replica counts never become node identities.
+One release of the Helm chart is one Aidash Deployment, with separate server and
+worker Deployments of Kubernetes. It needs its own PostgreSQL database and
+deployment ID. Every replica uses the same database, identity, credentials and
+Deployment Key. Pod names and replica counts never become identities.
 
 ## Build and deploy
 
@@ -50,7 +49,7 @@ context without `config.toml` fails the build instead of falling back to the
 network. A build without the context is unchanged. The image's toolchain and the
 dashboard's npm packages still come from the network.
 
-Provision a namespace and an application Secret for each Deployment. The Secret carries
+Provision a namespace and an application Secret for the release. The Secret carries
 `REINHARDT_SECRET_KEY` and the provider keys the installation uses. PostgreSQL and NATS
 authenticate server, worker and migration with their individual Workload Certificates.
 Provision the root and public trust as described in the [chart README](../deploy/helm/aidash/README.md).
@@ -67,46 +66,37 @@ Scale both roles to zero and wait for their Pods to drain before migrating; the
 nothing to drain:
 
 ```sh
-for node in node-a node-b; do
-  kubectl -n aidash scale deployment "$node-aidash-server" "$node-aidash-worker" --replicas=0
-  while kubectl -n aidash get pods -o name \
-    -l "app.kubernetes.io/instance=$node,app.kubernetes.io/component in (server,worker)" | grep -q .; do
-    sleep 2
-  done
+kubectl -n aidash scale deployment aidash-aidash-server aidash-aidash-worker --replicas=0
+while kubectl -n aidash get pods -o name \
+  -l "app.kubernetes.io/instance=aidash,app.kubernetes.io/component in (server,worker)" | grep -q .; do
+  sleep 2
 done
 ```
 
 Install the revision, including its migration Job.
 
 ```sh
-helm upgrade --install node-a deploy/helm/aidash --namespace aidash \
-  --set deployment.id=aidash://node-a --set existingSecret=node-a-secrets --set workloadCertificates.rootKeySecret=node-a-root \
-  --set image.repository=your-registry/aidash --set image.tag=0.1.0 \
-  --set frontend.image.repository=your-registry/aidash-frontend \
-  --set frontend.image.tag=0.1.0 --wait
-helm upgrade --install node-b deploy/helm/aidash --namespace aidash \
-  --set deployment.id=aidash://node-b --set existingSecret=node-b-secrets --set workloadCertificates.rootKeySecret=node-b-root \
+helm upgrade --install aidash deploy/helm/aidash --namespace aidash \
+  --set deployment.id=aidash://example --set existingSecret=aidash-secrets --set workloadCertificates.rootKeySecret=aidash-root \
   --set image.repository=your-registry/aidash --set image.tag=0.1.0 \
   --set frontend.image.repository=your-registry/aidash-frontend \
   --set frontend.image.tag=0.1.0 --wait
 ```
 
-Register reciprocal Node Registrations using `http://node-a-backend.aidash.svc:8080` and
-`http://node-b-backend.aidash.svc:8080`. For independent clusters, configure a
-reachable TLS endpoint in `deployment.endpoint` and your ingress/load balancer. An
-external endpoint must stay stable across Pod replacements. The `<release>-aidash`
+For access from outside the cluster, configure a reachable TLS endpoint in
+`deployment.endpoint` and your ingress/load balancer. An external endpoint must stay
+stable across Pod replacements. The `<release>-aidash`
 Service fronts the dashboard and keeps the configured `service.type`; it is
 cluster-local by default. The backend uses a separate cluster-local
-`<release>-backend` Service for API and peer traffic. Probes on port 8081 are not
+`<release>-backend` Service for API traffic. Probes on port 8081 are not
 exposed through either Service.
 
 ## State and dependencies
 
 Aidash Pods run with a read-only root filesystem and zero PersistentVolumeClaims.
-In Kubernetes, Built-in Memory stores its independently initialized Home recovery
-ledger in Object Storage through `memoryRecovery.backend` (`gcs` or `s3`) and
-`memoryRecovery.bucket`, never inside PostgreSQL backups. Local development uses
-`FileRecovery` on a local directory instead. PostgreSQL
+`memoryRecovery.backend` (`gcs` or `s3`) and `memoryRecovery.bucket` name the place of
+the Workspace Memory ledger, which no process reads or writes yet
+([#2848](https://github.com/kent8192/aidash/issues/2848)). PostgreSQL
 retains threads, task and run IDs, journals, artifacts, leases, transaction
 decisions, policy and semantic source state. Use persistent volumes or a managed
 database with durable storage, tested backups, and a retention policy independent
@@ -175,7 +165,7 @@ worker workload, reserves PostgreSQL connection budget capacity up to
 between `minReplicas` `1` and `maxReplicas` `8`). Configure resources, node
 selectors, affinity, tolerations and image pull secrets through the chart values.
 Replica count zero stops that role while retaining its DB. Scale both roles to
-zero to stop a node; scale them back up to resume. Removing the chart leaves
+zero to stop the Deployment; scale them back up to resume. Removing the chart leaves
 externally managed databases and volumes intact.
 
 The runtime handles SIGINT and SIGTERM. It stops claiming new work, marks probe
@@ -202,44 +192,17 @@ process so the Deployment can replace it.
 
 ## Observe
 
-The dashboard's Deployment page shows desired, ready, updated and available
-replicas, controller generation, Pod readiness/restarts, waiting/termination
-reasons and current Kubernetes events. All controls are available in English and
-Japanese; native Kubernetes diagnostic messages retain their original text.
-An observation failure hides old successful observations and shows an error.
-The page remains available while an atomic transaction blocks ordinary reads.
+Read the state of a release with `kubectl` and Helm: `helm status <release>`,
+`kubectl get deployments,pods,scaledobjects` and
+`kubectl get events --sort-by=.lastTimestamp` in its namespace. The probe port
+8081 answers `/live` and `/ready`. The dashboard shows Tasks and Runs, not
+Pods.
 
-Atomic-manifest recovery has a separate acceptance profile: `scripts/test-cluster.sh kubernetes transactions`. It uses independent Node databases, real Pod replacement at durable cuts, worker scaling and same-version rolling replacement, retaining case traces and durable diagnostics in `private/transaction-acceptance/`. The platform, transaction and remote-memory profiles are available for manual execution outside CI. See the [transaction evidence register](operations/transaction-acceptance.md); these functional fixtures do not establish mixed-version compatibility, availability or restore targets.
-
-The remote-memory profile, `scripts/test-cluster.sh kubernetes remote-memory`,
-provisions two HTTP Nodes, separate PostgreSQL databases with pgvector/PGroonga,
-and deterministic providers. Each Node approves a Workspace Retrieval source
-for its research Agent. The Home Tenant Administrator selects the embedding
-model before the driver creates a Thread index. The driver indexes four Thread
-messages and requires Home retrieval on the remote Grant. The provider checks
-the Native receipt for the shared message and, only for the exact executor,
-the message scoped to its Node, Agent and version.
-
-The profile kills the ordinary executor during inference, then generates a Home ancestor that
-creates a real child Task and prepares the child Agent at B. After approval it
-kills Home during a reserved embedding request, holds the outage until a durable
-retry, restarts both servers/worker and PostgreSQL, and verifies lineage, receipts,
-unknown charges and source-invalidation controls. Production leases expire
-naturally. Only this run's namespace and cluster are removed. `remote-memory.json`,
-provider requests, source/image identities and server logs are retained under
-`private/transaction-acceptance/` for the manual run. These are
-semantic execution recovery cases; the other section-12 acceptance gates remain
-separate.
-
-The observer has namespaced `list` access only to Deployments, StatefulSets,
-Pods and Events, and returns resources for its configured Helm release.
-Production's disk-holding workloads are StatefulSets (ADR 0067), so it reports
-them with the Deployments. Only Deployment Administrators can
-read `/api/deployment`. It cannot read Secrets or mutate workloads. Do not share
-the namespace across mutually untrusted teams, since Kubernetes list RBAC
-cannot restrict objects by label. Set `observability.enabled=false` to remove
-that Role/RoleBinding and token mount. Observation is disabled outside a
-configured Kubernetes namespace. Tokens are reread on each request for rotation.
+The chart gives the server's ServiceAccount `list` access to Deployments,
+StatefulSets, Pods and Events of the namespace. It cannot read Secrets or change
+workloads. Do not share the namespace between teams that do not trust each other,
+since Kubernetes cannot restrict `list` by label. Set `observability.enabled=false`
+to remove that Role and its RoleBinding.
 
 ## Shared GKE Environments and Execution Pods
 
@@ -273,44 +236,42 @@ Spot preemption and disk reattachment drills remain open; see the
 
 ## Acceptance
 
-For a complete disposable run, use `bash scripts/test-cluster.sh kubernetes`. This command verifies pinned tool checksums,
-creates a private kubeconfig, builds/imports the image, runs browser checks and removes
-the cluster. These manual acceptance runs need Docker, Python, curl,
-Node dependencies and an installed Playwright Chromium.
+`bash scripts/test-cluster.sh kubernetes` runs the golden path on real Pods. It
+checks the pinned tools by checksum, creates a kind cluster with its own
+kubeconfig, installs KEDA, builds and loads the images, runs the test and removes
+the cluster. It needs Docker, Python with PyYAML, curl, the Node dependencies of
+`web/` and an installed Playwright Chromium. CI does not run it.
 
-To use a cluster you have already created, build and import the image, then run:
+To use a cluster that already has KEDA and the images, run:
 
 ```sh
 python3 scripts/cluster_acceptance.py --kubeconfig /path/to/private.kubeconfig \
-  --distribution kubernetes --image aidash:orchestration-local
+  --image aidash:cluster-acceptance
 ```
 
-The runner requires an explicit kubeconfig and creates a unique namespace. It
-provisions two Deployments and executes the research golden path on the default
-Node of a Tenant on Deployment A using a local OpenAI-compatible model fixture.
-A Tenant subject registers and approves the model, HTTP Tool and two Agents,
-discovers the researcher, opens a Thread on that Node and claims its root Task
-for the coordinator. The coordinator delegates to the researcher's discovered
-Node address. The Tenant subject answers Tool call approvals.
-The disposable fixtures provision core execution storage and a Provider Credential
-Store with temporary keys so the Agents' default bindings can be admitted.
-The runner kills Node A's worker after an effect, scales server/worker replicas, rolls
-every Deployment, stops and resumes workers, and checks stable identities,
-original task/run/artifact IDs and three unique external effects. It checks the
-real Kubernetes observation API and writes evidence under `private/platform/`.
-The Python runner only deletes the namespace it created. `--keep` retains it until Ctrl+C
-for browser inspection. The all-six integrated release scenario is separate.
-Scoped remote execution across Nodes is covered by `scripts/test-acceptance.sh`;
-the platform journey does not use the removed implicit peer delegation protocol.
+The script creates a namespace and installs one release of the chart with its own
+PostgreSQL and NATS. It then checks these steps in order:
 
-The `transactions` and `remote-memory` profiles write Node
-Registrations and Peer Mappings, which only a Tenant Administrator acting through
-a browser Mapping may do. Their runners start the test OIDC issuer from
-`scripts/oidc_fixture.py` as a Pod in the namespace. Each server Pod gets a
-loopback relay sidecar, because Aidash accepts only an HTTPS issuer or a
-loopback HTTP one. The runner port-forwards the same loopback port on the host,
-logs in through it, and has the Deployment Administrator approve the Mapping.
-The issuer image is `python:3.13-slim`, pulled into the cluster.
+1. The migration Job completes, and KEDA keeps the Worker Deployment at zero.
+2. A person signs in through the OIDC issuer and starts a Task in Chromium. KEDA
+   starts a Worker for it.
+3. One of three equal participants gets the Work Claim and publishes the report.
+   Its Worker process is then killed with SIGKILL and its Pod deleted, while the
+   server grows to two replicas.
+4. Another Pod continues the same Run with a higher `execution_generation`. The
+   Task has one report, one Work Claim, one submission and one accepted judgment.
+5. Both Deployments restart, KEDA removes the last Worker and the migration Job
+   runs again. The Task, the report and the delivered answer stay the same, and the
+   person stays signed in.
+6. The dashboard shows its sign-in page and refuses the Worker demand to a browser.
+
+Three parts are not the real ones. The model is scripted
+(`scripts/cluster_fixture.py`), the OIDC issuer is `scripts/oidc_fixture.py`, and
+one volume stands in for Object Storage. Aidash accepts only an HTTPS issuer or a
+loopback HTTP one, so each server Pod gets a loopback relay to the issuer Pod.
+
+Evidence goes to `private/platform/<namespace>/`: `report.json`, the Pods, events
+and logs. `--keep` keeps the namespace until Ctrl+C.
 
 References: [Pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination),
 [probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/),

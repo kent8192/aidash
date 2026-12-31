@@ -19,7 +19,7 @@ claim.
   `typesafe/jev-1.14` through System One, with a threshold of 0.5 and at most 20 calls per Run.
 - Summary model: the same DeepSeek model with `reasoning_effort: none`, at most 8 calls per Run.
 - Approval: `external_compaction` was bounded with `cost_enforcement: "declared-reservation-accepted"`
-  ([evaluation](../evaluation.md)).
+  ([evaluation](https://github.com/kent8192/aidash/blob/b56b3d5fc7184c443532280edde9049210daf8f8/docs/evaluation.md)).
 - Total provider-reported spend: about USD 0.24 for inference and USD 0.005 for 57 Jev decisions.
 
 ## Memory supply (`memory-supply-v1`, SHA-256 `fa20ab85…`)
