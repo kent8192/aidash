@@ -593,6 +593,9 @@ jobs:
         run: mold -run scripts/measure-server-rustc.py cargo test --locked --no-run --manifest-path enterprise/Cargo.toml --workspace
       # Enterprise web needs only this file, so it does not build the server again (ADR 0264).
       - name: Export the Enterprise API contract
+        env:
+          # The Enterprise build refuses to start without a Cloud or Dedicated Offering.
+          AIDASH_DEPLOYMENT_SETTINGS: enterprise/server/openapi-settings.json
         run: |
           mkdir -p openapi
           enterprise/target/debug/aidash openapi > openapi/aidash.json

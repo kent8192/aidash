@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     mkdir -p /out && \
     if [ "$CARGO_PROFILE" = dev ]; then directory=debug; else directory="$CARGO_PROFILE"; fi && \
     cp "enterprise/target/$directory/aidash" "enterprise/target/$directory/manage" /out/ && \
-    /out/aidash openapi > /out/aidash.json
+    AIDASH_DEPLOYMENT_SETTINGS=enterprise/server/openapi-settings.json /out/aidash openapi > /out/aidash.json
 
 FROM node:24.12.0-bookworm-slim AS web
 WORKDIR /build/web
