@@ -144,7 +144,13 @@ async fn every_end_of_a_call_is_told_again_to_whoever_repeats_it() {
 			.id;
 		let raw = tool.to_string();
 		let by = Principal::Person(person);
-		let ends: [(&str, fn(Uuid) -> ScriptOutcome, StatusCode, &str); 5] = [
+		type End = (
+			&'static str,
+			fn(Uuid) -> ScriptOutcome,
+			StatusCode,
+			&'static str,
+		);
+		let ends: [End; 5] = [
 			(
 				"failed",
 				|id| receipt(id, ScriptStatus::Failed),

@@ -363,7 +363,8 @@ async fn a_row_of_another_tenant_is_never_used() {
 #[rstest::rstest]
 #[tokio::test]
 async fn unusable_grants_are_revoked_and_not_stored(#[values(false, true)] revoke_fails: bool) {
-	let grants: [(&str, fn(&mut Issued)); 4] = [
+	type Grant = (&'static str, fn(&mut Issued));
+	let grants: [Grant; 4] = [
 		("no ID token", |issued| issued.id_token = None),
 		("no access token", |issued| {
 			issued.access_token = String::new().into();

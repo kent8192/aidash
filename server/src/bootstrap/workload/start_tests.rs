@@ -15,6 +15,7 @@ use crate::{
 };
 use aidash_application::{
 	OutsideTx,
+	ports::WorkspaceRepository as _,
 	preview::{Issued, live::Status},
 };
 use aidash_domain::{

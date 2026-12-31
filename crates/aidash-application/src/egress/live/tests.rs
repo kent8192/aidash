@@ -127,7 +127,8 @@ fn a_response_under_an_advance_consent_ends_with_the_duty_or_the_consent() {
 		response.check_active(&state, &scope, expires_at)
 	));
 
-	let endings: [(&str, fn(&mut WorkspaceState)); 8] = [
+	type Ending = (&'static str, fn(&mut WorkspaceState));
+	let endings: [Ending; 8] = [
 		("the Duty was stopped", |state| {
 			let duty = state.duties.duties.values().next().unwrap();
 			let (id, requester) = (duty.id, duty.requester_identity_id.unwrap());
