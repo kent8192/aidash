@@ -791,8 +791,11 @@ class ChartsTest(unittest.TestCase):
         gateway = select(objects, 'Deployment', '-egress')['spec']
         self.assertEqual(gateway['selector']['matchLabels'], service['selector'])
         self.assertEqual(gateway['template']['spec']['containers'][0]['args'], ['aidash', 'egress-gateway'])
-        allows = lambda deployment: [entry['value'] for entry in deployment['spec']['template']['spec']['containers'][0]['env']
-                                     if entry['name'] == 'AIDASH_EGRESS_ALLOW_ALL']
+
+        def allows(deployment):
+            environment = deployment['spec']['template']['spec']['containers'][0]['env']
+            return [entry['value'] for entry in environment if entry['name'] == 'AIDASH_EGRESS_ALLOW_ALL']
+
         self.assertEqual(allows(select(objects, 'Deployment', '-egress')), ['true'])
         listed = dict(execution, egress=dict(execution['egress'], allowAllHosts=False))
         listed = render(self.aidash, dict(values, execution=listed), 'app', namespace='tenant-app')
