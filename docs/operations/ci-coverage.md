@@ -31,9 +31,9 @@ runs `scripts/e2e-coverage-gate.py` on the same LCOV files, and the job fails
 when coverage from E2E tests alone drops below the floor in
 `scripts/e2e-coverage.toml` (Issue #1127).
 
-- **What counts as covered:** only hits from the integration partition
-  (execution). It runs the server against disposable PostgreSQL and
-  fake services. Hits from the foundation and server-unit partitions do not count.
+- **What counts as covered:** hits from the server's own partitions
+  (execution and server-unit). They run the server against disposable PostgreSQL
+  and fake services. Hits from the foundation partition do not count.
 - **What is measured:** every instrumented line any partition loaded, so code
   that no E2E test links still counts as uncovered.
 - **What is left out:** `tests/` directories, `tests.rs` and `*_tests.rs` files,
