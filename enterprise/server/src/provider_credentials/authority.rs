@@ -10,12 +10,15 @@
 use aidash_application::{
 	OutsideTx,
 	configurator::{ConfiguratorRepository, admit_turn},
-	egress::credentials_match,
 	ports::WorkspaceRepository,
 	provider_access::ConfiguratorTurn,
 };
 use aidash_domain::{ForbiddenReason, RunAuthority, TenantId, ids::ConnectionId};
-use aidash_gcp::capability::run_use::{CredentialUse, LentCredential, RunUse, TurnUse};
+use aidash_gcp::capability::{
+	caller::{BrokerCallers, SIGNING_KEYS},
+	run_use::{CredentialUse, LentCredential, RunUse, TurnUse},
+};
+use aidash_integrations::jwks::HttpSigningKeys;
 use aidash_server::{
 	Error, Result, Store,
 	database::scope::DatabaseScope,
@@ -24,7 +27,22 @@ use aidash_server::{
 };
 use async_trait::async_trait;
 use http::{StatusCode, header::AUTHORIZATION};
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
+
+static CALLERS: OnceLock<BrokerCallers> = OnceLock::new();
+
+/// From now on the brokers that run as these service accounts may ask the server at `endpoint`.
+pub(super) fn admit(endpoint: &str, accounts: Vec<String>) -> Result<()> {
+	let client = reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.build()
+		.map_err(|_| Error::Invalid("signing key client unavailable".into()))?;
+	let keys = Arc::new(HttpSigningKeys::new(client, SIGNING_KEYS.into()));
+	let callers = BrokerCallers::new(endpoint, accounts, keys)?;
+	CALLERS.get_or_init(|| callers);
+	Ok(())
+}
 
 /// Which Connections hand out a secret. A Connection with a credential of its own gives the
 /// secret its own ID; one that uses a named secret keeps the ID in its settings.
@@ -64,28 +82,26 @@ impl SecretConnections for Store {
 }
 
 pub async fn run_active(store: &Store, outside: &mut OutsideTx, req: &Request) -> Result<Reply> {
-	let expected =
-		std::env::var("AIDASH_BROKER_AUTHORITY_TOKEN").map_err(|_| Error::Unauthorized)?;
-	check(store, outside, req, &expected).await
+	let callers = CALLERS.get().ok_or(Error::Unauthorized)?;
+	check(store, outside, req, callers).await
 }
 
 async fn check(
 	store: &(impl WorkspaceRepository + ConfiguratorRepository + SecretConnections),
 	outside: &mut OutsideTx,
 	req: &Request,
-	expected: &str,
+	callers: &BrokerCallers,
 ) -> Result<Reply> {
 	let token = req
 		.header("authorization")
 		.and_then(|value| value.strip_prefix("Bearer "))
 		.ok_or(Error::Unauthorized)?;
-	if expected.is_empty()
-		|| expected.trim() != expected
-		|| req.headers.get_all(AUTHORIZATION).iter().count() != 1
-		|| !credentials_match(expected, token)
-	{
+	if req.headers.get_all(AUTHORIZATION).iter().count() != 1 {
 		return Err(Error::Unauthorized);
 	}
+	outside
+		.exclusive(async || callers.verify(token).await)
+		.await?;
 	let asked = serde_json::from_slice(&req.body)
 		.map_err(|_| Error::Invalid("invalid broker subject".into()))?;
 	active(store, outside, asked).await?;
@@ -189,13 +205,14 @@ async fn active_run(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::provider_credentials::tests::{BROKER_ACCOUNT, brokers, id_token};
 	use aidash_application::test_support::{MemoryRepository, connect_model, participants};
 	use aidash_capability::RunSubject;
 	use aidash_domain::ConnectionWorkspaceScope;
 	use aidash_server::database::test_root;
 	use chrono::{Duration, Utc};
 	use http::HeaderValue;
-	use std::{collections::BTreeSet, sync::Arc};
+	use std::collections::BTreeSet;
 
 	#[async_trait]
 	impl SecretConnections for MemoryRepository {
@@ -217,14 +234,17 @@ mod tests {
 		let asked: CredentialUse = asked.into();
 		let mut req = Request {
 			method: "POST".into(),
-			path: "/internal/broker/run-active".into(),
+			path: aidash_gcp::capability::caller::RUN_ACTIVE.into(),
 			headers: Default::default(),
 			body: serde_json::to_vec(&asked).unwrap().into(),
 			query: Default::default(),
 		};
-		req.headers
-			.insert(AUTHORIZATION, HeaderValue::from_static("Bearer fixture"));
+		req.headers.insert(AUTHORIZATION, bearer(BROKER_ACCOUNT));
 		req
+	}
+
+	fn bearer(account: &str) -> HeaderValue {
+		HeaderValue::from_str(&format!("Bearer {}", id_token(account))).unwrap()
 	}
 
 	#[tokio::test]
@@ -249,14 +269,14 @@ mod tests {
 		let repo = MemoryRepository::new(state.clone());
 		test_root(async |outside| {
 			let mut req = request(subject);
-			let answer = check(&repo, outside, &req, "fixture").await.unwrap();
+			let answer = check(&repo, outside, &req, &brokers()).await.unwrap();
 			assert_eq!(answer.status, StatusCode::NO_CONTENT);
 			assert!(answer.body.is_empty());
 			let by_secret = RunUse {
 				credential: LentCredential::Secret(connection.get()),
 				..subject
 			};
-			check(&repo, outside, &request(by_secret), "fixture")
+			check(&repo, outside, &request(by_secret), &brokers())
 				.await
 				.unwrap();
 			for other in [
@@ -295,35 +315,41 @@ mod tests {
 				},
 			] {
 				assert!(
-					check(&repo, outside, &request(other), "fixture")
+					check(&repo, outside, &request(other), &brokers())
 						.await
 						.is_err()
 				);
 			}
-			for expected in ["", "fixture ", "other"] {
+			for other in [
+				bearer("aidash-develop-broker@aidash-fixture.iam.gserviceaccount.com"),
+				HeaderValue::from_static("Bearer fixture"),
+				HeaderValue::from_static("Bearer "),
+				HeaderValue::from_static("Basic fixture"),
+			] {
+				req.headers.insert(AUTHORIZATION, other);
 				assert!(matches!(
-					check(&repo, outside, &req, expected).await,
+					check(&repo, outside, &req, &brokers()).await,
 					Err(Error::Unauthorized)
 				));
 			}
-			req.headers
-				.append(AUTHORIZATION, HeaderValue::from_static("Bearer fixture"));
+			req.headers.insert(AUTHORIZATION, bearer(BROKER_ACCOUNT));
+			req.headers.append(AUTHORIZATION, bearer(BROKER_ACCOUNT));
 			assert!(matches!(
-				check(&repo, outside, &req, "fixture").await,
+				check(&repo, outside, &req, &brokers()).await,
 				Err(Error::Unauthorized)
 			));
 			req.headers.clear();
 			assert!(matches!(
-				check(&repo, outside, &req, "fixture").await,
+				check(&repo, outside, &req, &brokers()).await,
 				Err(Error::Unauthorized)
 			));
 			let req = request(subject);
 			repo.set_time(now + Duration::hours(2));
-			assert!(check(&repo, outside, &req, "fixture").await.is_err());
+			assert!(check(&repo, outside, &req, &brokers()).await.is_err());
 			state.tasks.get_mut(&auth.task_id).unwrap().grants[0].revoked_at = Some(now);
 			let revoked = MemoryRepository::new(state);
 			assert!(matches!(
-				check(&revoked, outside, &req, "fixture").await,
+				check(&revoked, outside, &req, &brokers()).await,
 				Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 			));
 		})
@@ -387,7 +413,7 @@ mod tests {
 		super::active(repo, outside, RunUse { run, credential }.into()).await
 	}
 
-	/// A broker asks about an answer with the same secret and at the same place as about a Run.
+	/// A broker asks about an answer in the same name and at the same place as about a Run.
 	#[tokio::test]
 	async fn a_key_goes_to_an_answer_of_the_configurator_only_while_it_is_made() {
 		use aidash_application::{
@@ -416,7 +442,7 @@ mod tests {
 				credential: LentCredential::Connection(connection.get()),
 			};
 			let ask = async |outside: &mut OutsideTx, asked: TurnUse| {
-				check(&repo, outside, &request(asked), "fixture").await
+				check(&repo, outside, &request(asked), &brokers()).await
 			};
 			let answer = ask(outside, asked).await.unwrap();
 			assert_eq!(answer.status, StatusCode::NO_CONTENT);
@@ -428,8 +454,12 @@ mod tests {
 				};
 				assert_eq!(ask(outside, by_secret).await.is_ok(), lent);
 			}
+			let mut unsigned = request(asked);
+			unsigned
+				.headers
+				.insert(AUTHORIZATION, HeaderValue::from_static("Bearer fixture"));
 			assert!(matches!(
-				check(&repo, outside, &request(asked), "other").await,
+				check(&repo, outside, &unsigned, &brokers()).await,
 				Err(Error::Unauthorized)
 			));
 			for other in [
@@ -500,7 +530,7 @@ mod tests {
 				});
 				req.body = body.to_string().into();
 				assert!(matches!(
-					check(&repo, outside, &req, "fixture").await,
+					check(&repo, outside, &req, &brokers()).await,
 					Err(Error::Invalid(_))
 				));
 			}

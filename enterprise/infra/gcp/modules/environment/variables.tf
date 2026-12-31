@@ -64,20 +64,22 @@ variable "byok_project_id" {
 variable "broker" {
   description = "Non-secret worker settings from the environment's Credential Broker."
   type = object({
-    endpoint = string
-    issuer   = string
-    audience = string
-    kid      = string
+    endpoint        = string
+    issuer          = string
+    audience        = string
+    kid             = string
+    service_account = string
   })
   default = null
 }
 variable "tenant_secret_broker" {
   description = "Non-secret server settings from the environment's Tenant Secret Broker."
   type = object({
-    endpoint = string
-    issuer   = string
-    audience = string
-    kid      = string
+    endpoint        = string
+    issuer          = string
+    audience        = string
+    kid             = string
+    service_account = string
   })
   default = null
 }

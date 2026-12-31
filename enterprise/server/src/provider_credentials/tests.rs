@@ -2,21 +2,61 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-use super::{Broker, cloud};
+use super::{Broker, authority, cloud};
+use aidash_gcp::capability::caller::{BrokerCallers, RUN_ACTIVE};
+use aidash_integrations::{Result, jwks::SigningKeys};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode};
 use rstest::rstest;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 const KID: &str = "projects/fixture/locations/us-central1/keyRings/capability/cryptoKeys/capability/cryptoKeyVersions/1";
 const SERVER_KID: &str = "projects/fixture/locations/us-central1/keyRings/server/cryptoKeys/tenant-secret/cryptoKeyVersions/1";
+
+const SERVER: &str = "https://test.aidash.example";
+pub(super) const BROKER_ACCOUNT: &str = "aidash-test-broker@aidash-fixture.iam.gserviceaccount.com";
+const TENANT_SECRET_ACCOUNT: &str = "aidash-test-tsec@aidash-fixture.iam.gserviceaccount.com";
+
+struct FixtureKeys;
+#[async_trait::async_trait]
+impl SigningKeys for FixtureKeys {
+	async fn key(&self, _: &str) -> Result<DecodingKey> {
+		Ok(DecodingKey::from_rsa_pem(include_bytes!(
+			"../../../crates/aidash-gcp/src/gcip/signing-test-only-public.pem"
+		))
+		.unwrap())
+	}
+}
+
+/// What the server makes of its settings, but for Google's keys.
+pub(super) fn brokers() -> BrokerCallers {
+	let config = json!({"store":secret_manager(),"broker":broker("test"),"tenant_secret_broker":tenant_broker()});
+	let accounts = cloud(&config, false).unwrap().unwrap().callers;
+	assert_eq!(accounts, [BROKER_ACCOUNT, TENANT_SECRET_ACCOUNT]);
+	BrokerCallers::new(SERVER, accounts, Arc::new(FixtureKeys)).unwrap()
+}
+
+/// An ID token for this server, as Google signs it for a service account.
+pub(super) fn id_token(account: &str) -> String {
+	let now = chrono::Utc::now().timestamp();
+	let mut header = Header::new(Algorithm::RS256);
+	header.kid = Some("fixture".into());
+	let claims = json!({
+		"iss": "https://accounts.google.com", "aud": format!("{SERVER}{RUN_ACTIVE}"), "sub": "1034567890",
+		"iat": now, "exp": now + 3600, "email": account, "email_verified": true
+	});
+	let key = include_bytes!("../../../crates/aidash-gcp/src/gcip/signing-test-only.pem");
+	encode(&header, &claims, &EncodingKey::from_rsa_pem(key).unwrap()).unwrap()
+}
 
 fn secret_manager() -> Value {
 	json!({"kind":"secret_manager","byok_project_id":"aidash-byok-fixture","environment_id":"test"})
 }
 fn broker(audience: &str) -> Value {
-	json!({"endpoint":"https://broker.run.app/api/v1","issuer":"aidash","audience":audience,"kid":KID})
+	json!({"endpoint":"https://broker.run.app/api/v1","issuer":"aidash","audience":audience,"kid":KID,"service_account":BROKER_ACCOUNT})
 }
 fn tenant_broker() -> Value {
-	json!({"endpoint":"https://tenant-secret-broker.run.app","issuer":"aidash-server","audience":"test-tsec","kid":SERVER_KID})
+	json!({"endpoint":"https://tenant-secret-broker.run.app","issuer":"aidash-server","audience":"test-tsec","kid":SERVER_KID,"service_account":TENANT_SECRET_ACCOUNT})
 }
 
 #[test]
@@ -59,7 +99,10 @@ fn a_secret_manager_store_is_served_by_its_credential_broker() {
 #[case::broker_field(secret_manager(), Some(json!({"endpoint":"https://broker.run.app/api/v1"})),
 	"invalid Credential Broker: missing field `issuer`")]
 #[case::clear_endpoint(secret_manager(),
-	Some(json!({"endpoint":"http://broker.run.app/api/v1","issuer":"aidash","audience":"test","kid":KID})), "invalid")]
+	Some(json!({"endpoint":"http://broker.run.app/api/v1","issuer":"aidash","audience":"test","kid":KID,"service_account":BROKER_ACCOUNT})), "invalid")]
+#[case::unnamed_account(secret_manager(),
+	Some(json!({"endpoint":"https://broker.run.app/api/v1","issuer":"aidash","audience":"test","kid":KID})),
+	"invalid Credential Broker: missing field `service_account`")]
 #[case::missing_store(Value::Null, Some(broker("test")), "Cloud brokers require")]
 #[case::local_fallback(json!({"kind":"postgres"}), Some(broker("test")), "Cloud brokers require")]
 fn invalid_store_settings_refuse_to_start(
@@ -71,6 +114,18 @@ fn invalid_store_settings_refuse_to_start(
 		.err()
 		.unwrap();
 	assert!(error.to_string().starts_with(refusal), "{error}");
+}
+
+/// Without them the brokers would get no yes, and no Run would find out why.
+#[rstest]
+#[case::an_inner_address("http://aidash-server:8080", BROKER_ACCOUNT)]
+#[case::no_address("", BROKER_ACCOUNT)]
+#[case::a_person(SERVER, "person@example.test")]
+fn a_server_that_its_brokers_cannot_ask_refuses_to_start(
+	#[case] endpoint: &str,
+	#[case] account: &str,
+) {
+	assert!(authority::admit(endpoint, vec![account.into()]).is_err());
 }
 
 #[test]

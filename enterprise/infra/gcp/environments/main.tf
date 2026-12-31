@@ -2,6 +2,13 @@
 # SPDX-License-Identifier: BUSL-1.1
 # See enterprise/LICENSE.
 
+locals {
+  hostnames = { for id, e in var.environments : id => e.kind == "production" ? var.production_hostname : (
+    contains(["develop", "pr"], e.kind) ? (
+      e.legacy_hostname ? "${e.kind == "pr" ? "preview" : "develop"}.${var.domain}" : "${coalesce(e.hostname_token, "invalid")}.preview.${var.domain}"
+    ) : "test.${var.domain}"
+  ) }
+}
 module "environment" {
   source   = "../modules/environment"
   for_each = var.environments
@@ -15,11 +22,7 @@ module "environment" {
   tenant_secret_broker = try(module.tenant_secret_broker[each.key].server_configuration, null)
   environment_id       = each.key
   environment          = each.value
-  hostname = each.value.kind == "production" ? var.production_hostname : (
-    contains(["develop", "pr"], each.value.kind) ? (
-      each.value.legacy_hostname ? "${each.value.kind == "pr" ? "preview" : "develop"}.${var.domain}" : "${coalesce(each.value.hostname_token, "invalid")}.preview.${var.domain}"
-    ) : "test.${var.domain}"
-  )
+  hostname             = local.hostnames[each.key]
   node_service_account = local.node_service_account_email
   // Cluster attributes order node pools and Workload Identity grants after the
   // cluster and its identity pool exist.

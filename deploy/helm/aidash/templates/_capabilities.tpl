@@ -69,7 +69,7 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- end -}}
 {{- $broker := $d.broker -}}
 {{- if not (kindIs "invalid" $broker) -}}
-{{- if or (kindIs "invalid" $store) (not (kindIs "map" $broker)) (ne (keys $broker | sortAlpha | join ",") "audience,endpoint,issuer,kid") -}}{{ fail "providerCredentials.settings.broker requires a managed Store and exactly {endpoint, issuer, audience, kid}" }}{{- end -}}
+{{- if or (kindIs "invalid" $store) (not (kindIs "map" $broker)) (ne (keys $broker | sortAlpha | join ",") "audience,endpoint,issuer,kid,service_account") -}}{{ fail "providerCredentials.settings.broker requires a managed Store and exactly {endpoint, issuer, audience, kid, service_account}" }}{{- end -}}
 {{- range $key, $value := $broker -}}
 {{- if or (not (kindIs "string" $value)) (not $value) -}}{{ fail (printf "providerCredentials.settings.broker.%s must be a non-empty string" $key) }}{{- end -}}
 {{- end -}}
@@ -77,7 +77,7 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- end -}}
 {{- $tenant := $d.tenant_secret_broker -}}
 {{- if not (kindIs "invalid" $tenant) -}}
-{{- if or (kindIs "invalid" $store) (not (kindIs "map" $tenant)) (ne (keys $tenant | sortAlpha | join ",") "audience,endpoint,issuer,kid") -}}{{ fail "providerCredentials.settings.tenant_secret_broker requires a managed Store and exactly {endpoint, issuer, audience, kid}" }}{{- end -}}
+{{- if or (kindIs "invalid" $store) (not (kindIs "map" $tenant)) (ne (keys $tenant | sortAlpha | join ",") "audience,endpoint,issuer,kid,service_account") -}}{{ fail "providerCredentials.settings.tenant_secret_broker requires a managed Store and exactly {endpoint, issuer, audience, kid, service_account}" }}{{- end -}}
 {{- range $key, $value := $tenant -}}
 {{- if or (not (kindIs "string" $value)) (not $value) -}}{{ fail (printf "providerCredentials.settings.tenant_secret_broker.%s must be a non-empty string" $key) }}{{- end -}}
 {{- end -}}

@@ -1204,6 +1204,25 @@ async fn a_call_outside_a_run_and_an_answer_never_reaches_a_model_maker() {
 }
 
 #[tokio::test]
+async fn a_silent_server_sends_no_secret() {
+	let f = SecretFixture::new().await;
+	for (answers, reads) in [(0, 0), (1, 1)] {
+		f.authority.3.store(answers, Ordering::SeqCst);
+		let claims = f.claims();
+		assert_error(
+			f.request(&claims, "GET", "/v1/forward/echo", Body::empty())
+				.await,
+			503,
+			"broker_unavailable",
+			Some(claims.jti),
+		)
+		.await;
+		assert_eq!(f.source.reads.load(Ordering::SeqCst), reads);
+	}
+	assert_eq!(f.upstream.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn a_sibling_workspace_outside_the_connection_scope_cannot_use_the_tenants_cached_secret() {
 	let f = SecretFixture::new().await;
 	let path = "/v1/forward/echo";

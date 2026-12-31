@@ -348,7 +348,7 @@ def provider_settings(descriptor, external):
     if broker is not None and (
         store is None
         or not isinstance(broker, dict)
-        or set(broker) != {"endpoint", "issuer", "audience", "kid"}
+        or set(broker) != {"endpoint", "issuer", "audience", "kid", "service_account"}
         or any(not isinstance(value, str) or not value for value in broker.values())
         or broker["audience"] != store["environment_id"]
     ):
@@ -357,7 +357,7 @@ def provider_settings(descriptor, external):
     if tenant_secret_broker is not None and (
         store is None
         or not isinstance(tenant_secret_broker, dict)
-        or set(tenant_secret_broker) != {"endpoint", "issuer", "audience", "kid"}
+        or set(tenant_secret_broker) != {"endpoint", "issuer", "audience", "kid", "service_account"}
         or any(not isinstance(value, str) or not value for value in tenant_secret_broker.values())
         or tenant_secret_broker["audience"] != f"{store['environment_id']}-tsec"
     ):

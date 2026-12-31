@@ -16,14 +16,27 @@ environment audience, a maximum 60-second lifetime, numeric pinned secret
 version, operations, and the model. Token expiry applies at admission. A
 token can be used more than once until expiry.
 
-Both roles require `AIDASH_BROKER_AUTHORITY_URL` and
-`AIDASH_BROKER_AUTHORITY_TOKEN`. Configure the full HTTPS endpoint ending in
-`/internal/broker/run-active` and the same nonempty bearer token as the server.
-Only loopback IPs may use HTTP. The broker sends the signed `RunSubject`
-(Workspace, Task, Run, execution generation and call) by POST before reading
-a secret and before dispatch. Only HTTP 204 authorizes the call. The broker
-rechecks active transfers every second and closes them if the server rejects
-the generation or cannot be reached. A check times out after two seconds.
+Both roles require `AIDASH_BROKER_AUTHORITY_URL`, the public address of the
+environment's server with the path `/internal/broker/run-active`. Only loopback
+IPs may use HTTP. The broker sends the signed `RunSubject` (Workspace, Task, Run,
+execution generation and call) by POST before reading a secret, before dispatch
+and every second while the answer arrives.
+
+No secret is shared. The broker gets an ID token for that address from its
+metadata server and sends it as the bearer token. The server checks Google's
+signature, the audience and that the account is the `service_account` of one of
+its own two brokers.
+
+| The server                                                       | A new call                          | An answer under way             |
+| ---------------------------------------------------------------- | ----------------------------------- | ------------------------------- |
+| says yes (204)                                                   | goes on                             | goes on                         |
+| says no (401 or any other reply not below)                       | 403                                 | is cut at once                  |
+| gives no answer (no reply in 2 s, 5xx, 408, 429, or no ID token) | 503, before the key is read or used | is cut after 10 s without a yes |
+
+The broker logs `the server does not know this broker` for a 401. Then
+`AIDASH_BROKER_AUTHORITY_URL` differs from the server's `AIDASH_ENDPOINT`, or
+the `service_account` in the server's settings is not the account that the
+broker runs as.
 
 The Key Material role also answers the Tenant Configurator, which runs in the
 server and in no Workspace. The server signs those tokens with its own key.
@@ -379,12 +392,13 @@ accepted residual risk. Sandbox verification is
 [#152](https://github.com/kent8192/aidash/issues/152). No Cloud infrastructure has been applied.
 
 Workers configure `[provider_credentials.broker]` with the module's
-`worker_configuration` (`endpoint`, `issuer`, `audience`, `kid`). Its audience
-must equal the Store's environment. Managed environments put the non-secret
+`worker_configuration` (`endpoint`, `issuer`, `audience`, `kid`,
+`service_account`). Its audience must equal the Store's environment. Managed environments put the non-secret
 Store/broker descriptor in VM metadata. Host bootstrap writes it into a
 read-only mounted settings directory and sets `AIDASH_PROVIDER_CREDENTIAL_SETTINGS`.
 Set `provider_credentials.tenant_secret_broker` to the Tenant Secret
-broker's endpoint, issuer, audience and key version. Use a separate audience.
+broker's endpoint, issuer, audience, key version and service account. Use a
+separate audience.
 The server, worker and gateway need the same fingerprint key of at least 32
 bytes through `provider_credentials.fingerprint_key` or
 `AIDASH_PROVIDER_FINGERPRINT_KEY`. They derive a separate Run signing key from it.

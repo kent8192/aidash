@@ -952,7 +952,7 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(admitted['ports'], [{'protocol': 'TCP', 'port': 8080}])
         store = {'kind': 'secret_manager', 'byok_project_id': 'aidash-byok-1', 'environment_id': 'pr-1'}
         tenant = {'endpoint': 'https://tenant-broker.run.app', 'issuer': 'aidash-server',
-                  'audience': 'pr-1-tsec', 'kid': 'server-key-1'}
+                  'audience': 'pr-1-tsec', 'kid': 'server-key-1', 'service_account': 'tsec@fixture'}
         cloud = {'fingerprint_key': {'env': 'AIDASH_PROVIDER_FINGERPRINT_KEY'}, 'store': store,
                  'broker': None, 'tenant_secret_broker': tenant}
         render(self.aidash, dict(self.with_runner_storage, execution=execution, providerCredentials={'settings': cloud}))
@@ -965,8 +965,10 @@ class ChartsTest(unittest.TestCase):
 
     def test_managed_provider_and_gcip_settings_are_validated_and_mounted(self):
         store = {'kind': 'secret_manager', 'byok_project_id': 'aidash-byok-1', 'environment_id': 'pr-1'}
-        broker = {'endpoint': 'https://broker.run.app/api/v1', 'issuer': 'aidash-worker', 'audience': 'pr-1', 'kid': 'k1'}
-        tenant = {'endpoint': 'https://tenant-broker.run.app', 'issuer': 'aidash-server', 'audience': 'pr-1-tsec', 'kid': 's1'}
+        broker = {'endpoint': 'https://broker.run.app/api/v1', 'issuer': 'aidash-worker', 'audience': 'pr-1', 'kid': 'k1',
+                  'service_account': 'broker@fixture'}
+        tenant = {'endpoint': 'https://tenant-broker.run.app', 'issuer': 'aidash-server', 'audience': 'pr-1-tsec', 'kid': 's1',
+                  'service_account': 'tsec@fixture'}
         descriptor = {'fingerprint_key': {'env': 'AIDASH_PROVIDER_FINGERPRINT_KEY'}, 'store': store,
                       'broker': broker, 'tenant_secret_broker': tenant}
 
@@ -1019,6 +1021,9 @@ class ChartsTest(unittest.TestCase):
             dict(descriptor, fingerprint_key={'file': '/key'}),
             dict(descriptor, broker=dict(broker, audience='develop')),
             dict(descriptor, broker=dict(broker, kid='')),
+            dict(descriptor, broker=dict(broker, service_account='')),
+            dict(descriptor, broker={key: value for key, value in broker.items() if key != 'service_account'}),
+            dict(descriptor, tenant_secret_broker={key: value for key, value in tenant.items() if key != 'service_account'}),
             dict(descriptor, tenant_secret_broker=None),
             dict(descriptor, tenant_secret_broker=dict(tenant, audience='pr-1')),
             dict(descriptor, tenant_secret_broker=dict(tenant, audience='develop-tsec')),
