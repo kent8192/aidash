@@ -26,10 +26,8 @@ _SCOPE_SPEC.loader.exec_module(ci_scope)
 # Tests of local rigs and one-off tools. No workflow runs them; add new test files to ci.yml instead.
 LOCAL_ONLY_TESTS = {
     "test_administrator_fixture.py",
-    "test_capability_exposure.py",
     "test_compose_workloads.py",
     "test_context_recovery_optimizer.py",
-    "test_home_ledger_drill.py",
     "test_migration_schema_test.py",
     "test_provider_tools_schema.py",
     "test_repair_build.py",
