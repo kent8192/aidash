@@ -34,7 +34,7 @@ pub(crate) async fn verify(
 			.keys
 			.verify_webhook(
 				token,
-				&broker.config.webhook_issuers,
+				&broker.config.server_issuers,
 				&webhook::audience(&broker.config.audience),
 				now,
 			)

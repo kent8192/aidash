@@ -60,8 +60,9 @@ pub struct WorkspaceSecretConfig {
 	pub secret_prefix: String,
 	pub audience: String,
 	pub issuers: BTreeMap<String, String>,
-	/// Only the server issuer has authority to verify incoming webhooks.
-	pub webhook_issuers: BTreeMap<String, String>,
+	/// The server's among them. It alone verifies webhooks and speaks for the Tenant
+	/// Configurator, which runs in no Worker.
+	pub server_issuers: BTreeMap<String, String>,
 	pub requests_per_second: f64,
 	pub burst: u32,
 	pub timeout: Duration,
@@ -83,9 +84,9 @@ impl WorkspaceSecretConfig {
 				.bytes()
 				.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 			&& !self.issuers.is_empty()
-			&& !self.webhook_issuers.is_empty()
+			&& !self.server_issuers.is_empty()
 			&& self
-				.webhook_issuers
+				.server_issuers
 				.iter()
 				.all(|(key, issuer)| self.issuers.get(key) == Some(issuer))
 			&& self
@@ -392,6 +393,11 @@ async fn forward(State(broker): State<Arc<WorkspaceSecretBroker>>, request: Requ
 	guard.entry.version = claims.version.clone();
 	guard.entry.subject = subject_kind(&claims.sub).into();
 	let jti = Some(claims.jti);
+	if matches!(claims.sub, SecretSubject::Configurator(_))
+		&& !broker.config.server_issuers.contains_key(&claims.kid)
+	{
+		return guard.error(StatusCode::UNAUTHORIZED, BROKER_REJECTED, jti);
+	}
 	// A name is resolved and checked by `PublicDns` at connect time, but an IP
 	// literal never reaches the resolver, so the same domain rule decides it
 	// before any connection. The broker permits no private origins.

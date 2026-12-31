@@ -145,4 +145,5 @@ Workspace members or polluting Workspace `Dreaming` Memory.
    Connection stops the call before the key is read and while the answer
    arrives, that the Key Material broker refuses the server's signing key for
    a Run, and that the Tenant Secret broker refuses a call to a maker that
-   names neither a Run nor an answer.
+   names neither a Run nor an answer, and an answer that the server did not
+   sign for.

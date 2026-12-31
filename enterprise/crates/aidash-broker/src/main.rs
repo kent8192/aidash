@@ -173,7 +173,7 @@ async fn tenant_secrets() -> Result<(), Box<dyn std::error::Error>> {
 		secret_prefix: prefix.clone(),
 		audience,
 		issuers,
-		webhook_issuers: serde_json::from_str(&env("AIDASH_WEBHOOK_VERIFY_ISSUERS")?)
+		server_issuers: serde_json::from_str(&env("AIDASH_WEBHOOK_VERIFY_ISSUERS")?)
 			.map_err(|_| "invalid webhook verification issuer configuration")?,
 		requests_per_second: rate()?,
 		burst: burst()?,

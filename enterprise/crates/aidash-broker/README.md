@@ -210,7 +210,8 @@ namespace), `AIDASH_SECRET_CALL_AUDIENCE` (`<environment>-tsec`),
 `AIDASH_SECRET_CALL_ISSUERS` (a JSON map from `kid` to the one issuer that key
 may speak for), `AIDASH_CAPABILITY_PUBLIC_KEYS`, `AIDASH_BYOK_PROJECT_NUMBER`
 and the shared rate and timeout variables. `AIDASH_WEBHOOK_VERIFY_ISSUERS`
-contains only the server signing keys. A `kid` absent from the issuer map is
+contains only the server signing keys, and only they may speak for the Tenant
+Configurator. A `kid` absent from the issuer map is
 unknown, and a token whose `iss` disagrees with its `kid`'s issuer is refused.
 
 Workers and the server call `{METHOD} /v1/forward{rest}` with the Tenant Secret

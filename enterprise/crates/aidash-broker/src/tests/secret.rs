@@ -252,7 +252,7 @@ impl SecretFixture {
 				(SERVER_KID.into(), "aidash-server".into()),
 				(WORKER_KID.into(), "aidash-worker".into()),
 			]),
-			webhook_issuers: BTreeMap::from([(SERVER_KID.into(), "aidash-server".into())]),
+			server_issuers: BTreeMap::from([(SERVER_KID.into(), "aidash-server".into())]),
 			requests_per_second: 100.0,
 			burst: 100,
 			timeout: Duration::from_secs(5),
@@ -1114,6 +1114,22 @@ async fn an_answer_spends_a_makers_key_only_while_it_goes_on() {
 	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
 
 	go_on(claims.secret_id);
+	// A Worker makes no answers, so its key cannot speak for one that goes on.
+	let of_a_worker = SecretClaims {
+		iss: "aidash-worker".into(),
+		kid: WORKER_KID.into(),
+		..claims.clone()
+	};
+	let worker = InMemorySigner::new(WORKER_KID.into(), [9; 32]);
+	assert_error(
+		f.request_signed(&of_a_worker, &worker, "GET", "/v1/forward/sse")
+			.await,
+		401,
+		"broker_rejected",
+		Some(claims.jti),
+	)
+	.await;
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
 	let response = f
 		.request(&claims, "GET", "/v1/forward/sse", Body::empty())
 		.await;
