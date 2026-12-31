@@ -35,9 +35,6 @@ output "operations_configuration" {
       google_monitoring_alert_policy.production_uptime[*].name,
       [for policy in google_monitoring_alert_policy.production_workload : policy.name],
       google_monitoring_alert_policy.production_backup_failed[*].name,
-      google_monitoring_alert_policy.memory_prune[*].name,
-      google_monitoring_alert_policy.memory_archives[*].name,
-      google_monitoring_alert_policy.memory_closed[*].name,
     )
   }
 }
