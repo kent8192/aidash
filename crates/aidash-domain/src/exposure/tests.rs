@@ -332,9 +332,25 @@ fn search_scores_orders_and_pages() {
 	let second = search(&catalog, &state, "", Some("16")).unwrap();
 	assert_eq!(
 		second["results"].as_array().unwrap().len(),
-		catalog.len() - SEARCH_PAGE_SIZE
+		SEARCH_PAGE_SIZE
 	);
-	assert_eq!(second["truncated"], false);
+	assert_eq!(second["truncated"], true);
+	assert_eq!(second["next_cursor"], "32");
+	let last = search(&catalog, &state, "", Some("32")).unwrap();
+	assert_eq!(last["truncated"], false);
+	assert_eq!(last["next_cursor"], Value::Null);
+	let all = [&first, &second, &last]
+		.into_iter()
+		.flat_map(|page| page["results"].as_array().unwrap())
+		.map(|row| row["alias"].as_str().unwrap())
+		.collect::<Vec<_>>();
+	assert_eq!(
+		all,
+		catalog
+			.iter()
+			.map(|item| item.alias.as_str())
+			.collect::<Vec<_>>()
+	);
 	assert!(search(&catalog, &state, "", Some("x")).is_err());
 	assert!(search(&catalog, &state, "", Some("999")).is_err());
 	assert!(

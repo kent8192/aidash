@@ -40,6 +40,7 @@ pub mod notice;
 pub mod oauth_connections;
 pub mod offering;
 pub mod outages;
+pub mod peer_wait;
 pub mod plan_connections;
 pub mod preview;
 pub mod projection;
@@ -125,7 +126,13 @@ pub use external_operations::ExternalOperation;
 pub use ids::{ArtifactId, CandidateId, ExecutionGeneration, RunId, TaskId, TenantId, WorkspaceId};
 pub use judgment::JudgmentAttempt;
 pub use message::{BoardEntry, BoardEntryKind, Message};
-pub use notice::{Notice, RunInbox};
+pub use notice::{
+	Notice, NoticeDeliveryState, NoticePriority, RunInbox, TurnNoticeBudget, UrgentIndicator,
+};
+pub use peer_wait::{
+	PeerWait, PeerWaitCondition, PeerWaitOutcome, PeerWaitRefusal, PeerWaitRegistration,
+	PeerWaitResolution,
+};
 pub use run_activity::{HarnessKind, RunActivity, RunActivityContent, RunActivityKind};
 pub use run_alert::{RunAlert, RunAlertKind, RunAlertTracker, RunCondition, RunWaitDetail};
 pub use scratch::{ScratchCheckpoint, ScratchSpace};

@@ -173,6 +173,10 @@ fn a_question_of_the_judge_waits_until_somebody_answers_it() {
 fn a_question_of_an_agent_waits_until_its_run_goes_on() {
 	let mut work = Work::new();
 	let question = NewMessage {
+		recipient_run_ids: vec![],
+		priority: Default::default(),
+		reason: None,
+		task_seq: 0,
 		id: Uuid::new_v4().into(),
 		reply_to: None,
 		board_kind: Some(BoardEntryKind::Question),

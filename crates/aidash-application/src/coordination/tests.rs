@@ -25,6 +25,8 @@ use serde_json::json;
 
 mod engines;
 mod monitoring;
+mod notices;
+mod peer_wait;
 mod spending;
 mod wakeups;
 
@@ -436,6 +438,10 @@ fn a_reply_is_both_a_turn_notice_and_the_same_searchable_message() {
 	let (mut ws, runs) = participants(2, NOW);
 	let (a, b) = (runs[0], runs[1]);
 	let post = |body: &str, reply_to, board_kind| NewMessage {
+		recipient_run_ids: vec![],
+		priority: Default::default(),
+		reason: None,
+		task_seq: 0,
 		id: Uuid::new_v4().into(),
 		reply_to,
 		board_kind,

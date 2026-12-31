@@ -44,6 +44,8 @@ impl From<BuiltinTool> for ToolKind {
 			Tool::WebRequest | Tool::OutboundGet | Tool::ResearchFetch => Self::Fetch,
 			Tool::MessagePost
 			| Tool::MessageRead
+			| Tool::PeerWait
+			| Tool::ParticipantList
 			| Tool::TaskWait
 			| Tool::WorkClaim
 			| Tool::WorkClaimRenew

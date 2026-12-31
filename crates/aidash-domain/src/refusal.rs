@@ -46,6 +46,7 @@ work_refusals! {
 	Specialist(crate::task::specialist::SpecialistRefusal),
 	Artifact(crate::artifact::ArtifactRefusal),
 	Message(crate::message::MessageRefusal),
+	PeerWait(crate::peer_wait::PeerWaitRefusal),
 	Claim(crate::work_claims::ClaimRefusal),
 	Consent(crate::consent::ConsentRefusal),
 	Operation(crate::external_operations::OperationRefusal),

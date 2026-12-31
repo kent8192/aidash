@@ -184,3 +184,34 @@ pub trait Credentials: Send + Sync {
 pub trait DeploymentObserver: Send + Sync {
 	async fn observe(&self) -> Result<aidash_domain::deployment::DeploymentInventory>;
 }
+
+/// Post-commit hints only. The adapter scopes subjects to a deployment, namespace and Cell.
+/// Receivers re-read the committed rows with current access before acting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CoreNatsSignal {
+	RunNews {
+		workspace_id: WorkspaceId,
+		task_id: aidash_domain::TaskId,
+		run_id: aidash_domain::RunId,
+		notice_id: Option<aidash_domain::ids::NoticeId>,
+	},
+	WorkReady {
+		workspace_id: WorkspaceId,
+		task_id: Option<aidash_domain::TaskId>,
+	},
+	DemandChanged {
+		workspace_id: WorkspaceId,
+	},
+	Enforcement {
+		workspace_id: WorkspaceId,
+		task_id: Option<aidash_domain::TaskId>,
+		run_id: Option<aidash_domain::RunId>,
+	},
+}
+
+/// Optional optimization. Failure cannot roll back a commit or replace periodic recovery.
+#[async_trait]
+pub trait SignalPublisher: Send + Sync {
+	async fn publish(&self, outside: &mut OutsideTx, signal: CoreNatsSignal) -> Result<()>;
+}

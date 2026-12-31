@@ -100,12 +100,15 @@ impl WorkspaceState {
 		now: DateTime<Utc>,
 	) -> Result<RunAuthority> {
 		let run = self.check_access(task, id)?;
+		let peer = run.wait_reason == Some(aidash_domain::WaitReason::Peer);
 		let is_over = self.wait_is_over(self.task(task)?, run, now).is_some();
 		let state = self.task_mut(task)?;
 		if state.busy(id, now) >= usize::from(state.task.max_concurrency) {
 			return Err(Error::Conflict("No free Task Slot".into()));
 		}
-		if is_over {
+		if peer && is_over {
+			state.resolve_peer_waits(now)?;
+		} else if is_over {
 			state.wake(id, now)?;
 		}
 		let run = state.runs.get_mut(&id).ok_or_else(|| missing("Run"))?;
@@ -214,7 +217,7 @@ impl WorkspaceState {
 			.ok_or_else(|| missing("Run"))?;
 		run.stop();
 		state.cleanup(auth.run_id, now);
-		Ok(())
+		state.resolve_peer_waits(now)
 	}
 	pub fn create_specialist(
 		&mut self,
@@ -334,6 +337,7 @@ impl WorkspaceState {
 		if state.task.status != TaskStatus::Active {
 			return Ok(());
 		}
+		state.resolve_peer_waits(now)?;
 		state.schedule_judge(now)?;
 		let runs = state.runs.values().cloned().collect::<Vec<_>>();
 		match help::next_after_leaving(
@@ -365,11 +369,7 @@ impl TaskState {
 		self.inboxes
 			.get_mut(&id)
 			.ok_or_else(|| missing("Run inbox"))?
-			.receive(Notice {
-				id: Uuid::new_v4().into(),
-				kind,
-				created_at: now,
-			});
+			.receive(Notice::new(Uuid::new_v4().into(), kind, now));
 		Ok(())
 	}
 	pub(super) fn cleanup(&mut self, id: RunId, now: DateTime<Utc>) {

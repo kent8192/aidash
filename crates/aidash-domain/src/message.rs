@@ -5,8 +5,9 @@
 //! names. It keeps no state of its own, so it cannot disagree with the conversation.
 use crate::artifact::{Artifact, ArtifactVersionRef, require_published};
 use crate::candidate::CompletionCandidate;
-use crate::ids::{ClaimId, IdentityId, MessageId, RunId, TaskId, WorkspaceId};
+use crate::ids::{ClaimId, GoalRevision, IdentityId, MessageId, RunId, TaskId, WorkspaceId};
 use crate::judgment::Defect;
+use crate::notice::NoticePriority;
 use crate::task::{Actor, Goal, Task};
 use crate::text::{refusals, text_enum};
 use crate::work_claims::{ClaimState, WorkClaim};
@@ -57,6 +58,20 @@ impl BoardEntryKind {
 refusals! {
 	/// Why a Message was not posted.
 	pub enum MessageRefusal {
+		RecipientLeft { run_id: RunId } => (
+			"recipient_left", FailsAgain, "The addressed Run has left the Task ({run_id}). Choose a current Participant."
+		),
+		RecipientNotParticipant { run_id: RunId } => (
+			"recipient_not_participant", FailsAgain, "Run {run_id} is not a Participant of this Task."
+		),
+		SelfRecipient => ("self_recipient", FailsAgain, "A Run cannot address itself."),
+		UrgentRequiresSingleRecipient => (
+			"urgent_requires_single_recipient", FailsAgain,
+			"Only the Requester and Aidash can send an urgent Message without exactly one recipient Run."
+		),
+		UrgentRequiresReason => (
+			"urgent_requires_reason", FailsAgain, "Give a reason for the urgent Message."
+		),
 		KindIsAidashs => (
 			"board_kind_not_open", FailsAgain,
 			"Aidash itself posts this kind of Board entry when it happens."
@@ -80,10 +95,21 @@ pub enum Author {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Message {
 	pub id: MessageId,
+	#[serde(default)]
+	pub recipient_run_ids: Vec<RunId>,
+	#[serde(default)]
+	pub priority: NoticePriority,
+	#[serde(default)]
+	pub reason: Option<String>,
+	/// Assigned by the Task at commit. Zero on unsequenced input.
+	#[serde(default)]
+	pub task_seq: u64,
 	pub workspace_id: WorkspaceId,
 	pub task_id: TaskId,
 	#[serde(flatten)]
 	pub author: Author,
+	#[serde(default)]
+	pub goal_revision: Option<GoalRevision>,
 	pub reply_to_id: Option<MessageId>,
 	/// Set for a Message the Board shows.
 	pub board_kind: Option<BoardEntryKind>,
@@ -94,9 +120,18 @@ pub struct Message {
 }
 
 /// What a person or a participant writes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NewMessage {
 	pub id: MessageId,
+	#[serde(default)]
+	pub recipient_run_ids: Vec<RunId>,
+	#[serde(default)]
+	pub priority: NoticePriority,
+	#[serde(default)]
+	pub reason: Option<String>,
+	/// Assigned by the Task at commit. Zero on unsequenced input.
+	#[serde(default)]
+	pub task_seq: u64,
 	pub reply_to: Option<MessageId>,
 	pub board_kind: Option<BoardEntryKind>,
 	pub body: String,
@@ -119,6 +154,22 @@ impl Author {
 }
 
 impl Message {
+	/// Compare the original content, since distinct Messages can share an excerpt.
+	pub fn same_cause(&self, other: &Self) -> bool {
+		self.task_id == other.task_id
+			&& self.workspace_id == other.workspace_id
+			&& self.author == other.author
+			&& self.body == other.body
+			&& self.reason == other.reason
+			&& self.board_kind == other.board_kind
+			&& self.goal_revision == other.goal_revision
+			&& self.artifact_refs == other.artifact_refs
+			&& self.claim_id == other.claim_id
+			&& self.reply_to_id == other.reply_to_id
+			&& self.recipient_run_ids == other.recipient_run_ids
+			&& self.priority == other.priority
+	}
+
 	/// `replied_to` is the Message that `new.reply_to` names, and `published` the versions it may
 	/// refer to.
 	pub fn post(
@@ -130,6 +181,30 @@ impl Message {
 		now: DateTime<Utc>,
 	) -> Result<Self> {
 		let author = Author::of(by, task, now)?;
+		let mut recipients = new.recipient_run_ids;
+		let mut seen = BTreeSet::new();
+		recipients.retain(|id| seen.insert(*id));
+		let reply_run = replied_to.and_then(|m| match m.author {
+			Author::Run(id) => Some(id),
+			_ => None,
+		});
+		if let Author::Run(sender) = author
+			&& (seen.contains(&sender) || reply_run == Some(sender))
+		{
+			return Err(MessageRefusal::SelfRecipient.into());
+		}
+		if new.priority == NoticePriority::Urgent
+			&& author != Author::Person(task.requester_identity_id)
+		{
+			if recipients.len() != 1 || reply_run.is_some_and(|id| !seen.contains(&id)) {
+				return Err(MessageRefusal::UrgentRequiresSingleRecipient.into());
+			}
+			if matches!(author, Author::Run(_))
+				&& new.reason.as_deref().is_none_or(|s| s.trim().is_empty())
+			{
+				return Err(MessageRefusal::UrgentRequiresReason.into());
+			}
+		}
 		if new.body.trim().is_empty()
 			|| new.body.chars().count() > MAX_MESSAGE_CHARS
 			|| new.artifact_refs.len() > MAX_REFERENCES
@@ -154,6 +229,11 @@ impl Message {
 		require_published(&new.artifact_refs, task, published)?;
 		Ok(Self {
 			id: new.id,
+			recipient_run_ids: recipients,
+			priority: new.priority,
+			reason: new.reason,
+			task_seq: new.task_seq,
+			goal_revision: None,
 			workspace_id: task.workspace_id,
 			task_id: task.id,
 			author,
@@ -178,6 +258,11 @@ impl Message {
 			workspace_id: task.workspace_id,
 			task_id: task.id,
 			author: Author::System,
+			recipient_run_ids: vec![],
+			priority: Default::default(),
+			reason: None,
+			task_seq: 0,
+			goal_revision: None,
 			reply_to_id: None,
 			board_kind: Some(kind),
 			body,
@@ -240,7 +325,8 @@ impl Message {
 
 	pub fn of_goal(id: MessageId, task: &Task, goal: &Goal) -> Self {
 		Self {
-			author: Author::Person(goal.agreed_by),
+			goal_revision: Some(goal.revision),
+			priority: NoticePriority::Urgent,
 			..Self::from_aidash(
 				id,
 				task,
@@ -251,7 +337,7 @@ impl Message {
 		}
 	}
 
-	/// The Runs and people it addresses, each written as `@` and an id.
+	/// Literal text references only. Never route a Notice using `@` and an id.
 	pub fn mentions(&self) -> BTreeSet<Uuid> {
 		self.body
 			.split('@')
@@ -335,7 +421,7 @@ pub fn board(
 				.unwrap_or(0),
 		})
 		.collect();
-	entries.sort_by_key(|e| (e.message.created_at, e.message.id));
+	entries.sort_by_key(|e| (e.message.task_seq, e.message.created_at, e.message.id));
 	entries
 }
 
@@ -351,6 +437,11 @@ mod tests {
 			workspace_id: WorkspaceId::new(Uuid::from_u128(2)),
 			task_id: TaskId::new(Uuid::from_u128(3)),
 			author: Author::System,
+			recipient_run_ids: vec![],
+			priority: Default::default(),
+			reason: None,
+			task_seq: 0,
+			goal_revision: None,
 			reply_to_id: None,
 			board_kind: None,
 			body,

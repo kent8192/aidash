@@ -571,8 +571,10 @@ fn a_notice_during_a_call_reaches_the_next_turn_separately_even_after_recovery()
 	use crate::message::BoardEntryKind;
 	use crate::notice::{BoardSummary, TurnNotice};
 	let notice = TurnNotice {
+		urgent_indicator: None,
 		notices: vec![],
 		board: Some(BoardSummary {
+			latest_question_ids: vec![],
 			by_kind: [(BoardEntryKind::Finding, 1)].into(),
 			latest: vec![uuid::Uuid::from_u128(5).into()],
 		}),

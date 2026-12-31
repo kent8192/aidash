@@ -41,6 +41,10 @@ fn domain_shared_task_lifecycle_tests() {
 	);
 	let handover = Message::post(
 		NewMessage {
+			recipient_run_ids: vec![],
+			priority: Default::default(),
+			reason: None,
+			task_seq: 0,
 			id: id(0x40),
 			reply_to: None,
 			board_kind: Some(BoardEntryKind::Handover),

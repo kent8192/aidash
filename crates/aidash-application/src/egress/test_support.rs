@@ -554,6 +554,9 @@ mod tests {
 			lease_expires_at: Some(now + Duration::minutes(1)),
 			last_progress_at: now,
 			stall_warned_at: None,
+			stall_paused_at: None,
+			peer_wait: None,
+			peer_wait_history: Default::default(),
 			scratch_checkpoint_id: None,
 			scratch_gap_detected: false,
 		};
