@@ -59,10 +59,10 @@ COMPARISON_AGENT_FIELDS = ("projection_version", "prompt_cache", "exposure", "ha
 # need, and the deferred@1 exposure builtins (crates/aidash-domain/src/registry/bindings.rs,
 # exposure.rs `default_tools` and `skill_support_tools`). test_fixed_task_evaluation.py checks
 # them against the Rust lists.
-DEFAULT_TOOLS = ("connection_request", "thread_observe", "thread_search", "task_wait", "file_search",
-                 "drive_search", "drive_copy", "file_read", "task_create", "task_delegate", "agent_discover", "deliverable_note",
-                 "thread_message", "attachment_copy",
-                 "duty_create", "duty_list", "duty_update", "duty_delete", "skill_asset_read")
+DEFAULT_TOOLS = ("message_search", "task_wait", "work_claim", "work_claim_renew", "work_claim_release",
+                 "help_request", "agent_discover", "specialist_create", "artifact_publish", "goal_propose",
+                 "connection_request", "memory_lookup", "plugin_check", "duty_create", "duty_list", "duty_update",
+                 "file_search", "file_import", "file_read", "skill_asset_read")
 # `Failure::label` (crates/aidash-domain/src/context/recovery.rs): why a Run's context pause was recorded.
 CONTEXT_REASONS = ("source_selection_unavailable", "source_selection_forbidden", "source_selection_unapproved",
                    "source_selection_calls_exhausted", "context_unreducible", "decider_unapproved",
