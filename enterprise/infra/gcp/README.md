@@ -823,7 +823,7 @@ The descriptor creates no KMS/IAM resources and does not reuse capability/broker
 keys. Actual metadata-token signing and rollover acceptance still require those
 resources and live verification. GCP Environment kinds remain unchanged and do
 not provision Dedicated deployments. Use the [generic chart's Dedicated
-configuration](../../deploy/helm/aidash/README.md#deployment-offering-and-initial-kms-key)
+configuration](../../../deploy/helm/aidash/README.md#deployment-offering-and-initial-kms-key)
 with a separate Deployment identity, namespace and database for Dedicated.
 
 ## GCIP sign-in

@@ -162,7 +162,6 @@ async fn execute() -> Result<()> {
 			issuer.ok_or_else(|| Error::Invalid("issuer-only requires issuer file".into()))?;
 		return Ok(tokio::signal::ctrl_c().await?);
 	}
-	database::verify_clean_or_compatible_database(url).await?;
 	workload::wait_for_database(url, &issuer).await?;
 	if command == "preview-gateway" {
 		let (sender, receiver) = watch::channel(false);

@@ -338,8 +338,16 @@ pub(crate) async fn prepare_migration(settings: &ProjectSettings) -> Result<Opti
 	}))))
 }
 
+/// Wait until PostgreSQL has every migration of this release, and refuse the database of
+/// another installation. Without an issuer nothing depends on this process, so it ends instead.
 pub(crate) async fn wait_for_database(url: &str, issuer: &Option<Server>) -> Result<()> {
 	let roots = super::roots();
+	// PostgreSQL starts only after this issuer has given it a certificate.
+	while issuer.is_some() && !crate::database::workload::reachable(url).await? {
+		tracing::warn!("Workload issuer is serving while PostgreSQL starts");
+		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+	}
+	crate::database::verify_clean_or_compatible_database(url).await?;
 	if issuer.is_none() {
 		return super::migrations::ledger_status(url, &roots)
 			.await?
@@ -379,6 +387,27 @@ mod tests {
 			.await
 			.unwrap();
 		assert!(reports.next().is_none());
+	}
+
+	/// PostgreSQL gets its certificate from the server's issuer. A server that ended
+	/// before PostgreSQL answers would keep both of them down.
+	#[tokio::test]
+	async fn only_a_server_with_an_issuer_waits_for_postgresql_to_start() {
+		let closed = std::net::TcpListener::bind("127.0.0.1:0")
+			.unwrap()
+			.local_addr()
+			.unwrap();
+		let database = aidash_test_infra::postgres::shared_fast_postgres_url().await;
+		let mut url = reqwest::Url::parse(&database).unwrap();
+		url.set_port(Some(closed.port())).unwrap();
+		let issuer = Some(Server(tokio::spawn(std::future::pending())));
+		let second = std::time::Duration::from_secs(1);
+		assert!(
+			tokio::time::timeout(second, wait_for_database(url.as_str(), &issuer))
+				.await
+				.is_err()
+		);
+		assert!(wait_for_database(url.as_str(), &None).await.is_err());
 	}
 
 	#[tokio::test]
