@@ -169,6 +169,7 @@ export function badgeOf(look: Look): Badge | null {
     case "artifact":
       return look.delivered ? "check" : null;
     case "task":
+      return look.moment === "completed" ? "check" : null;
     case "person":
     case "claim":
     case "crowd":

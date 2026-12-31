@@ -467,6 +467,22 @@ test.describe("the graph of a Task that ended", () => {
     await expect(control(page, "1x")).toHaveAttribute("aria-pressed", "true");
   });
 
+  test("marks the Task as completed only from its end on", async ({ page }) => {
+    const hub = graph(page).locator(".figure.task");
+    await expect(hub).toHaveClass(/\bcompleted\b/);
+    await expect(hub.locator(".badge")).toHaveClass(/\bis-check\b/);
+    await playback(page)
+      .getByRole("button", { name: "Goal", exact: true })
+      .click();
+    await expect(hub).toHaveClass(/\b(working|quiet)\b/);
+    await expect(hub).not.toHaveClass(/\bcompleted\b/);
+    await expect(hub.locator(".badge")).toBeHidden();
+    // The Task as it is now stays in sight while its past is replayed.
+    await expect(
+      page.getByRole("region", { name: "Task completion summary" }),
+    ).toBeVisible();
+  });
+
   test("runs faster at 60x than at 1x", async ({ page }) => {
     const covered = async (speed: string) => {
       await playback(page)

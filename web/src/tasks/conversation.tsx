@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, SendHorizontal, X } from "lucide-react";
+import { ArrowDown, CheckCircle2, SendHorizontal, X } from "lucide-react";
 import {
   useCallback,
   useLayoutEffect,
@@ -21,11 +21,13 @@ import { Kbd } from "../components/ui/kbd";
 import { NativeSelect } from "../components/ui/native-select";
 import { Textarea } from "../components/ui/textarea";
 import { formatDateTime } from "../format";
+import { cn } from "../lib/utils";
 import { localized, useCopy, useI18n } from "../ui";
 import { useWorkspace } from "../workspaces/context";
 import { AttentionCards } from "./attention";
 import { countKinds, shownMessages, type Shown } from "./board-model";
 import { HeldClaims } from "./claims";
+import { CompletedBanner } from "./completed-banner";
 import { useTask } from "./context";
 import {
   composeMessage,
@@ -63,6 +65,8 @@ const text = localized(
     nextTurn: "Delivered to Agents on their next turn.",
     ended:
       "This Task is closed — new messages can't be posted. Start a new Task to continue.",
+    completedFooter:
+      "This Task is complete. Start a new Task if you'd like to build on this result.",
   },
   {
     label: "タスク会話",
@@ -90,6 +94,8 @@ const text = localized(
     nextTurn: "エージェントには次のターンで通知されます。",
     ended:
       "このタスクは終了しているためメッセージを送信できません。続ける場合は新規タスクを作成してください。",
+    completedFooter:
+      "このタスクは完了しました。この結果をもとに続ける場合は新規タスクを作成してください。",
   },
 );
 
@@ -109,6 +115,7 @@ export function ConversationView({
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { task, open } = useTask();
+  const completed = task.status === "completed";
   const query = useQuery({
     ...queries.messages(workspace.id, task.id, open),
     enabled: active,
@@ -155,6 +162,7 @@ export function ConversationView({
   return (
     <>
       <ShownBar messages={messages ?? []} shown={shown} show={setShown} />
+      {active && <CompletedBanner />}
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
           ref={scroller}
@@ -234,7 +242,14 @@ export function ConversationView({
         )}
       </div>
       <AttentionCards named={named} />
-      <div className="shrink-0 border-t border-border bg-surface px-4 py-3 md:px-6">
+      <div
+        className={cn(
+          "shrink-0 border-t px-4 py-3 md:px-6",
+          completed
+            ? "border-success/30 bg-success-soft/60"
+            : "border-border bg-surface",
+        )}
+      >
         {open ? (
           <Composer
             input={composer}
@@ -242,6 +257,14 @@ export function ConversationView({
             stopReplying={() => setReplyTo(undefined)}
             sent={() => setAtEnd(true)}
           />
+        ) : completed ? (
+          <Hint className="flex items-start gap-2 text-foreground">
+            <CheckCircle2
+              aria-hidden
+              className="mt-0.5 size-4 shrink-0 text-success"
+            />
+            {copy.completedFooter}
+          </Hint>
         ) : (
           <Hint>{copy.ended}</Hint>
         )}

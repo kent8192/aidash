@@ -626,6 +626,12 @@ test("a state is never told by its colour alone", () => {
       replaced: null,
     });
   assert.equal(badgeOf(judged("adopted", { verdict: "accepted" })), "check");
+  const hub = (moment) => badgeOf({ kind: "task", moment, goal: 1 });
+  assert.deepEqual(["completed", "stopped", "working"].map(hub), [
+    "check",
+    null,
+    null,
+  ]);
   assert.equal(
     badgeOf(judged("adopted", { verdict: "defect_reported" })),
     "cross",

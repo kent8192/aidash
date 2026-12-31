@@ -1,6 +1,6 @@
 /** The list of Tasks, and how a request becomes one. */
 import type { Page } from "@playwright/test";
-import { busyTask, criticId } from "../busy-task.ts";
+import { busyTask, criticId, endTask } from "../busy-task.ts";
 import {
   agentId,
   consent,
@@ -13,6 +13,7 @@ import {
   run,
   sharedId,
   sharedTenant,
+  taskId,
   uuid,
 } from "../workspace-data.ts";
 import { expect, sentTo, test } from "../workspace-fixture.ts";
@@ -512,4 +513,124 @@ test("the newest work of many Runs still answers at once", async ({
   );
   await page.goto(`${tasks}?new=true`);
   await expect(summary(page)).toContainText(/^Reader\s*3 initial/);
+});
+
+const completion = {
+  "en-US": {
+    region: "Task completion summary",
+    title: "Task completed — Goal verified",
+    ended: /^Completed .*\d/,
+    footer: /^This Task is complete\./,
+    closed: /This Task is closed/,
+    answer: "View final answer",
+    dialog: "Accepted Deliverable",
+    another: "New Task",
+    activity: "Activity",
+    conversation: "Conversation",
+    runs: "Runs",
+  },
+  "ja-JP": {
+    region: "タスク完了サマリー",
+    title: "タスク完了 — ゴール達成が確認されました",
+    ended: /\d.* 完了$/,
+    footer: /^このタスクは完了しました。/,
+    closed: /このタスクは終了しているため/,
+    answer: "最終回答を表示",
+    dialog: "採用された最終成果物",
+    another: "新規タスクを作成",
+    activity: "アクティビティ",
+    conversation: "会話",
+    runs: "Run の一覧",
+  },
+};
+for (const [locale, copy] of Object.entries(completion))
+  test(`a completed Task says so wherever one looks (${locale})`, async ({
+    page,
+    world,
+  }) => {
+    await page.addInitScript(
+      (value) => localStorage.setItem("aidash-locale", value),
+      locale,
+    );
+    endTask(busyTask(world));
+    await page.goto(`${tasks}/${taskId}`);
+    const banner = page.getByRole("region", { name: copy.region });
+    const complete = async () => {
+      await expect(banner).toBeInViewport({ ratio: 1 });
+      await expect(
+        banner.getByRole("heading", { name: copy.title }),
+      ).toBeVisible();
+      await expect(banner.getByRole("time")).toHaveText(copy.ended);
+      await banner.getByRole("button", { name: "comparison.md v2" }).click();
+      const viewer = page.getByRole("dialog", { name: "comparison.md" });
+      await expect(viewer).toContainText("The second paper has the best");
+      await page.keyboard.press("Escape");
+      await banner.getByRole("button", { name: copy.answer }).click();
+      const answer = page.getByRole("dialog", { name: copy.dialog });
+      await expect(answer).toContainText("The second paper has the best");
+      await page.keyboard.press("Escape");
+      await expect(answer).toHaveCount(0);
+    };
+    await complete();
+    await expect(page.getByText(copy.footer)).toBeVisible();
+    await expect(page.getByText(copy.closed)).toHaveCount(0);
+
+    await page.getByRole("tab", { name: copy.activity }).click();
+    await expect(page.locator(".task-graph")).toBeVisible();
+    await complete();
+    await page.getByRole("button", { name: copy.runs, exact: true }).click();
+    await expect(page.locator(".task-graph")).toHaveCount(0);
+    await complete();
+
+    await banner.getByRole("link", { name: copy.another }).click();
+    await expect(page).toHaveURL(new RegExp(`${tasks}\\?new=true$`));
+  });
+
+for (const status of ["active", "stopped", "failed"] as const)
+  test(`a Task that is ${status} is not shown as completed`, async ({
+    page,
+    world,
+  }) => {
+    const shelf = busyTask(world);
+    shelf.tasks[0].status = status;
+    await page.goto(`${tasks}/${taskId}`);
+    const banner = page.getByRole("region", {
+      name: "Task completion summary",
+    });
+    const closed = page.getByText(/This Task is closed/);
+    if (status === "active")
+      await expect(
+        page.getByRole("textbox", { name: "Message" }),
+      ).toBeVisible();
+    else await expect(closed).toBeVisible();
+    await expect(page.getByText(/^This Task is complete\./)).toHaveCount(0);
+    await expect(banner).toHaveCount(0);
+    await page.getByRole("tab", { name: "Activity" }).click();
+    await expect(page.locator(".task-graph .task")).toBeVisible();
+    await expect(page.locator(".task-graph .task")).not.toHaveClass(
+      /\bcompleted\b/,
+    );
+    await expect(banner).toHaveCount(0);
+    await page.getByRole("button", { name: "Runs", exact: true }).click();
+    await expect(
+      page.getByRole("region", { name: "Run Kanban board" }),
+    ).toBeVisible();
+    await expect(banner).toHaveCount(0);
+  });
+
+test("on a phone the completion leaves room for the conversation", async ({
+  page,
+  world,
+}) => {
+  endTask(busyTask(world));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${tasks}/${taskId}`);
+  const banner = page.getByRole("region", { name: "Task completion summary" });
+  await expect(
+    banner.getByRole("button", { name: "View final answer" }),
+  ).toBeInViewport();
+  expect((await banner.boundingBox())!.height).toBeLessThan(844 / 3);
+  expect(
+    await banner.evaluate((box) => box.scrollWidth <= box.clientWidth),
+  ).toBe(true);
 });

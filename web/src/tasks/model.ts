@@ -3,6 +3,7 @@ import type {
   Agent,
   CompletionCandidate,
   GoalRevision,
+  Judgment,
   MonitoringRunLink,
   NewTask,
   RunWaitDetail,
@@ -174,6 +175,23 @@ export function deliverableOf(
       (candidate) => candidate.id === task.deliverable_candidate_id,
     ) ?? null
   );
+}
+
+/**
+ * When the Task ended; `null` while it is open. The Task itself does not say,
+ * and may still be updated later, so the judgment that completed it counts.
+ */
+export function endedAt(
+  task: Pick<Task, "status" | "deliverable_candidate_id" | "updated_at">,
+  judgments: readonly Judgment[],
+): string | null {
+  if (isOpen(task)) return null;
+  const accepted = judgments.find(
+    ({ candidate_id, verdict }) =>
+      candidate_id === task.deliverable_candidate_id &&
+      verdict?.verdict === "accepted",
+  );
+  return accepted?.settled_at ?? task.updated_at;
 }
 
 export type ScratchState = "fresh" | "checkpointed" | "gap";

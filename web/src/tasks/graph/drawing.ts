@@ -174,7 +174,11 @@ export function drawFigure(
     .attr("rx", part === "task" ? HUB_CORNER + 5 : 10);
   const badge = add("g", "badge").attr(
     "transform",
-    part === "artifact" ? "translate(10,-12)" : "translate(12,-12)",
+    part === "task"
+      ? `translate(${box.w / 2 - 3},${3 - box.h / 2}) scale(1.6)`
+      : part === "artifact"
+        ? "translate(10,-12)"
+        : "translate(12,-12)",
   );
   badge
     .append("rect")
