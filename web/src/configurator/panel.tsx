@@ -17,7 +17,7 @@ type Panel = {
 };
 
 /**
- * The Tenant Configurator beside whatever is open, so that what it changes
+ * The Tenant Configurator beside the Registry, so that what it changes
  * shows there at once. Without the room for both it covers the screen.
  */
 export function ConfiguratorPanel(panel: Panel) {

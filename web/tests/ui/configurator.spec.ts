@@ -1,16 +1,17 @@
 /** The Tenant Configurator: a stream beside the screen it changes. */
 import type { Page } from "@playwright/test";
+import { busyTask } from "../busy-task.ts";
 import { restrictedId } from "../furnished-world.ts";
 import {
   administrator,
   connection,
   duty,
   member,
-  personalId,
   personalTenant,
   sharedId,
   sharedTenant,
   skill,
+  taskId,
   uuid,
 } from "../workspace-data.ts";
 import { catchUp, expect, sentTo, test } from "../workspace-fixture.ts";
@@ -241,7 +242,10 @@ test("where only the operator can pay, nobody is sent to connect an account", as
 }) => {
   const own = world.registries[sharedTenant].configurator;
   own.accepts_accounts = false;
-  await page.goto(`/t/${sharedTenant}/settings?configurator=new`);
+  await page.goto(`/t/${sharedTenant}/settings`);
+  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+  await expect(page.getByLabel("Model", { exact: true })).toHaveCount(0);
+  await page.goto(opened);
   await expect(panel(page)).toContainText(
     "The server operator hasn't provided a model for the Configurator yet.",
   );
@@ -250,7 +254,6 @@ test("where only the operator can pay, nobody is sent to connect an account", as
       name: "Connect an account to use the Configurator",
     }),
   ).toHaveCount(0);
-  await expect(page.getByLabel("Model", { exact: true })).toHaveCount(0);
   own.lent = "House model";
   await catchUp(page);
   await expect(engineOf(page)).toHaveText("House model · Server operator");
@@ -514,7 +517,7 @@ test.describe("deleting for good", () => {
 test.describe("a Tenant where nothing can think yet", () => {
   test.use({ start: "personal" });
 
-  const home = `/w/${personalId}/tasks?configurator=new`;
+  const home = `/t/${personalTenant}/registry?configurator=new`;
   const setup = (page: Page) =>
     panel(page).getByRole("region", {
       name: "Connect an account to use the Configurator",
@@ -616,15 +619,19 @@ test.describe("a Tenant where nothing can think yet", () => {
   });
 });
 
-test("the panel opens and closes over any screen of the Tenant", async ({
-  page,
-}) => {
-  await page.goto(`/w/${sharedId}/duties`);
-  await page.getByRole("button", { name: "Tenant Configurator" }).click();
-  await expect(panel(page)).toBeVisible();
-  await page.getByRole("link", { name: "Library" }).click();
-  await expect(page).toHaveURL(/library/);
-  await expect(panel(page)).toBeVisible();
+/** Every route of the Configurator that the page has asked for. */
+const asked = (world: World) =>
+  [...world.reads.keys(), ...world.requests.map(({ route }) => route)].filter(
+    (route) => route.includes("/configurator/"),
+  );
+const button = (page: Page) =>
+  page.getByRole("button", { name: "Tenant Configurator" });
+
+test("the panel opens and closes on the Registry", async ({ page }) => {
+  await page.goto(`${registry}?kind=skills&item=${uuid(1)}`);
+  await button(page).click();
+  await expect(prompt(page)).toBeFocused();
+  await expect(page).toHaveURL(/configurator=/);
   await panel(page).getByRole("button", { name: "Close" }).click();
   await expect(panel(page)).toHaveCount(0);
   await expect(page).not.toHaveURL(/configurator/);
@@ -635,6 +642,78 @@ test("the panel opens and closes over any screen of the Tenant", async ({
   await expect(prompt(page)).toHaveValue("c");
   await prompt(page).press("Escape");
   await expect(panel(page)).toHaveCount(0);
+  await expect(page).not.toHaveURL(/configurator/);
+  // What the Registry shows stays as it was.
+  await expect(page).toHaveURL(/kind=skills/);
+  await expect(page).toHaveURL(new RegExp(`item=${uuid(1)}`));
+});
+
+for (const name of ["Tasks", "Library"])
+  test(`leaving the Registry for ${name} closes the panel`, async ({
+    page,
+  }) => {
+    await page.goto(opened);
+    await expect(panel(page)).toBeVisible();
+    await page
+      .getByRole("navigation", { name: "Primary navigation" })
+      .getByRole("link", { name, exact: true })
+      .click();
+    await expect(page.locator("#main h1")).toHaveText(name);
+    await expect(panel(page)).toHaveCount(0);
+    await expect(button(page)).toHaveCount(0);
+    await expect(page).not.toHaveURL(/configurator/);
+  });
+
+for (const [name, address] of Object.entries({
+  "the Tasks": `/w/${sharedId}/tasks`,
+  "one Task": `/w/${sharedId}/tasks/${taskId}`,
+  "the Tasks with a session in the address": `/w/${sharedId}/tasks?configurator=new`,
+  "one Task with a session in the address": `/w/${sharedId}/tasks/${taskId}?configurator=new`,
+  "the Inbox": "/inbox?configurator=new",
+  Duties: `/w/${sharedId}/duties?configurator=new`,
+  "the Library": `/w/${sharedId}/library?configurator=new`,
+  Monitoring: `/w/${sharedId}/monitoring?configurator=new`,
+  Spending: `/t/${sharedTenant}/spending?configurator=new`,
+  Settings: `/t/${sharedTenant}/settings?configurator=new`,
+}))
+  test(`${name}: no Configurator`, async ({ page, world }) => {
+    busyTask(world);
+    await page.goto(address);
+    await expect(page.locator("#main h1")).toBeVisible();
+    await expect(button(page)).toHaveCount(0);
+    await page.keyboard.press("c");
+    // The finder opens after the letter had its chance to open the panel.
+    await page.keyboard.press("ControlOrMeta+k");
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await expect(panel(page)).toHaveCount(0);
+    // The Settings hold the Model of the Configurator, and no session of it.
+    expect(asked(world)).toEqual(
+      name === "Settings"
+        ? ["GET /api/tenants/:tenant/configurator/status"]
+        : [],
+    );
+  });
+
+test("⌘K on a Task opens the Configurator on the Registry", async ({
+  page,
+  world,
+}) => {
+  busyTask(world);
+  await page.goto(`/w/${sharedId}/tasks/${taskId}`);
+  await expect(page.locator("#main h1")).toBeVisible();
+  // The panel settles on the latest session, so "latest" is only passed by.
+  const visited: string[] = [];
+  page.on("framenavigated", (frame) => visited.push(frame.url()));
+  await page.keyboard.press("ControlOrMeta+k");
+  await page
+    .getByRole("dialog")
+    .getByRole("link", { name: "Tenant Configurator" })
+    .click();
+  await expect(page.locator("#main h1")).toHaveText("Registry");
+  await expect(panel(page)).toBeVisible();
+  expect(
+    visited.some((url) => url.endsWith(`${registry}?configurator=latest`)),
+  ).toBe(true);
 });
 
 test("a Member has no Configurator", async ({ page, world }) => {

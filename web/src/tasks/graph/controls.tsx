@@ -75,9 +75,9 @@ export function Toolbar({
           </button>
         ))}
       </div>
-      <div className="ml-auto flex items-center gap-1">
-        <label className="mr-2 flex items-center gap-1.5 whitespace-nowrap text-xs text-faint">
-          {copy.wireFadeLabel}
+      <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
+        <label className="mr-2 flex min-w-0 items-center gap-1.5 whitespace-nowrap text-xs text-faint">
+          <span className="truncate">{copy.wireFadeLabel}</span>
           <NativeSelect
             aria-label={copy.wireFadeLabel}
             value={wireFade}

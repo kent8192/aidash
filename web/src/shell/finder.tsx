@@ -209,8 +209,9 @@ function Results({ text, close }: { text: string; close: () => void }) {
             name: copy.configurator,
             link: (
               <Link
-                to="."
-                search={(known) => ({ ...known, configurator: "latest" })}
+                to="/t/$tenant/registry"
+                params={{ tenant: tenant.id }}
+                search={{ configurator: "latest" }}
                 {...row}
               >
                 <MessageSquareCode aria-hidden />

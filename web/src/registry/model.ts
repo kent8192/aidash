@@ -191,6 +191,8 @@ export type RegistrySearch = {
   kind?: RegistryKind;
   /** The row that is open. */
   item?: string;
+  /** The Tenant Configurator beside the screen: a session of it, or none. */
+  configurator?: string;
 } & PluginSearch;
 export function registrySearch(
   search: Record<string, unknown>,
@@ -199,6 +201,8 @@ export function registrySearch(
   return {
     ...(kind && { kind }),
     ...(typeof search.item === "string" && { item: search.item }),
+    ...(typeof search.configurator === "string" &&
+      search.configurator !== "" && { configurator: search.configurator }),
     ...pluginSearch(search),
   };
 }

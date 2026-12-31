@@ -11,6 +11,7 @@ import {
   type ReactElement,
   useContext,
   type ReactNode,
+  type RefObject,
 } from "react";
 import en from "./locales/en-US.json";
 import ja from "./locales/ja-JP.json";
@@ -80,11 +81,14 @@ export function Modal({
   children,
   close,
   wide = false,
+  initialFocus,
 }: {
   title: string;
   children: ReactNode;
   close: () => void;
   wide?: boolean;
+  /** Gets the focus instead of the first thing that can. */
+  initialFocus?: RefObject<HTMLElement | null>;
 }) {
   const { t } = useI18n();
   return (
@@ -101,6 +105,11 @@ export function Modal({
         )}
         aria-describedby={undefined}
         closeLabel={t("close")}
+        onOpenAutoFocus={(event) => {
+          if (!initialFocus?.current) return;
+          event.preventDefault();
+          initialFocus.current.focus();
+        }}
       >
         <DialogHeader className="shrink-0">
           <DialogTitle>{title}</DialogTitle>

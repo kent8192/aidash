@@ -31,6 +31,8 @@ const said = (page: Page, text: string) =>
   log(page).getByRole("article").filter({ hasText: text });
 const box = (page: Page) => page.getByRole("textbox", { name: "Message" });
 const send = (page: Page) => page.getByRole("button", { name: /^Send/ });
+const suggestions = (page: Page) =>
+  page.getByRole("listbox", { name: "Mention suggestions" });
 const pane = (page: Page) =>
   page.getByRole("complementary", { name: "Goal, outcomes & usage" });
 const part = (page: Page, name: string) =>
@@ -61,13 +63,30 @@ test("people and Agents share one conversation", async ({ page, world }) => {
   await box(page).press("ControlOrMeta+Enter");
   await expect(said(page, "Please look at the sample sizes")).toHaveCount(1);
   await expect(box(page)).toHaveValue("");
-  const to = page.getByRole("combobox", { name: "Audience" });
-  await to.selectOption("@Critic (mention)");
-  await box(page).fill("Check table 2.");
-  await send(page).click();
+  // `@` lists who can be meant, and each letter narrows it.
+  await box(page).pressSequentially("@");
+  await expect(suggestions(page).getByRole("option")).toHaveText([
+    /^@Reader 1\s*Active$/,
+    /^@Reader 2\s*Active$/,
+    /^@Critic\s*Active$/,
+    /^@question\s*Ask all active Agents a question$/,
+    /^@everyone\s*Share an announcement on the Board$/,
+  ]);
+  await box(page).pressSequentially("cri");
+  await expect(suggestions(page).getByRole("option")).toHaveCount(1);
+  await box(page).press("Enter");
+  await expect(box(page)).toHaveValue("@Critic ");
+  await expect(suggestions(page)).toHaveCount(0);
+  await box(page).pressSequentially("Check table 2.");
+  await box(page).press("Enter");
   await expect(log(page)).toContainText("@Critic Check table 2.");
-  await to.selectOption("Everyone (question)");
-  await box(page).fill("Which paper is the newest?");
+  await expect(box(page)).toHaveValue("");
+  await box(page).pressSequentially("@que");
+  await box(page).press("Tab");
+  await expect(
+    page.getByRole("button", { name: "Ask as question" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await box(page).pressSequentially("Which paper is the newest?");
   await send(page).click();
   await expect(said(page, "Which paper is the newest?")).toContainText(
     "Question",
@@ -76,7 +95,9 @@ test("people and Agents share one conversation", async ({ page, world }) => {
     .getByRole("button", { name: "Reply to Critic" })
     .click();
   await expect(box(page)).toBeFocused();
-  await expect(to).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Ask as question" }),
+  ).toHaveCount(0);
   await box(page).fill("Good catch.");
   await send(page).click();
   await expect(said(page, "Good catch.")).toContainText(
@@ -98,6 +119,112 @@ test("people and Agents share one conversation", async ({ page, world }) => {
   );
   await catchUp(page);
   await expect(said(page, "Paper 2 is done.")).toBeInViewport();
+});
+
+test("the keyboard and the mouse both pick whom a message is for", async ({
+  page,
+  world,
+}) => {
+  const [task] = busyTask(world).tasks;
+  task.runs[1].phase = "stopped";
+  await page.goto(address);
+  const option = (name: string | RegExp) =>
+    suggestions(page).getByRole("option", { name });
+  // The button begins a word, wherever the caret is.
+  await box(page).fill("Hello");
+  await page.getByRole("button", { name: "Mention with @" }).click();
+  await expect(box(page)).toHaveValue("Hello @");
+  await expect(box(page)).toBeFocused();
+  // The arrows go round; the Run that ended comes last.
+  await expect(option(/^@Reader 1/)).toHaveAttribute("aria-selected", "true");
+  await box(page).press("ArrowUp");
+  await expect(option(/^@Reader 2\s*Inactive/)).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await box(page).press("ArrowDown");
+  await box(page).press("ArrowDown");
+  await box(page).press("Enter");
+  await expect(box(page)).toHaveValue("Hello @Critic ");
+  // Names with spaces narrow on, and Escape leaves the text as it is.
+  await box(page).pressSequentially("and @Reader ");
+  await expect(suggestions(page).getByRole("option")).toHaveCount(2);
+  await box(page).press("Escape");
+  await expect(suggestions(page)).toHaveCount(0);
+  await expect(box(page)).toHaveValue("Hello @Critic and @Reader ");
+  await box(page).press("Backspace");
+  await option(/^@Reader 1/).click();
+  await expect(box(page)).toHaveValue("Hello @Critic and @Reader 1 ");
+  await expect(box(page)).toBeFocused();
+  // Shift+Enter starts a line, and only Enter alone sends.
+  await box(page).press("Shift+Enter");
+  await box(page).pressSequentially("Compare notes.");
+  expect(sentTo(world, say)).toEqual([]);
+  await box(page).press("Enter");
+  await expect(box(page)).toHaveValue("");
+  // The same as a click: the next message is a question for all.
+  const question = page.getByRole("button", { name: "Ask as question" });
+  await question.click();
+  await expect(question).toHaveAttribute("aria-pressed", "true");
+  await box(page).fill("Anything open?");
+  await send(page).click();
+  await expect(said(page, "Anything open?")).toContainText("Question");
+  await expect(question).toHaveAttribute("aria-pressed", "false");
+  expect(sentTo(world, say)).toEqual([
+    { body: `Hello @${thirdRun} and @${firstRun} \nCompare notes.` },
+    { body: "Anything open?", board_kind: "question" },
+  ]);
+  // Every name in the conversation stands out as one.
+  await expect(
+    said(page, "Compare notes.").getByText("@Critic", { exact: true }),
+  ).toBeVisible();
+});
+
+test("in Japanese, @ finds Agents and both handles", async ({
+  page,
+  world,
+}) => {
+  busyTask(world);
+  await page.addInitScript(() =>
+    localStorage.setItem("aidash-locale", "ja-JP"),
+  );
+  await page.goto(address);
+  const input = page.getByRole("textbox", { name: "メッセージ" });
+  const options = page
+    .getByRole("listbox", { name: "メンション候補" })
+    .getByRole("option");
+  // Enter that ends a conversion belongs to the IME.
+  await input.fill("こんにちは");
+  await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await input.dispatchEvent("keydown", { key: "Enter", keyCode: 229 });
+  await expect(input).toHaveValue("こんにちは");
+  expect(sentTo(world, say)).toEqual([]);
+  await input.fill("@質");
+  await expect(options).toHaveText([/^@質問\s*稼働中の全エージェントに質問$/]);
+  await input.press("Enter");
+  await expect(input).toHaveValue("@質問 ");
+  await input.pressSequentially("最新の論文は？");
+  await input.press("Enter");
+  await expect(input).toHaveValue("");
+  await input.fill("@全");
+  await input.press("Enter");
+  await expect(input).toHaveValue("@全員 ");
+  await input.pressSequentially("休憩します");
+  await input.press("Enter");
+  await expect(input).toHaveValue("");
+  await input.fill("@Cri");
+  await expect(options).toHaveText([/^@Critic\s*稼働中$/]);
+  await input.press("Enter");
+  await input.pressSequentially("表 2 を確認して");
+  await input.press("Enter");
+  await expect(page.getByRole("log", { name: "タスク会話" })).toContainText(
+    "@Critic 表 2 を確認して",
+  );
+  expect(sentTo(world, say)).toEqual([
+    { body: "最新の論文は？", board_kind: "question" },
+    { body: "休憩します", board_kind: "announcement" },
+    { body: `@${thirdRun} 表 2 を確認して` },
+  ]);
 });
 
 test("the Board is the same conversation without the small talk", async ({
