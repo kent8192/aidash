@@ -23,6 +23,7 @@ use aidash_domain::{
 use chrono::Duration;
 use serde_json::json;
 
+mod corrections;
 mod engines;
 mod monitoring;
 mod notices;

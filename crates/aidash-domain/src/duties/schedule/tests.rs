@@ -297,3 +297,35 @@ fn jitter_is_hidden_bounded_and_stable() {
 		assert_eq!(jitter, jitter_seconds(id));
 	}
 }
+
+/// A stored interval that nobody may set any more never divides by zero or runs backwards.
+#[rstest]
+#[case::none(0)]
+#[case::backwards(-60)]
+#[case::more_than_a_year(MAX_INTERVAL_SECONDS + 1)]
+fn an_interval_is_between_one_second_and_one_year(#[case] every_seconds: i64) {
+	let now = at("2026-11-13T10:00:00Z");
+	let trigger = Schedule::Interval { every_seconds };
+	let timing = Timing {
+		trigger: Some(trigger.clone()),
+		anchor: now,
+		max_lateness_seconds: DEFAULT_MAX_LATENESS_SECONDS,
+	};
+	assert!(matches!(trigger.validate(now), Err(Error::Invalid(_))));
+	let next = trigger.next_after(now, now);
+	assert!(matches!(next, Err(Error::Invalid(_))));
+	let claimed = timing.claim(now, now + Duration::hours(1));
+	assert!(matches!(claimed, Err(Error::Invalid(_))));
+}
+
+/// Its trigger was taken away after the scheduler had read the Duty.
+#[rstest]
+fn a_duty_without_a_schedule_has_no_tick() {
+	let now = at("2026-11-13T10:00:00Z");
+	let timing = Timing {
+		trigger: None,
+		anchor: now,
+		max_lateness_seconds: DEFAULT_MAX_LATENESS_SECONDS,
+	};
+	assert_eq!(timing.claim(now, now).unwrap(), None);
+}

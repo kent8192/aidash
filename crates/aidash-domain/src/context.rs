@@ -1071,6 +1071,8 @@ pub mod recovery;
 pub mod summary;
 
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
 mod journal_tests;
 #[cfg(test)]
 mod page_images_tests;

@@ -193,3 +193,6 @@ pub struct Recall {
 	pub reason: String,
 	pub recalled_at: DateTime<Utc>,
 }
+
+#[cfg(test)]
+mod tests;

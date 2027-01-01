@@ -31,6 +31,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod interrupted;
+
 const HOST: &str = "api.anthropic.com";
 const LEASE: Duration = Duration::minutes(10);
 

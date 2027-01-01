@@ -385,6 +385,7 @@ pub async fn upload_missing(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	mod failures;
 
 	const ONE: WorkspaceId = WorkspaceId::new(uuid::Uuid::from_u128(1));
 	const TWO: WorkspaceId = WorkspaceId::new(uuid::Uuid::from_u128(2));

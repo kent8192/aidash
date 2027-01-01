@@ -190,3 +190,6 @@ pub(crate) async fn provision<'a>(
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+mod tests;

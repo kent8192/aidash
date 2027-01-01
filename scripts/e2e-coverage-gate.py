@@ -1,7 +1,8 @@
-"""Measure Rust line coverage from E2E test partitions alone and enforce a floor."""
+"""Measure Rust production lines covered by E2E tests, unit tests and their union."""
 
 import argparse
 import collections
+from dataclasses import dataclass
 from fnmatch import fnmatch
 import os
 import posixpath
@@ -149,45 +150,62 @@ def read_lcov(path, root, hits):
                 source = None
 
 
+@dataclass
+class Coverage:
+    total: int = 0
+    e2e: int = 0
+    unit: int = 0
+    combined: int = 0
+
+    def add(self, e2e, unit):
+        self.total += len(e2e.keys() | unit.keys())
+        e2e_hits = {line for line, count in e2e.items() if count > 0}
+        unit_hits = {line for line, count in unit.items() if count > 0}
+        self.e2e += len(e2e_hits)
+        self.unit += len(unit_hits)
+        self.combined += len(e2e_hits | unit_hits)
+
+
 def measure(parts, config, root=ROOT):
-    """Return (covered, total, per-component rows) for E2E partitions."""
-    unit = set(config["unit_partitions"])
+    """Count each (file, line) once, including lines linked by only one test group."""
+    unit_partitions = set(config["unit_partitions"])
     excludes = config.get("exclude", [])
-    every = collections.defaultdict(dict)
+    unit = collections.defaultdict(dict)
     e2e = collections.defaultdict(dict)
-    seen = set()
     for path in sorted(Path(parts).rglob("*.lcov")):
-        match = PARTITION_FILE.search(path.name)
+        match = PARTITION_FILE.fullmatch(path.name)
         if not match:
             raise ValueError(f"LCOV file is not named rust-<partition>-<shard>.lcov: {path}")
-        seen.add(match["partition"])
-        read_lcov(path, root, every)
-        if match["partition"] not in unit:
-            read_lcov(path, root, e2e)
-    if not seen - unit:
+        read_lcov(path, root, unit if match["partition"] in unit_partitions else e2e)
+    if not e2e:
         raise ValueError("No E2E partition LCOV files were found")
-    components = collections.defaultdict(lambda: [0, 0])
-    covered = total = 0
-    test_modules = test_module_files(every, root)
-    for source, lines in every.items():
+    if not unit and "combined_above" in config:
+        raise ValueError("No unit partition LCOV files were found")
+    components = collections.defaultdict(Coverage)
+    sources = e2e.keys() | unit.keys()
+    test_modules = test_module_files(sources, root)
+    for source in sorted(sources):
         if not in_scope(source, excludes):
             continue
         if source in test_modules or any(
             prefix.endswith("/") and source.startswith(prefix) for prefix in test_modules
         ):
             continue
-        reached = e2e.get(source, {})
         file = Path(root) / source
         if file.is_file():
-            skipped = test_only_lines(file.read_text())
-            lines = {number: count for number, count in lines.items() if number not in skipped}
-        hit = sum(1 for number in lines if reached.get(number, 0) > 0)
-        key = component(source)
-        components[key][0] += hit
-        components[key][1] += len(lines)
-        covered += hit
-        total += len(lines)
-    return covered, total, sorted(components.items(), key=lambda item: item[1][0] - item[1][1])
+            for number in test_only_lines(file.read_text()):
+                e2e[source].pop(number, None)
+                unit[source].pop(number, None)
+        components[component(source)].add(e2e[source], unit[source])
+    overall = Coverage(
+        total=sum(row.total for row in components.values()),
+        e2e=sum(row.e2e for row in components.values()),
+        unit=sum(row.unit for row in components.values()),
+        combined=sum(row.combined for row in components.values()),
+    )
+    if not overall.total:
+        raise ValueError("No production lines were found")
+    return overall, sorted(components.items(), key=lambda item: item[1].combined - item[1].total)
 
 
 def main(argv=None):
@@ -197,16 +215,23 @@ def main(argv=None):
     args = parser.parse_args(argv)
     with open(args.config, "rb") as file:
         config = tomllib.load(file)
-    covered, total, components = measure(args.parts, config)
-    percent = 100 * covered / total if total else 0.0
-    for name, (hit, lines) in components:
-        print(f"{name:45s} {hit:7d}/{lines:7d} {100 * hit / lines:6.1f}%")
-    print(f"E2E-only coverage {covered}/{total} = {percent:.2f}% "
-          f"(threshold {config['threshold']}%, target {config['target']}%)")
-    if percent < config["threshold"]:
+    overall, components = measure(args.parts, config)
+    print(f"{'Component':45s} {'Lines':>7s} {'E2E':>7s} {'Unit':>7s} {'Combined':>9s}")
+    for name, row in components:
+        if row.total:
+            print(f"{name:45s} {row.total:7d} {100 * row.e2e / row.total:6.1f}% "
+                  f"{100 * row.unit / row.total:6.1f}% {100 * row.combined / row.total:8.1f}%")
+    for label, covered in (("E2E-only", overall.e2e), ("Unit-only", overall.unit),
+                           ("Combined", overall.combined)):
+        print(f"{label} coverage {covered}/{overall.total} = {100 * covered / overall.total:.3f}%")
+    failed = False
+    if 100 * overall.e2e < config["threshold"] * overall.total:
         print(f"E2E-only coverage fell below the {config['threshold']}% floor", file=sys.stderr)
-        return 1
-    return 0
+        failed = True
+    if "combined_above" in config and 100 * overall.combined <= config["combined_above"] * overall.total:
+        print(f"Combined coverage must exceed {config['combined_above']}%", file=sys.stderr)
+        failed = True
+    return int(failed)
 
 
 if __name__ == "__main__":

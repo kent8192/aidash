@@ -4,6 +4,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rstest::rstest;
 use serde_json::json;
 
+mod sources;
+
 fn artifact(manifest_version: Option<&str>) -> Artifact {
 	let mut manifest =
 		json!({"$schema":aidash_domain::agent_plugin::PLUGIN_SCHEMA,"name":"example"});

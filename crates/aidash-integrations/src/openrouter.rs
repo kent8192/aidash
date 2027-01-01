@@ -337,3 +337,128 @@ mod tests {
 		assert!(eligible(catalog.data).is_empty());
 	}
 }
+
+#[cfg(all(test, feature = "test-support"))]
+mod catalog_tests {
+	use super::{
+		Context, OpenRouterCatalog, ProviderAccess, Result, Source, ZdrRoutes,
+		structured_output_available,
+	};
+	use aidash_application::{
+		OutsideTx,
+		provider_access::{Access, Operation},
+	};
+	use aidash_domain::data_protection::Level;
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+	use serde_json::json;
+	use uuid::Uuid;
+
+	#[tokio::test]
+	async fn public_catalog_separates_model_capabilities_from_route_retention() {
+		let server = MockServiceWorker::new();
+		let text = |id: &str| {
+			json!({
+				"id": id, "name": "Identical label", "context_length": 4096,
+				"top_provider":{"max_completion_tokens":2048},
+				"pricing":{"prompt":"0","completion":"0"},
+				"architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+				"supported_parameters":["tools"]
+			})
+		};
+		server.handle(rest::get("/models").respond(MockResponse::json(json!({
+			"data": [text("fixture/b"), text("fixture/a")]
+		}))));
+		server.handle(
+			rest::get("/endpoints/zdr").respond(MockResponse::json(json!({"data":[
+				{"model_id":"fixture/a","tag":"shared","safety_retention":false},
+				{"model_id":"fixture/a","tag":"shared/child","safety_retention":true},
+				{"model_id":"fixture/b","tag":"shared","safety_retention":false},
+				{"model_id":"fixture/c","safety_retention":false},
+				{"tag":"missing-model"}
+			]}))),
+		);
+		server.start().await;
+		let catalog =
+			OpenRouterCatalog::new(reqwest::Client::new()).with_base_url_for_test(server.url());
+		let models = catalog.models().await.unwrap();
+		assert_eq!(
+			models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+			["fixture/a", "fixture/b"]
+		);
+		let routes = catalog.zero_data_retention().await.unwrap();
+		assert_eq!(routes.len(), 3);
+		assert_eq!(routes["fixture/a"], ZdrRoutes::SafetyRetentionOnly);
+		assert!(routes["fixture/a"].meets(Level::SafetyRetention));
+		assert!(!routes["fixture/a"].meets(Level::ZeroDataRetention));
+		assert!(routes["fixture/b"].meets(Level::ZeroDataRetention));
+		assert_eq!(routes["fixture/c"], ZdrRoutes::None);
+		assert!(!routes["fixture/c"].meets(Level::SafetyRetention));
+		assert!(routes["fixture/c"].meets(Level::NoTraining));
+		for path in ["/models", "/endpoints/zdr"] {
+			let request = server.calls_to(path).last().unwrap();
+			assert!(!request.headers.contains_key("authorization"));
+		}
+	}
+
+	struct Discovery(String);
+
+	#[async_trait::async_trait]
+	impl ProviderAccess for Discovery {
+		async fn resolve(
+			&self,
+			_: &mut OutsideTx,
+			context: &Context,
+			_: &str,
+			source: &Source,
+		) -> Result<Access> {
+			assert!(matches!(source, Source::Tenant { provider } if provider == "openrouter"));
+			let scope = context.inference.as_ref().unwrap();
+			assert_eq!(scope.operations, [Operation::Discovery]);
+			assert_eq!(scope.model, "fixture/wanted");
+			assert_eq!(scope.max_output_tokens, Some(1));
+			Ok(Access::direct(self.0.clone(), "fixture-grant".into()))
+		}
+		async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
+			panic!("discovery must use the bound grant")
+		}
+	}
+
+	#[rstest::rstest]
+	#[case::supported(200, json!(["tools","structured_outputs"]), true)]
+	#[case::another_model_only(200, json!(["tools"]), false)]
+	#[case::unknown(200, json!(null), false)]
+	#[case::refused(403, json!(["structured_outputs"]), false)]
+	#[tokio::test]
+	async fn discovery_needs_positive_evidence_for_the_admitted_model(
+		#[case] status: u16,
+		#[case] parameters: serde_json::Value,
+		#[case] expected: bool,
+	) {
+		let server = MockServiceWorker::new();
+		server.handle(
+			rest::get("/models/user").respond(
+				MockResponse::json(json!({"data":[
+					{"id":"fixture/other","supported_parameters":["structured_outputs"]},
+					{"id":"fixture/wanted","supported_parameters":parameters},
+				]}))
+				.with_status(status),
+			),
+		);
+		server.start().await;
+		let context = crate::inference::tests::run_context(Uuid::new_v4().into(), "fixture/wanted");
+		let access = Discovery(server.url());
+		let clients = crate::clients().unwrap();
+		let result = OutsideTx::test_root(async |outside| {
+			structured_output_available(outside, &clients, &access, &context, "fixture/wanted")
+				.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(result, expected);
+		let requests = server.calls_to("/models/user");
+		requests.assert_count(1);
+		let request = requests.last().unwrap();
+		assert_eq!(request.headers["authorization"], "Bearer fixture-grant");
+		assert!(request.body.as_deref().unwrap_or_default().is_empty());
+	}
+}

@@ -669,3 +669,9 @@ mod tests {
 		assert!(local_pw.contains("local-dev-pw"));
 	}
 }
+
+#[cfg(test)]
+mod connection_tests;
+
+#[cfg(test)]
+mod address_tests;

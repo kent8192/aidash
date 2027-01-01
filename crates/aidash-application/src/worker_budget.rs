@@ -1488,6 +1488,215 @@ mod tests {
 		assert!(!path.exists());
 	}
 
+	#[test]
+	fn growing_a_claimed_permit_only_charges_the_delta_to_its_workspace() {
+		let budget = WorkingMemoryBudget::new(100);
+		let mut permit = budget.try_acquire("slot", 25, "step").unwrap();
+		permit.assign_workspace("alpha".into());
+		permit.assign_workspace("alpha".into());
+		assert_eq!(permit.workspace(), "alpha");
+		let other = budget.try_acquire("beta", 30, "step").unwrap();
+		budget.try_grow(&mut permit, 70, "capture").unwrap();
+		budget.try_grow(&mut permit, 50, "capture").unwrap();
+
+		assert!(matches!(
+			budget.try_grow(&mut permit, 71, "capture"),
+			Err(BudgetRefusal::Exhausted {
+				requested: 1,
+				used: 100,
+				..
+			})
+		));
+		assert!(matches!(
+			budget.try_grow(&mut permit, 101, "capture"),
+			Err(BudgetRefusal::ExceedsCeiling {
+				requested: 101,
+				ceiling: 100,
+				..
+			})
+		));
+		assert_eq!(permit.total_bytes(), 70);
+		assert_eq!(
+			budget.snapshot().per_workspace_used,
+			BTreeMap::from([("alpha".into(), 70), ("beta".into(), 30)])
+		);
+		drop(permit);
+		assert_eq!(budget.snapshot().used_bytes, 30);
+		drop(other);
+		assert!(matches!(
+			budget.try_acquire_probe("alpha", 101, "step"),
+			Err(BudgetRefusal::ExceedsCeiling { requested: 101, .. })
+		));
+		assert!(budget.snapshot().per_workspace_used.is_empty());
+	}
+
+	#[tokio::test]
+	async fn locked_spool_requests_distinguish_disabled_oversized_and_busy_storage() {
+		let disabled = WorkerSpool::disabled();
+		assert!(matches!(
+			disabled.reserve("a", 1, "blob").await,
+			Err(BudgetRefusal::SpoolDisabled { .. })
+		));
+		assert!(matches!(
+			disabled.create("a", 1, "blob").await,
+			Err(BudgetRefusal::SpoolDisabled { .. })
+		));
+		assert!(matches!(
+			SpoolCapture::open(&disabled, "a", 1),
+			Err(BudgetRefusal::SpoolDisabled { .. })
+		));
+
+		let dir = TestDir::new();
+		let spool = WorkerSpool::new(dir.path().to_owned(), 10).unwrap();
+		assert!(matches!(
+			spool.try_create("a", 11, "blob"),
+			Err(BudgetRefusal::ExceedsCeiling { requested: 11, .. })
+		));
+		let mut empty = spool.reserve("a", 0, "blob").await.unwrap();
+		assert!(empty.file(1, "blob").is_err());
+		assert_eq!(spool.snapshot().used_bytes, 0);
+		let mut file = spool.try_create("b", 10, "download").unwrap();
+		let busy = with_held_lock(spool.create("a", 5, "blob")).await;
+		assert!(matches!(
+			busy,
+			Err(BudgetRefusal::NeedsReleaseAndReadmit {
+				requested: 5,
+				used: 10,
+				reason: "blob",
+				..
+			})
+		));
+		assert!(matches!(
+			file.try_reserve_more(u64::MAX),
+			Err(BudgetRefusal::ExceedsCeiling {
+				requested: u64::MAX,
+				..
+			})
+		));
+		assert_eq!(file.reserved_bytes(), 10);
+		drop(file);
+		let file = with_held_lock(spool.create("a", 5, "blob")).await.unwrap();
+		let mut other = spool.try_create("b", 5, "download").unwrap();
+		let growth = with_held_lock(async { other.try_reserve_more(1) }).await;
+		assert!(matches!(
+			growth,
+			Err(BudgetRefusal::NeedsReleaseAndReadmit {
+				requested: 1,
+				reason: "spool_grow",
+				..
+			})
+		));
+		drop(file);
+		other.try_reserve_more(5).unwrap();
+		assert_eq!(other.reserved_bytes(), 10);
+		drop(other);
+		assert_eq!(spool.snapshot().used_bytes, 0);
+	}
+
+	#[test]
+	fn capture_errors_never_leave_partial_files_or_reservations() {
+		let dir = TestDir::new();
+		let spool = WorkerSpool::new(dir.path().to_owned(), 4).unwrap();
+		let mut capture = SpoolCapture::open(&spool, "a", 4).unwrap();
+		capture.write_chunk(b"abc").unwrap();
+		assert!(matches!(capture.write_chunk(b"de"), Err(Error::Invalid(_))));
+		let file = capture.finish().unwrap();
+		assert_eq!(file.written_bytes(), 3);
+		let path = file.path().to_owned();
+		assert_eq!(fs::read(&path).unwrap(), b"abc");
+		assert!(
+			matches!(file.map_io_error(io::Error::from(io::ErrorKind::StorageFull)),
+		    Error::Unavailable(message) if message.contains("ENOSPC") && message.contains("4 bytes"))
+		);
+		assert!(matches!(
+			file.read_to_string_and_remove(2),
+			Err(Error::Invalid(_))
+		));
+		assert!(!path.exists());
+		assert_eq!(spool.snapshot().used_bytes, 0);
+
+		let mut capture = SpoolCapture::open(&spool, "a", 4).unwrap();
+		capture.write_chunk(&[0xff]).unwrap();
+		let invalid = capture.finish().unwrap();
+		assert!(matches!(
+			invalid.read_to_string_and_remove(4),
+			Err(Error::Unavailable(_))
+		));
+		assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+		fs::remove_dir(dir.path()).unwrap();
+		assert!(matches!(
+			SpoolCapture::open(&spool, "a", 4),
+			Err(BudgetRefusal::Exhausted {
+				reason: "request_capture_open_failed",
+				..
+			})
+		));
+		assert_eq!(spool.snapshot().used_bytes, 0);
+	}
+
+	#[test]
+	fn worker_settings_enforce_positive_limits_and_explicit_spool_storage() {
+		const CASE: &str = "AIDASH_TEST_WORKER_SETTINGS";
+		const MEMORY: &str = "AIDASH_WORKER_MEMORY_BUDGET_BYTES";
+		const DIRECTORY: &str = "AIDASH_WORKER_SPOOL_DIR";
+		const SPOOL: &str = "AIDASH_WORKER_SPOOL_MAX_BYTES";
+
+		// Use a fresh process per configuration so parallel tests keep their own environment.
+		let Ok(case) = std::env::var(CASE) else {
+			let dir = TestDir::new();
+			for value in ["unset", "missing", "zero", "malformed", "valid"] {
+				let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+				let name = std::thread::current().name().unwrap().to_owned();
+				command
+					.args(["--exact", &name])
+					.env(CASE, value)
+					.env_remove(MEMORY)
+					.env_remove(SPOOL)
+					.env_remove(DIRECTORY);
+				if value != "unset" {
+					command.env(DIRECTORY, dir.path());
+				}
+				if let Some(limit) = match value {
+					"zero" => Some("0"),
+					"malformed" => Some("1kb"),
+					"valid" => Some(" 1024 "),
+					_ => None,
+				} {
+					command.env(MEMORY, limit).env(SPOOL, limit);
+				}
+				let result = command.output().unwrap();
+				let log = String::from_utf8_lossy(&result.stdout);
+				assert!(
+					result.status.success() && log.contains("1 passed"),
+					"{value}: {log}"
+				);
+			}
+			return;
+		};
+		let memory = WorkingMemoryBudget::from_env();
+		let spool = WorkerSpool::from_env();
+		match case.as_str() {
+			"unset" => {
+				assert!(memory.unwrap().ceiling_bytes() >= MIN_WORKING_MEMORY_BYTES);
+				assert_eq!(spool.unwrap().directory(), None);
+			}
+			"missing" => assert!(matches!(spool,Err(Error::Invalid(s)) if s.contains(SPOOL))),
+			"valid" => {
+				assert_eq!(memory.unwrap().step_capacity(256), 4);
+				let spool = spool.unwrap();
+				assert_eq!(spool.ceiling_bytes(), 1024);
+				assert_eq!(
+					spool.directory().unwrap(),
+					Path::new(&std::env::var_os(DIRECTORY).unwrap())
+				);
+			}
+			_ => {
+				assert!(matches!(memory,Err(Error::Invalid(s)) if s.contains(MEMORY)));
+				assert!(matches!(spool,Err(Error::Invalid(s)) if s.contains(SPOOL)));
+			}
+		}
+	}
+
 	#[tokio::test]
 	async fn workspace_fair_wakeup_prevents_starvation() {
 		let budget = WorkingMemoryBudget::new(100);

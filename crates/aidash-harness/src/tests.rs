@@ -42,6 +42,8 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
+mod worker;
+
 #[derive(Default)]
 struct Transport {
 	prompts: Mutex<Vec<ModelRequest>>,
@@ -370,8 +372,10 @@ impl Fixture {
 
 	async fn run(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<Option<RunPhase>> {
 		let (_stop, rx) = watch::channel(None);
+		// Only a Worker that hangs takes this long. Hundreds of turns need more than 5 s on a
+		// busy host with coverage.
 		tokio::time::timeout(
-			Duration::from_secs(5),
+			Duration::from_secs(60),
 			self.worker.execute(outside, space, rx),
 		)
 		.await

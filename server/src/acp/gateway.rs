@@ -519,6 +519,8 @@ mod tests {
 	use super::*;
 	use aidash_domain::provider::usage::ProviderIdentity;
 
+	mod wire;
+
 	fn usage(model: &str, input: u64, output: u64) -> ReportedUsage {
 		ReportedUsage {
 			input_tokens: Some(input),

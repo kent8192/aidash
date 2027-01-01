@@ -18,7 +18,13 @@ enum Mode {
 	#[default]
 	Normal,
 	Modern,
+	/// A modern server that answers `tools/call` with this result.
+	Answers(&'static str),
 	Callbacks,
+	/// During `tools/call` the server makes this request of its own.
+	Asks(&'static str),
+	/// `tools/call` is answered only once `released` is notified.
+	HoldCall,
 	UnsupportedRevision,
 	/// Every page lists one tool and offers another page.
 	Endless {
@@ -30,6 +36,10 @@ enum Mode {
 	BreakInitialize,
 	/// `tools/list` answers with something that is not MCP.
 	GarbageList,
+	/// `tools/list` answers with a JSON-RPC error.
+	RejectList,
+	/// The connection ends without an answer to `tools/list`.
+	DropList,
 	/// `tools/call` fails after the server received it.
 	BreakCall,
 	RateCall,
@@ -63,6 +73,8 @@ struct Fake {
 	lost_calls: AtomicUsize,
 	input_replies: Mutex<Vec<Value>>,
 	input_reply: tokio::sync::Notify,
+	held: tokio::sync::Notify,
+	released: tokio::sync::Notify,
 	seen: Mutex<Vec<Seen>>,
 	deleted: Mutex<Vec<String>>,
 	tools: Mutex<Vec<Value>>,
@@ -219,7 +231,7 @@ async fn rpc(
 	}
 	let modern = matches!(
 		*fake.mode.lock().unwrap(),
-		Mode::Modern | Mode::UnsupportedRevision
+		Mode::Modern | Mode::Answers(_) | Mode::UnsupportedRevision
 	);
 	if method == "server/discover" && modern {
 		let version = if matches!(*fake.mode.lock().unwrap(), Mode::UnsupportedRevision) {
@@ -242,6 +254,9 @@ async fn rpc(
 			return reply(id.unwrap(), json!({"tools":[alpha(), beta()]}));
 		}
 		if method == "tools/call" {
+			if let Mode::Answers(result) = *fake.mode.lock().unwrap() {
+				return reply(id.unwrap(), serde_json::from_str(result).unwrap());
+			}
 			if body["params"].get("requestState").is_none() {
 				return reply(
 					id.unwrap(),
@@ -276,15 +291,25 @@ async fn rpc(
 	let Some(id) = id else {
 		return StatusCode::ACCEPTED.into_response();
 	};
-	if method == "tools/call" && matches!(*fake.mode.lock().unwrap(), Mode::Callbacks) {
+	let asked: Vec<Value> = match *fake.mode.lock().unwrap() {
+		Mode::Callbacks => vec![
+			json!({"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"sample"}}],"maxTokens":32}});
+			2
+		],
+		Mode::Asks(request) => vec![serde_json::from_str(request).unwrap()],
+		_ => Vec::new(),
+	};
+	if method == "tools/call" && !asked.is_empty() {
 		let bytes = async_stream::stream! {
-			for id in ["ask-0", "ask-1"] {
-				let message = json!({"jsonrpc":"2.0","id":id,"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"sample"}}],"maxTokens":32}});
+			let expected = asked.len();
+			for (n, mut message) in asked.into_iter().enumerate() {
+				message["jsonrpc"] = json!("2.0");
+				message["id"] = json!(format!("ask-{n}"));
 				yield Ok::<_, std::io::Error>(format!("data: {message}\n\n"));
 			}
 			loop {
 				let notified = fake.input_reply.notified();
-				if fake.input_replies.lock().unwrap().len() == 2 { break; }
+				if fake.input_replies.lock().unwrap().len() == expected { break; }
 				notified.await;
 			}
 			let message = json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"outer call continued"}]}});
@@ -297,7 +322,25 @@ async fn rpc(
 			.into_response();
 	}
 
+	let hold = matches!(*fake.mode.lock().unwrap(), Mode::HoldCall);
+	if method == "tools/call" && hold {
+		fake.held.notify_one();
+		fake.released.notified().await;
+		return reply(
+			id,
+			json!({"content":[{"type":"text","text":"held call ended"}]}),
+		);
+	}
+
 	match method.as_str() {
+		"tools/list" if matches!(*fake.mode.lock().unwrap(), Mode::RejectList) => {
+			Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"list rejected"}}))
+				.into_response()
+		}
+		// Ends the task of this connection, without a panic message.
+		"tools/list" if matches!(*fake.mode.lock().unwrap(), Mode::DropList) => {
+			std::panic::resume_unwind(Box::new("connection dropped"))
+		}
 		"tools/list" if matches!(*fake.mode.lock().unwrap(), Mode::GarbageList) => {
 			([("content-type", "text/plain")], "not MCP").into_response()
 		}
@@ -1673,6 +1716,7 @@ fn changed_capability(result: &aidash_application::Result<Value>, name: &str) ->
 	)
 }
 
+mod refusals;
 mod trial;
 
 #[tokio::test]

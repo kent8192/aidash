@@ -202,6 +202,10 @@ def command_arguments(metadata, partitions, partition, coverage=False):
         for excluded in FOUNDATION_EXCLUDED_PACKAGES:
             if excluded in workspace_names:
                 arguments += ["--exclude", excluded]
+        # The server enables the authentication adapter and the loopback-only
+        # test fixtures. Excluding it here otherwise drops their own unit tests.
+        if "aidash-integrations" in selected:
+            arguments += ["--features", "aidash-integrations/authentication,aidash-integrations/test-support"]
         return [*arguments, "--all-targets"]
 
     if coverage:

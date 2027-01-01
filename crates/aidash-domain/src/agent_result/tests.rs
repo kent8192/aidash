@@ -420,3 +420,33 @@ fn a_small_error_does_not_change(#[case] words: String) {
 	assert_eq!(stored.to_string(), original);
 	assert!(!has_offloaded_quote(&stored));
 }
+
+#[test]
+fn an_unclosed_placeholder_stays_in_the_text() {
+	struct Open;
+	impl StaticText for Open {
+		const TEXT: &'static str = "{count} of {total";
+	}
+	let filled = Statement::render::<Open>(&[("count", 3_i32.into())]);
+	assert_eq!(filled.as_str(), "3 of {total");
+	struct Unknown;
+	impl StaticText for Unknown {
+		const TEXT: &'static str = "port {port}, {other}";
+	}
+	let filled = Statement::render::<Unknown>(&[("port", 443_u16.into())]);
+	assert_eq!(filled.to_string(), "port 443, {other}");
+}
+
+#[test]
+fn a_template_and_its_details_name_each_other() {
+	check_template("{a} and {bc}, {a} again", &["a", "bc"]);
+	for (template, names) in [
+		("{a}", &["b"][..]),
+		("{ab}", &["a"]),
+		("{a", &["a"]),
+		("plain", &["a"]),
+	] {
+		let checked = std::panic::catch_unwind(|| check_template(template, names));
+		assert!(checked.is_err(), "{template} accepts {names:?}");
+	}
+}

@@ -506,6 +506,19 @@ async fn runner_proxy_auth_reaches_the_workspace_api_with_only_the_running_scrip
 	result.unwrap();
 }
 
+/// True in a child process whose Deployment has no Runner. The parent, which may have one, gets
+/// false once the child has passed.
+pub(crate) async fn without_a_runner() -> bool {
+	if std::env::var("AIDASH_TEST_CHILD").ok().as_deref() == std::thread::current().name() {
+		return true;
+	}
+	let folder = tempfile::tempdir().unwrap();
+	let profile = folder.path().join("profile.json");
+	std::fs::write(&profile, "{}").unwrap();
+	let profile = [("AIDASH_CAPABILITY_PROFILE", profile.to_str().unwrap())];
+	aidash_test_infra::isolated::isolated_process(&profile).await
+}
+
 pub(crate) async fn participant(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -897,3 +910,5 @@ async fn a_plugin_check_outlives_the_lease_that_it_started_with() {
 	})
 	.await;
 }
+
+mod records;

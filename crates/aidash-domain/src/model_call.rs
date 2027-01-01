@@ -228,4 +228,62 @@ mod tests {
 		);
 		assert!(Purpose::ALL.contains(&Purpose::ScriptTool));
 	}
+
+	#[test]
+	fn every_purpose_and_outcome_has_its_wire_name() {
+		for purpose in Purpose::ALL {
+			assert_eq!(
+				serde_json::to_value(purpose).unwrap(),
+				json!(purpose.as_str())
+			);
+		}
+		for outcome in [Outcome::Accepted, Outcome::Failed, Outcome::Refused] {
+			assert_eq!(
+				serde_json::to_value(outcome).unwrap(),
+				json!(outcome.as_str())
+			);
+		}
+	}
+
+	#[test]
+	fn stored_media_is_identified_by_its_hash_and_place_without_reading_it() {
+		let handle = |digit: &str| {
+			ContentPart::Handle(Box::new(crate::media::MediaHandle {
+				media_type: "image/png".into(),
+				size_bytes: 9,
+				sha256: digit.repeat(64),
+				source: crate::media::MediaSource::ScratchSpace {
+					scratch_path: "/scratch/a.png".into(),
+				},
+				rendition: crate::media::MediaRendition::Original,
+				anchor: None,
+			}))
+		};
+		let digest = |parts: Vec<ContentPart>| {
+			let request = ModelRequest {
+				content_parts: parts,
+				..Default::default()
+			};
+			Dispatch::new(Purpose::GoalJudge, &request)
+				.unwrap()
+				.request_digest
+		};
+		let text = || ContentPart::Text("caption".into());
+		let first = digest(vec![handle("a"), text()]);
+		assert_eq!(first, digest(vec![handle("a"), text()]));
+		assert_ne!(first, digest(vec![handle("b"), text()]));
+		assert_ne!(first, digest(vec![text(), handle("a")]));
+	}
+
+	#[test]
+	fn a_retry_key_is_kept_only_as_its_digest() {
+		let dispatch = Dispatch::new(Purpose::Dreaming, &ModelRequest::default()).unwrap();
+		assert_eq!(dispatch.retry_key, None);
+		let keyed = dispatch.clone().with_retry_key("run:7");
+		assert_eq!(keyed.request_digest, dispatch.request_digest);
+		assert_eq!(
+			keyed.retry_key,
+			Some(crate::registry::rules::digest(&json!("run:7")))
+		);
+	}
 }

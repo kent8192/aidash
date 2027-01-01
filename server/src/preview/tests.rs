@@ -10,6 +10,9 @@ use tokio::{
 	net::{TcpListener, TcpStream},
 };
 
+mod handoff;
+mod pods;
+
 async fn get(addr: std::net::SocketAddr, host: &str, path: &str, cookie: &str) -> String {
 	let mut connection = TcpStream::connect(addr).await.unwrap();
 	let request = format!(
@@ -19,6 +22,94 @@ async fn get(addr: std::net::SocketAddr, host: &str, path: &str, cookie: &str) -
 	let mut body = String::new();
 	connection.read_to_string(&mut body).await.unwrap();
 	body
+}
+
+/// A dashboard login of `person` on `http://localhost:8080`, and the token of its cookie.
+async fn signed_in(
+	store: &Store,
+	outside: &mut OutsideTx,
+	person: IdentityId,
+) -> (Uuid, PreviewSecret) {
+	let token = PreviewSecret::generate().unwrap();
+	let id = Uuid::new_v4();
+	store
+		.pool
+		.atomic_with(outside, &DatabaseScope::Global, async |tx| {
+			let identity = Identities::objects()
+				.filter(Identities::field_id().eq(person.get()))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.unwrap();
+			let now = database::postgres_timestamp(Utc::now());
+			OidcExchanges {
+				id,
+				issuer: identity.issuer,
+				callback_uri: "http://localhost:8080/auth/oidc/callback".into(),
+				state_hash: vec![2; 32],
+				browser_hash: vec![1; 32],
+				nonce: "login".into(),
+				return_to: "/".into(),
+				pkce_verifier: String::new(),
+				created_at: now,
+				expires_at: now + Duration::minutes(2),
+				consumed_at: Some(now),
+				identity_id: Some(person.get()),
+				auth_time: Some(now),
+				provider_session: None,
+				session_token_hash: Some(Sha256::digest(token.expose()).to_vec()),
+				csrf_hash: Some(vec![3; 32]),
+				session_expires_at: Some(now + Duration::hours(1)),
+				session_last_seen_at: Some(now),
+				session_ended_at: None,
+			}
+			.add(tx)
+			.await
+		})
+		.await
+		.unwrap();
+	(id, token)
+}
+
+/// A published text file of `person`, by its id and version.
+async fn published(
+	store: &Store,
+	outside: &mut OutsideTx,
+	ws: WorkspaceId,
+	person: IdentityId,
+	bytes: &'static [u8],
+) -> (FileId, i32) {
+	let (upload, patch) = store
+		.transact(outside, ws, |state, now| {
+			let id = state.create_upload(
+				person,
+				NewUpload {
+					file_name: "report.txt".into(),
+					media_type: "text/plain".into(),
+					total_bytes: bytes.len() as i64,
+					expires_at: now + Duration::hours(1),
+				},
+				now,
+			)?;
+			Ok((
+				id,
+				state.begin_patch(person, id, 0, Duration::minutes(1), now)?,
+			))
+		})
+		.await
+		.unwrap();
+	let stored = patch
+		.store(outside, store.blobs.clone(), Box::pin(bytes))
+		.await
+		.unwrap();
+	let file = store
+		.transact(outside, ws, |state, now| {
+			state.finish_patch(&stored, now)?;
+			state.publish_file(person, upload, "report.txt", None, now)
+		})
+		.await
+		.unwrap();
+	(file.id, file.version)
 }
 
 #[tokio::test]
@@ -34,75 +125,9 @@ async fn preview_is_one_time_bound_to_the_origin_version_and_active_login() {
 		domain: "localhost".into(),
 		port: None,
 	});
-	let token = PreviewSecret::generate().unwrap();
-	let id = Uuid::new_v4();
-	let issued = test_root(async |outside| {
-		store
-			.pool
-			.atomic_with(outside, &DatabaseScope::Global, async |tx| {
-				let identity = Identities::objects()
-					.filter(Identities::field_id().eq(person.get()))
-					.all_with_executor(tx)
-					.await?
-					.pop()
-					.unwrap();
-				let now = database::postgres_timestamp(Utc::now());
-				OidcExchanges {
-					id,
-					issuer: identity.issuer,
-					callback_uri: "http://localhost:8080/auth/oidc/callback".into(),
-					state_hash: vec![2; 32],
-					browser_hash: vec![1; 32],
-					nonce: "login".into(),
-					return_to: "/".into(),
-					pkce_verifier: String::new(),
-					created_at: now,
-					expires_at: now + Duration::minutes(2),
-					consumed_at: Some(now),
-					identity_id: Some(person.get()),
-					auth_time: Some(now),
-					provider_session: None,
-					session_token_hash: Some(Sha256::digest(token.expose()).to_vec()),
-					csrf_hash: Some(vec![3; 32]),
-					session_expires_at: Some(now + Duration::hours(1)),
-					session_last_seen_at: Some(now),
-					session_ended_at: None,
-				}
-				.add(tx)
-				.await
-			})
-			.await
-			.unwrap();
-		let (upload, patch) = store
-			.transact(outside, ws, |state, now| {
-				let id = state.create_upload(
-					person,
-					NewUpload {
-						file_name: "report.txt".into(),
-						media_type: "text/plain".into(),
-						total_bytes: 6,
-						expires_at: now + Duration::hours(1),
-					},
-					now,
-				)?;
-				Ok((
-					id,
-					state.begin_patch(person, id, 0, Duration::minutes(1), now)?,
-				))
-			})
-			.await
-			.unwrap();
-		let stored = patch
-			.store(outside, store.blobs.clone(), Box::pin(&b"report"[..]))
-			.await
-			.unwrap();
-		let file = store
-			.transact(outside, ws, |state, now| {
-				state.finish_patch(&stored, now)?;
-				state.publish_file(person, upload, "report.txt", None, now)
-			})
-			.await
-			.unwrap();
+	let (id, issued) = test_root(async |outside| {
+		let (id, token) = signed_in(&store, outside, person).await;
+		let (file_id, version) = published(&store, outside, ws, person, b"report").await;
 		assert!(
 			gateway
 				.issue(
@@ -111,26 +136,19 @@ async fn preview_is_one_time_bound_to_the_origin_version_and_active_login() {
 					token.expose(),
 					ws,
 					Pin::File {
-						file_id: file.id,
-						version: file.version + 1
+						file_id,
+						version: version + 1
 					}
 				)
 				.await
 				.is_err()
 		);
-		gateway
-			.issue(
-				outside,
-				person,
-				token.expose(),
-				ws,
-				Pin::File {
-					file_id: file.id,
-					version: file.version,
-				},
-			)
+		let pin = Pin::File { file_id, version };
+		let issued = gateway
+			.issue(outside, person, token.expose(), ws, pin)
 			.await
-			.unwrap()
+			.unwrap();
+		(id, issued)
 	})
 	.await;
 	let url = reqwest::Url::parse(&issued.url).unwrap();

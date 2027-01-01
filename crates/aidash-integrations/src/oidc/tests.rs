@@ -11,6 +11,9 @@ use jsonwebtoken::{EncodingKey, Header, encode};
 use serde_json::json;
 use uuid::Uuid;
 
+mod google;
+mod logout;
+
 const CALLBACK: &str = "https://dashboard.example/auth/oidc/callback";
 
 async fn token(mut claims: Value, form: HashMap<String, String>) -> Json<Value> {

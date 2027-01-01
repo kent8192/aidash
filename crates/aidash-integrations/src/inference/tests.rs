@@ -1,5 +1,8 @@
 use super::*;
 use aidash_domain::projection::native::NativeContext;
+
+mod chat_transport;
+
 pub(crate) const TENANT: aidash_domain::TenantId =
 	aidash_domain::TenantId::new(uuid::Uuid::from_u128(9));
 

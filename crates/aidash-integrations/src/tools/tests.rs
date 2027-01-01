@@ -1824,4 +1824,5 @@ mod brokered {
 	}
 }
 
+mod failures;
 mod oauth;

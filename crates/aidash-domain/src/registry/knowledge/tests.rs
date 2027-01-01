@@ -178,3 +178,95 @@ fn image_bytes_are_kept_separate_from_the_reference_metadata() {
 		bytes[0]["sha256"].as_str()
 	);
 }
+
+fn document(value: serde_json::Value) -> ReferenceDocument {
+	serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn private_image_documents_are_found_before_a_copy() {
+	use serde_json::json;
+	for (documents, images) in [
+		(
+			json!([{"media_type": "text/plain"}, {"media_type": "image/png"}]),
+			true,
+		),
+		(
+			json!([{"media_type": "text/plain", "data_base64": "AAEC"}]),
+			true,
+		),
+		(
+			json!([{"media_type": "text/plain", "data_base64": null}]),
+			false,
+		),
+		(json!([]), false),
+		(json!({"media_type": "image/png"}), false),
+	] {
+		assert_eq!(contains_images(&documents), images, "{documents}");
+	}
+}
+
+#[test]
+fn an_uploaded_document_waits_for_its_text_and_an_uploaded_image_does_not() {
+	use serde_json::json;
+	let original = json!({"digest": "a".repeat(64), "size": 9});
+	let pdf = json!({"name": "a.pdf", "media_type": "application/pdf", "original": original});
+	let documents = [
+		document(json!({"name": "note.txt", "media_type": "text/plain", "text": "a"})),
+		document(pdf.clone()),
+		document(json!({"name": "a.png", "media_type": "image/png", "original": original})),
+	];
+	assert_eq!(
+		documents.each_ref().map(awaits_extraction),
+		[false, true, false]
+	);
+	let started = new_extractions(&documents);
+	assert_eq!(
+		started
+			.iter()
+			.map(|new| (new.document_index, new.state))
+			.collect::<Vec<_>>(),
+		[
+			(1, extraction::ExtractionState::Extracting),
+			(2, extraction::ExtractionState::Ready)
+		]
+	);
+	assert_eq!(started[0].media_type, "application/pdf");
+	assert_eq!(started[0].original.size, 9);
+
+	validate_with_originals(&[document(pdf.clone())], &[0]).unwrap();
+	for (field, value) in [
+		("text", json!("early")),
+		("pages", json!(3)),
+		("bookmarks", json!([{"title": "a", "page": 1}])),
+		("media_type", json!("application/zip")),
+	] {
+		let mut early = pdf.clone();
+		early[field] = value;
+		let refused = validate_with_originals(&[document(early)], &[0]).unwrap_err();
+		assert!(
+			refused.to_string().contains("uploaded reference document"),
+			"{field}: {refused}"
+		);
+	}
+}
+
+#[test]
+fn a_text_document_may_not_hide_nul_or_an_unreadable_type() {
+	use serde_json::json;
+	for (field, value, message) in [
+		("text", json!("a\u{0}"), "NUL"),
+		("name", json!("  "), "name"),
+		("name", json!("n".repeat(256)), "name"),
+		("media_type", json!("application/zip"), "use PDF"),
+		("text_size", json!(1), "read-only"),
+		("image_size", json!(1), "read-only"),
+	] {
+		let mut raw = json!({"name": "a.txt", "media_type": "text/plain", "text": "a"});
+		raw[field] = value;
+		let refused = validate(&[document(raw)]).unwrap_err().to_string();
+		assert!(refused.contains(message), "{field}: {refused}");
+	}
+	assert_eq!(digest(&json!(null)).len(), 64);
+	assert_ne!(digest(&json!(null)), digest(&json!("")));
+}

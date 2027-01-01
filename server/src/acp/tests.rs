@@ -31,6 +31,10 @@ use std::{
 };
 use tokio::{sync::watch, task::JoinHandle};
 
+mod accounts;
+mod paid;
+mod turns;
+
 const HOST: &str = "api.anthropic.com";
 const PATIENCE: Duration = Duration::from_secs(30);
 

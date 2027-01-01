@@ -7,10 +7,16 @@ use crate::{
 use aidash_application::tenants::TenantDirectory;
 use base64::Engine as _;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+mod configuration;
+mod connection_routes;
 mod desktop;
 mod events;
 mod oidc_provider;
+mod plan_failures;
 mod plan_lifecycle;
+mod plan_repository;
+mod plan_use;
+mod sessions;
 use oidc_provider::{Answer, Provider};
 
 const ORIGIN: &str = "https://aidash.example.test";

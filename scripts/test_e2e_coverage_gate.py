@@ -1,4 +1,4 @@
-"""Verify the E2E-only coverage gate counts only E2E hits over the full denominator."""
+"""Verify disjoint Rust test partitions share a production line denominator."""
 
 import importlib.util
 from pathlib import Path
@@ -40,10 +40,42 @@ class E2ECoverageGateTests(unittest.TestCase):
         }
 
         # Act
-        covered, total, _ = self.measure(files)
+        coverage, _ = self.measure(files)
 
         # Assert
-        self.assertEqual((covered, total), (1, 2))
+        self.assertEqual((coverage.e2e, coverage.total), (1, 2))
+
+    def test_combined_counts_shared_lines_once_across_shards_and_paths(self):
+        source = "crates/example/src/lib.rs"
+        files = {
+            "rust-foundation-1.lcov": record(f"/repo/{source}", [(1, 0), (2, 3), (3, 1)]),
+            "rust-foundation-2.lcov": record(f"/repo/{source}", [(1, 2), (2, 0), (3, 1)]),
+            "rust-execution-1.lcov": record(f"/ci/{source}", [(2, 4), (3, 5), (4, 0), (5, 8)]),
+        }
+        coverage, components = self.measure(files)
+        self.assertEqual(coverage, GATE.Coverage(total=5, unit=3, e2e=3, combined=4))
+        self.assertEqual(components, [("crates/example", coverage)])
+
+    def test_strict_combined_gate_and_independent_e2e_floor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "gate.toml"
+            config.write_text('threshold = 50.0\ncombined_above = 90\nunit_partitions = ["foundation"]\n')
+            source = "server/src/api.rs"
+            for e2e, unit_end, status in [(5, 9, 1), (5, 10, 0), (4, 10, 1)]:
+                with self.subTest(e2e=e2e, unit_end=unit_end):
+                    (root / "rust-server-unit-1.lcov").write_text(
+                        record(source, [(n, int(n <= e2e)) for n in range(1, 11)])
+                    )
+                    (root / "rust-foundation-1.lcov").write_text(
+                        record(source, [(n, 1) for n in range(5, unit_end + 1)])
+                    )
+                    self.assertEqual(GATE.main([directory, "--config", str(config)]), status)
+
+    def test_combined_gate_requires_both_test_groups(self):
+        files = {"rust-execution-1.lcov": record("server/src/api.rs", [(1, 1)])}
+        with self.assertRaisesRegex(ValueError, "No unit partition"):
+            self.measure(files, {**CONFIG, "combined_above": 90})
 
     def test_files_only_unit_tests_load_still_count_as_uncovered(self):
         # Arrange
@@ -53,10 +85,10 @@ class E2ECoverageGateTests(unittest.TestCase):
         }
 
         # Act
-        covered, total, _ = self.measure(files)
+        coverage, _ = self.measure(files)
 
         # Assert
-        self.assertEqual((covered, total), (1, 3))
+        self.assertEqual((coverage.e2e, coverage.total), (1, 3))
 
     def test_tests_migrations_and_excluded_globs_leave_the_denominator(self):
         # Arrange
@@ -71,10 +103,10 @@ class E2ECoverageGateTests(unittest.TestCase):
         }
 
         # Act
-        covered, total, _ = self.measure(files)
+        coverage, _ = self.measure(files)
 
         # Assert
-        self.assertEqual((covered, total), (1, 1))
+        self.assertEqual((coverage.e2e, coverage.total), (1, 1))
 
     def test_cfg_test_items_leave_the_denominator(self):
         # Arrange: a production file with an inline test module and a test-only fn.
@@ -123,10 +155,10 @@ class E2ECoverageGateTests(unittest.TestCase):
             (root / "rust-identity-1.lcov").write_text(lcov)
 
             # Act
-            covered, total, _ = GATE.measure(root, CONFIG, root=root)
+            coverage, _ = GATE.measure(root, CONFIG, root=root)
 
         # Assert: plugin.rs line 1 and live.rs remain; the two test modules leave.
-        self.assertEqual((covered, total), (0, 2))
+        self.assertEqual((coverage.e2e, coverage.total), (0, 2))
 
     def test_a_run_without_e2e_partitions_is_refused(self):
         # Arrange
