@@ -202,6 +202,7 @@ mod guest;
 mod isolated;
 mod journal;
 mod refusal;
+mod runtime;
 mod script;
 mod task_pods;
 use aidash_runner_protocol::ExecutionPodErrorCode;

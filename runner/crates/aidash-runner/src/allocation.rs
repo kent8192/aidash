@@ -823,11 +823,18 @@ impl Controller {
 			.and_then(|notes| notes.get("aidash/attempt"))
 			.and_then(|s| Uuid::parse_str(s).ok());
 		if !path.try_exists()? {
+			let operation = if name.starts_with("scratch-") {
+				noted("aidash/area")?.as_str()
+			} else {
+				name.strip_prefix("operation-")
+					.or_else(|| name.strip_prefix("acp-job-"))
+					.context("unknown allocation Pod")?
+			};
 			let record = json!({
 				"allocation_id": id,
 				"runner_instance": instance,
 				"pod_name": name,
-				"operation_id": name.strip_prefix("operation-").or_else(|| name.strip_prefix("acp-job-")),
+				"operation_id": operation,
 				"attempt_id": attempt_id,
 				"tenant": noted("aidash/tenant")?,
 				"area_id": noted("aidash/area")?,
@@ -1153,7 +1160,13 @@ impl Controller {
 		let name = previous["pod_name"].as_str().ok_or_else(invalid)?;
 		let operation = identity(&previous["operation_id"])?;
 		anyhow::ensure!(
-			name == format!("operation-{operation}") || name == format!("acp-job-{operation}"),
+			name == format!("operation-{operation}")
+				|| name == format!("acp-job-{operation}")
+				|| (previous["area_id"] == previous["operation_id"]
+					&& crate::execution_pod::pod_name(
+						&json!({"placement":{"pod_id":operation, "pod_generation":previous["epoch"]}})
+					)
+					.is_ok_and(|expected| name == expected)),
 			"allocation pod mismatch"
 		);
 		let pod = serde_json::to_value(self.kube.get(name).await?)?;

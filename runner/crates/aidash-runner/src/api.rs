@@ -22,10 +22,11 @@ use aidash_runner_protocol::{
 		Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, BrowserRequest,
 		Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus, ClearThread, Cleared,
 		Deleted, EnsurePod, ExpandRequest, ExpandResponse, LayerRelease, McpReply, ObservationPoll,
-		OperationRequest, PodEnded, PodLifecycle, PodsRetired, PoolRequest, PoolResponse, Prune,
-		PruneChunk, Quiesce, Quiescent, RefuseCommand, Released, RetirePods, RunRequest,
-		SnapshotRequest, SpaceRequest, StopRun, Stopped, StorageCapacity, SystemReset, TaskRequest,
-		ThreadWipeProbe, Usage, ViewerHeartbeat,
+		OperationRequest, PodEnded, PodLifecycle, PodRenewed, PodSuspended, PodsRetired,
+		PoolRequest, PoolResponse, Prune, PruneChunk, Quiesce, Quiescent, RefuseCommand, Released,
+		RenewPod, RetirePods, RunRequest, SnapshotRequest, SpaceRequest, StopRun, Stopped,
+		StorageCapacity, SuspendPod, SystemReset, TaskRequest, ThreadWipeProbe, Usage,
+		ViewerHeartbeat,
 	},
 };
 use axum::{
@@ -67,6 +68,8 @@ pub trait TaskPodControl: Send + Sync {
 #[async_trait::async_trait]
 pub trait TaskLayerControl: Send + Sync {
 	async fn ensure(&self, task: Uuid, request: TaskRequest<EnsurePod>) -> Reply<PodReceipt>;
+	async fn suspend(&self, task: Uuid, request: TaskRequest<SuspendPod>) -> Reply<PodSuspended>;
+	async fn renew(&self, task: Uuid, request: TaskRequest<RenewPod>) -> Reply<PodRenewed>;
 	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded>;
 	async fn delete(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded>;
 	/// End the Pods of all generations up to one, however many there were.
@@ -466,6 +469,11 @@ pub(crate) fn task_layers(plane: TaskLayers) -> Router<Plane> {
 			"/v3/tasks/{task}/pods/ensure",
 			task_call!(TaskLayers, ensure),
 		)
+		.route(
+			"/v3/tasks/{task}/pods/suspend",
+			task_call!(TaskLayers, suspend),
+		)
+		.route("/v3/tasks/{task}/pods/renew", task_call!(TaskLayers, renew))
 		.route("/v3/tasks/{task}/pods/stop", task_call!(TaskLayers, stop))
 		.route(
 			"/v3/tasks/{task}/pods/delete",

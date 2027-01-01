@@ -3,9 +3,9 @@ use aidash_runner_protocol::{
 	PodReceipt,
 	task::{
 		AllocationHealth, CapacityMetrics, Deleted, EnsurePod, ExpandRequest, ExpandResponse,
-		LayerRelease, ObservationPoll, PodEnded, PodLifecycle, PodsRetired, PoolRequest,
-		PoolResponse, Prune, PruneChunk, Quiesce, Quiescent, Released, RetirePods, SnapshotRequest,
-		StorageCapacity, TaskRequest,
+		LayerRelease, ObservationPoll, PodEnded, PodLifecycle, PodRenewed, PodSuspended,
+		PodsRetired, PoolRequest, PoolResponse, Prune, PruneChunk, Quiesce, Quiescent, Released,
+		RenewPod, RetirePods, SnapshotRequest, StorageCapacity, SuspendPod, TaskRequest,
 	},
 };
 use axum::{body::Body, http::request::Parts};
@@ -53,6 +53,7 @@ pub struct Controller {
 	pub(crate) pool_retired: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 	/// The Task Pod this controller acts for, once `execution_scope` chose one.
 	pub(crate) placement: Option<Value>,
+	pub(crate) read_deadline: Option<u64>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 	verified: Arc<std::sync::Mutex<Option<bool>>>,
 	supervised: Arc<std::sync::Mutex<Option<bool>>>,
@@ -106,6 +107,7 @@ impl Controller {
 			observations: Arc::new(Mutex::new(task_pods::ObservationState::new())),
 			pool_retired: Default::default(),
 			placement: None,
+			read_deadline: None,
 			sessions: Default::default(),
 			verified: Default::default(),
 			supervised: Default::default(),
@@ -176,7 +178,8 @@ impl Controller {
 				.ok_or_else(|| {
 					anyhow::anyhow!("missing Execution Pod image for imageSource probe")
 				})?;
-			let runtime = self.config["runtime_class"].as_str().unwrap_or("runsc");
+			let sandbox = runtime::configured(&self.config).map_err(anyhow::Error::msg)?;
+			let runtime = sandbox.class(false).map_err(anyhow::Error::msg)?;
 			let name = format!(
 				"aidash-image-probe-{}",
 				&Uuid::new_v4().simple().to_string()[..16]
@@ -428,7 +431,7 @@ impl Controller {
 				tokio::time::sleep(std::time::Duration::from_secs(10)).await;
 			}
 		};
-		tokio::join!(recovery, self.monitor_work());
+		tokio::join!(recovery, self.monitor_work(), self.revoke_expired());
 		Ok(())
 	}
 
@@ -728,7 +731,7 @@ impl Controller {
 							self.gc_isolated_outputs().await;
 						}
 					};
-					tokio::join!(recovery, monitor_loop, output_gc);
+					tokio::join!(recovery, monitor_loop, output_gc, self.revoke_expired());
 					Ok::<(), anyhow::Error>(())
 				};
 				tokio::select! {
@@ -868,8 +871,14 @@ impl TaskLayerControl for Controller {
 	async fn ensure(&self, task: Uuid, request: TaskRequest<EnsurePod>) -> Reply<PodReceipt> {
 		self.start_task_pod(task, request).await
 	}
+	async fn suspend(&self, task: Uuid, request: TaskRequest<SuspendPod>) -> Reply<PodSuspended> {
+		self.suspend_task_pod(task, request).await
+	}
+	async fn renew(&self, task: Uuid, request: TaskRequest<RenewPod>) -> Reply<PodRenewed> {
+		self.renew_task_pod(task, request).await
+	}
 	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
-		let stopped = self.end_task_pod(task, request, "stopped").await?;
+		let stopped = self.end_task_pod(task, request).await?;
 		Ok(PodEnded {
 			gone: !stopped,
 			stopped,
@@ -877,7 +886,7 @@ impl TaskLayerControl for Controller {
 		})
 	}
 	async fn delete(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
-		let deleted = self.end_task_pod(task, request, "pod_lost").await?;
+		let deleted = self.end_task_pod(task, request).await?;
 		Ok(PodEnded {
 			gone: !deleted,
 			stopped: false,
@@ -990,6 +999,8 @@ impl ControlPlane for Controller {
 					"checkpoint",
 					"mcp_session",
 					"probe",
+					"terminate-all",
+					"rebind-task",
 				]
 				.map(String::from)
 				.into(),

@@ -8,7 +8,6 @@ use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use std::collections::{HashMap, HashSet};
 
 const EVENT_LIMIT: usize = 10_000;
-const LEASE_SECONDS: u64 = 30;
 
 /// The events of this Runner start. A restart lists everything again under a
 /// new boot, which resets the server's cursor.
@@ -216,15 +215,6 @@ impl Controller {
 				});
 			}
 			snapshot.pods.push(snapshot_pod);
-			// Each poll keeps the exec fence of the Pods it saw open for one lease.
-			let folder = self.task_folder(&identity.placement())?;
-			if folder.is_dir() {
-				let _ = renew(
-					&folder,
-					identity.pod_generation,
-					observed_at.saturating_add(LEASE_SECONDS),
-				);
-			}
 		}
 
 		let gone: Vec<_> = state

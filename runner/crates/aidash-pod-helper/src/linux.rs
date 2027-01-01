@@ -151,6 +151,15 @@ pub fn run(args: &[&str]) -> Result<()> {
 					&& serde_json::from_str::<Value>(b)? == value(BINDING)?,
 				"stale Task Pod generation"
 			);
+			if regular(Path::new(BINDING))?.metadata()?.mode() & 0o200 == 0 {
+				ensure!(
+					matches!(
+						rest,
+						["files", "read" | "manifest" | "usage", _] | ["checkpoint"]
+					),
+					"Pod suspended"
+				);
+			}
 			return Err(Command::new(cmd).args(rest).exec().into());
 		}
 		["ready"] => ensure!(read(Path::new(READY))? == uid()?.as_bytes(), "not ready"),
@@ -161,4 +170,122 @@ pub fn run(args: &[&str]) -> Result<()> {
 		_ => bail!("invalid Pod operation"),
 	}
 	Ok(())
+}
+
+/// A runtime exec can have PPID 0, or be launched through trusted exec parents.
+fn targets() -> Result<Vec<i32>> {
+	let mut processes = std::collections::HashMap::new();
+	for entry in fs::read_dir("/proc")? {
+		let entry = entry?;
+		let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+			continue;
+		};
+		let stat = match fs::read(entry.path().join("stat")) {
+			Err(e)
+				if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) =>
+			{
+				continue;
+			}
+			result => result?,
+		};
+		processes.insert(pid, suspension::process(&stat)?);
+	}
+	let mut current = std::process::id() as i32;
+	while current > 1 {
+		current = processes
+			.remove(&current)
+			.context("incomplete exec ancestry")?
+			.0;
+	}
+	Ok(processes
+		.into_iter()
+		.filter_map(|(pid, (_, zombie))| (pid > 1 && !zombie).then_some(pid))
+		.collect())
+}
+
+fn clear(dir: &Path) -> Result<()> {
+	for entry in fs::read_dir(dir)? {
+		let entry = entry?;
+		let path = entry.path();
+		if path == Path::new(BINDING) || path == Path::new(READY) {
+			continue;
+		}
+		if entry.file_type()?.is_dir() {
+			fs::remove_dir_all(path)?;
+		} else {
+			remove(&path)?;
+		}
+	}
+	Ok(())
+}
+
+fn terminate(deadline: Instant, scan: impl Fn() -> Result<Vec<i32>>) -> Result<(u32, bool)> {
+	let mut killed = std::collections::HashSet::new();
+	let mut empty = false;
+	while Instant::now() < deadline {
+		let targets = scan()?;
+		if empty && targets.is_empty() {
+			return Ok((killed.len() as u32, Instant::now() < deadline));
+		}
+		empty = targets.is_empty();
+		for signal in [libc::SIGSTOP, libc::SIGKILL] {
+			for &pid in &targets {
+				ensure!(pid > 1, "invalid target");
+				if unsafe { libc::kill(pid, signal) } == 0 && signal == libc::SIGKILL {
+					killed.insert(pid);
+				}
+			}
+		}
+		sleep(Duration::from_millis(20));
+	}
+	Ok((killed.len() as u32, false))
+}
+
+pub fn terminate_all() -> Result<()> {
+	ensure!(read(Path::new(READY))? == uid()?.as_bytes(), "not ready");
+	let binding = Path::new(BINDING);
+	regular(binding)?.set_permissions(fs::Permissions::from_mode(0o400))?;
+	// The read-only binding also fences execs already sent by a previous Runner.
+	let (terminated, confirmed) = terminate(Instant::now() + Duration::from_secs(10), targets)?;
+	if confirmed {
+		clear(Path::new("/dev/shm"))?;
+		clear(binding.parent().unwrap())?;
+	}
+	println!("{}", json!({"terminated":terminated,"confirmed":confirmed}));
+	Ok(())
+}
+
+pub fn rebind(old: &str, new: &str) -> Result<()> {
+	let binding = value(BINDING)?;
+	ensure!(
+		binding == serde_json::from_str::<Value>(old)?,
+		"stale binding"
+	);
+	suspension::validate(binding, &serde_json::from_str(new)?)?;
+	ensure!(targets()?.is_empty(), "Pod is busy");
+	atomic(Path::new(BINDING), 0o600, new.as_bytes())
+}
+
+#[cfg(test)]
+mod suspension_tests {
+	use super::*;
+
+	#[test]
+	fn detached_process_is_killed_and_two_empty_scans_are_required() -> Result<()> {
+		let mut child = Command::new("sh")
+			.args(["-c", "trap '' TERM; exec sleep 30"])
+			.process_group(0)
+			.spawn()?;
+		let pid = child.id() as i32;
+		let scans = std::cell::Cell::new(0);
+		let result = terminate(Instant::now() + Duration::from_secs(2), || {
+			scans.set(scans.get() + 1);
+			Ok(if scans.get() == 2 { vec![pid] } else { vec![] })
+		})?;
+		assert_eq!(result, (1, true));
+		assert_eq!(scans.get(), 4);
+		assert!(!child.wait()?.success());
+		assert_eq!(terminate(Instant::now(), targets)?, (0, false));
+		Ok(())
+	}
 }

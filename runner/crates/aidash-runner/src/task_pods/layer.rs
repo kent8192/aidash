@@ -84,7 +84,7 @@ impl Controller {
 		let placement = live::effective(&pod, &p)?;
 		let pod_name = name(&p);
 		let pod_uid = pod.metadata.uid.as_deref().ok_or_else(unavailable)?;
-		let scope = self.execution_scope(&json!({"placement": placement}))?;
+		let mut scope = self.execution_scope(&json!({"placement": placement}))?;
 		if is_final {
 			// Freeze new command admission and stop any active guest writers
 			// while retaining the owning Pod so the final checkpoint captures a
@@ -101,8 +101,7 @@ impl Controller {
 				.await?;
 			still_granted(&p, lease)?;
 		}
-		self.renew_lease(&p, lease.unsigned_abs()).await?;
-
+		scope.read_deadline = Some(lease.unsigned_abs());
 		let (to, mut chunks) = mpsc::channel(4);
 		let (settled, outcome) = oneshot::channel();
 		tokio::spawn(
@@ -138,6 +137,8 @@ impl Controller {
 	/// Runs in the scope of the Pod, whose guest refuses an older placement or
 	/// an ended lease.
 	async fn copy_running(&self, p: &V, to: mpsc::Sender<Bytes>) -> Reply<()> {
+		let lock = self.session_lock(format!("checkpoint:{}", name(p)))?;
+		let _copy = lock.lock().await;
 		let request = Exec {
 			pod: name(p),
 			container: "execution".into(),
@@ -163,7 +164,7 @@ impl Controller {
 		self.require_admission()?;
 		let (pod, _) = self.held(&p).await?;
 		if pod.is_some_and(|pod| !live::ended(&pod)) {
-			let (at, request) = self.bind(task, call, Gate::Admission).await?;
+			let (at, request) = self.bind(task, call, Gate::Read).await?;
 			return at.files("usage", &request).await;
 		}
 		Ok(Usage { bytes: 0 })
@@ -407,6 +408,7 @@ impl Controller {
 				"This Pod did not mount the Task Layer volume",
 			));
 		}
+		self.require_running(&p)?;
 		let staged = base_transfer::staging(&self.root, id(&p["scratch_space_id"])?)?;
 		let input = fs::read(staged.join(base_transfer::digest(&digest)?)).map_err(|_| bad())?;
 		self.renew_lease(&p, request.lease_expires_at.unsigned_abs())
@@ -441,6 +443,7 @@ impl Controller {
 		let p = accept(task, &request)?;
 		self.refuse_retired(&p)?;
 		let _lock = self.task_lock.lock().await;
+		self.require_running(&p)?;
 		let staged = base_transfer::staging(&self.root, id(&p["scratch_space_id"])?)?;
 		base_transfer::chunk(&staged, &request.request)
 	}

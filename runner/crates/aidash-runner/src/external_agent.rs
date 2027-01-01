@@ -879,10 +879,8 @@ impl Jobs {
 				{"name": "temp", "mountPath": "/tmp"},
 			],
 		});
-		let runtime_class = self.controller.config["runtime_class"]
-			.as_str()
-			.filter(|s| !s.is_empty())
-			.ok_or_else(unavailable)?;
+		let sandbox = crate::runtime::configured(&self.controller.config)?;
+		let runtime_class = sandbox.class(false)?;
 		let pod_json = json!({
 			"apiVersion": "v1",
 			"kind": "Pod",

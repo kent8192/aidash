@@ -309,6 +309,13 @@ impl Bound {
 		}
 		self.files(operation, request).await
 	}
+	/// A late session start must not recreate a link removed by suspension.
+	async fn save_session(&self, path: &Path, value: &V) -> Reply<()> {
+		let _lock = self.scope.execution_lock.lock().await;
+		self.scope
+			.require_running(self.scope.placement.as_ref().ok_or_else(bad)?)?;
+		store(path, value)
+	}
 	/// The Python session of a Run, started when it has none.
 	async fn python_session(
 		&self,
@@ -372,7 +379,7 @@ impl Bound {
 			run_id: run.into(),
 			socket_path: socket,
 		};
-		store(&path, &json!(session))?;
+		self.save_session(&path, &json!(session)).await?;
 		Ok(session)
 	}
 	/// A Run may start Python until its sessions are stopped for good.
@@ -644,7 +651,9 @@ impl Browser<'_> {
 				credential: Some(EgressCredential(request.proxy_credential.clone())),
 			})
 			.await?;
-		store(&self.link, &json!({"operation_id":id}))?;
+		self.at
+			.save_session(&self.link, &json!({"operation_id":id}))
+			.await?;
 		let settings =
 			json!({"token":token,"handover_port":port,"storage_state":request.storage_state});
 		let prepared = target.browser(self.run, "prepare", None, settings).await;
@@ -678,7 +687,7 @@ impl Browser<'_> {
 			Ok(Ok(started)) => {
 				let mut link = json!(started);
 				link["operation_id"] = json!(id);
-				store(&self.link, &link)?;
+				self.at.save_session(&self.link, &link).await?;
 				Ok(started)
 			}
 			Ok(Err(failed)) => {
@@ -775,7 +784,7 @@ impl GuestControl for Controller {
 		at.agent_files("write", &request).await
 	}
 	async fn read_file(&self, task: Uuid, call: TaskRequest<FileReadRequest>) -> Reply<FileChunk> {
-		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		let (at, request) = self.bind(task, call, Gate::Read).await?;
 		at.agent_files("read", &request).await
 	}
 	async fn patch_files(
@@ -820,7 +829,7 @@ impl GuestControl for Controller {
 		task: Uuid,
 		call: TaskRequest<FileManifestRequest>,
 	) -> Reply<FileManifestResult> {
-		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		let (at, request) = self.bind(task, call, Gate::Read).await?;
 		at.files("manifest", &request).await
 	}
 	async fn layer_usage(&self, task: Uuid, call: TaskRequest<SpaceRequest>) -> Reply<Usage> {

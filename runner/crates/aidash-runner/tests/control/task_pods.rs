@@ -1170,7 +1170,7 @@ async fn an_isolated_test_never_shows_what_it_printed() {
 		"protocol_version": "2.1.0",
 		"capabilities": [
 			"bootstrap", "checkpoint", "files", "guest-exec", "mcp_session", "network-canary",
-			"prepare", "probe", "stop", "stop-command", "supervise", "isolated_tests_v1",
+			"prepare", "probe", "rebind-task", "terminate-all", "stop", "stop-command", "supervise", "isolated_tests_v1",
 		],
 	}));
 	let server = Server::start(&cluster, root.path()).await;

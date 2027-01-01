@@ -6,7 +6,7 @@
 mod bound;
 mod layer;
 mod lifecycle;
-mod live;
+pub(crate) mod live;
 mod observations;
 mod reservation;
 mod storage;
@@ -175,14 +175,32 @@ fn renew(folder: &Path, gen_id: u64, expires: u64) -> Reply<()> {
 }
 impl Controller {
 	fn task_folder(&self, p: &V) -> Reply<PathBuf> {
-		Ok(self.root.join("task-pods").join(id(&p["pod_id"])?))
+		Ok(self.global_root.join("task-pods").join(id(&p["pod_id"])?))
 	}
-	async fn renew_lease(&self, p: &V, deadline: u64) -> Reply<()> {
+	pub(crate) async fn renew_lease(&self, p: &V, deadline: u64) -> Reply<()> {
 		let _lock = self.task_lock.lock().await;
+		self.require_running(p)?;
+		if deadline <= now() {
+			return Err(stale());
+		}
 		renew(
 			&self.task_folder(p)?,
 			positive(&p["pod_generation"])?,
 			deadline,
+		)
+	}
+	/// The previous generation's later grant must not extend this one.
+	pub(crate) async fn replace_lease(&self, p: &V, deadline: u64) -> Reply<()> {
+		let _lock = self.task_lock.lock().await;
+		if deadline <= now() {
+			return Err(stale());
+		}
+		let generation = positive(&p["pod_generation"])?;
+		store(
+			&self
+				.task_folder(p)?
+				.join(format!("lease-{generation}.json")),
+			&json!(deadline),
 		)
 	}
 	pub(crate) async fn pool(&self, request: PoolRequest) -> Reply<PoolResponse> {
@@ -264,11 +282,13 @@ impl Controller {
 			let request = json!({"placement":p});
 			self.execution_scope(&request)?.stop_pod(&request).await?;
 		}
+		let runtime = self.runtime(settings.runtime)?;
+		runtime.admit(&settings.accelerators)?;
 		let mut body = serde_json::to_value(settings).map_err(|_| bad())?;
 		body["scratch_space_id"] = space.into();
 		body["placement"] = placement;
 		self.execution_scope(&body)?
-			.ensure_pod(&body, &Volume::New)
+			.ensure_pod(&body, &Volume::New, runtime.as_ref(), None)
 			.await?;
 		Ok(PoolResponse {
 			accepted: true,

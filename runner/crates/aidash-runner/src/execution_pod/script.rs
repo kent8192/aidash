@@ -262,6 +262,7 @@ impl Controller {
 	/// folder is in memory and goes with the Pod at the latest.
 	pub(super) async fn unstage(&self, pod: &str, folder: &str) {
 		if let Ok(command) = self.guest_command(pod, UNSTAGE, folder)
+			&& let Ok(command) = self.fence_exec(command)
 			&& !self.in_guest(pod, command, vec![]).await
 		{
 			tracing::warn!(pod, "a script's files were not removed");

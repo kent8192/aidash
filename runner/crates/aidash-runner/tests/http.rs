@@ -111,6 +111,20 @@ impl TaskLayerControl for Controller {
 			clears: 0,
 		})
 	}
+	async fn suspend(&self, task: Uuid, request: TaskRequest<SuspendPod>) -> Reply<PodSuspended> {
+		placed(task, &request)?;
+		Ok(PodSuspended {
+			outcome: SuspendOutcome::Suspended,
+			terminated: 0,
+			reason: None,
+		})
+	}
+	async fn renew(&self, task: Uuid, request: TaskRequest<RenewPod>) -> Reply<PodRenewed> {
+		placed(task, &request)?;
+		Ok(PodRenewed {
+			lease_expires_at: request.lease_expires_at,
+		})
+	}
 	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
 		placed(task, &request)?;
 		Ok(PodEnded {

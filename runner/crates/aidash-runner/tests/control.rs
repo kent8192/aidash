@@ -7,6 +7,8 @@ mod external;
 mod races;
 #[path = "control/scripts.rs"]
 mod scripts;
+#[path = "control/suspend.rs"]
+mod suspend;
 #[path = "control/task_layers.rs"]
 mod task_layers;
 #[path = "control/task_pods.rs"]
@@ -2731,9 +2733,21 @@ async fn task_pod_observations_reports_snapshot_generations_and_pod_gone() {
 		)
 	};
 
+	let lease = root
+		.path()
+		.join("task-pods")
+		.join(placement["pod_id"].as_str().unwrap())
+		.join(format!("lease-{}.json", placement["pod_generation"]));
+	assert!(lease.is_file());
+	fs::write(&lease, "1").unwrap();
 	let first = server
 		.call(&since(&json!(Uuid::nil()), &json!(0)), None)
 		.await;
+	assert_eq!(
+		fs::read_to_string(&lease).unwrap(),
+		"1",
+		"observation renewed a dead lease"
+	);
 	assert_eq!(first["complete"], true);
 	assert!(first["observed_at"].is_i64() && first["settled_at"].is_i64());
 	assert_eq!(first["observations"], json!([]));

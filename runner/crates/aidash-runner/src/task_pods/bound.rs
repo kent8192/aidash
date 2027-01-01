@@ -24,6 +24,8 @@ pub(crate) enum Gate {
 	Placement,
 	/// The placement is live, and this Runner proved its sandbox.
 	Admission,
+	/// A read allowed under the caller's own grant, even after suspension.
+	Read,
 }
 
 /// The Scratch Space a request names, if it names one.
@@ -96,13 +98,18 @@ impl Controller {
 		let placement = if supervises && !self.admitted() {
 			let p = serde_json::to_value(&call.placement).map_err(|_| bad())?;
 			validate(&p, &task.to_string())?;
+			if gate != Gate::Journal {
+				self.require_running(&p)?;
+			}
 			p
 		} else {
 			let p = accept(task, &call)?;
 			match self.live_placement(&p).await {
 				Ok(live) => {
-					self.renew_lease(&p, call.lease_expires_at.unsigned_abs())
-						.await?;
+					if !matches!(gate, Gate::Read | Gate::Journal) {
+						self.renew_lease(&p, call.lease_expires_at.unsigned_abs())
+							.await?;
+					}
 					live
 				}
 				Err(error)
@@ -115,17 +122,23 @@ impl Controller {
 				Err(error) => return Err(error),
 			}
 		};
-		if gate == Gate::Admission {
+		if matches!(gate, Gate::Admission | Gate::Read) {
 			self.require_admission()?;
 		}
-		let scope = self.execution_scope(&json!({"placement":placement}))?;
-		let bound = Bound {
-			scope,
-			space: call.placement.scratch_space_id.to_string(),
-			allocation: allocation(&placement),
-			pod: name(&placement),
-		};
+		let mut bound = self.bound(&placement)?;
+		if gate == Gate::Read {
+			bound.scope.read_deadline = Some(call.lease_expires_at.unsigned_abs());
+		}
 		Ok((bound, call.request))
+	}
+
+	pub(crate) fn bound(&self, placement: &V) -> Reply<Bound> {
+		Ok(Bound {
+			scope: self.execution_scope(&json!({"placement":placement}))?,
+			space: id(&placement["scratch_space_id"])?.into(),
+			allocation: allocation(placement),
+			pod: name(placement),
+		})
 	}
 
 	/// Whether a later generation took the place of this one, so that nothing starts

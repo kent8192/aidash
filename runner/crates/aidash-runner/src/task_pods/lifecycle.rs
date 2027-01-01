@@ -3,7 +3,10 @@
 use super::*;
 use aidash_runner_protocol::{
 	PodReceipt,
-	task::{EnsurePod, PodLifecycle, Quiesce, RetirePods},
+	task::{
+		EnsurePod, PodLifecycle, PodRenewed, PodSuspended, Quiesce, RenewPod, RetirePods,
+		SuspendPod,
+	},
 };
 use std::collections::BTreeSet;
 
@@ -21,6 +24,8 @@ impl Controller {
 			request: settings,
 			..
 		} = request;
+		let runtime = self.runtime(settings.runtime)?;
+		runtime.admit(&settings.accelerators)?;
 		let named = &settings.incarnation;
 		if named.as_ref().is_some_and(|named| {
 			named.pod_generation != placement.fence.pod_generation
@@ -31,16 +36,20 @@ impl Controller {
 			return Err(bad());
 		}
 		let volume = Volume::of(named.as_ref())?;
-		self.refuse_retired(&p)?;
 		let mut body = serde_json::to_value(&settings).map_err(|_| bad())?;
 
 		let _lock = self.execution_lock.lock().await;
 		still_granted(&p, lease_expires_at)?;
+		self.refuse_discarded(&p)?;
+		self.refuse_retired(&p)?;
 		body["placement"] = self.mountable(&p, &volume).await?;
-		self.renew_lease(&p, lease_expires_at.unsigned_abs())
-			.await?;
 		self.execution_scope(&body)?
-			.ensure_pod(&body, &volume)
+			.ensure_pod(
+				&body,
+				&volume,
+				runtime.as_ref(),
+				Some(lease_expires_at.unsigned_abs()),
+			)
 			.await
 	}
 
@@ -50,7 +59,7 @@ impl Controller {
 		let (pod, claim) = self.held(p).await?;
 		let warm = pod.as_ref().filter(|pod| live::claimable(pod, p));
 		let effective = match &pod {
-			Some(pod) if warm.is_none() => live::effective(pod, p)?,
+			Some(pod) if warm.is_none() && !live::rebindable(pod, p) => live::effective(pod, p)?,
 			_ => p.clone(),
 		};
 		let empty_dir = pod.as_ref().is_some_and(live::uses_empty_dir)
@@ -79,21 +88,78 @@ impl Controller {
 			return Err(stale_placement(p, "generation_ended"));
 		}
 		if let Some(pod) = warm {
-			self.claim_warm_pod(p, pod).await?;
+			self.publish_placement(p, pod).await?;
 		}
 		Ok(effective)
+	}
+
+	pub(crate) async fn suspend_task_pod(
+		&self,
+		task: Uuid,
+		request: TaskRequest<SuspendPod>,
+	) -> Reply<PodSuspended> {
+		let p = accept(task, &request)?;
+		if request.request.scratch_space_id != request.placement.scratch_space_id
+			|| request.request.pod_generation != request.placement.fence.pod_generation
+		{
+			return Err(bad());
+		}
+		let _lock = self.execution_lock.lock().await;
+		still_granted(&p, request.lease_expires_at)?;
+		self.refuse_retired(&p)?;
+		self.bound(&p)?.suspend().await
+	}
+
+	pub(crate) async fn renew_task_pod(
+		&self,
+		task: Uuid,
+		request: TaskRequest<RenewPod>,
+	) -> Reply<PodRenewed> {
+		let p = accept(task, &request)?;
+		if request.request.scratch_space_id != request.placement.scratch_space_id
+			|| request.request.pod_generation != request.placement.fence.pod_generation
+		{
+			return Err(bad());
+		}
+		let _lock = self.execution_lock.lock().await;
+		self.refuse_discarded(&p)?;
+		self.refuse_retired(&p)?;
+		let (pod, claim) = self.held(&p).await?;
+		let pod = pod
+			.filter(|pod| !live::ended(pod) && pod.metadata.deletion_timestamp.is_none())
+			.ok_or_else(|| {
+				refusal(
+					StatusCode::CONFLICT,
+					Code::PodUnavailable,
+					"Execution Pod is unavailable",
+				)
+			})?;
+		live::effective(&pod, &p)?;
+		if let Some(claim) = claim {
+			live::check_claim(&p, &claim)?;
+			live::check_storage(&p, &claim)?;
+		}
+		let state = self.space_record(&p)?;
+		self.require_running(&p)?;
+		if state["pod_uid"] != json!(pod.metadata.uid) || state["unconfirmed_stop"] == true {
+			return Err(stale());
+		}
+		let lease_expires_at = request.lease_expires_at;
+		still_granted(&p, lease_expires_at)?;
+		self.renew_lease(&p, lease_expires_at.unsigned_abs())
+			.await?;
+		Ok(PodRenewed { lease_expires_at })
 	}
 
 	/// End the Pod of one generation and leave its Task Layer volume alone.
 	/// Whether there was a Pod to end.
 	///
 	/// The server retires an older generation with the current Task generation,
-	/// so only the incarnation has to match.
+	/// but a late stop must not take down a newer binding.
 	pub(crate) async fn end_task_pod(
 		&self,
 		task: Uuid,
 		request: TaskRequest<PodLifecycle>,
-		reason: &str,
 	) -> Reply<bool> {
 		let p = accept(task, &request)?;
 		let (placement, named) = (&request.placement, &request.request);
@@ -103,7 +169,8 @@ impl Controller {
 			return Err(bad());
 		}
 		let _lock = self.execution_lock.lock().await;
-		self.end_pod(&p, reason).await
+		self.end_pod(&p, named.reason.as_deref().unwrap_or("stopped"))
+			.await
 	}
 
 	/// End the Pods of every generation up to the one named, and answer which had
@@ -148,7 +215,13 @@ impl Controller {
 		let (mut stopped, mut failure) = (Vec::new(), None);
 		for &generation in generations.range(..=through).rev() {
 			// One that does not end must not keep the others.
-			match self.end_pod(&older(generation), "stopped").await {
+			match self
+				.end_pod(
+					&older(generation),
+					named.reason.as_deref().unwrap_or("stopped"),
+				)
+				.await
+			{
 				Ok(true) => stopped.push(generation),
 				Ok(false) => {}
 				Err(error) => {
@@ -168,7 +241,10 @@ impl Controller {
 			return Ok(false);
 		};
 		let recorded = live::placement(&pod)
-			.filter(|held| live::same_incarnation(held, p))
+			.filter(|held| {
+				live::same_incarnation(held, p)
+					&& held["task_generation"].as_u64() <= p["task_generation"].as_u64()
+			})
 			.ok_or_else(stale)?;
 		let body = json!({"placement":recorded,"pod_uid":pod.metadata.uid,"reason":reason});
 		self.execution_scope(&body)?.stop_pod(&body).await?;

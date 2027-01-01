@@ -100,6 +100,9 @@ fn user(docker: bool) -> Result<Value> {
 		"raw_socket":raw>=0,
 		"system_absent":fs::symlink_metadata("/scratch-system").is_err_and(|e|e.kind()==io::ErrorKind::NotFound),
 		"user_namespace_blocked":blocked,
+		"control_environ_blocked":(["/proc/1/environ","/proc/1/mem"].iter().all(|path| {
+			File::open(path).is_err_and(|e| matches!(e.kind(),io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound))
+		})),
 		"proc_root_blocked":fs::read_link("/proc/1/root").is_err_and(|e|e.kind()==io::ErrorKind::PermissionDenied),
 		"service_account_absent":!Path::new("/var/run/secrets/kubernetes.io/serviceaccount/token").try_exists()?,
 		"root_writable":root=="writable",
@@ -263,6 +266,7 @@ pub fn run(args: &[&str]) -> Result<()> {
 	let docker = *mode == "docker";
 	let result = match (*kind, rest) {
 		("user", []) => user(docker)?,
+		("packages", []) => packages()?,
 		("network", [targets]) => {
 			let t = serde_json::from_str(targets)?;
 			let mut r = network::report(&t)?;
@@ -276,4 +280,50 @@ pub fn run(args: &[&str]) -> Result<()> {
 	};
 	println!("{result}");
 	Ok(())
+}
+
+/// Exercise a real maintainer script without touching the image's dpkg database,
+/// user accounts or installed files. The package contains only its control files.
+fn packages() -> Result<Value> {
+	let dir = tempfile::tempdir_in("/tmp")?;
+	let root = dir.path();
+	fs::set_permissions(root, fs::Permissions::from_mode(0o711))?;
+	let script = r#"set -eu
+cd "$1"
+mkdir -p pkg/DEBIAN db/updates db/info db/triggers
+touch db/status
+cat >pkg/DEBIAN/control <<'CONTROL'
+Package: aidash-install-probe
+Version: 1
+Architecture: all
+Maintainer: Aidash <probe@localhost>
+Description: Offline Execution Pod installation probe
+CONTROL
+cat >pkg/DEBIAN/postinst <<'POST'
+#!/bin/sh
+set -eu
+cd "$PROBE_ROOT"
+mkdir output
+chown 65534:65534 output
+setpriv --reuid 65534 --regid 65534 --clear-groups /bin/sh -ec 'id -u >output/uid'
+POST
+chmod 755 pkg/DEBIAN/postinst
+dpkg-deb --build pkg fixture.deb
+PROBE_ROOT="$1" dpkg --admindir="$1/db" --log="$1/log" --no-triggers --install fixture.deb
+"#;
+	let install = Command::new("/bin/sh")
+		.args(["-c", script, "sh"])
+		.arg(root)
+		.env_clear()
+		.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+		.stdout(std::process::Stdio::null())
+		.status();
+	let file = root.join("output/uid");
+	let switched = file
+		.symlink_metadata()
+		.is_ok_and(|m| m.is_file() && m.uid() == 65534 && m.gid() == 65534)
+		&& read(&file).is_ok_and(|s| s == b"65534\n");
+	let installed = install.is_ok_and(|s| s.success());
+	dir.close()?;
+	Ok(json!({"installed":installed,"user_switch":switched}))
 }

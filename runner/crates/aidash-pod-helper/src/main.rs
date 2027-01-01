@@ -29,6 +29,8 @@ fn manifest() -> serde_json::Value {
 			"network-canary",
 			"network_canary",
 			"probe",
+			"rebind-task",
+			"terminate-all",
 			"sandbox_v2",
 			"stop",
 			"stop-command",
@@ -77,6 +79,8 @@ mod checkpoint;
 mod filter;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(test, target_os = "linux"))]
+mod suspension;
 
 fn check(code: i32) -> io::Result<()> {
 	if code < 0 {
@@ -265,6 +269,10 @@ fn run(args: &[&str]) -> Result<()> {
 			changes::read_chunk(Path::new("/scratch-system"), offset.parse()?, size.parse()?)
 		}
 		#[cfg(target_os = "linux")]
+		["terminate-all"] => linux::terminate_all(),
+		#[cfg(target_os = "linux")]
+		["rebind-task", old, new] => linux::rebind(old, new),
+		#[cfg(target_os = "linux")]
 		_ => linux::run(args),
 		#[cfg(not(target_os = "linux"))]
 		_ => bail!("unknown or Linux-only command"),
@@ -301,7 +309,7 @@ fn main() -> std::process::ExitCode {
 fn reports_core() {
 	cli::check_commands(
 		"aidash-pod-helper",
-		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","isolated_tests_v1","manifest","mcp_session","network-canary","network_canary","prepare","probe","rlimit_nproc_lock","sandbox_v2","stop","stop-command","supervise","system_changes","task_layer_v2"],"protocol_version":"2.1.0"}"#,
+		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","isolated_tests_v1","manifest","mcp_session","network-canary","network_canary","prepare","probe","rebind-task","rlimit_nproc_lock","sandbox_v2","stop","stop-command","supervise","system_changes","task_layer_v2","terminate-all"],"protocol_version":"2.1.0"}"#,
 		true,
 	)
 }

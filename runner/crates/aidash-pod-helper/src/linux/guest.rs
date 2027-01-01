@@ -74,8 +74,8 @@ fn install(r: libc::rlimit, investigation: bool) -> Result<()> {
 	);
 	Ok(())
 }
-fn drop_caps(docker: bool) -> Result<()> {
-	let mask = filter::blocked(docker);
+fn drop_caps(docker: bool, investigation: bool) -> Result<()> {
+	let mask = filter::blocked(docker, investigation);
 	for bit in 0..32 {
 		if mask & (1 << bit) != 0 {
 			check(unsafe { libc::prctl(libc::PR_CAPBSET_DROP, bit, 0, 0, 0) })?
@@ -267,7 +267,7 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 	ensure!(target.starts_with(work), "cwd escapes work");
 	env::set_current_dir(target)?;
 	ensure!(env::current_dir()?.starts_with(work), "cwd moved");
-	drop_caps(*mode == "docker")?;
+	drop_caps(*mode == "docker", investigation)?;
 	for fd in fds {
 		if fd > 2
 			&& unsafe { libc::close(fd) } < 0
