@@ -120,6 +120,23 @@ pub(crate) async fn handle(
 		("GET", ["tasks", id, "activities", step]) => {
 			timeline::activity(store, outside, actor, ws, id.parse()?, step.parse()?).await
 		}
+		("POST", ["tasks", id, "improvements", item]) => {
+			require_person(actor)?;
+			let item = item
+				.parse()
+				.map_err(|_| Error::Invalid("Invalid proposal".into()))?;
+			Reply::json(
+				Box::pin(store.review_improvement(
+					outside,
+					ws,
+					actor.person,
+					id.parse()?,
+					item,
+					req.json()?,
+				))
+				.await?,
+			)
+		}
 		("POST", ["tasks", id, "runs", run, action @ ..]) => {
 			let target = (id.parse()?, run.parse()?);
 			runs::act(store, outside, actor, ws, target, action, req).await
@@ -163,7 +180,7 @@ pub(crate) async fn handle(
 					None => write_person(state, actor.person, id, tail, body, now),
 				}
 			};
-			let value = if matches!(tail, ["artifacts"]) {
+			let value = if matches!(tail, ["artifacts"] | ["proposals", _]) {
 				store.transact(outside, ws, change).await
 			} else if actor.run.is_none() && matches!(tail, ["stop"]) {
 				store
@@ -216,6 +233,26 @@ fn show(
 					None | Some("thread") => Ok(json!(state.thread(actor.person, id)?)),
 					_ => Err(Error::Invalid("Unknown Message view".into())),
 				},
+				["improvements", item] if actor.run.is_none() => Ok(json!(
+					state.review_revision(
+						actor.person,
+						id,
+						item.parse()
+							.map_err(|_| Error::NotFound("Improvement".into()))?
+					)?
+				)),
+				["proposals", proposal] if actor.run.is_none() => {
+					let p = state.pending_task(
+						actor.person,
+						id,
+						proposal
+							.parse()
+							.map_err(|_| Error::NotFound("Task proposal".into()))?,
+					)?;
+					Ok(
+						json!({"reason":p.reason,"start":{"title":p.title,"request":p.request,"agents":task.agents,"case_keys":task.discovery.cases,"input_file_ids":[],"initial_participants":task.task.initial_participants,"max_concurrency":task.task.max_concurrency,"max_judgment_attempts":task.task.max_judgment_attempts,"max_all_retired_review_rounds":task.task.max_all_retired_review_rounds}}),
+					)
+				}
 				["claims"] => Ok(json!(task.claims)),
 				["candidates"] => Ok(json!(task.candidates)),
 				["judgments"] => Ok(json!(task.judgments)),
@@ -236,6 +273,8 @@ struct Start {
 	agents: Option<Vec<AgentRef>>,
 	#[serde(default)]
 	input_file_ids: Vec<FileId>,
+	#[serde(default)]
+	case_keys: std::collections::BTreeSet<String>,
 	#[serde(flatten)]
 	limits: TaskLimits,
 }
@@ -246,6 +285,14 @@ fn start(
 	request: Start,
 	now: DateTime<Utc>,
 ) -> Result<Value> {
+	if request.case_keys.len() > 32
+		|| request
+			.case_keys
+			.iter()
+			.any(|k| k.trim().is_empty() || k.len() > 256 || k.chars().any(char::is_control))
+	{
+		return Err(Error::Invalid("Invalid case keys".into()));
+	}
 	let title = request.title.unwrap_or_else(|| {
 		request
 			.request
@@ -284,6 +331,7 @@ fn start(
 		now,
 	)?;
 	state.task_mut(id)?.available.base_image = request.base_image;
+	state.task_mut(id)?.discovery.cases = request.case_keys;
 	if !files.is_empty() {
 		// The harness consumes the same pinned input field for direct work
 		// and for a scheduled Task. File reads recheck the live version.
@@ -348,6 +396,26 @@ fn write_person(
 	now: DateTime<Utc>,
 ) -> Result<Value> {
 	match tail {
+		["proposals", proposal] => {
+			let proposal = proposal
+				.parse()
+				.map_err(|_| Error::NotFound("Task proposal".into()))?;
+			state.pending_task(person, id, proposal)?;
+			let decision = if body == json!({"decline":true}) {
+				body
+			} else {
+				let accepted = start(state, person, serde_json::from_value(body.clone())?, now)?;
+				json!({"accepted":body,"task":accepted["id"]})
+			};
+			state
+				.task_mut(id)?
+				.discovery
+				.proposals
+				.get_mut(&proposal)
+				.expect("checked pending decision")
+				.decision = Some(decision.clone());
+			Ok(decision)
+		}
 		["goal"] => {
 			let revise: Revise = serde_json::from_value(body)?;
 			state.revise_goal(id, person, revise.expected_revision, revise.text, now)?;

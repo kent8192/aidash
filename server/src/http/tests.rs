@@ -663,7 +663,7 @@ async fn notes_records_and_duties_are_written_with_the_bodies_the_client_sends()
 
 		let definition = json!({
 			"title": "Morning news", "goal": "Report what is new", "input": {},
-			"trigger": {
+			"roster":[{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":1,"auto_update":false}],"trigger": {
 				"trigger_kind": "schedule",
 				"trigger_config": {"kind": "cron", "expression": "0 7 * * *", "time_zone": "Asia/Tokyo"},
 			},

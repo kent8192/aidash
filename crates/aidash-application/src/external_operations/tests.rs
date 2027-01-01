@@ -428,7 +428,7 @@ fn duty_dispatch_rechecks_advance_expiry_and_connection_revocation() {
 	let owner = state.tenant.owner_identity_id;
 	let definition: Definition = serde_json::from_value(json!({
 		"title":"Notify","goal":"Send the receipt", "connection_id": action.connection_id,
-		"trigger":{"trigger_kind":"webhook","trigger_config":{}}
+		"roster":[{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":3}],"initial_participants":3,"trigger":{"trigger_kind":"webhook","trigger_config":{}}
 	}))
 	.unwrap();
 	let duty = state
@@ -706,4 +706,32 @@ fn urgent_invalidates_only_unsent_intents_and_never_retries_an_unknown_dispatch(
 		state.tasks[&a.task_id].operations[0].state,
 		OperationState::Succeeded
 	);
+}
+
+#[test]
+fn two_investigations_cannot_send_the_same_reminder() {
+	let (mut state, runs, action) = fixture();
+	let first = runs[0];
+	let new = aidash_domain::task::NewTask {
+		id: Uuid::new_v4().into(),
+		workspace_id: state.workspace.id,
+		requester: state.tenant.owner_identity_id,
+		title: "Second investigation".into(),
+		goal: state.tasks[&first.task_id].goals[0].text.clone(),
+		limits: Default::default(),
+		duty_event_id: None,
+	};
+	let task = state.start_task(new, &[], NOW).unwrap();
+	let run = *state.tasks[&task].runs.keys().next().unwrap();
+	let other = state
+		.acquire(task, run, "worker", Duration::minutes(2), NOW)
+		.unwrap();
+	let op = state.reserve_external(first, action.clone(), NOW).unwrap();
+	approve(&mut state, &op, NOW);
+	dispatch(&mut state, first, op.id, NOW);
+	let mut changed = action;
+	changed.payload.arguments = json!({"text":"rewritten reminder"});
+	assert!(state.reserve_external(other, changed.clone(), NOW).is_err());
+	changed.target = "another inbox".into();
+	state.reserve_external(other, changed, NOW).unwrap();
 }

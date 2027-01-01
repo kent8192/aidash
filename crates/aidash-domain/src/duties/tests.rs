@@ -32,7 +32,7 @@ fn members() -> (Workspace, Access, Access) {
 fn definition() -> Definition {
 	serde_json::from_value(json!({
 		"title":"Delivery", "goal":"Check the invoice.",
-		"trigger":{"trigger_kind":"webhook", "trigger_config":{}}
+		"roster":[{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":3}],"initial_participants":3,"trigger":{"trigger_kind":"webhook", "trigger_config":{}}
 	}))
 	.unwrap()
 }

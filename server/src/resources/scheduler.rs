@@ -91,7 +91,7 @@ async fn tick(
 	ws: WorkspaceId,
 	id: DutyId,
 ) -> app::Result<()> {
-	let (poll, agents) = store
+	let poll = store
 		.transact(outside, ws, |state, now| {
 			let duty = state
 				.duties
@@ -99,7 +99,7 @@ async fn tick(
 				.get(&id)
 				.ok_or_else(|| app::Error::NotFound("Duty".into()))?;
 			let mut poll = None;
-			let agents = state.default_agents()?;
+
 			if duty.next_due_at.is_some_and(|t| t <= now) {
 				match duty.definition.trigger {
 					Trigger::Schedule(_) => {
@@ -109,7 +109,7 @@ async fn tick(
 					_ => {}
 				}
 			}
-			Ok((poll, agents))
+			Ok(poll)
 		})
 		.await?;
 	let worker = DutyWorker {
@@ -124,7 +124,7 @@ async fn tick(
 			.poll(outside, ws, id, read, CallEffect::KnownRead)
 			.await?;
 	}
-	worker.deliver(outside, ws, id, &agents).await?;
+	worker.deliver(outside, ws, id, &[]).await?;
 	Ok(())
 }
 

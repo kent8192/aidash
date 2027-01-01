@@ -14,9 +14,11 @@ use aidash_domain::{
 };
 use serde_json::{from_value, json, to_value};
 use std::collections::BTreeMap;
+use uuid::Uuid;
 
 pub(super) fn tenant_row(tenant: &Tenant) -> Tenants {
 	Tenants {
+		registry_proposals: json!({}),
 		id: tenant.id.get(),
 		tenant_id: tenant.id.get(),
 		slug: tenant.slug.as_str().into(),
@@ -39,6 +41,7 @@ pub(super) fn tenant_member_row(member: &TenantMembership) -> TenantMembers {
 
 pub(super) fn workspace_row(workspace: &Workspace) -> Workspaces {
 	Workspaces {
+		discovery_policy: json!({}),
 		id: workspace.id.get(),
 		workspace_id: workspace.id.get(),
 		tenant_id: workspace.tenant_id.get(),
@@ -261,6 +264,14 @@ pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, Date
 	let mut registry = registry::load(tx, &tenant).await?;
 	registry.operator = super::configurator::operator(tx, id).await?;
 	let state = TenantState {
+		registry_proposals: from_value(
+			Tenants::rows(tx, id.get())
+				.await?
+				.pop()
+				.ok_or_else(|| Error::NotFound("Tenant".into()))?
+				.registry_proposals,
+		)?,
+
 		members: read_members(tx, id).await?,
 		invitations: read_invitations(tx, id).await?,
 		// An Owner sees every Workspace, those that they have not joined as well.
@@ -312,8 +323,10 @@ pub(crate) async fn save(
 		// of its Workspaces together has to move between their scopes, always within this Tenant.
 		scope::enter(tx, &DatabaseScope::Tenant(tenant.get()), None).await?;
 	}
-	if state.tenant != before.tenant {
-		tenant_row(&state.tenant).put(tx).await?;
+	if state.tenant != before.tenant || state.registry_proposals != before.registry_proposals {
+		let mut row = tenant_row(&state.tenant);
+		row.registry_proposals = to_value(&state.registry_proposals)?;
+		row.put(tx).await?;
 	}
 	for (person, member) in &state.members {
 		match before.members.get(person) {
@@ -479,5 +492,65 @@ impl TenantRepository for Store {
 		inspect: impl for<'a> FnOnce(&'a TenantState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
 		Store::read_tenant(self, outside, tenant, inspect).await
+	}
+}
+
+impl Store {
+	/// The two reviews share a lock order. Copy only the approved fields into the Tenant.
+	pub(crate) async fn review_improvement(
+		&self,
+		outside: &mut OutsideTx,
+		ws: WorkspaceId,
+		person: IdentityId,
+		origin: aidash_domain::TaskId,
+		id: Uuid,
+		decision: serde_json::Value,
+	) -> app::Result<serde_json::Value> {
+		let DatabaseScope::Workspace { tenant_id, .. } = self.scope(outside, ws).await? else {
+			return Err(app::Error::Unauthorized);
+		};
+		let tenant = TenantId::from(tenant_id);
+		self.in_tenant(outside, tenant, async |tx| {
+			let (mut directory, now) = load(tx, tenant).await?;
+			let prior = directory.clone();
+			enter_workspace(tx, tenant, ws).await?;
+			lock_workspace(tx, ws).await?;
+			let (mut state, meta) = Box::pin(super::load(tx, ws)).await?;
+			let before = state.clone();
+			let p = state.review_revision(person, origin, id)?;
+			if decision != json!({"decline":true}) {
+				if decision != json!({"approve":p}) {
+					return Err(Error::Conflict("Review the latest revision".into()));
+				}
+				if p.change.kind == "duty" {
+					let duty = state
+						.duties
+						.duties
+						.values()
+						.find(|d| d.id.to_string() == p.change.target)
+						.ok_or_else(|| Error::NotFound("Duty".into()))?;
+					let mut definition = duty.definition.clone();
+					definition.goal = aidash_domain::task::GoalText::parse(&p.change.replacement)?;
+					state.draft_duty(
+						aidash_domain::identity::Principal::Person(person),
+						definition,
+						now,
+					)?;
+				} else if !directory.registry_proposals.values().any(|prior| {
+					prior.change.kind == p.change.kind
+						&& prior.change.target == p.change.target
+						&& prior.change.replacement == p.change.replacement
+						&& prior.version == p.version
+				}) {
+					directory.registry_proposals.insert(Uuid::new_v4(), p);
+				}
+			}
+			state.task_mut(origin)?.discovery.improvements.remove(&id);
+			Box::pin(super::save(tx, &before, &state, meta, now)).await?;
+			scope::enter(tx, &DatabaseScope::Tenant(tenant.get()), None).await?;
+			save(tx, &prior, &directory, now).await?;
+			Ok(json!({"resolved":true}))
+		})
+		.await
 	}
 }

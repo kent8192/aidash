@@ -42,6 +42,7 @@ const text = localized(
     files: "Attach files",
     chosenFiles: (count: number) => `Input files (${count} selected)`,
     more: "Title & judgment cap",
+    caseKeys: "Case keys (comma-separated)",
     name: "Task title",
     nameHint:
       "Optional — generated automatically from your request if left blank.",
@@ -72,6 +73,7 @@ const text = localized(
     files: "入力ファイルを添付",
     chosenFiles: (count) => `入力ファイル（${count} 件選択中）`,
     more: "タイトルと判定回数",
+    caseKeys: "案件キー（カンマ区切り）",
     name: "タスクタイトル",
     nameHint: "任意。空欄の場合はゴール本文から自動生成されます。",
     attempts: "ゴール判定の最大試行回数",
@@ -238,6 +240,9 @@ export const NewTaskForm = ({ cancel }: { cancel?: () => void }) => {
             <Disclosure summary={copy.more}>
               <BaseImageField override />
               <div className={pairClass}>
+                <Field label={copy.caseKeys}>
+                  <Input name="case_keys" placeholder="issuer:invoice-123" />
+                </Field>
                 <Field label={copy.name} hint={copy.nameHint}>
                   <Input
                     name="title"

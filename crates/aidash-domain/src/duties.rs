@@ -97,6 +97,38 @@ impl Trigger {
 	}
 }
 
+/// A zero count reserves an Agent for explicit requests for help.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+	pub agent: crate::task::AgentRef,
+	pub count: u16,
+	#[serde(default)]
+	pub auto_update: bool,
+}
+
+pub fn starting_count(roster: &[Assignment]) -> Result<u16> {
+	let mut seen = std::collections::BTreeSet::new();
+	let mut total = 0u16;
+	for entry in roster {
+		if entry.agent.agent_id.trim().is_empty()
+			|| entry.agent.agent_version.trim().is_empty()
+			|| !seen.insert(&entry.agent.agent_id)
+		{
+			return Err(Error::Invalid(
+				"Select each Agent once with a version".into(),
+			));
+		}
+		total = total
+			.checked_add(entry.count)
+			.ok_or_else(|| Error::Invalid("Too many Participants".into()))?;
+	}
+	if total == 0 {
+		return Err(Error::Invalid("Select at least one initial Agent".into()));
+	}
+	Ok(total)
+}
+
 /// What the Requester reviews. Script ids pin versions in the same Workspace.
 /// A webhook's signing secret stays in the credential store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -112,12 +144,8 @@ pub struct Definition {
 	pub filter_script_tool_id: Option<Uuid>,
 	#[serde(default)]
 	pub coalesce_by_key: bool,
-	#[serde(default = "initial_participants")]
+	pub roster: Vec<Assignment>,
 	pub initial_participants: u16,
-}
-
-fn initial_participants() -> u16 {
-	crate::task::DEFAULT_INITIAL_PARTICIPANTS
 }
 
 impl Definition {
@@ -132,6 +160,11 @@ impl Definition {
 
 	pub fn validate(&self, now: DateTime<Utc>) -> Result<()> {
 		validate_title(&self.title)?;
+		if starting_count(&self.roster)? != self.initial_participants {
+			return Err(Error::Invalid(
+				"Participant count must match the Duty roster".into(),
+			));
+		}
 		self.limits().validate()?;
 		self.trigger.validate(now)?;
 		let polls = self.trigger.kind() == TriggerKind::Poll;

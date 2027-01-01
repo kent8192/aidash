@@ -226,7 +226,7 @@ fn a_duty_needs_attention_until_somebody_answers_for_it() {
 	let owner = work.state.tenant.owner_identity_id;
 	let definition: Definition = serde_json::from_value(json!({
 		"title": "Mail", "goal": "Read new mail",
-		"trigger": {"trigger_kind": "webhook", "trigger_config": {}}
+		"roster":[{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":3}],"initial_participants":3,"trigger": {"trigger_kind": "webhook", "trigger_config": {}}
 	}))
 	.unwrap();
 	let duty = work
@@ -268,7 +268,7 @@ fn a_duty_needs_attention_until_somebody_answers_for_it() {
 	work.state.deliver_duty(duty, &[], None, NOW).unwrap();
 	let refused = seen(&work.state, work.requester);
 	assert_eq!(refused[0].0, InboxItemKind::DutyAttention);
-	assert!(refused[0].1.contains("no Agent for this Workspace"));
+	assert!(refused[0].1.contains("initial Duty Agent is unavailable"));
 	assert_eq!(seen(&work.state, owner), refused);
 
 	in_tenant(&mut work.state, NOW, |tenant| {
@@ -429,4 +429,43 @@ async fn the_inbox_spans_every_tenant_and_workspace_that_is_open_to_a_person() {
 		assert!(seen(outside, Uuid::new_v4().into()).await.is_empty());
 	})
 	.await;
+}
+
+#[test]
+fn independent_work_survives_its_origin_for_the_requester_alone() {
+	let mut work = Work::new();
+	let task = work.run.task_id;
+	let owner = work.state.tenant.owner_identity_id;
+	let before = work.state.tasks.len();
+	let id = work
+		.state
+		.propose_task(
+			work.run,
+			"New work".into(),
+			String::from("Review invoices").try_into().unwrap(),
+			"An invoice arrived".into(),
+			NOW,
+		)
+		.unwrap();
+	assert_eq!(before, work.state.tasks.len());
+	work.state.stop_task(task, work.requester, NOW).unwrap();
+	for by in [owner, work.peer] {
+		assert!(work.state.pending_task(by, task, id).is_err());
+		assert!(
+			!work
+				.state
+				.attention(by, NOW)
+				.unwrap()
+				.iter()
+				.any(|item| item.id == id)
+		);
+	}
+	assert!(work.state.pending_task(work.requester, task, id).is_ok());
+	assert!(
+		work.state
+			.attention(work.requester, NOW)
+			.unwrap()
+			.iter()
+			.any(|item| item.id == id && item.kind == InboxItemKind::TaskProposal)
+	);
 }

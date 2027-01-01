@@ -113,6 +113,7 @@ pub(crate) fn insert_task(state: &mut WorkspaceState, row: Tasks) -> Result<()> 
 			duty_input: None,
 			delivered_at: row.outcome_delivered_at,
 			dreaming_pending: false,
+			discovery: Default::default(),
 			activities: Vec::new(),
 			activity_contents: Vec::new(),
 			counted_calls: Vec::new(),

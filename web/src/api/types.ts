@@ -140,6 +140,9 @@ export type InboxItemKind =
   | "consent"
   | "judge_question"
   | "limit_reached"
+  | "registry_proposal"
+  | "improvement"
+  | "task_proposal"
   | "duty_attention"
   | "connection_reconnect"
   | "run_alert";
@@ -157,6 +160,18 @@ export type InboxItem = {
   run_id: string | null;
   alert_kind: RunAlertKind | null;
   summary: string;
+  created_at: string;
+};
+export type Revision = {
+  change: {
+    kind: "skill" | "agent" | "new_agent" | "duty";
+    target: string;
+    replacement: string;
+    rationale: string;
+    benefit: string;
+  };
+  before: string;
+  version: string;
   created_at: string;
 };
 export type InboxResponse = { items: InboxItem[]; total: number };
@@ -570,6 +585,8 @@ export type NewTask = {
   max_concurrency: number;
   max_judgment_attempts?: number;
   input_file_ids?: string[];
+  case_keys?: string[];
+  max_all_retired_review_rounds?: number;
 };
 export type NewGoal = { text: string; expected_revision: number };
 
@@ -1167,6 +1184,7 @@ export type DutyDefinition = {
   filter_script_tool_id: string | null;
   /** Keeps only the newest pending value per key; the history stays whole. */
   coalesce_by_key: boolean;
+  roster: { agent: AgentRef; count: number; auto_update: boolean }[];
   initial_participants: number;
   /** How many Runs of one Task may work at the same time. */
   max_concurrency: number;

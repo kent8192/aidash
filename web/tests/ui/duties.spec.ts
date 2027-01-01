@@ -55,6 +55,13 @@ test("a Duty is drafted, checked and only then enabled", async ({
     poll_script_tool_id: null,
     filter_script_tool_id: uuid(1100),
     coalesce_by_key: false,
+    roster: [
+      {
+        agent: { agent_id: uuid(50), agent_version: "1" },
+        count: 2,
+        auto_update: false,
+      },
+    ],
     initial_participants: 2,
     max_concurrency: 200,
   };

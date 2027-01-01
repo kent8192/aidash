@@ -52,9 +52,9 @@ fn local(ws: &WorkspaceState) -> AgentEngine {
 	AgentEngine::InternalModel { model_id }
 }
 
-/// A Task or a Duty that names no Agents takes all that are offered, whoever worked last.
+/// A Duty pins the reviewed roster even when a newer Agent exists.
 #[test]
-fn without_agents_a_task_and_a_duty_take_every_offered_one() {
+fn ordinary_tasks_default_to_offered_agents_but_duties_use_the_reviewed_counts() {
 	let (mut ws, _) = participants(1, NOW);
 	let owner = ws.tenant.owner_identity_id;
 	let engine = local(&ws);
@@ -77,7 +77,7 @@ fn without_agents_a_task_and_a_duty_take_every_offered_one() {
 	assert_eq!(newer.agent_id, writer.agent_id);
 	let definition: Definition = serde_json::from_value(json!({
 		"title": "Mail", "goal": "Read new mail",
-		"trigger": {"trigger_kind": "webhook", "trigger_config": {}}
+		"roster":[{"agent":reader,"count":1},{"agent":writer,"count":2}],"initial_participants":3,"trigger": {"trigger_kind": "webhook", "trigger_config": {}}
 	}))
 	.unwrap();
 	let duty = ws
@@ -93,9 +93,9 @@ fn without_agents_a_task_and_a_duty_take_every_offered_one() {
 		panic!("Task expected")
 	};
 	assert_eq!(
-		agents(&ws, started.task.id),
-		[reader.clone(), newer],
-		"in the newest version"
+		ws.tasks[&started.task.id].discovery.starting,
+		[reader.clone(), writer.clone(), writer.clone()],
+		"keep both reviewed seats on the pinned version"
 	);
 	ws.stop_task(started.task.id, owner, at(3)).unwrap();
 
@@ -115,7 +115,10 @@ fn without_agents_a_task_and_a_duty_take_every_offered_one() {
 		Delivery::RetryAt(_)
 	));
 	let kept = ws.duties.events.last().unwrap();
-	assert_eq!(kept.reason.as_deref(), Some(refusal.as_str()));
+	assert_eq!(
+		kept.reason.as_deref(),
+		Some("An initial Duty Agent is unavailable")
+	);
 }
 
 /// The Goal judge runs on what the Task's Agents run on, whichever kind of engine that is.

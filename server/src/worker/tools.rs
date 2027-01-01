@@ -97,8 +97,8 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		spec("human_request", "Ask the Requester a question.", "question"),
 		spec(
 			"goal_propose",
-			"Propose a Goal revision to the Requester with rationale.",
-			"proposed_text reason",
+			"Propose a Goal revision. For unrelated work with no authorized Duty, supply independent_title to propose a separate Task in the Requester Inbox. For a subscribed observation.* Duty use observation_topic and case_key instead, with the new observation in proposed_text.",
+			"proposed_text reason independent_title? observation_topic? case_key?",
 		),
 		spec(
 			"connection_request",
@@ -108,8 +108,8 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		spec("retire", "Leave this Task.", ""),
 		spec(
 			"agent_discover",
-			"List the Agents and specialists you can invite, with their versions, names, models, engines and uses.",
-			"",
+			"List the Agents and specialists you can invite, with their versions, names, models, engines and uses. Or set skill to list, discover-work, or a Registry key to read instructions. Use case_key to find related work.",
+			"skill? case_key?",
 		),
 		spec(
 			"specialist_create",
@@ -523,6 +523,33 @@ async fn call(
 						.take(limit)
 						.collect();
 					Ok(json!({"messages": matches}))
+				})
+				.await?
+		}
+		"goal_propose" if args.get("observation_topic").is_some() => {
+			store
+				.transact(outside, ws, move |state, now| {
+					state.observe(
+						auth,
+						&field::<String>(&args, "observation_topic")?,
+						&field::<String>(&args, "case_key")?,
+						&field::<String>(&args, "proposed_text")?,
+						now,
+					)
+				})
+				.await?
+		}
+		"goal_propose" if args.get("independent_title").is_some() => {
+			store
+				.transact_task(outside, ws, auth.task_id, move |state, now| {
+					let id = state.propose_task(
+						auth,
+						field(&args, "independent_title")?,
+						field(&args, "proposed_text")?,
+						field(&args, "reason")?,
+						now,
+					)?;
+					Ok(json!({"pending":id}))
 				})
 				.await?
 		}

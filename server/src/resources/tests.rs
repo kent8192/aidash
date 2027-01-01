@@ -349,7 +349,7 @@ async fn malformed_watcher_output_settles_once_and_the_next_poll_can_start_work(
 	let script = Uuid::new_v4();
 	let definition: Definition = serde_json::from_value(json!({
 		"title":"Releases","goal":"Review the release",
-		"trigger":{"trigger_kind":"poll","trigger_config":{"every_seconds":3600}},
+		"roster":[{"agent":{"agent_id":"analyst","agent_version":"1.0.0"},"count":3}],"initial_participants":3,"trigger":{"trigger_kind":"poll","trigger_config":{"every_seconds":3600}},
 		"poll_script_tool_id":script,"connection_id":connection
 	}))
 	.unwrap();
@@ -495,7 +495,7 @@ async fn webhook_enable_reveals_once_and_receipt_binds_body_and_signing_version(
 	))));
 	let definition: Definition = serde_json::from_value(json!({
 		"title":"Incoming builds","goal":"Compare build reports",
-		"trigger":{"trigger_kind":"webhook","trigger_config":{}}
+		"roster":[{"agent":{"agent_id":"analyst","agent_version":"1.0.0"},"count":3}],"initial_participants":3,"trigger":{"trigger_kind":"webhook","trigger_config":{}}
 	}))
 	.unwrap();
 	let reviewed = || duties::Reviewed::read(json!(definition)).unwrap();
@@ -643,7 +643,7 @@ async fn a_busy_duty_keeps_distinct_events_and_its_tasks_have_the_reviewed_concu
 	let (_fixture, store, ws, owner) = workspace().await;
 	let definition: Definition = serde_json::from_value(json!({
 		"title":"Changed files","goal":"Review each file",
-		"trigger":{"trigger_kind":"workspace_event","trigger_config":{"topic":"file.published"}},
+		"roster":[{"agent":{"agent_id":"analyst","agent_version":"1.0.0"},"count":3,"auto_update":true}],"initial_participants":3,"trigger":{"trigger_kind":"workspace_event","trigger_config":{"topic":"file.published"}},
 		"coalesce_by_key":true
 	}))
 	.unwrap();
@@ -813,6 +813,78 @@ async fn tus_preserves_offset_on_conflict_and_removes_a_failed_checksum() {
 			.await
 			.unwrap();
 		assert_eq!(head.status, StatusCode::NOT_FOUND);
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn accepting_inbox_work_starts_one_independent_task_with_the_final_choices() {
+	let (_fixture, store, ws, owner) = workspace().await;
+	test_root(async |outside| {
+		let agent = hire(&store, outside, ws, "analyst", "Review invoices").await;
+		let (task, id) = store
+			.transact(outside, ws, |state, now| {
+				let task = state.start_task(
+					NewTask {
+						id: Uuid::new_v4().into(),
+						workspace_id: ws,
+						requester: owner,
+						title: "First".into(),
+						goal: GoalText::parse("Inventory")?,
+						limits: Default::default(),
+						duty_event_id: None,
+					},
+					std::slice::from_ref(&agent),
+					now,
+				)?;
+				let run = *state.tasks[&task].runs.keys().next().unwrap();
+				let auth = state.acquire(task, run, "analyst", Duration::minutes(2), now)?;
+				let id = state.propose_task(
+					auth,
+					"Invoice".into(),
+					GoalText::parse("Check payment")?,
+					"New invoice".into(),
+					now,
+				)?;
+				state.stop_task(task, owner, now)?;
+				Ok((task, id))
+			})
+			.await
+			.unwrap();
+		let actor = member(owner);
+		let origin = task.to_string();
+		let item = id.to_string();
+		let path = ["tasks", &origin, "proposals", &item];
+		let reply = crate::tasks::handle(&store, outside, &actor, ws, &path, &request("GET", &[]))
+			.await
+			.unwrap();
+		let mut review: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+		review["start"]["request"] = json!("Verify payment terms");
+		review["start"]["case_keys"] = json!(["vendor:invoice-3"]);
+		let post = request("POST", &serde_json::to_vec(&review["start"]).unwrap());
+		crate::tasks::handle(&store, outside, &actor, ws, &path, &post)
+			.await
+			.unwrap();
+		assert!(
+			crate::tasks::handle(&store, outside, &actor, ws, &path, &post)
+				.await
+				.is_err()
+		);
+		store
+			.read_workspace(outside, ws, |state, _| {
+				assert_eq!(state.tasks.len(), 2);
+				let next = state.tasks.values().find(|s| s.task.id != task).unwrap();
+				assert!(next.discovery.cases.contains("vendor:invoice-3"));
+				assert_eq!(next.goals[0].text.as_str(), "Verify payment terms");
+				assert_eq!(
+					state.tasks[&task].discovery.proposals[&id].request.as_str(),
+					"Check payment"
+				);
+				assert!(state.pending_task(owner, task, id).is_err());
+				Ok(())
+			})
+			.await
+			.unwrap();
 	})
 	.await;
 }

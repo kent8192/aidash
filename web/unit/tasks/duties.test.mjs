@@ -37,7 +37,9 @@ const common = {
   topic: "task.completed",
   poll_script: uuid(1100),
   poll_connection: uuid(41),
-  participants: "2",
+  agent: "a",
+  "version-a": "1",
+  "count-a": "2",
   concurrency: "64",
   limit: "1.5",
 };
@@ -76,6 +78,13 @@ test("a trigger takes only the fields it needs", () => {
       poll_script_tool_id: polls ? uuid(1100) : null,
       filter_script_tool_id: null,
       coalesce_by_key: false,
+      roster: [
+        {
+          agent: { agent_id: "a", agent_version: "1" },
+          count: 2,
+          auto_update: false,
+        },
+      ],
       initial_participants: 2,
       max_concurrency: 64,
     });

@@ -19,7 +19,7 @@ mod paths;
 mod reference;
 mod saved;
 mod settings;
-mod skills;
+pub(crate) mod skills;
 mod source;
 pub mod stdio_session;
 mod tools;

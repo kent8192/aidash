@@ -47,6 +47,8 @@ const MORE: &str = "harness_more";
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct More {
+	sample: Vec<(aidash_domain::ids::NoteId, i64)>,
+	recalled: Option<aidash_domain::ids::GoalRevision>,
 	/// The lease that wrote this, and the steps of the Run then.
 	as_of: Option<(ExecutionGeneration, u64)>,
 	/// The call that a Worker of this version opened last, and in which generation. It notes a
@@ -271,7 +273,9 @@ impl Progress {
 	}
 
 	pub fn has_lookups(state: &WorkspaceState, auth: RunAuthority) -> Result<bool> {
-		Ok(!Self::load(state, auth)?.lookups.is_empty())
+		let progress = Self::load(state, auth)?;
+		Ok(!progress.lookups.is_empty()
+			|| progress.more.recalled != Some(state.task(auth.task_id)?.task.current_goal_revision))
 	}
 
 	/// A copy that was saved for the next call commits only if that call is carried out. An Urgent
@@ -302,14 +306,20 @@ impl Progress {
 					coordination::depart(state, auth, &answer, now)?;
 				}
 				RunKind::Dreaming => match serde_json::from_str::<Extraction>(&answer) {
-					Ok(extraction) => {
+					Ok(mut extraction) => {
+						let hints = std::mem::take(&mut extraction.hints);
+						let conclusions = std::mem::take(&mut extraction.conclusions);
 						let leave = match state.save_extraction(
 							auth,
 							&progress.supplied,
 							extraction,
 							now,
 						) {
-							Ok(_) => Leave::Done,
+							Ok(_) => {
+								state.enrich(auth, &progress.more.sample, hints, now)?;
+								state.synthesize(auth, &progress.more.sample, conclusions, now)?;
+								Leave::Done
+							}
 							Err(Error::Conflict(_)) => Leave::Failed,
 							Err(error) => return Err(error),
 						};
@@ -634,7 +644,10 @@ impl Progress {
 		let input = if role == RunKind::Dreaming {
 			let inputs = state.dreaming_inputs(auth, now)?;
 			progress.supplied = inputs.iter().map(|(source, _)| *source).collect();
-			json!({"items":inputs})
+			let sample = state.learning_sample(auth, now)?;
+			progress.more.sample = sample.iter().map(|n| (n.id, n.revision)).collect();
+			let observations:Vec<_>=sample.iter().map(|n|json!({"title":n.content.title,"excerpt":n.content.body.chars().take(320).collect::<String>(),"tags":n.content.tags})).collect();
+			json!({"items":inputs,"observations":observations})
 		} else {
 			brief::input(state, auth, role)?
 		};
@@ -670,6 +683,21 @@ impl Progress {
 			.summary
 			.as_ref()
 			.map(compaction::Summary::envelope);
+		let mut volatile = json!({});
+		if role == RunKind::Participant {
+			let revision = state.task(auth.task_id)?.task.current_goal_revision;
+			if progress.more.recalled != Some(revision) {
+				let used = progress.more.prompt_tokens.unwrap_or_default() as usize;
+				let room = binding
+					.context_window
+					.saturating_sub(used)
+					.saturating_sub(binding.max_output_tokens.unwrap_or(0) as usize);
+				if let Some(recall) = state.recall(auth, room, now)? {
+					volatile = recall;
+				}
+				progress.more.recalled = Some(revision);
+			}
+		}
 		let request = ModelRequest {
 			instructions: format!(
 				"{}\n{}\n{}",
@@ -683,7 +711,7 @@ impl Progress {
 				standalone: false,
 				attachments: std::iter::once(task).chain(summary).collect(),
 				history,
-				volatile: "{}".into(),
+				volatile: volatile.to_string(),
 				harness: None,
 			}),
 			tools,

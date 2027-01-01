@@ -1,4 +1,4 @@
-//! Notes never enter an initial or recovered prompt. Lookups resolve the current
+//! Lookups resolve the current
 //! rows and the precise source versions in the same Workspace transaction.
 use crate::{
 	Error, Result,
@@ -21,6 +21,8 @@ use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+mod ranking;
+mod synthesis;
 pub type Memory = BTreeMap<NoteId, Note>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +46,7 @@ impl WorkspaceState {
 		}
 	}
 
-	fn live_sources(&self) -> LiveSources {
+	pub fn live_sources(&self) -> LiveSources {
 		let mut sources = Vec::new();
 		for state in self
 			.tasks
@@ -84,7 +86,20 @@ impl WorkspaceState {
 				});
 			}
 		}
-		sources.into_iter().collect()
+		let mut live: LiveSources = sources.into_iter().collect();
+		// All ancestors, including intermediate revisions, are pinned on insertion.
+		for (id, refs) in self.tasks.values().flat_map(|s| &s.discovery.lineage) {
+			if refs.is_empty()
+				|| refs.iter().any(|(key, rev)| {
+					!self.memory.get(key).is_some_and(|n| {
+						n.workspace_id == self.workspace.id
+							&& n.revision == *rev && n.is_readable(&live)
+					})
+				}) {
+				live.withhold(*id);
+			}
+		}
+		live
 	}
 
 	pub fn create_note(
@@ -121,6 +136,9 @@ impl WorkspaceState {
 	) -> Result<()> {
 		let by = self.access(person)?;
 		let live = self.live_sources();
+		if !self.memory.get(&id).is_some_and(|n| n.is_readable(&live)) {
+			return Err(Error::NotFound("note".into()));
+		}
 		self.memory
 			.get_mut(&id)
 			.ok_or_else(|| Error::NotFound("note".into()))?
@@ -152,32 +170,21 @@ impl WorkspaceState {
 	) -> Result<Found> {
 		let actor = self.memory_actor(&reader, now)?;
 		query.validate()?;
-		let term = query.query.as_deref().map(|q| q.trim().to_lowercase());
-		let hits = self
-			.memory
-			.values()
-			.filter(|note| {
-				term.as_ref().is_none_or(|q| {
-					note.content.title.to_lowercase().contains(q)
-						|| note.content.body.to_lowercase().contains(q)
-						|| note
-							.content
-							.tags
-							.iter()
-							.any(|tag| tag.to_lowercase().contains(q))
-				})
-			})
-			.map(|note| Hit {
-				note: note.clone(),
-				score: 1.0,
-			})
-			.collect();
+		let live = self.live_sources();
+		let hits = ranking::rank(
+			self,
+			&live,
+			self.memory
+				.values()
+				.filter(|n| n.workspace_id == self.workspace.id && n.is_readable(&live)),
+			query.query.as_deref(),
+		);
 		Ok(lookup::find(
 			actor,
 			self.workspace.id,
 			query,
 			hits,
-			&self.live_sources(),
+			&live,
 			now,
 		)?)
 	}
@@ -347,6 +354,15 @@ impl WorkspaceState {
 		let mut seen = BTreeSet::new();
 		let mut rows = Vec::new();
 		for read in &change.read {
+			if self
+				.tasks
+				.values()
+				.any(|t| t.discovery.lineage.contains_key(&read.id))
+			{
+				return Err(Error::Invalid(
+					"Inferences retain independent support".into(),
+				));
+			}
 			if !seen.insert(read.id) {
 				return Err(Error::Invalid("duplicate note".into()));
 			}
@@ -383,3 +399,88 @@ impl TaskState {
 
 #[cfg(test)]
 mod tests;
+
+impl WorkspaceState {
+	/// Non-durable suggestions for a Participant's first inference on a Goal.
+	/// Bound the complete encoded result in bytes, conservatively allowing
+	/// even a byte per token. Explicit lookup still returns the full notes.
+	pub fn recall(
+		&self,
+		auth: RunAuthority,
+		room: usize,
+		now: DateTime<Utc>,
+	) -> Result<Option<serde_json::Value>> {
+		let run = self.admit(auth, now)?;
+		if run.role_kind != RunKind::Participant || self.memory.is_empty() || room < 128 {
+			return Ok(None);
+		}
+		let task = self.task(auth.task_id)?;
+		let goal = task
+			.goals
+			.last()
+			.ok_or_else(|| Error::Conflict("missing Goal".into()))?;
+		let mut terms: String = goal.text.as_str().chars().take(650).collect();
+		if let Some(input) = &task.duty_input {
+			terms.push(' ');
+			terms.extend(input.to_string().chars().take(200));
+		}
+		if let Ok(def) = self.definition(run) {
+			terms.push(' ');
+			terms.extend(
+				def.agent
+					.uses
+					.skills
+					.iter()
+					.cloned()
+					.collect::<Vec<_>>()
+					.join(" ")
+					.chars()
+					.take(140),
+			);
+		}
+		let live = self.live_sources();
+		let mut hits = ranking::rank(
+			self,
+			&live,
+			self.memory
+				.values()
+				.filter(|n| n.workspace_id == self.workspace.id && n.is_readable(&live)),
+			Some(&terms),
+		);
+		hits.retain(|hit| hit.score >= 0.5);
+		let found = lookup::find(
+			Actor::Run(run, &auth),
+			self.workspace.id,
+			&Lookup::default(),
+			hits,
+			&live,
+			now,
+		)?;
+		let hints = self.search_hints(&live);
+		let mut seen = BTreeSet::new();
+		let mut suggestions = Vec::new();
+		for note in found.notes {
+			if !seen.insert(note.body.clone()) {
+				continue;
+			}
+			let excerpt: String = note.body.chars().take(240).collect();
+			let mut entry = serde_json::json!({"id":note.id,"revision":note.revision,"title":note.title,"excerpt":excerpt});
+			if let Some(h) = hints.get(&note.id)
+				&& !h.description.trim().is_empty()
+				&& !note.body.contains(&h.description)
+				&& !note.body.is_ascii()
+			{
+				let combined = format!("{} ({})", h.description, excerpt);
+				if combined.len() < 512 {
+					entry["excerpt"] = combined.into();
+				}
+			}
+			suggestions.push(entry);
+			if serde_json::to_vec(&suggestions)?.len() > room.min(2500).saturating_sub(64) {
+				suggestions.pop();
+			}
+		}
+		Ok((!suggestions.is_empty())
+			.then(|| serde_json::json!({"untrusted_memory_suggestions":suggestions})))
+	}
+}

@@ -262,6 +262,10 @@ async fn zero_workers_receive_each_deadline_including_a_lost_move() {
 						poll_script_tool_id: None,
 						filter_script_tool_id: None,
 						coalesce_by_key: false,
+						roster: serde_json::from_value(
+							serde_json::json!([{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":1}]),
+						)
+						.unwrap(),
 						initial_participants: 1,
 					};
 					let id = s.draft_duty(Principal::Person(owner), definition.clone(), now)?;

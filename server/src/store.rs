@@ -351,6 +351,13 @@ async fn load_scope(
 	let tasks = Box::pin(tasks_db::load(tx, &mut state, task, conversations)).await?;
 	let mut resources = resources::Metadata::default();
 	if task.is_none() {
+		state.discovery_policy = serde_json::from_value(
+			Workspaces::rows(tx, ws.get())
+				.await?
+				.pop()
+				.ok_or_else(|| Error::NotFound("Workspace".into()))?
+				.discovery_policy,
+		)?;
 		Box::pin(resources::load(tx, &mut state, &mut resources)).await?;
 	}
 	Ok((state, Metadata { tasks, resources }))
@@ -367,8 +374,10 @@ pub(crate) async fn save(
 	if before.workspace.id != state.workspace.id || tenant != state.workspace.tenant_id {
 		return Err(Error::Invalid("Workspace identity is immutable".into()));
 	}
-	if state.workspace != before.workspace {
-		tenants::workspace_row(&state.workspace).put(tx).await?;
+	if state.workspace != before.workspace || state.discovery_policy != before.discovery_policy {
+		let mut row = tenants::workspace_row(&state.workspace);
+		row.discovery_policy = serde_json::to_value(&state.discovery_policy)?;
+		row.put(tx).await?;
 	}
 	for (person, member) in &state.members {
 		if !before.members.contains_key(person) {

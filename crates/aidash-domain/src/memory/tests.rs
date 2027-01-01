@@ -139,6 +139,7 @@ fn the_extraction_contract_offers_no_derived_kind_or_verification() {
 fn a_fact_that_cannot_be_kept_costs_only_itself() {
 	let supplied = [SourceItem::of_task(TaskId::new(Uuid::from_u128(3)))];
 	let fact = |title: &str, source| extraction::ExtractedFact {
+		tags: Default::default(),
 		title: title.into(),
 		text: "The build needs Rust 1.91.".into(),
 		kind: extraction::ExtractedKind::World,
@@ -146,6 +147,8 @@ fn a_fact_that_cannot_be_kept_costs_only_itself() {
 		source,
 	};
 	let admitted = extraction::Extraction {
+		hints: Vec::new(),
+		conclusions: Vec::new(),
 		facts: vec![
 			fact("  Tool\nchain ", 0),
 			fact("Elsewhere", 1),

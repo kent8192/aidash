@@ -15,38 +15,14 @@ pub struct SkillMetadata {
 	pub license: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-struct Frontmatter {
-	name: String,
-	description: String,
-	license: Option<String>,
-}
-
 fn metadata(attachment: &SkillAttachment) -> Result<SkillMetadata> {
-	let text = attachment.instructions.replace("\r\n", "\n");
-	let front = text
-		.strip_prefix("---\n")
-		.and_then(|t| t.split_once("\n---"))
-		.map(|p| p.0)
-		.ok_or_else(|| Error::Invalid("SKILL_FRONTMATTER_REQUIRED".into()))?;
-	if front.len() > 8192 {
-		return Err(Error::Invalid("SKILL_METADATA_LIMIT".into()));
-	}
-	let meta: Frontmatter = serde_saphyr::from_str(front)
-		.map_err(|_| Error::Invalid("INVALID_SKILL_METADATA".into()))?;
-	if meta.name.is_empty()
-		|| meta.name.len() > 128
-		|| meta.description.is_empty()
-		|| meta.description.len() > 2048
-		|| meta.license.as_ref().is_some_and(|s| s.len() > 2048)
-	{
-		return Err(Error::Invalid("SKILL_METADATA_LIMIT".into()));
-	}
+	let (name, description, license) =
+		crate::agent_plugin::skills::standalone(&attachment.instructions)?;
 	Ok(SkillMetadata {
 		skill_id: attachment.skill_id,
-		name: meta.name,
-		description: meta.description,
-		license: meta.license,
+		name,
+		description,
+		license,
 		origin: attachment.origin.clone(),
 		digest: attachment.digest.clone(),
 	})
