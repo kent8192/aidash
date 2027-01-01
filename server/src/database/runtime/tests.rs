@@ -163,16 +163,21 @@ async fn a_login_that_could_bypass_row_level_security_opens_no_pool() {
 	// Arrange: a login with nothing but the right to connect, on a database of this release.
 	let (_server, admin, _, admin_url) =
 		start_with_durability(pki::provision(), false, PostgresDurability::Fast).await;
+	// Roles, grants, functions and the schema probes are DDL that Reinhardt Query cannot express.
 	let run = async |sql: &str| {
 		sqlx::raw_sql(sql).execute(&*admin).await.unwrap();
 	};
 	run("CREATE ROLE schema_probe LOGIN; \
 		 CREATE ROLE member_probe; \
 		 CREATE TABLE reinhardt_migrations (id serial PRIMARY KEY, app text, name text); \
-		 INSERT INTO reinhardt_migrations (app, name) \
-		 VALUES ('workspaces', '0001_workspace_scope'); \
 		 GRANT SELECT ON reinhardt_migrations TO PUBLIC")
 	.await;
+	let newest = Query::insert()
+		.into_table("reinhardt_migrations")
+		.columns(["app", "name"])
+		.values_panic(["workspaces", "0001_workspace_scope"])
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&newest).execute(&*admin).await.unwrap();
 	let url = with_login(&admin_url, "schema_probe");
 	let accepted = async || {
 		let connection = connect(&url, 1).await.unwrap();
