@@ -422,20 +422,35 @@ async fn whoever_removes_the_account_ends_the_sign_in_that_is_open() {
 	assert_eq!(owner.account().await, json!(["revoked", 2]));
 }
 
+#[rstest::rstest]
+#[case(422, StatusCode::BAD_GATEWAY)]
+#[case(503, StatusCode::SERVICE_UNAVAILABLE)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sign_in_that_the_runner_does_not_take_is_over_at_once() {
+async fn a_sign_in_that_the_runner_does_not_take_is_over_at_once(
+	#[case] refusal: u16,
+	#[case] expected: StatusCode,
+) {
 	let (_db, mut store, _, person) = workspace().await;
-	let scripted = Scripted::start(|_, _| {
-		(
-			422,
-			json!({"code": "invalid_request", "message": "no such harness"}),
-		)
+	let scripted = Scripted::start(match refusal {
+		503 => |_, _| {
+			(
+				503,
+				json!({"code":"pod_unavailable","message":"runner detail"}),
+			)
+		},
+		_ => |_, _| {
+			(
+				422,
+				json!({"code":"invalid_request","message":"runner detail"}),
+			)
+		},
 	})
 	.await;
 	store.runner = Some(scripted.runner.clone());
 	let owner = Owner::of(&store, person).await;
 	let (status, answer) = told(owner.begin()).await;
-	assert!(!status.is_success(), "{answer}");
+	assert_eq!(status, expected, "{answer}");
+	assert!(!answer.to_string().contains("runner detail"));
 	assert_eq!(scripted.steps(), ["submit"]);
 	// Nothing waits for a page that never comes.
 	let (status, answer) = told(owner.bring()).await;
