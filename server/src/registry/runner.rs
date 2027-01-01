@@ -1,7 +1,7 @@
 //! The Runner sees the same immutable Script and operation on every poll.
 //! Only the first Start allocates a Pod. Observe and Stop must never create one.
 use super::*;
-use aidash_domain::scratch::execution_pod::PodCapacity;
+use aidash_domain::{scratch::execution_pod::PodCapacity, task::specialist::BaseImage};
 use aidash_integrations::{
 	runner::{PodLease, RunnerHttp, RunnerRefusal},
 	sandbox::{ScriptAccess, ScriptAction, ScriptSandbox},
@@ -43,6 +43,8 @@ struct Profile {
 
 #[derive(Deserialize)]
 struct Settings {
+	#[serde(default)]
+	images: BTreeMap<BaseImage, String>,
 	endpoint: String,
 	image: String,
 	#[serde(default)]
@@ -132,6 +134,7 @@ pub(crate) fn configured_capacity() -> PodCapacity {
 
 #[derive(Clone)]
 pub(crate) struct Runner {
+	images: BTreeMap<BaseImage, String>,
 	pub http: Arc<RunnerHttp>,
 	pub image: String,
 	/// Or why this Deployment runs none.
@@ -145,6 +148,7 @@ impl Runner {
 		Self {
 			http: Arc::new(http),
 			image: "runner".into(),
+			images: Default::default(),
 			external_agents: Ok(ExternalAgents {
 				control_url: "https://server.test".into(),
 				gateway: Some("https://gateway.test".into()),
@@ -206,6 +210,7 @@ impl Runner {
 				tls: Default::default(),
 			}),
 			image: settings.image,
+			images: settings.images,
 			external_agents,
 		})
 	}
@@ -217,6 +222,70 @@ impl Runner {
 		})
 	}
 
+	fn image_for(
+		&self,
+		task: &app::coordination::TaskState,
+		agent: Option<BaseImage>,
+	) -> app::Result<&str> {
+		let variant = task.available.base_image.or(agent).unwrap_or_default();
+		let image = match self.images.get(&variant) {
+			Some(image) => image,
+			None if variant == BaseImage::Base => &self.image,
+			None => {
+				return Err(app::Error::Invalid(format!(
+					"The {variant:?} image is not configured"
+				)));
+			}
+		};
+		Ok(image)
+	}
+
+	/// Record the resolved digest with the first lease. Pod creation must never
+	/// take a Tenant or Workspace write lock to decide which image to use.
+	pub(crate) fn pin_images(
+		&self,
+		before: &WorkspaceState,
+		state: &mut WorkspaceState,
+	) -> app::Result<()> {
+		let mut pins = Vec::new();
+		for (&id, task) in &state.tasks {
+			// Reject an unavailable selection while the Requester can still fix it.
+			if !before.tasks.contains_key(&id) {
+				for pin in &task.agents {
+					if let Some(agent) = state.registry.agents.get(pin)
+						&& !agent.definition.engine.harness_kind().is_external()
+					{
+						self.image_for(task, agent.definition.uses.base_image)?;
+					}
+				}
+			}
+			for run in task.runs.values() {
+				if run.phase != aidash_domain::RunPhase::Running
+					|| before
+						.tasks
+						.get(&id)
+						.and_then(|old| old.runs.get(&run.id))
+						.is_some_and(|old| old.execution_generation == run.execution_generation)
+					|| task.kept::<String>(run.id, "execution_image")?.is_some()
+				{
+					continue;
+				}
+				let Ok(definition) = state.definition(run) else {
+					continue;
+				};
+				if definition.agent.engine.harness_kind().is_external() {
+					continue;
+				}
+				let image = self.image_for(task, definition.agent.uses.base_image)?;
+				pins.push((id, run.id, image));
+			}
+		}
+		for (id, run, image) in pins {
+			state.task_mut(id)?.keep(run, "execution_image", &image)?;
+		}
+		Ok(())
+	}
+
 	pub async fn ensure_pod(
 		&self,
 		store: &Store,
@@ -224,10 +293,72 @@ impl Runner {
 		lease: &PodLease,
 		slots: u32,
 	) -> app::Result<PodReceipt> {
+		let image = match lease.scope {
+			SessionScope::Trial { .. } => self.image.clone(),
+			SessionScope::Run(auth) => {
+				let pin = store
+					.read_task(
+						outside,
+						auth.workspace_id,
+						auth.task_id,
+						move |state, now| {
+							state.admit(auth, now)?;
+							state
+								.task(auth.task_id)?
+								.kept::<String>(auth.run_id, "execution_image")
+						},
+					)
+					.await?;
+				if let Some(image) = pin {
+					image
+				} else {
+					// A Deployment can enable its Runner after this lease started.
+					let runner = self.clone();
+					store
+						.transact_task(
+							outside,
+							auth.workspace_id,
+							auth.task_id,
+							move |state, now| {
+								let run = state.admit(auth, now)?;
+								let task = state.task(auth.task_id)?;
+								if let Some(pin) =
+									task.kept::<String>(auth.run_id, "execution_image")?
+								{
+									return Ok(pin);
+								}
+								let definition = state.definition(run)?;
+								let image = runner
+									.image_for(task, definition.agent.uses.base_image)?
+									.to_owned();
+								state.task_mut(auth.task_id)?.keep(
+									auth.run_id,
+									"execution_image",
+									&image,
+								)?;
+								Ok(image)
+							},
+						)
+						.await?
+				}
+			}
+		};
+		self.ensure_image(store, outside, lease, slots, &image)
+			.await
+	}
+
+	async fn ensure_image(
+		&self,
+		store: &Store,
+		outside: &mut OutsideTx,
+		lease: &PodLease,
+		slots: u32,
+		image: &str,
+	) -> app::Result<PodReceipt> {
 		match self
 			.http
 			.pod(lease)
-			.ensure(outside, &self.image, slots, None)
+			.ensure(outside, image, slots, None)
 			.await
 		{
 			Ok(receipt) => Ok(receipt),
@@ -248,7 +379,7 @@ impl Runner {
 				let refreshed = lease_at(lease.scope, expires_at);
 				self.http
 					.pod(&refreshed)
-					.ensure(outside, &self.image, slots, None)
+					.ensure(outside, image, slots, None)
 					.await
 			}
 		}
@@ -645,6 +776,7 @@ mod tests {
 
 	/// The Runner of a Run whose Pod of generation 1 still lives. It counts what it is asked.
 	struct OldPod {
+		images: Arc<Mutex<Vec<String>>>,
 		requests: Arc<Mutex<Vec<String>>>,
 		_front: Fixture,
 		_server: MockServiceWorker,
@@ -653,6 +785,8 @@ mod tests {
 	impl OldPod {
 		async fn start(store: &mut Store) -> Self {
 			let requests = Arc::new(Mutex::new(Vec::new()));
+			let images = Arc::new(Mutex::new(Vec::new()));
+			let recorded = images.clone();
 			let server = MockServiceWorker::new();
 			let (seen, is_live) = (requests.clone(), AtomicBool::new(true));
 			let route = regex::Regex::new("/v3/tasks/[0-9a-f-]+/[a-z]+/[a-z]+$").unwrap();
@@ -661,6 +795,12 @@ mod tests {
 				let call = request.url.rsplitn(3, '/').take(2).collect::<Vec<_>>();
 				let call = format!("{}/{}", call[1], call[0]);
 				seen.lock().unwrap().push(call.clone());
+				if call == "pods/ensure" {
+					recorded
+						.lock()
+						.unwrap()
+						.push(body["image"].as_str().unwrap().to_owned());
+				}
 				let generation = body["placement"]["pod_generation"].as_u64().unwrap();
 				let refused = || {
 					let refusal = json!({"code": "stale_generation", "message": "stale"});
@@ -696,6 +836,7 @@ mod tests {
 			}));
 			Self {
 				requests,
+				images,
 				_front: front,
 				_server: server,
 			}
@@ -706,7 +847,12 @@ mod tests {
 	const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 	/// A Run that a Worker holds in its generation [`LATE`].
-	async fn late_run(store: &Store, ws: WorkspaceId, person: IdentityId) -> RunAuthority {
+	async fn late_run(
+		store: &Store,
+		ws: WorkspaceId,
+		person: IdentityId,
+		image: Option<BaseImage>,
+	) -> RunAuthority {
 		test_root(async |outside| {
 			let agent = hire(store, outside, ws, "writer", "Tidy the files.").await;
 			store
@@ -724,6 +870,7 @@ mod tests {
 						duty_event_id: None,
 					};
 					let task = state.start_task(new, &[agent], now)?;
+					state.task_mut(task)?.available.base_image = image;
 					let run = *state.task(task)?.runs.keys().next().unwrap();
 					let row = state.task_mut(task)?.runs.get_mut(&run).unwrap();
 					row.execution_generation = (LATE as i64 - 1).try_into()?;
@@ -735,6 +882,32 @@ mod tests {
 		.await
 	}
 
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn task_image_is_pinned_across_pod_replacement_and_configuration_changes() {
+		let (_db, mut store, ws, person) = workspace().await;
+		let pod = OldPod::start(&mut store).await;
+		let first = format!("office@sha256:{}", "a".repeat(64));
+		store
+			.runner
+			.as_mut()
+			.unwrap()
+			.images
+			.insert(BaseImage::Office, first.clone());
+		let auth = late_run(&store, ws, person, Some(BaseImage::Office)).await;
+		let mut runner = store.runner.clone().unwrap();
+		let lease = lease(SessionScope::Run(auth));
+		test_root(async |outside| {
+			runner.ensure_pod(&store, outside, &lease, 1).await.unwrap();
+			runner.images.insert(
+				BaseImage::Office,
+				format!("office@sha256:{}", "b".repeat(64)),
+			);
+			runner.ensure_pod(&store, outside, &lease, 1).await.unwrap();
+		})
+		.await;
+		assert_eq!(*pod.images.lock().unwrap(), vec![first; 3]);
+	}
+
 	#[rstest]
 	#[case::alone(false)]
 	#[case::beside_a_change_of_the_tenant(true)]
@@ -742,7 +915,7 @@ mod tests {
 	async fn a_late_generation_replaces_an_old_pod_in_three_requests(#[case] is_locked: bool) {
 		let (_db, mut store, ws, person) = workspace().await;
 		let pod = OldPod::start(&mut store).await;
-		let auth = late_run(&store, ws, person).await;
+		let auth = late_run(&store, ws, person, None).await;
 		let rival = match is_locked {
 			true => Some(rival(&store, ws).await),
 			false => None,
@@ -776,7 +949,7 @@ mod tests {
 	async fn a_late_run_gives_its_pods_back_in_two_requests(#[case] is_locked: bool) {
 		let (_db, mut store, ws, person) = workspace().await;
 		let pod = OldPod::start(&mut store).await;
-		let auth = late_run(&store, ws, person).await;
+		let auth = late_run(&store, ws, person, None).await;
 		let rival = match is_locked {
 			true => Some(rival(&store, ws).await),
 			false => None,

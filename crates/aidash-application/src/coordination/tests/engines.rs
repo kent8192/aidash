@@ -20,6 +20,7 @@ fn save_agent(ws: &mut WorkspaceState, name: &str, engine: AgentEngine) -> Agent
 	let owner = ws.tenant.owner_identity_id;
 	let version = ws.registry.agents.len() as i64;
 	let draft = AgentDraft {
+		base_image: None,
 		name: name.into(),
 		description: String::new(),
 		instructions: "Do your part.".into(),

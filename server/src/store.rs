@@ -57,8 +57,7 @@ pub struct Store {
 	/// Where a Model without a key may be, in place of what the environment permits.
 	#[cfg(test)]
 	pub(crate) keyless: Option<aidash_application::provider_access::KeylessAccess>,
-	/// The Runner of the External Agents, in place of the one that the environment names.
-	#[cfg(test)]
+	/// Deployment images available when issuing a Run lease.
 	pub(crate) runner: Option<crate::registry::Runner>,
 	/// How often the volume of a Run was checked, each time against its authority.
 	#[cfg(test)]
@@ -134,7 +133,6 @@ impl Store {
 			test_root: None,
 			#[cfg(test)]
 			keyless: None,
-			#[cfg(test)]
 			runner: None,
 			#[cfg(test)]
 			volume_checks: Default::default(),
@@ -560,6 +558,9 @@ impl Store {
 				let output = change(&mut state, now)?;
 				if let Some(id) = write.task() {
 					check_scope(&before, &state, id)?;
+				}
+				if let Some(runner) = &self.runner {
+					runner.pin_images(&before, &mut state)?;
 				}
 				state.note_phase_changes(&before, now);
 				if let Some(limits) = &self.limits {

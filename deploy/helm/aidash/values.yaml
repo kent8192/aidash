@@ -214,6 +214,8 @@ execution:
   podSecurityVersion: v1.34
   imagePullPolicy: IfNotPresent
   sandboxImage: ""
+  # Optional immutable Run images keyed by base, office, browser and data-science.
+  sandboxImages: {}
   runtimeClass:
     create: false
     name: ""

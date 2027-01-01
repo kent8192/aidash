@@ -220,6 +220,7 @@ pub(crate) struct Storage {
 	/// Whose person sends an Urgent Notice while the copy of this step is saved.
 	urgent_during: Mutex<Option<(u64, Arc<MemoryRepository>)>>,
 	is_broken: AtomicBool,
+	failed_copies: AtomicU64,
 }
 impl Storage {
 	fn digest(&self, step: u64) -> String {
@@ -253,6 +254,7 @@ impl ScratchStorage for Storage {
 		step: u64,
 	) -> Result<Archive> {
 		if self.is_broken.load(Ordering::SeqCst) {
+			self.failed_copies.fetch_add(1, Ordering::SeqCst);
 			return Err(Error::Unavailable("no blob store".into()));
 		}
 		let id = Uuid::new_v4();
@@ -1379,6 +1381,7 @@ fn agent_discover_tells_peers_what_each_agent_is_and_runs_on() {
 				tenant.register_model(owner, model.into(), definition, Some(connection), now)?;
 			let engine = AgentEngine::InternalModel { model_id: model.id };
 			let draft = AgentDraft {
+				base_image: None,
 				name: name.into(),
 				description: description.into(),
 				instructions: "Work with your peers.".into(),
@@ -1598,7 +1601,13 @@ async fn a_worker_that_dies_during_a_tool_leaves_a_copy_of_every_finished_step()
 #[tokio::test]
 async fn a_receipt_is_kept_and_the_run_waits_even_if_its_files_cannot_be_saved() {
 	OutsideTx::test_root(async |outside| {
-		let fx = Fixture::new(10);
+		let mut fx = Fixture::new(10);
+		fx.worker = Arc::new(
+			Arc::try_unwrap(fx.worker)
+				.ok()
+				.unwrap()
+				.with_checkpoint_retry(Duration::from_secs(2)),
+		);
 		fx.storage.is_broken.store(true, Ordering::SeqCst);
 		fx.runtime
 			.model
@@ -1608,6 +1617,7 @@ async fn a_receipt_is_kept_and_the_run_waits_even_if_its_files_cannot_be_saved()
 			Some(RunPhase::WaitingForOperation)
 		);
 		assert_eq!(fx.saved_and_last_step(), (0, 2));
+		assert!(fx.storage.failed_copies.load(Ordering::SeqCst) >= 2);
 	})
 	.await
 }

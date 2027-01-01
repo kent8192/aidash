@@ -38,10 +38,25 @@ refusals! {
 	}
 }
 
+/// Only the Deployment resolves a name to a trusted image digest.
+#[derive(
+	Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum BaseImage {
+	#[default]
+	Base,
+	Office,
+	Browser,
+	DataScience,
+}
+
 /// What an Agent works with besides its engine, by the exact version each is pinned to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkingSet {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub base_image: Option<BaseImage>,
 	pub skills: BTreeSet<String>,
 	pub plugins: BTreeSet<String>,
 	pub connections: BTreeSet<ConnectionId>,
@@ -51,6 +66,8 @@ pub struct WorkingSet {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct TaskResources {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub base_image: Option<BaseImage>,
 	pub engines: BTreeSet<AgentEngine>,
 	pub uses: WorkingSet,
 }

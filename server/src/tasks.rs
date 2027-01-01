@@ -267,6 +267,7 @@ fn show(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
+	base_image: Option<aidash_domain::task::specialist::BaseImage>,
 	request: GoalText,
 	title: Option<String>,
 	agents: Option<Vec<AgentRef>>,
@@ -329,6 +330,7 @@ fn start(
 		&agents,
 		now,
 	)?;
+	state.task_mut(id)?.available.base_image = request.base_image;
 	state.task_mut(id)?.discovery.cases = request.case_keys;
 	if !files.is_empty() {
 		// The harness consumes the same pinned input field for direct work

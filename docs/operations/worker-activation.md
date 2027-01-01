@@ -26,6 +26,14 @@ a renewal waits while somebody changes the Tenant itself. Raise the value if Run
 with many busy Slots move to another Worker while theirs is still up. After a
 crash, a Run then waits longer before another Worker takes it over.
 
+`AIDASH_CHECKPOINT_RETRY_SECONDS` sets the retry window for transient Scratch
+save failures before an internal Run waits or yields its Slot. The default
+is 300 seconds. Zero disables retries. Retries start after one second and
+double up to 30 seconds. A retry never repeats the Agent's tool call.
+Check Run Monitoring for the last saved time and any unsaved changes.
+For a quota or file error, correct the files or the root `.archiveignore`
+before the next save.
+
 The Slots of one Worker process share one look at the database. It comes every
 500 milliseconds, and at once after a signal. Only as many Slots go for a Run
 as there are Runs that no other Slot of the process is about to take.

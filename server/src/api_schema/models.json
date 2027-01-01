@@ -537,9 +537,18 @@
     "properties": { "callback_url": { "type": "string" } },
     "required": ["callback_url"]
   },
+  "BaseImage": {
+    "anyOf": [
+      { "const": "base" },
+      { "const": "office" },
+      { "const": "browser" },
+      { "const": "data-science" }
+    ]
+  },
   "Agent": {
     "type": "object",
     "properties": {
+      "base_image": { "$ref": "#/components/schemas/BaseImage" },
       "id": { "type": "string" },
       "version": { "type": "string" },
       "name": { "type": "string" },
@@ -573,6 +582,7 @@
     "type": "object",
     "properties": {
       "name": { "type": "string" },
+      "base_image": { "$ref": "#/components/schemas/BaseImage" },
       "description": { "type": "string" },
       "instructions": { "type": "string" },
       "engine": { "$ref": "#/components/schemas/AgentEngine" },
@@ -597,6 +607,7 @@
     "type": "object",
     "properties": {
       "name": { "type": "string" },
+      "base_image": { "$ref": "#/components/schemas/BaseImage" },
       "description": { "type": "string" },
       "instructions": { "type": "string" },
       "engine": { "$ref": "#/components/schemas/AgentEngine" },
@@ -1322,6 +1333,7 @@
   "NewTask": {
     "type": "object",
     "properties": {
+      "base_image": { "$ref": "#/components/schemas/BaseImage" },
       "request": { "type": "string" },
       "title": { "type": "string" },
       "agents": {
@@ -2089,6 +2101,7 @@
         "items": {
           "type": "object",
           "properties": {
+            "image": { "anyOf": [{ "type": "string" }, { "const": null }] },
             "run": { "$ref": "#/components/schemas/MonitoringRunLink" },
             "saved_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
             "archive_bytes": {

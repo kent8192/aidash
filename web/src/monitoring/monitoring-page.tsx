@@ -114,7 +114,14 @@ const Panels = ({ monitoring }: { monitoring: WorkspaceMonitoring }) => {
         <Section title={copy.scratch}>
           <div className="max-h-80 divide-y overflow-y-auto">
             {monitoring.scratch.map(
-              ({ run, saved_at, archive_bytes, failed_at, recovery_gap }) => (
+              ({
+                run,
+                image,
+                saved_at,
+                archive_bytes,
+                failed_at,
+                recovery_gap,
+              }) => (
                 <Link
                   key={run.run_id}
                   {...historyOf(workspace.id, run)}
@@ -123,6 +130,11 @@ const Panels = ({ monitoring }: { monitoring: WorkspaceMonitoring }) => {
                   <span className="mr-auto truncate font-medium">
                     {run.task_title} · {run.agent_id}
                   </span>
+                  {image && (
+                    <code className="max-w-xs truncate" title={image}>
+                      {image}
+                    </code>
+                  )}
                   {failed_at && (
                     <span className="text-destructive">
                       {copy.failedSave} {formatDateTime(failed_at, locale)}

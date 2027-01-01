@@ -18,6 +18,7 @@ import { freeName, type Repair } from "../setup/model";
 import { useTenant } from "../tenants/context";
 import { Field, localized, Modal, useCopy, useI18n } from "../ui";
 import { useWorkspace } from "../workspaces/context";
+import { BaseImageField } from "../agents/base-image";
 import { AgentPicker } from "./agent-picker";
 import {
   DEFAULT_CONCURRENCY,
@@ -237,6 +238,7 @@ export const NewTaskForm = ({ cancel }: { cancel?: () => void }) => {
             />
             <ScaleFields />
             <Disclosure summary={copy.more}>
+              <BaseImageField override />
               <div className={pairClass}>
                 <Field label={copy.caseKeys}>
                   <Input name="case_keys" placeholder="issuer:invoice-123" />

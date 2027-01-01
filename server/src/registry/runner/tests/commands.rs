@@ -305,7 +305,10 @@ async fn a_refused_pod_is_not_asked_for_again(
 	};
 	let lease = lease(scope);
 	let refused = test_root(async |outside| {
-		let ensured = front.runner.ensure_pod(&store, outside, &lease, 1).await;
+		let ensured = front
+			.runner
+			.ensure_image(&store, outside, &lease, 1, &front.runner.image)
+			.await;
 		ensured.unwrap_err()
 	})
 	.await;

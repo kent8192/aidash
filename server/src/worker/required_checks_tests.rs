@@ -388,6 +388,7 @@ async fn provider(db: &Store, ws: WorkspaceId) -> (TcpListener, AgentRef, Keyles
 			s.save_agent(
 				owner,
 				AgentDraft {
+					base_image: None,
 					name: "Reader".into(),
 					description: "Reads reports".into(),
 					instructions: "Read the report.".into(),

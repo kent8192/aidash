@@ -43,6 +43,7 @@ struct NoticeDelivery {
 
 #[derive(Serialize)]
 struct ScratchStatus {
+	image: Option<String>,
 	run: RunLink,
 	saved_at: Option<DateTime<Utc>>,
 	archive_bytes: Option<u64>,
@@ -110,9 +111,11 @@ impl Now {
 					agent_id: run.agent_id.clone(),
 				};
 				if !run.phase.has_ended() {
+					let image = task.kept::<String>(run.id, "execution_image")?;
 					let work = aidash_harness::acp::WorkCheckpoints::load(task, run.id)?;
 					let failed_at = task.scratch_save_failed_at(run.id)?.max(work.failed_at);
-					if run.scratch_checkpoint_id.is_some()
+					if image.is_some()
+						|| run.scratch_checkpoint_id.is_some()
 						|| work.latest.is_some()
 						|| failed_at.is_some()
 						|| work.recovery_gap
@@ -124,6 +127,7 @@ impl Now {
 							run_id: run.id,
 						};
 						scratch.push(ScratchStatus {
+							image,
 							run: link.clone(),
 							saved_at: task
 								.committed_scratch(run.id)?
