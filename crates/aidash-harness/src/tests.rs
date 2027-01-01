@@ -1152,7 +1152,7 @@ async fn a_specialist_joins_once_and_a_bad_lookup_does_not_replay_the_claim() {
 				call(
 					"work_claim",
 					json!({
-						"resource_kind":"page","resource_key":"3","input_version":"edition-2"
+						"resource_kind":"page","resource_key":"3","input_version":"edition-2","case_key":"edition:2"
 					}),
 				),
 				call("memory_lookup", json!({"limit":0})),
@@ -1172,6 +1172,7 @@ async fn a_specialist_joins_once_and_a_bad_lookup_does_not_replay_the_claim() {
 		let peer = task.help[0].admitted_run_id.unwrap();
 		assert!(task.runs[&peer].is_task_local_specialist);
 		assert_eq!(task.claims.len(), 1);
+		assert_eq!(task.discovery.claim_cases[&task.claims[0].id], "edition:2");
 		assert_eq!(task.claims[0].holder_run_id, fx.space.run_id);
 		assert!(task.claims[0].released_at.is_some());
 		let prompts = model.prompts.lock().unwrap();

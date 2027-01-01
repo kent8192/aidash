@@ -123,6 +123,7 @@ impl WorkspaceState {
 			now,
 		)?;
 		self.memory.insert(id, note);
+		self.queue_review(now, matches!(by, Principal::Person(_)));
 		Ok(id)
 	}
 
@@ -143,6 +144,7 @@ impl WorkspaceState {
 			.get_mut(&id)
 			.ok_or_else(|| Error::NotFound("note".into()))?
 			.edit(by, expected, content, &live, now)?;
+		self.queue_review(now, true);
 		Ok(())
 	}
 
@@ -249,8 +251,9 @@ impl WorkspaceState {
 		for state in self.tasks.values_mut() {
 			state.dreaming_pending = false;
 			let learns = state
-				.dreaming_run()
-				.is_some_and(|run| !state.runs[&run].phase.has_ended());
+				.runs
+				.values()
+				.any(|r| r.role_kind == RunKind::Dreaming && !r.phase.has_ended());
 			if learns {
 				state.end_all(now);
 			}
@@ -268,6 +271,9 @@ impl WorkspaceState {
 			return Err(Error::Conflict("not a Dreaming Run".into()));
 		}
 		let state = &self.tasks[&auth.task_id];
+		if state.discovery.maintenance.contains(&auth.run_id) {
+			return Ok(Vec::new());
+		}
 		let goal = state
 			.goals
 			.iter()
@@ -338,9 +344,13 @@ impl WorkspaceState {
 			};
 			additions.push(Note::create(new, &self.workspace, actor, &live, now)?);
 		}
+		let changed = !additions.is_empty();
 		let ids = additions.iter().map(|note| note.id).collect();
 		self.memory
 			.extend(additions.into_iter().map(|note| (note.id, note)));
+		if changed {
+			self.queue_review(now, false);
+		}
 		Ok(ids)
 	}
 
@@ -392,7 +402,9 @@ impl TaskState {
 	pub(crate) fn dreaming_run(&self) -> Option<RunId> {
 		self.runs
 			.values()
-			.find(|run| run.role_kind == RunKind::Dreaming)
+			.find(|run| {
+				run.role_kind == RunKind::Dreaming && !self.discovery.maintenance.contains(&run.id)
+			})
 			.map(|run| run.id)
 	}
 }
@@ -439,6 +451,19 @@ impl WorkspaceState {
 			);
 		}
 		let live = self.live_sources();
+		let mut context = String::new();
+		if let Some(agent) = self.registry.agents.get(&run.agent()) {
+			context.extend(agent.description.chars().take(160));
+		}
+		for claim in task
+			.claims
+			.iter()
+			.filter(|c| c.holder_run_id == auth.run_id && c.is_live(now))
+			.take(3)
+		{
+			context.push(' ');
+			context.extend(claim.resource.resource_key.chars().take(64));
+		}
 		let mut hits = ranking::rank(
 			self,
 			&live,
@@ -447,6 +472,17 @@ impl WorkspaceState {
 				.filter(|n| n.workspace_id == self.workspace.id && n.is_readable(&live)),
 			Some(&terms),
 		);
+		if !context.trim().is_empty() {
+			// A specialty boosts relevant evidence without admitting unrelated notes.
+			let boosts: BTreeMap<_, _> =
+				ranking::rank(self, &live, hits.iter().map(|h| &h.note), Some(&context))
+					.into_iter()
+					.map(|h| (h.note.id, h.score.min(2.0) * 0.2))
+					.collect();
+			for hit in &mut hits {
+				hit.score += boosts.get(&hit.note.id).copied().unwrap_or_default();
+			}
+		}
 		hits.retain(|hit| hit.score >= 0.5);
 		let found = lookup::find(
 			Actor::Run(run, &auth),

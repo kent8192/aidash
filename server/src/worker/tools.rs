@@ -123,8 +123,8 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		),
 		spec(
 			"work_claim",
-			"Claim exclusive work over one resource and input version.",
-			"resource_kind resource_key input_version",
+			"Claim exclusive work over one resource and input version. Optional case_key links this claim and operations using it to a case.",
+			"resource_kind resource_key input_version case_key?",
 		),
 		spec(
 			"work_claim_release",
@@ -153,7 +153,7 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		),
 		spec(
 			"duty_create",
-			"Draft a disabled Workspace Duty for a person to review and enable.",
+			"Draft a disabled Workspace Duty for review. Supply definition.roster with agent (agent_id and agent_version), count (positive for starters, zero for helpers) and optional auto_update (default false). Include at least one starter.",
 			"definition:object",
 		),
 		spec(

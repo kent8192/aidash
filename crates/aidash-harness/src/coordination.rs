@@ -147,6 +147,7 @@ struct Specialist {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claim {
+	case_key: Option<String>,
 	resource_kind: String,
 	resource_key: String,
 	input_version: String,
@@ -616,6 +617,16 @@ pub(crate) fn carry_out(
 		}
 		BuiltinTool::WorkClaim => {
 			let claim: Claim = decode(args)?;
+			if let Some(key) = &claim.case_key {
+				let cases = &state.task(auth.task_id)?.discovery.cases;
+				if key.trim().is_empty()
+					|| key.len() > 256
+					|| key.chars().any(char::is_control)
+					|| (cases.len() >= 32 && !cases.contains(key))
+				{
+					return Err(Error::Invalid("Invalid case key".into()));
+				}
+			}
 			let resource = ClaimedResource {
 				task_id: auth.task_id,
 				resource_kind: claim.resource_kind,
@@ -625,6 +636,11 @@ pub(crate) fn carry_out(
 			let (id, acquired) = state.claim_work(auth, resource, now)?;
 			match acquired {
 				Acquisition::Granted(generation) | Acquisition::Held(generation) => {
+					if let Some(key) = claim.case_key {
+						let discovery = &mut state.task_mut(auth.task_id)?.discovery;
+						let assigned = discovery.claim_cases.entry(id).or_insert(key);
+						discovery.cases.insert(assigned.clone());
+					}
 					json!({"claim_id":id,"claim_generation":generation})
 				}
 				Acquisition::Waiting => json!({"claim_id":id,"status":"waiting"}),

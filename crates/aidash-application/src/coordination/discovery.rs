@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Discovery {
+	/// Independent reviews use the execution and billing of a Dreaming Run only.
+	#[serde(default)]
+	pub maintenance: BTreeSet<RunId>,
 	/// The reviewed seats are distinct from the set of Agents available for help.
 	#[serde(default)]
 	pub starting: Vec<AgentRef>,
@@ -16,6 +19,8 @@ pub struct Discovery {
 	pub outgoing: BTreeMap<aidash_domain::ids::DutyEventId, Cause>,
 	#[serde(default)]
 	pub lineage: BTreeMap<NoteId, BTreeMap<NoteId, i64>>,
+	#[serde(default)]
+	pub claim_cases: BTreeMap<aidash_domain::ids::ClaimId, String>,
 	pub cases: BTreeSet<String>,
 	pub proposals: BTreeMap<Uuid, TaskProposal>,
 }
@@ -198,12 +203,49 @@ impl WorkspaceState {
 
 	pub fn related_work(&self, auth: RunAuthority, key: &str, now: DateTime<Utc>) -> Result<Value> {
 		self.participant(auth, now)?;
-		let related:Vec<_>=self.tasks.values().filter(|s|s.task.id!=auth.task_id && s.task.workspace_id==auth.workspace_id && s.discovery.cases.contains(key)).take(20).map(|s|{
- let goal=s.goals.last().map(|g|g.text.as_str().chars().take(160).collect::<String>());
- let claims=s.claims.iter().filter(|claim|claim.is_live(now) && claim.resource.resource_key==key).count();
- let actions:Vec<_>=s.operations.iter().filter(|op|op.key.target_key==key || s.discovery.cases.len()==1).take(10).map(|op|serde_json::json!({"operation":op.key.operation_name,"state":op.state})).collect();
- serde_json::json!({"task_id":s.task.id,"goal":goal,"status":s.task.status,"active_claims":claims,"actions":actions})
- }).collect();
+		let mut related = Vec::new();
+		for s in self
+			.tasks
+			.values()
+			.filter(|s| {
+				s.task.id != auth.task_id
+					&& s.task.workspace_id == auth.workspace_id
+					&& s.discovery.cases.contains(key)
+			})
+			.take(20)
+		{
+			let goal = s
+				.goals
+				.last()
+				.map(|g| g.text.as_str().chars().take(160).collect::<String>());
+			let belongs = |id, resource: &str| {
+				s.discovery.claim_cases.get(&id).map_or_else(
+					|| resource == key || s.discovery.cases.len() == 1,
+					|k| k == key,
+				)
+			};
+			let claims = s
+				.claims
+				.iter()
+				.filter(|claim| {
+					claim.is_live(now) && belongs(claim.id, &claim.resource.resource_key)
+				})
+				.count();
+			let actions: Vec<_> = s
+				.operations
+				.iter()
+				.filter(|op| match op.claim {
+					Some(hold) => belongs(hold.claim_id, &op.key.target_key),
+					None => op.key.target_key == key || s.discovery.cases.len() == 1,
+				})
+				.take(10)
+				.map(|op| serde_json::json!({"operation":op.key.operation_name,"state":op.state}))
+				.collect();
+			related.push(serde_json::json!({
+				"task_id":s.task.id,"goal":goal,"status":s.task.status,
+				"active_claims":claims,"actions":actions
+			}));
+		}
 		Ok(serde_json::json!({"related":related}))
 	}
 }

@@ -888,3 +888,120 @@ async fn accepting_inbox_work_starts_one_independent_task_with_the_final_choices
 	})
 	.await;
 }
+
+#[tokio::test]
+async fn only_the_reviewed_diff_reaches_the_tenant_once() {
+	let (_fixture, store, ws, owner) = workspace().await;
+	let by = Principal::Person(owner);
+	test_root(async |outside| {
+		let agent = hire(&store, outside, ws, "analyst", "Analyze reports").await;
+		let (task, id, revision) = store
+			.transact(outside, ws, |state, now| {
+				let task = state.start_task(
+					NewTask {
+						id: Uuid::new_v4().into(),
+						workspace_id: ws,
+						requester: owner,
+						title: "Measure".into(),
+						goal: GoalText::parse("Compare the reports")?,
+						limits: Default::default(),
+						duty_event_id: None,
+					},
+					std::slice::from_ref(&agent),
+					now,
+				)?;
+				state.stop_task(task, owner, now)?;
+				state.change_settings(
+					owner,
+					Settings {
+						dreaming_enabled: Some(true),
+						..Default::default()
+					},
+					now,
+				)?;
+				let Dreaming::Started(run) = state.start_dreaming(task, now)? else {
+					panic!("Expected learning")
+				};
+				let auth = state.acquire(task, run, "learner", Duration::minutes(5), now)?;
+
+				let first = state.create_note(
+					by,
+					NoteContent {
+						title: "Invoice".into(),
+						body: "Private client A".into(),
+						tags: Default::default(),
+					},
+					None,
+					now,
+				)?;
+				let second = state.create_note(
+					by,
+					NoteContent {
+						title: "Invoice".into(),
+						body: "Private client B".into(),
+						tags: Default::default(),
+					},
+					None,
+					now,
+				)?;
+				let conclusions = serde_json::from_value(json!([{
+				"title":"Repeat",
+				"text":"Private evidence",
+				"support":[0,1],
+				"proposed_goal":"",
+				"improvement":{
+				"kind":"agent",
+				"target":agent.agent_id,
+				"replacement":"Check the invoice date",
+				"rationale":"Missed dates",
+				"benefit":"Reduce corrections"}
+				}]))?;
+				state.synthesize(auth, &[(first, 1), (second, 1)], conclusions, now)?;
+				let id = *state.tasks[&task]
+					.discovery
+					.improvements
+					.keys()
+					.next()
+					.unwrap();
+				Ok((task, id, state.review_revision(owner, task, id)?))
+			})
+			.await
+			.unwrap();
+		in_tenant(&store, outside, ws, |state, _| {
+			assert!(state.registry_proposals.is_empty());
+			Ok(())
+		})
+		.await;
+		let mut decision = json!({"approve":revision});
+		decision["approve"]["before"] = json!("stale");
+		assert!(
+			store
+				.review_improvement(outside, ws, owner, task, id, decision)
+				.await
+				.is_err()
+		);
+		let approve = json!({"approve":revision});
+		store
+			.review_improvement(outside, ws, owner, task, id, approve.clone())
+			.await
+			.unwrap();
+		assert!(
+			store
+				.review_improvement(outside, ws, owner, task, id, approve)
+				.await
+				.is_err()
+		);
+		in_tenant(&store, outside, ws, move |state, _| {
+			assert_eq!(state.registry_proposals.len(), 1);
+			assert_eq!(state.registry_proposals.values().next(), Some(&revision));
+			assert!(
+				!json!(state.registry_proposals)
+					.to_string()
+					.contains("Private")
+			);
+			Ok(())
+		})
+		.await;
+	})
+	.await;
+}

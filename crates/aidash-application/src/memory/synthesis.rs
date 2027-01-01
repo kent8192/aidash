@@ -3,6 +3,60 @@ use crate::coordination::discovery::TaskProposal;
 use aidash_domain::memory::extraction::Conclusion;
 
 impl WorkspaceState {
+	// Reuse the durable timed-wait queue. An ended Task supplies a model and
+	// execution context, never a recipient or extraction input.
+	pub(super) fn queue_review(&mut self, now: DateTime<Utc>, manual: bool) {
+		if !self.workspace.dreaming_enabled {
+			return;
+		}
+		let eligible = |t: &&TaskState| {
+			self.learning(t) == Learning::Start && self.access(t.task.requester_identity_id).is_ok()
+		};
+		let pending = self.tasks.values().filter(eligible).find_map(|t| {
+			t.discovery
+				.maintenance
+				.iter()
+				.find(|id| t.wait_keys.get(id).is_some_and(|k| k == "memory:review"))
+				.map(|id| (t.task.id, *id))
+		});
+		let Some(host) = pending.map(|v| v.0).or_else(|| {
+			self.tasks
+				.values()
+				.filter(eligible)
+				.max_by_key(|t| t.task.updated_at)
+				.map(|t| t.task.id)
+		}) else {
+			return;
+		};
+		let t = self.tasks.get_mut(&host).expect("selected Task");
+		let id = if let Some((_, id)) = pending {
+			id
+		} else {
+			let id = t.add_run(RunKind::Dreaming, host_agent(DREAMING), now);
+			t.discovery.maintenance.insert(id);
+			let run = t.runs.get_mut(&id).expect("new Run");
+			run.phase = aidash_domain::RunPhase::WaitingForOperation;
+			run.wait_reason = Some(aidash_domain::WaitReason::ExternalOperation);
+			t.wait_keys.insert(id, "memory:review".into());
+			id
+		};
+		let due = t
+			.retry_waits
+			.entry(id)
+			.or_insert(now + chrono::Duration::hours(24));
+		let since = *due - chrono::Duration::hours(24);
+		if manual
+			|| self
+				.memory
+				.values()
+				.filter(|n| n.updated_at >= since && n.deleted_at.is_none())
+				.take(8)
+				.count() >= 8
+		{
+			*due = (*due).min(now + chrono::Duration::seconds(10));
+		}
+	}
+
 	/// Limit cross-Task reading independently of the extraction input.
 	pub fn learning_sample(&self, auth: RunAuthority, now: DateTime<Utc>) -> Result<Vec<&Note>> {
 		if self.admit(auth, now)?.role_kind != RunKind::Dreaming || !self.workspace.dreaming_enabled
@@ -28,8 +82,12 @@ impl WorkspaceState {
 			.iter()
 			.filter(|n| last.is_none_or(|at| n.updated_at > at))
 			.count();
-		if changed == 0
-			|| (changed < 8 && last.is_some_and(|at| now - at < chrono::Duration::hours(24)))
+		if !self.tasks[&auth.task_id]
+			.discovery
+			.maintenance
+			.contains(&auth.run_id)
+			&& (changed == 0
+				|| (changed < 8 && last.is_some_and(|at| now - at < chrono::Duration::hours(24))))
 		{
 			return Ok(Vec::new());
 		}
@@ -131,7 +189,11 @@ impl WorkspaceState {
 			if let Some(change) = conclusion.improvement {
 				self.propose_revision(auth.task_id, id, change, now)?;
 			}
-			if let Ok(request) = conclusion.proposed_goal.try_into()
+			if !self.tasks[&auth.task_id]
+				.discovery
+				.maintenance
+				.contains(&auth.run_id)
+				&& let Ok(request) = conclusion.proposed_goal.try_into()
 				&& conclusion.text.len() <= 4096
 			{
 				self.suggest_work(

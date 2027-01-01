@@ -220,25 +220,27 @@ fn mixed_queries_rank_a_tagged_customer_above_a_generic_match() {
 	let now = DateTime::UNIX_EPOCH;
 	let (mut state, runs) = participants(1, now);
 	let owner = Principal::Person(state.tenant.owner_identity_id);
-	let mut customer = content("山田商事への請求書には発注番号が必要");
+	let mut customer = content("山田商事（A社）への請求書には発注番号が必要");
 	customer.tags.insert("invoice".into());
 	let expected = state.create_note(owner, customer, None, now).unwrap();
 	state
-		.create_note(owner, content("generic invoice"), None, now)
+		.create_note(owner, content("B社への請求書 generic invoice"), None, now)
 		.unwrap();
-	let result = state
-		.memory_lookup(
-			Principal::Run(runs[0]),
-			&Lookup {
-				query: Some("山田商事 INVOICE".into()),
-				limit: Some(1),
-				..Default::default()
-			},
-			now,
-		)
-		.unwrap();
-	assert_eq!(result.notes[0].id, expected);
-	assert!(result.has_more);
+	for query in ["山田商事 INVOICE", "A社 invoice", "A社への請求書"] {
+		let result = state
+			.memory_lookup(
+				Principal::Run(runs[0]),
+				&Lookup {
+					query: Some(query.into()),
+					limit: Some(1),
+					..Default::default()
+				},
+				now,
+			)
+			.unwrap();
+		assert_eq!(result.notes[0].id, expected);
+		assert!(result.has_more);
+	}
 }
 
 #[test]
@@ -279,4 +281,59 @@ fn manual_terms_match_without_dreaming_and_recall_respects_withdrawal_and_room()
 	assert!(summary.to_string().len() <= 2500);
 	state.delete_note(owner, key, 1, now).unwrap();
 	assert!(state.recall(runs[0], 2500, now).unwrap().is_none());
+}
+
+#[test]
+fn independent_review_coalesces_manual_edits_without_selecting_a_requester() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, runs) = participants(1, now);
+	let owner = state.tenant.owner_identity_id;
+	let task = runs[0].task_id;
+	state.stop_task(task, owner, now).unwrap();
+	state.workspace.dreaming_enabled = true;
+	let first = state
+		.create_note(
+			Principal::Person(owner),
+			content("First invoice"),
+			None,
+			now,
+		)
+		.unwrap();
+	state
+		.create_note(
+			Principal::Person(owner),
+			content("Second invoice"),
+			None,
+			now,
+		)
+		.unwrap();
+	state
+		.edit_note(owner, first, 1, content("Updated invoice"), now)
+		.unwrap();
+	assert_eq!(state.tasks[&task].discovery.maintenance.len(), 1);
+	assert!(
+		state
+			.acquire_next("worker", Duration::minutes(1), now)
+			.unwrap()
+			.is_none()
+	);
+	let later = now + Duration::seconds(11);
+	let auth = state
+		.acquire_next("worker", Duration::minutes(1), later)
+		.unwrap()
+		.unwrap();
+	assert!(state.dreaming_inputs(auth, later).unwrap().is_empty());
+	let sample: Vec<_> = state
+		.learning_sample(auth, later)
+		.unwrap()
+		.iter()
+		.map(|n| (n.id, n.revision))
+		.collect();
+	assert!(sample.contains(&(first, 2)));
+	let conclusions=serde_json::from_value(json!([{"title":"Double check","text":"Check both observations","support":[0,1],"proposed_goal":"Check both invoices"}])).unwrap();
+	state.synthesize(auth, &sample, conclusions, later).unwrap();
+	assert_eq!(state.memory.len(), 3);
+	assert!(state.tasks[&task].discovery.proposals.is_empty());
+	state.stop_dreaming(later);
+	assert!(state.admit(auth, later).is_err());
 }

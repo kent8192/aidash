@@ -65,6 +65,11 @@ fn terms(text: &str, aliases: &Dictionary) -> Vec<String> {
 		if c.is_alphanumeric() && !cjk {
 			word.push(c);
 		} else if !word.is_empty() {
+			// Keep mixed identifiers such as A社 and PO番 intact, even
+			// when followed immediately by a Japanese particle.
+			if cjk {
+				out.push(format!("{word}{c}"));
+			}
 			out.push(std::mem::take(&mut word));
 		}
 		if cjk && let Some(prev) = last {

@@ -253,10 +253,11 @@
   },
   {
     "name": "work_claim",
-    "description": "Claim exclusive work over one resource and its input version, for 5 minutes.",
+    "description": "Claim exclusive work over one resource and its input version, for 5 minutes. Optional case_key links this claim and operations using it to a case.",
     "inputSchema": {
       "type": "object",
       "properties": {
+        "case_key": { "type": "string" },
         "resource_kind": {
           "type": "string"
         },

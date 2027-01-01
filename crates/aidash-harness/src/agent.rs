@@ -641,7 +641,12 @@ impl Progress {
 			let sample = state.learning_sample(auth, now)?;
 			progress.more.sample = sample.iter().map(|n| (n.id, n.revision)).collect();
 			let observations:Vec<_>=sample.iter().map(|n|json!({"title":n.content.title,"excerpt":n.content.body.chars().take(320).collect::<String>(),"tags":n.content.tags})).collect();
-			json!({"items":inputs,"observations":observations})
+			let targets = if sample.is_empty() {
+				Vec::new()
+			} else {
+				review_targets(state)
+			};
+			json!({"items":inputs,"observations":observations,"targets":targets})
 		} else {
 			brief::input(state, auth, role)?
 		};
@@ -681,11 +686,23 @@ impl Progress {
 		if role == RunKind::Participant {
 			let revision = state.task(auth.task_id)?.task.current_goal_revision;
 			if progress.more.recalled != Some(revision) {
-				let used = progress.more.prompt_tokens.unwrap_or_default() as usize;
+				// The first request has no provider report yet. Budget the actual
+				// prefix conservatively, including tools and newly appended history.
+				let prefix = if state.memory.is_empty() {
+					0
+				} else {
+					serde_json::to_vec(&(&task, &summary, &history, &tools))?
+						.len()
+						.saturating_add(binding.instructions.len())
+						.saturating_add(brief::role(role).len())
+						.saturating_add(brief::DATA_RULE.len())
+						.saturating_add(256)
+				};
+				let used = prefix.max(progress.more.prompt_tokens.unwrap_or_default() as usize);
 				let room = binding
 					.context_window
 					.saturating_sub(used)
-					.saturating_sub(binding.max_output_tokens.unwrap_or(0) as usize);
+					.saturating_sub(binding.max_output_tokens.unwrap_or(1024) as usize);
 				if let Some(recall) = state.recall(auth, room, now)? {
 					volatile = recall;
 				}
@@ -806,4 +823,36 @@ impl Progress {
 		}
 		Ok(progress.steps)
 	}
+}
+
+/// Give Dreaming identifiers to propose changes without forwarding whole
+/// instructions, credentials, or conversations from unrelated Tasks.
+fn review_targets(state: &WorkspaceState) -> Vec<serde_json::Value> {
+	let mut targets = Vec::new();
+	for duty in state.duties.duties.values().take(8) {
+		targets.push(json!({"kind":"duty","id":duty.id,"title":duty.definition.title}));
+	}
+	for agent in state.registry.current_agents().into_iter().take(8) {
+		targets.push(
+			json!({"kind":"agent","id":agent.definition.agent.agent_id,"name":agent.definition.name}),
+		);
+	}
+	for skill in state.registry.current_skills().into_iter().take(8) {
+		targets.push(json!({"kind":"skill","id":skill.definition.id}));
+	}
+	let mut seen = std::collections::BTreeMap::new();
+	for task in state.tasks.values() {
+		let names: std::collections::BTreeSet<_> = task
+			.specialists
+			.values()
+			.map(|s| s.name.trim().to_lowercase())
+			.collect();
+		for name in names {
+			*seen.entry(name).or_insert(0usize) += 1;
+		}
+	}
+	for (name, count) in seen.into_iter().filter(|(_, count)| *count >= 2).take(8) {
+		targets.push(json!({"kind":"new_agent","name":name,"tasks":count}));
+	}
+	targets
 }
