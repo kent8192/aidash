@@ -18,6 +18,10 @@ fn a_template_leaves_bindings_and_input_in_the_original_workspace() {
 	let mut definition = original
 		.definition(
 			Bindings {
+				roster: serde_json::from_value(
+					serde_json::json!([{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":1}]),
+				)
+				.unwrap(),
 				connection_id: Some(Uuid::from_u128(7).into()),
 				filter_script_tool_id: Some(Uuid::from_u128(9)),
 				poll_script_tool_id: None,
@@ -31,7 +35,16 @@ fn a_template_leaves_bindings_and_input_in_the_original_workspace() {
 	let exported = Template::from_duty(&definition, original.instruction.clone()).unwrap();
 	assert_eq!(exported, original);
 	let installed = exported
-		.definition(Bindings::default(), DateTime::UNIX_EPOCH)
+		.definition(
+			Bindings {
+				roster: serde_json::from_value(
+					serde_json::json!([{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":1}]),
+				)
+				.unwrap(),
+				..Default::default()
+			},
+			DateTime::UNIX_EPOCH,
+		)
 		.unwrap();
 	assert!(installed.input.is_empty());
 	assert!(installed.connection_id.is_none());

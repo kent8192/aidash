@@ -279,7 +279,10 @@ impl WorkspaceState {
 		{
 			return Err(Error::Conflict("Agent version already exists".into()));
 		}
-		let specialist = Specialist::create(&state.task, run, &auth, &state.available, new, now)?;
+		let creator = self.definition(run)?.agent;
+		let mut available = aidash_domain::task::specialist::TaskResources::default();
+		available.add(creator.engine, creator.uses);
+		let specialist = Specialist::create(&state.task, run, &auth, &available, new, now)?;
 		let agent = specialist.agent.clone();
 		self.task_mut(auth.task_id)?
 			.specialists
@@ -389,7 +392,11 @@ impl WorkspaceState {
 			state.judgments.iter().any(JudgmentAttempt::is_open),
 		) {
 			Next::Review { runs } => {
-				let agents = state.task.first_participants(&state.agents)?;
+				let agents = if state.discovery.starting.is_empty() {
+					state.task.first_participants(&state.agents)?
+				} else {
+					state.discovery.starting.clone()
+				};
 				state
 					.task
 					.begin_review(now)

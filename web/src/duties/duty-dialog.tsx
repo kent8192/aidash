@@ -20,7 +20,12 @@ import { Textarea } from "../components/ui/textarea";
 import { workingConnections } from "../connections/model";
 import { parseJsonObject } from "../json";
 import { scriptLabel } from "../scripts/model";
-import { ScaleFields } from "../tasks/scale-fields";
+import { useWorkforce } from "../tasks/use-workforce";
+import {
+  DEFAULT_CONCURRENCY,
+  DEFAULT_PARTICIPANTS,
+  MAX_PARTICIPANTS,
+} from "../tasks/model";
 import { Field, localized, Modal, useCopy } from "../ui";
 import { useWorkspace } from "../workspaces/context";
 import { dutyWords } from "./copy";
@@ -201,7 +206,7 @@ export const DutyDialog = ({ close }: { close: () => void }) => {
             </div>
           </Group>
         )}
-        <ScaleFields />
+        <Roster />
         <FormFooter
           label={copy.save}
           pending={create.isPending}
@@ -379,6 +384,75 @@ const ScriptField = ({
           </Field>
         </>
       )}
+    </Loaded>
+  );
+};
+
+const rosterText = localized(
+  {
+    start: "Initial Participants",
+    help: "Available for help when starting count is zero",
+    update: "Automatically update compatible versions",
+    limit: "Max concurrent Participants",
+    empty: "Add an Agent to start work.",
+  },
+  {
+    start: "開始時の参加者数",
+    help: "開始人数がゼロの場合は協力要請で参加",
+    update: "権限や費用の条件が変わらない場合に自動更新",
+    limit: "最大同時実行数",
+    empty: "担当エージェントを追加してください。",
+  },
+);
+const Roster = () => {
+  const { agents } = useWorkforce();
+  const copy = useCopy(rosterText);
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  return (
+    <Loaded query={agents}>
+      {(all) => {
+        const count = (id: string) =>
+          counts[id] ?? (all.length === 1 ? DEFAULT_PARTICIPANTS : 0);
+        const total = all.reduce((sum, { id }) => sum + count(id), 0);
+        return (
+          <>
+            {all.map(({ name, id, version }) => (
+              <Group key={id + ":" + version} legend={name + " v" + version}>
+                <input type="hidden" name="agent" value={id} />
+                <input type="hidden" name={"version-" + id} value={version} />
+                <Field label={copy.start}>
+                  <Input
+                    type="number"
+                    required
+                    min={0}
+                    max={MAX_PARTICIPANTS}
+                    name={"count-" + id}
+                    defaultValue={count(id)}
+                    onChange={(e) =>
+                      setCounts({ ...counts, [id]: Number(e.target.value) })
+                    }
+                  />
+                </Field>
+                {count(id) === 0 && (
+                  <Check name={"helper-" + id}>{copy.help}</Check>
+                )}
+                <Check name={"update-" + id}>{copy.update}</Check>
+              </Group>
+            ))}
+            {!total && <Notice>{copy.empty}</Notice>}
+            <Field label={copy.limit}>
+              <Input
+                type="number"
+                name="concurrency"
+                required
+                min={total || MAX_PARTICIPANTS + 1}
+                max={MAX_PARTICIPANTS}
+                defaultValue={DEFAULT_CONCURRENCY}
+              />
+            </Field>
+          </>
+        );
+      }}
     </Loaded>
   );
 };

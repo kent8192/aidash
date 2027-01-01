@@ -480,15 +480,56 @@ impl WorkspaceState {
 		))
 	}
 
+	fn reviewed_agents(&self, definition: &Definition) -> Result<Vec<AgentRef>> {
+		let current = self.registry.current_agents();
+		let mut first = Vec::new();
+		let mut helpers = Vec::new();
+		for entry in &definition.roster {
+			let mut pin = &entry.agent;
+			if entry.auto_update
+				&& let Some(next) = current
+					.iter()
+					.find(|a| a.definition.agent.agent_id == pin.agent_id)
+				&& next.definition.agent != *pin
+			{
+				let old = self.registry.agents.get(pin).ok_or_else(|| {
+					Error::Conflict("Review the unavailable Agent version".into())
+				})?;
+				if old.definition.engine != next.definition.engine
+					|| old.definition.uses != next.definition.uses
+					|| !old
+						.removed_default_tools
+						.is_subset(&next.removed_default_tools)
+				{
+					return Err(Error::Conflict(
+						"Review changed Agent access or spending before starting".into(),
+					));
+				}
+				pin = &next.definition.agent;
+			}
+			if entry.count == 0 {
+				if self.offered_agent(pin).is_ok() {
+					helpers.push(pin.clone());
+				}
+			} else {
+				self.offered_agent(pin)
+					.map_err(|_| Error::Conflict("An initial Duty Agent is unavailable".into()))?;
+				first.extend(std::iter::repeat_n(pin.clone(), usize::from(entry.count)));
+			}
+		}
+		first.extend(helpers);
+		Ok(first)
+	}
+
 	/// With no decision, a configured filter returns Delivery::Filter. Invoke
 	/// its pinned Script outside the transaction then submit Filter::result.
 	/// The domain checks the event, attempts and reviewed version again.
 	///
-	/// Without `agents`, a new Task starts with [`default_agents`](Self::default_agents).
+	/// Resolve the reviewed roster at delivery, including on retries.
 	pub fn deliver_duty(
 		&mut self,
 		id: DutyId,
-		agents: &[AgentRef],
+		_agents: &[AgentRef],
 		filter: Option<FilterResult>,
 		now: DateTime<Utc>,
 	) -> Result<Delivery> {
@@ -545,8 +586,20 @@ impl WorkspaceState {
 		)?;
 		match &delivery {
 			Delivery::Started(started) => {
-				match self.insert_task(started.task.clone(), started.goal.clone(), agents, now) {
+				match self.reviewed_agents(&duty.definition).and_then(|agents| {
+					self.insert_task(started.task.clone(), started.goal.clone(), &agents, now)
+				}) {
 					Ok(task_id) => {
+						let task = self.task(task_id)?;
+						let key = self.cause(task).map(|c| c.case_key.clone()).or_else(|| {
+							pending
+								.iter()
+								.find(|e| Some(e.id) == task.task.duty_event_id)
+								.and_then(|e| e.coalesce_key.clone())
+						});
+						if let Some(key) = key {
+							self.task_mut(task_id)?.discovery.cases.insert(key);
+						}
 						self.tasks
 							.get_mut(&task_id)
 							.expect("just started")

@@ -222,7 +222,7 @@ pub fn turn(
 ) -> Result<Turn> {
 	state.admit(auth, now)?;
 	let exchange = Exchange::load(state, auth)?;
-	exchange
+	let open = exchange
 		.open
 		.as_ref()
 		.filter(|open| {
@@ -230,8 +230,35 @@ pub fn turn(
 				&& open.generation == auth.generation
 				&& open.urgent_cancel.is_none()
 		})
-		.map(|open| exchange.turn_of(auth, open))
-		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
+	let mut turn = exchange.turn_of(auth, open);
+	add_recall(
+		&mut turn,
+		state,
+		auth,
+		exchange.session.as_ref().map(|s| s.goal),
+		open.goal,
+		now,
+	)?;
+	Ok(turn)
+}
+
+fn add_recall(
+	turn: &mut Turn,
+	state: &WorkspaceState,
+	auth: RunAuthority,
+	told: Option<GoalRevision>,
+	goal: GoalRevision,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	if told != Some(goal)
+		&& state.task(auth.task_id)?.task.current_goal_revision == goal
+		&& let Some(recall) = state.recall(auth, 2500, now)?
+	{
+		turn.prompt.push_str("\n\n");
+		turn.prompt.push_str(&prompt::data(&recall.to_string()));
+	}
+	Ok(())
 }
 
 /// Begin the next turn. `None` if the Run was let go of instead.
@@ -388,7 +415,8 @@ fn begin(
 		parting: None,
 		orphaned_at: None,
 	};
-	let turn = exchange.turn_of(auth, &open);
+	let mut turn = exchange.turn_of(auth, &open);
+	add_recall(&mut turn, state, auth, told, goal, now)?;
 	exchange.open = Some(open);
 	exchange.save(state, auth)?;
 	Ok(Some(turn))

@@ -535,6 +535,13 @@ export const duty = ({
     poll_script_tool_id: null,
     filter_script_tool_id: null,
     coalesce_by_key: false,
+    roster: [
+      {
+        agent: { agent_id: agentId, agent_version: "1" },
+        count: 3,
+        auto_update: false,
+      },
+    ],
     initial_participants: 3,
     max_concurrency: 8,
     ...definition,

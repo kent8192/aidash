@@ -40,6 +40,9 @@ pub enum InboxItemKind {
 	LimitReached,
 	/// A Duty has to be reviewed, taken over or repaired.
 	DutyAttention,
+	TaskProposal,
+	Improvement,
+	RegistryProposal,
 	/// A Connection needs its key or its sign-in again.
 	ConnectionReconnect,
 	/// A Run of an open Task is not going well.
@@ -122,7 +125,7 @@ impl TenantState {
 		if !self.access(person)?.role().administrates() {
 			return Ok(Vec::new());
 		}
-		Ok(self
+		let mut items: Vec<_> = self
 			.registry
 			.connections
 			.values()
@@ -140,7 +143,25 @@ impl TenantState {
 				summary: connection.name.clone(),
 				created_at: connection.updated_at,
 			})
-			.collect())
+			.collect();
+		for (&id, p) in &self.registry_proposals {
+			if let Some(current) = p.current(&self.registry) {
+				items.push(InboxItem {
+					id,
+					kind: InboxItemKind::RegistryProposal,
+					tenant_id: self.tenant.id,
+					workspace_id: None,
+					workspace_label: None,
+					task_id: None,
+					task_title: None,
+					run_id: None,
+					alert_kind: None,
+					summary: current.change.target,
+					created_at: p.created_at,
+				});
+			}
+		}
+		Ok(items)
 	}
 }
 
@@ -170,6 +191,24 @@ impl WorkspaceState {
 		}
 		for state in self.tasks.values() {
 			let task = &state.task;
+			for &id in state.discovery.improvements.keys() {
+				if let Ok(p) = self.review_revision(person, task.id, id) {
+					items.push(self.item(
+						InboxItemKind::Improvement,
+						Some(task),
+						(id, p.change.target, p.created_at),
+					));
+				}
+			}
+			for &id in state.discovery.proposals.keys() {
+				if let Ok(p) = self.pending_task(person, task.id, id) {
+					items.push(self.item(
+						InboxItemKind::TaskProposal,
+						Some(task),
+						(id, p.title.clone(), p.created_at),
+					));
+				}
+			}
 			if !task.status.is_open()
 				|| by
 					.require_requester_or_administrator(task.requester_identity_id)

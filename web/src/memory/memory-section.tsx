@@ -21,6 +21,7 @@ import { useDebounced } from "../use-debounced";
 import { useWorkspace } from "../workspaces/context";
 import { DreamingToggle } from "../workspaces/dreaming-toggle";
 import type { ShownNote } from "./model";
+import { SearchPolicy } from "./search-policy";
 import { NoteDialog } from "./note-dialog";
 
 const text = localized<{
@@ -40,7 +41,7 @@ const text = localized<{
 }>(
   {
     about:
-      "Reusable suggestions retrieved on demand via Memory Lookup. Notes are never auto-injected at Run start, carry no authority to alter Goals or permissions, and are treated equally regardless of author.",
+      "Participants can see relevant excerpts when they start or the Goal changes. They can search at any time. Notes never change permissions or Goals.",
     add: "Create note",
     search: "Search Memory notes",
     none: "No notes match your search.",
@@ -61,7 +62,7 @@ const text = localized<{
   },
   {
     about:
-      "エージェントが必要なときに Memory Lookup で参照する再利用可能な提案ノートです。Run 開始時に自動注入されることはなく、作成元にかかわらず対等な参考情報として扱われます。",
+      "参加時とゴール変更時に、関連するノートの抜粋を参考情報として提示します。作業中も検索でき、ノートによって権限やゴールが変わることはありません。",
     add: "ノートを作成",
     search: "メモリノートを検索",
     none: "条件に一致するノートがありません。",
@@ -106,6 +107,7 @@ export const MemorySection = () => {
       <div className="grid gap-3">
         <Hint>{copy.about}</Hint>
         <DreamingToggle />
+        <SearchPolicy />
       </div>
       <div className="grid min-w-0 gap-3">
         <div className="flex min-w-0 gap-2">

@@ -55,7 +55,7 @@ fn section(part: &NativeMessage) -> String {
 }
 
 /// JSON has `<` only inside strings, where it can be written so that no text ends the tag.
-fn data(json: &str) -> String {
+pub(super) fn data(json: &str) -> String {
 	format!(
 		"<aidash_data>\n{}\n</aidash_data>",
 		json.replace('<', "\\u003c")

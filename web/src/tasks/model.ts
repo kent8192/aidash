@@ -111,6 +111,14 @@ export const newTask = (
   const value = (name: string) => String(form.get(name) ?? "").trim();
   const title = value("title");
   const { input_file_ids } = picked;
+  const case_keys = [
+    ...new Set(
+      value("case_keys")
+        .split(",")
+        .map((k) => k.trim())
+        .filter(Boolean),
+    ),
+  ];
   const agents = picked.agents.map(({ id, version }) => ({
     agent_id: id,
     agent_version: version,
@@ -124,6 +132,7 @@ export const newTask = (
     ...(title && { title }),
     ...(agents.length > 0 && { agents }),
     ...(input_file_ids.length > 0 && { input_file_ids }),
+    ...(case_keys.length > 0 && { case_keys }),
   };
 };
 

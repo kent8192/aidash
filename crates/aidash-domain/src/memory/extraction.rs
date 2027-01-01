@@ -57,6 +57,8 @@ impl Learning {
 pub struct ExtractedFact {
 	pub title: String,
 	pub text: String,
+	#[serde(default)]
+	pub tags: std::collections::BTreeSet<String>,
 	pub kind: ExtractedKind,
 	pub learning: Learning,
 	/// The zero-based position of the one item it comes from. A fact from two items would outlive
@@ -64,11 +66,44 @@ pub struct ExtractedFact {
 	pub source: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Improvement {
+	pub kind: String,
+	pub target: String,
+	pub replacement: String,
+	pub rationale: String,
+	pub benefit: String,
+}
+/// An inference names the exact note revisions supplied to this Run by position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Conclusion {
+	pub title: String,
+	pub text: String,
+	pub support: Vec<usize>,
+	pub proposed_goal: String,
+	#[serde(default)]
+	pub improvement: Option<Improvement>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchHints {
+	pub observation: usize,
+	pub description: String,
+	pub keywords: Vec<String>,
+	pub original: String,
+	pub english: String,
+}
 /// The model's whole answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Extraction {
 	pub facts: Vec<ExtractedFact>,
+	#[serde(default)]
+	pub hints: Vec<SearchHints>,
+	#[serde(default)]
+	pub conclusions: Vec<Conclusion>,
 }
 
 /// Why a fact did not become a note. It never quotes the fact, so it is safe to log.
@@ -100,11 +135,11 @@ impl Extraction {
 			"schema": {
 				"type": "object",
 				"additionalProperties": false,
-				"required": ["facts"],
-				"properties": {"facts": {"type": "array", "items": {
+				"required": ["facts","conclusions","hints"],
+				"properties": {"hints":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["observation","description","keywords","original","english"],"properties":{"observation":{"type":"integer"},"description":string,"keywords":{"type":"array","items":string},"original":string,"english":string}}},"conclusions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","text","support","proposed_goal","improvement"],"properties":{"title":string,"text":string,"support":{"type":"array","items":{"type":"integer"}},"proposed_goal":string,"improvement":{"type":"object","additionalProperties":false,"required":["kind","target","replacement","rationale","benefit"],"properties":{"kind":{"type":"string","enum":["none","agent","new_agent","skill","duty"]},"target":string,"replacement":string,"rationale":string,"benefit":string}}}}},"facts": {"type": "array", "items": {
 					"type": "object",
 					"additionalProperties": false,
-					"required": ["title", "text", "kind", "learning", "source"],
+					"required": ["title", "text", "kind", "learning", "source","tags"],
 					"properties": {
 						"title": string,
 						"text": string,
@@ -113,7 +148,7 @@ impl Extraction {
 							"type": "string",
 							"enum": ["fact", "preference", "procedure", "failure"],
 						},
-						"source": {"type": "integer"},
+						"source": {"type": "integer"},"tags":{"type":"array","items":string},
 					},
 				}}},
 			},
@@ -144,7 +179,10 @@ impl ExtractedFact {
 		let content = NoteContent {
 			title: self.title.split_whitespace().collect::<Vec<_>>().join(" "),
 			body: self.text,
-			tags: [self.kind.tag().to_owned(), self.learning.tag().to_owned()].into(),
+			tags: [self.kind.tag().to_owned(), self.learning.tag().to_owned()]
+				.into_iter()
+				.chain(self.tags.into_iter().take(18))
+				.collect(),
 		};
 		content.validate().map_err(|_| DropReason::Content)?;
 		Ok((content, source))

@@ -160,6 +160,9 @@ pub fn validate_skill(e: &Entry) -> Result<()> {
 			"skill instructions exceed 64 KiB or contain NUL".into(),
 		));
 	}
+	if instructions.starts_with("---\n") || instructions.starts_with("---\r\n") {
+		crate::agent_plugin::skills::standalone(instructions)?;
+	}
 	let files = skill_files(e)?;
 	if files.len() > 64 {
 		return Err(Error::Invalid("skill files exceed 64 files".into()));

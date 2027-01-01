@@ -338,9 +338,11 @@ fn discover(state: &WorkspaceState, task: &TaskState) -> Value {
 		}
 		AgentEngine::ExternalAcp { model, .. } => model.clone(),
 	};
+	let mut seen = std::collections::BTreeSet::new();
 	let agents: Vec<Value> = task
 		.agents
 		.iter()
+		.filter(|pin| seen.insert(*pin))
 		.map(|pin| match state.registry.agents.get(pin) {
 			Some(agent) => json!({
 				"agent_id": pin.agent_id,
@@ -380,6 +382,8 @@ pub(crate) fn workspace_tool(name: &str) -> bool {
 			| "file_import"
 			| "file_read"
 			| "file_save"
+			| "goal_propose"
+			| "agent_discover"
 			| "duty_list"
 			| "duty_create"
 			| "duty_update"
@@ -506,11 +510,29 @@ pub(crate) fn carry_out(
 			)?;
 			serde_json::to_value(posted)?
 		}
+		BuiltinTool::GoalPropose if args.get("observation_topic").is_some() => state.observe(
+			auth,
+			&field::<String>(args, "observation_topic")?,
+			&field::<String>(args, "case_key")?,
+			&field::<String>(args, "proposed_text")?,
+			now,
+		)?,
 		BuiltinTool::GoalPropose => {
-			let proposed_text: String = field(args, "proposed_text")?;
-			let reason: String = field(args, "reason")?;
-			let body = format!("Goal revision proposal:\n{proposed_text}\n\nReason: {reason}");
-			ask(state, auth, body, now)?
+			if args.get("independent_title").is_some() {
+				let id = state.propose_task(
+					auth,
+					field(args, "independent_title")?,
+					field(args, "proposed_text")?,
+					field(args, "reason")?,
+					now,
+				)?;
+				json!({"pending":id})
+			} else {
+				let proposed_text: String = field(args, "proposed_text")?;
+				let reason: String = field(args, "reason")?;
+				let body = format!("Goal revision proposal:\n{proposed_text}\n\nReason: {reason}");
+				ask(state, auth, body, now)?
+			}
 		}
 		BuiltinTool::ConnectionRequest => {
 			let name: String = field(args, "name")?;
@@ -536,6 +558,27 @@ pub(crate) fn carry_out(
 				Error::Domain(aidash_domain::Error::Conflict(words)) => Error::Invalid(words),
 				other => other,
 			})?)
+		}
+		BuiltinTool::AgentDiscover if args.get("case_key").is_some() => {
+			state.related_work(auth, &field::<String>(args, "case_key")?, now)?
+		}
+		BuiltinTool::AgentDiscover if args.get("skill").is_some() => {
+			state.participant(auth, now)?;
+			let key: String = field(args, "skill")?;
+			if key == "discover-work" {
+				json!({"instructions":include_str!("discover-work.md")})
+			} else if key == "list" {
+				let skills:Vec<_>=state.registry.current_skills().into_iter().filter(|s|s.tenant_id==state.workspace.tenant_id).take(100).map(|s|json!({"key":format!("{}@{}",s.definition.id,s.definition.version),"name":s.definition.name,"description":s.definition.description})).collect();
+				json!({"builtin":"discover-work","skills":skills})
+			} else {
+				let skill = state
+					.registry
+					.skills
+					.get(&key)
+					.filter(|s| s.enabled && s.tenant_id == state.workspace.tenant_id)
+					.ok_or_else(|| Error::NotFound("Skill".into()))?;
+				json!({"instructions":skill.definition.config["instructions"],"files":skill.definition.config["files"]})
+			}
 		}
 		BuiltinTool::AgentDiscover => discover(state, state.task(auth.task_id)?),
 		BuiltinTool::SpecialistCreate => {

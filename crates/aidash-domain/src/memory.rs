@@ -93,15 +93,18 @@ impl SourceItem {
 /// The source items that are still there, read in the same transaction as the notes. An item it
 /// does not name counts as withdrawn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LiveSources(BTreeSet<SourceItem>);
+pub struct LiveSources(BTreeSet<SourceItem>, BTreeSet<NoteId>);
 
 impl FromIterator<SourceItem> for LiveSources {
 	fn from_iter<T: IntoIterator<Item = SourceItem>>(items: T) -> Self {
-		Self(items.into_iter().collect())
+		Self(items.into_iter().collect(), BTreeSet::new())
 	}
 }
 
 impl LiveSources {
+	pub fn withhold(&mut self, id: NoteId) {
+		self.1.insert(id);
+	}
 	fn has(&self, source: Option<&SourceItem>) -> bool {
 		source.is_none_or(|item| self.0.contains(item))
 	}
@@ -239,7 +242,7 @@ impl Note {
 	/// Whether anyone may still read it. Checked against the rows as they are now: an index that
 	/// has not caught up cannot show what is gone.
 	pub fn is_readable(&self, live: &LiveSources) -> bool {
-		self.deleted_at.is_none() && live.has(self.source.as_ref())
+		!live.1.contains(&self.id) && self.deleted_at.is_none() && live.has(self.source.as_ref())
 	}
 
 	/// A write needs the newest revision, and a deleted note takes none.

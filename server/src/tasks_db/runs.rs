@@ -38,6 +38,8 @@ struct Participation {
 	duty_input: Option<Value>,
 	#[serde(default)]
 	dreaming_pending: bool,
+	#[serde(default)]
+	discovery: aidash_application::coordination::discovery::Discovery,
 }
 
 // An event with JSON input null is a delivery too.
@@ -205,6 +207,7 @@ impl Context {
 				available: s.available.clone(),
 				duty_input: s.duty_input.clone(),
 				dreaming_pending: s.dreaming_pending,
+				discovery: s.discovery.clone(),
 			}),
 			harness: s.contexts.get(&id).cloned(),
 			board_cursor: 0,
@@ -225,6 +228,7 @@ impl Context {
 			s.available = p.available;
 			s.duty_input = p.duty_input;
 			s.dreaming_pending = p.dreaming_pending;
+			s.discovery = p.discovery;
 		}
 		if let Some(context) = self.harness {
 			s.contexts.insert(id, context);
@@ -439,6 +443,7 @@ fn same_context(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
 		&& ((prev.runs.keys().next() != Some(&id) && s.runs.keys().next() != Some(&id))
 			|| (prev.runs.keys().next() == s.runs.keys().next()
 				&& prev.dreaming_pending == s.dreaming_pending
+				&& prev.discovery == s.discovery
 				&& prev.agents == s.agents
 				&& prev.available == s.available
 				&& prev.duty_input == s.duty_input))

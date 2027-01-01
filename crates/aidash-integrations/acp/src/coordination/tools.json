@@ -598,10 +598,13 @@
   },
   {
     "name": "agent_discover",
-    "description": "List the Agents and specialists you can invite, with their versions, names, models, engines and uses.",
+    "description": "List the Agents and specialists you can invite, with their versions, names, models, engines and uses. Or set skill to list, discover-work, or a Registry key to read instructions. Use case_key to find related work.",
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "case_key": { "type": "string" },
+        "skill": { "type": "string" }
+      },
       "required": [],
       "additionalProperties": false
     },
@@ -765,10 +768,13 @@
   },
   {
     "name": "goal_propose",
-    "description": "Suggest a Goal revision to the Requester.",
+    "description": "Propose a Goal revision. For unrelated work with no authorized Duty, supply independent_title to propose a separate Task in the Requester Inbox. For a subscribed observation.* Duty use observation_topic and case_key instead, with the new observation in proposed_text.",
     "inputSchema": {
       "type": "object",
       "properties": {
+        "observation_topic": { "type": "string" },
+        "case_key": { "type": "string" },
+        "independent_title": { "type": "string" },
         "proposed_text": {
           "type": "string"
         },

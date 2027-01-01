@@ -32,6 +32,7 @@ pub struct Template {
 
 #[derive(Debug, Clone, Default)]
 pub struct Bindings {
+	pub roster: Vec<super::Assignment>,
 	pub connection_id: Option<ConnectionId>,
 	pub poll_script_tool_id: Option<Uuid>,
 	pub filter_script_tool_id: Option<Uuid>,
@@ -157,7 +158,8 @@ impl Template {
 			poll_script_tool_id: bindings.poll_script_tool_id,
 			filter_script_tool_id: bindings.filter_script_tool_id,
 			coalesce_by_key: false,
-			initial_participants: super::initial_participants(),
+			initial_participants: super::starting_count(&bindings.roster)?,
+			roster: bindings.roster,
 		};
 		definition.validate(now)?;
 		Ok(definition)

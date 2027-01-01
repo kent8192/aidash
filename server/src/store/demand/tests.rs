@@ -109,6 +109,10 @@ async fn scheduled_duty(
 				poll_script_tool_id: None,
 				filter_script_tool_id: None,
 				coalesce_by_key: false,
+				roster: serde_json::from_value(
+					serde_json::json!([{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":1}]),
+				)
+				.unwrap(),
 				initial_participants: 1,
 			};
 			let id = state.draft_duty(Principal::Person(person), definition.clone(), earlier)?;

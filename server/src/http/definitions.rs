@@ -310,6 +310,92 @@ pub(super) async fn handle(
 			.await?;
 		return Reply::json(listed);
 	}
+	if let ["improvements", item] = path {
+		let item = id(item)?;
+		if req.method == "GET" {
+			return Reply::json(
+				store
+					.read_tenant(outside, tenant, |state, _| {
+						state.access(person)?.require_administrator(tenant)?;
+						state
+							.registry_proposals
+							.get(&item)
+							.and_then(|r| r.current(&state.registry))
+							.ok_or_else(|| AppError::NotFound("Registry proposal".into()))
+					})
+					.await?,
+			);
+		}
+		if req.method != "POST" {
+			return Err(absent());
+		}
+		let decision = body()?;
+		return Reply::json(
+			store
+				.transact_tenant(outside, tenant, move |state, now| {
+					state.access(person)?.require_administrator(tenant)?;
+					let revision = state
+						.registry_proposals
+						.get(&item)
+						.and_then(|r| r.current(&state.registry))
+						.ok_or_else(|| AppError::NotFound("Registry proposal".into()))?;
+					if decision != json!({"decline":true}) {
+						if decision.get("approve") != Some(&json!(revision)) {
+							return Err(AppError::Conflict("Review the latest diff".into()));
+						}
+						let change = revision.change;
+						let patch = json!({"instructions":change.replacement});
+						match change.kind.as_str() {
+							"skill" => {
+								let key = state
+									.registry
+									.current_skills()
+									.into_iter()
+									.find(|s| s.definition.id == change.target)
+									.ok_or_else(|| AppError::NotFound("Skill".into()))?
+									.id;
+								change_skill(
+									state,
+									person,
+									key,
+									serde_json::from_value(patch)?,
+									now,
+								)?;
+							}
+							"agent" => {
+								change_agent(
+									state,
+									person,
+									&change.target,
+									serde_json::from_value(patch)?,
+									now,
+								)?;
+							}
+							"new_agent" => {
+								let engine = serde_json::from_value(decision["engine"].clone())?;
+								state.save_agent(
+									person,
+									AgentDraft {
+										name: change.target,
+										description: change.benefit,
+										instructions: change.replacement,
+										engine,
+										skill_ids: Vec::new(),
+										plugin_ids: Vec::new(),
+										removed_default_tools: Default::default(),
+									},
+									now,
+								)?;
+							}
+							_ => return Err(AppError::Invalid("Unknown Registry target".into())),
+						}
+					}
+					state.registry_proposals.remove(&item);
+					Ok(json!({"resolved":true}))
+				})
+				.await?,
+		);
+	}
 	let change = match (req.method.as_str(), path) {
 		("POST", ["models"]) => Change::NewModel(typed(body()?)?),
 		("POST", ["skills"]) => Change::NewSkill(typed(body()?)?),

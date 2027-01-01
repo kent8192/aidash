@@ -2,7 +2,7 @@ use super::*;
 use crate::models::MemoryNotes;
 use aidash_domain::{
 	Note, NoteContent,
-	memory::{SourceItem, SourceKind, lookup::Lookup},
+	memory::{SourceItem, lookup::Lookup},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -118,42 +118,7 @@ struct Edit {
 
 /// The editor lists every live note, independent of a model lookup's size limit.
 fn visible(state: &WorkspaceState, note: &Note) -> bool {
-	let ws = state.workspace.id;
-	if note.deleted_at.is_some() || note.workspace_id != ws {
-		return false;
-	}
-	let Some(source) = note.source else {
-		return true;
-	};
-	match source.kind {
-		SourceKind::WorkspaceFile => state
-			.files
-			.versions
-			.get(&(source.id.into(), source.version))
-			.is_some_and(|v| v.file.workspace_id == ws && v.file.deleted_at.is_none()),
-		SourceKind::Task => source.version == 1 && state.task(source.id.into()).is_ok(),
-		SourceKind::Message => {
-			source.version == 1
-				&& state.tasks.values().any(|s| {
-					s.task.workspace_id == ws
-						&& s.messages.iter().any(|m| {
-							m.workspace_id == ws
-								&& m.task_id == s.task.id
-								&& m.id.get() == source.id
-						})
-				})
-		}
-		SourceKind::Artifact => state.tasks.values().any(|s| {
-			s.task.workspace_id == ws
-				&& s.artifacts.iter().any(|a| {
-					a.workspace_id == ws
-						&& a.task_id == s.task.id
-						&& a.id.get() == source.id
-						&& a.version == source.version
-						&& !s.withdrawn.contains(&a.reference())
-				})
-		}),
-	}
+	note.workspace_id == state.workspace.id && note.is_readable(&state.live_sources())
 }
 
 pub(super) fn show(
@@ -165,6 +130,10 @@ pub(super) fn show(
 	now: Time,
 ) -> Result<Value> {
 	match path {
+		["memory", "policy"] => {
+			person(actor)?;
+			Ok(json!(state.discovery_policy))
+		}
 		["memory", "search"] => {
 			let lookup = Lookup {
 				query: req.query.get("q").filter(|s| !s.is_empty()).cloned(),
@@ -174,10 +143,11 @@ pub(super) fn show(
 		}
 		["memory", "notes"] => {
 			person(actor)?;
+			let live = state.live_sources();
 			let mut notes: Vec<_> = state
 				.memory
 				.values()
-				.filter(|note| visible(state, note))
+				.filter(|note| note.workspace_id == state.workspace.id && note.is_readable(&live))
 				.collect();
 			notes.sort_by_key(|note| (std::cmp::Reverse(note.updated_at), note.id));
 			Ok(json!(notes))
@@ -205,6 +175,17 @@ pub(super) fn handle(
 			}
 			let lookup: Lookup = serde_json::from_value(body)?;
 			Ok(json!(state.memory_lookup(by, &lookup, now)?))
+		}
+		("PATCH", ["memory", "policy"]) => {
+			let by = person(actor)?;
+			state
+				.access(by)?
+				.require_administrator(state.workspace.id)?;
+			let policy: aidash_application::coordination::discovery::Policy =
+				serde_json::from_value(req.json()?)?;
+			policy.validate()?;
+			state.discovery_policy = policy;
+			Ok(json!(state.discovery_policy))
 		}
 		("POST", ["memory", "notes"]) => {
 			let new: New = serde_json::from_value(req.json()?)?;

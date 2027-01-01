@@ -28,6 +28,8 @@ import { useTenant } from "../tenants/context";
 import { hasOtherPlaces } from "../tenants/model";
 import { useCopy, useI18n } from "../ui";
 import { useNow } from "../use-now";
+import { Improvement } from "./improvement";
+import { Proposal } from "./proposal";
 import { inboxCopy } from "./copy";
 import { destinationOf, keyOf, orderInbox, titleOf } from "./model";
 
@@ -35,6 +37,9 @@ const icons: Record<InboxItemKind, LucideIcon> = {
   consent: ShieldQuestion,
   judge_question: CircleHelp,
   limit_reached: Gauge,
+  registry_proposal: Inbox,
+  improvement: Inbox,
+  task_proposal: Inbox,
   duty_attention: CalendarClock,
   connection_reconnect: KeyRound,
   run_alert: AlertTriangle,
@@ -81,6 +86,17 @@ const ItemRow = ({ item }: { item: InboxItem }) => {
   const { locale } = useI18n();
   const { tenants, workspaces } = useTenant();
   const now = useNow(30_000);
+  if (item.kind === "registry_proposal" || item.kind === "improvement")
+    return <Improvement item={item} />;
+  if (item.kind === "task_proposal" && item.workspace_id && item.task_id)
+    return (
+      <Proposal
+        ws={item.workspace_id}
+        task={item.task_id}
+        id={item.id}
+        summary={item.summary}
+      />
+    );
   const Icon = icons[item.kind];
   const place = hasOtherPlaces(tenants, workspaces) && item.workspace_label;
   return (

@@ -275,6 +275,7 @@ impl WorkspaceState {
 			}
 			return Ok(op);
 		}
+		self.guard_workspace_action(state, &key, action.effect)?;
 		state.check_hold(auth, action.claim, now)?;
 		if let Some(id) = action.attempt_id {
 			let attempt = self
@@ -488,6 +489,7 @@ impl WorkspaceState {
 				"the operation is not reserved for this dispatcher".into(),
 			));
 		}
+		self.guard_workspace_action(state, &op.key, effect)?;
 		op.arguments_json.sort_all_objects();
 		if aidash_domain::registry::digest(&op.arguments_json) != op.arguments_sha256 {
 			return Err(Error::Conflict(
@@ -603,3 +605,77 @@ pub enum DispatchDecision {
 
 #[cfg(test)]
 mod tests;
+
+impl WorkspaceState {
+	/// Compare host-owned initiating evidence before handing out a dispatch permit.
+	/// A fresh human Message and a new scheduled event are independent requests.
+	fn guard_workspace_action(
+		&self,
+		task: &TaskState,
+		key: &OperationKey,
+		effect: CallEffect,
+	) -> Result<()> {
+		if matches!(effect, CallEffect::KnownRead)
+			|| key.initiating_event_key.starts_with("message:")
+			|| key.target_key.trim().is_empty()
+		{
+			return Ok(());
+		}
+		let root = self.cause(task).map_or(task.task.id, |c| c.root);
+		let event = |state: &TaskState| {
+			self.duties
+				.events
+				.iter()
+				.find(|e| Some(e.id) == state.task.duty_event_id)
+		};
+		let purpose = |state: &TaskState, k: &OperationKey| {
+			state
+				.goals
+				.iter()
+				.find(|g| format!("goal:{}", g.revision) == k.initiating_event_key)
+				.map(|g| {
+					g.text
+						.as_str()
+						.split_whitespace()
+						.collect::<Vec<_>>()
+						.join(" ")
+				})
+		};
+		for other in self
+			.tasks
+			.values()
+			.filter(|s| s.task.id != task.task.id && s.task.workspace_id == task.task.workspace_id)
+		{
+			let chain = root == self.cause(other).map_or(other.task.id, |c| c.root);
+			let same_case = !task.discovery.cases.is_disjoint(&other.discovery.cases);
+			for previous in &other.operations {
+				let past = &previous.key;
+				if previous.is_stopped() && previous.dispatched_at.is_none()
+					|| matches!(
+						previous.state,
+						OperationState::DefinitelyNotSent | OperationState::Stopped
+					) || past.connection_id != key.connection_id
+					|| past.operation_name != key.operation_name
+					|| past.target_key != key.target_key
+					|| past.initiating_event_key.starts_with("message:")
+				{
+					continue;
+				}
+				let same_request = match (event(task), event(other)) {
+					(Some(a), Some(b)) => a.external_event_key == b.external_event_key && same_case,
+					(None, None) => {
+						purpose(task, key).is_some_and(|p| Some(p) == purpose(other, past))
+							&& (same_case
+								|| task.discovery.cases.is_empty()
+								|| other.discovery.cases.is_empty())
+					}
+					_ => false,
+				};
+				if chain || same_request {
+					return Err(Error::Conflict("Another Task already holds this external action. Check its outcome before requesting another.".into()));
+				}
+			}
+		}
+		Ok(())
+	}
+}

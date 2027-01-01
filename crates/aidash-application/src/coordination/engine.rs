@@ -33,6 +33,26 @@ impl WorkspaceState {
 			});
 		}
 		if let Some(specialist) = state.specialists.get(&agent) {
+			let mut owner = specialist.created_by_run_id;
+			let mut seen = BTreeSet::new();
+			let removed_default_tools = loop {
+				if !seen.insert(owner) {
+					return Err(Error::Conflict("Cyclic specialist ownership".into()));
+				}
+				let pin = state.run(owner)?.agent();
+				if let Some(parent) = state.specialists.get(&pin) {
+					owner = parent.created_by_run_id;
+				} else {
+					break self
+						.registry
+						.agents
+						.get(&pin)
+						.ok_or_else(|| missing("Agent"))?
+						.removed_default_tools
+						.clone();
+				}
+			};
+
 			return Ok(RunDefinition {
 				agent: NewSpecialist {
 					agent,
@@ -41,7 +61,7 @@ impl WorkspaceState {
 					engine: specialist.engine.clone(),
 					uses: specialist.uses.clone(),
 				},
-				removed_default_tools: BTreeSet::new(),
+				removed_default_tools,
 			});
 		}
 		let saved = self

@@ -30,9 +30,11 @@ mod alerts;
 mod billing;
 mod contexts;
 mod demand;
+pub mod discovery;
 mod discussion;
 mod engine;
 mod execution;
+pub mod improvements;
 mod judgment;
 mod participants;
 pub use participants::{Participant, ParticipantExecution, PublishedArtifact};
@@ -60,6 +62,7 @@ pub struct WorkspaceState {
 	pub files: crate::workspace_files::Files,
 	pub duties: crate::duties::Duties,
 	pub memory: crate::memory::Memory,
+	pub discovery_policy: discovery::Policy,
 	pub reservations: BTreeMap<AttemptId, Reservation>,
 	pub inference_usage: BTreeMap<AttemptId, InferenceUsage>,
 }
@@ -118,6 +121,7 @@ pub struct TaskState {
 	/// Whether the ended Task still has to be learned from. It outlives the delivery of the
 	/// outcome.
 	pub dreaming_pending: bool,
+	pub discovery: discovery::Discovery,
 	/// Steps recorded in this transaction. Earlier ones stay in storage.
 	pub activities: Vec<RunActivity>,
 	/// What these steps took in and gave out, and news of earlier ones.
@@ -154,6 +158,7 @@ impl WorkspaceState {
 			duties: Default::default(),
 			files: Default::default(),
 			memory: Default::default(),
+			discovery_policy: Default::default(),
 			reservations: BTreeMap::new(),
 			inference_usage: BTreeMap::new(),
 		}
@@ -276,11 +281,17 @@ impl WorkspaceState {
 			duty_input: None,
 			delivered_at: None,
 			dreaming_pending: false,
+			discovery: Default::default(),
 			activities: Vec::new(),
 			activity_contents: Vec::new(),
 			counted_calls: Vec::new(),
 			counted_replies: Vec::new(),
 		};
+		if state.task.duty_event_id.is_some() {
+			state.discovery.starting = first.clone();
+			let mut seen = BTreeSet::new();
+			state.agents.retain(|agent| seen.insert(agent.clone()));
+		}
 		for agent in first {
 			state.add_run(RunKind::Participant, agent, now);
 		}

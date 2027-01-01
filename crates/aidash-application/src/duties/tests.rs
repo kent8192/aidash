@@ -15,7 +15,7 @@ mod delivery;
 fn definition() -> Definition {
 	serde_json::from_value(json!({
 		"title":"Inbox","goal":"Review new messages",
-		"trigger":{"trigger_kind":"webhook","trigger_config":{}}
+		"roster":[{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":3}],"initial_participants":3,"trigger":{"trigger_kind":"webhook","trigger_config":{}}
 	}))
 	.unwrap()
 }
@@ -405,4 +405,47 @@ async fn the_call_of_a_filter_is_read_without_a_lock() {
 		assert_eq!(repository.exclusive_transactions(), 1);
 	})
 	.await;
+}
+
+#[test]
+fn observation_delivery_keeps_the_chain_and_suppresses_a_repeat() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, runs) = participants(1, now);
+	let owner = state.tenant.owner_identity_id;
+	let topic = "observation.receivables";
+	let mut draft = definition();
+	draft.trigger = Trigger::WorkspaceEvent {
+		topic: topic.into(),
+	};
+	let id = state
+		.draft_duty(Principal::Person(owner), draft.clone(), now)
+		.unwrap();
+	state.enable_duty(owner, id, &draft, now).unwrap();
+	let key = "issuer:invoice-1";
+	let record =
+		|s: &mut WorkspaceState, auth, text: &str| s.observe(auth, topic, key, text, now).unwrap();
+	assert_eq!(record(&mut state, runs[0], "Unpaid")["recorded"], 1);
+	let Delivery::Started(started) = state.deliver_duty(id, &[], None, now).unwrap() else {
+		panic!("Expected delivery")
+	};
+	let task = state.task(started.task.id).unwrap();
+	assert!(task.discovery.cases.contains(key));
+	let run = *task.runs.keys().next().unwrap();
+	let auth = state
+		.acquire(started.task.id, run, "receiver", Duration::minutes(1), now)
+		.unwrap();
+	assert_eq!(record(&mut state, auth, "Unpaid")["recorded"], 0);
+	state.discovery_policy.max_hops = 1;
+	assert_eq!(record(&mut state, auth, "Paid")["limit_reached"], true);
+	assert_eq!(
+		state.duties.events.last().unwrap().outcome,
+		EventOutcome::Failed
+	);
+	assert!(
+		state
+			.attention(owner, now)
+			.unwrap()
+			.iter()
+			.any(|item| item.id == id.get())
+	);
 }

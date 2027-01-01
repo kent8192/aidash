@@ -258,6 +258,9 @@
       { "const": "consent" },
       { "const": "judge_question" },
       { "const": "limit_reached" },
+      { "const": "task_proposal" },
+      { "const": "improvement" },
+      { "const": "registry_proposal" },
       { "const": "duty_attention" },
       { "const": "connection_reconnect" },
       { "const": "run_alert" }
@@ -1328,6 +1331,8 @@
       "initial_participants": { "type": "number" },
       "max_concurrency": { "type": "number" },
       "max_judgment_attempts": { "type": "number" },
+      "case_keys": { "type": "array", "items": { "type": "string" } },
+      "max_all_retired_review_rounds": { "type": "number" },
       "input_file_ids": { "type": "array", "items": { "type": "string" } }
     },
     "required": ["request", "initial_participants", "max_concurrency"]
@@ -2791,6 +2796,18 @@
       "filter_script_tool_id": {
         "anyOf": [{ "type": "string" }, { "const": null }]
       },
+      "roster": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "agent": { "$ref": "#/components/schemas/AgentRef" },
+            "count": { "type": "integer", "minimum": 0 },
+            "auto_update": { "type": "boolean" }
+          },
+          "required": ["agent", "count"]
+        }
+      },
       "coalesce_by_key": { "type": "boolean" },
       "initial_participants": { "type": "number" },
       "max_concurrency": { "type": "number" }
@@ -2803,6 +2820,7 @@
       "connection_id",
       "poll_script_tool_id",
       "filter_script_tool_id",
+      "roster",
       "coalesce_by_key",
       "initial_participants",
       "max_concurrency"

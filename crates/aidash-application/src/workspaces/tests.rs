@@ -40,7 +40,7 @@ fn give_work(
 	let task = state.start_task(task, &[], NOW).unwrap();
 	let definition: Definition = serde_json::from_value(json!({
 		"title": "Mail", "goal": "Read new mail",
-		"trigger": {"trigger_kind": "webhook", "trigger_config": {}}
+		"roster":[{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":3}],"initial_participants":3,"trigger": {"trigger_kind": "webhook", "trigger_config": {}}
 	}))
 	.unwrap();
 	let duty = state

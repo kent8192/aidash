@@ -52,6 +52,18 @@ export const newDuty = (form: FormData, input: JsonObject): DutyDefinition => {
     },
     poll: { trigger_kind: "poll", trigger_config: { every_seconds } },
   };
+  const roster = form.getAll("agent").flatMap((key) => {
+    const id = String(key);
+    const count = Number(value("count-" + id));
+    if (!count && !form.has("helper-" + id)) return [];
+    return [
+      {
+        agent: { agent_id: id, agent_version: value("version-" + id) },
+        count,
+        auto_update: form.has("update-" + id),
+      },
+    ];
+  });
   const polls = choice === "poll";
   return {
     title: value("title"),
@@ -62,7 +74,8 @@ export const newDuty = (form: FormData, input: JsonObject): DutyDefinition => {
     poll_script_tool_id: polls ? value("poll_script") : null,
     filter_script_tool_id: value("filter_script") || null,
     coalesce_by_key: form.has("coalesce_by_key"),
-    initial_participants: Number(value("participants")),
+    roster,
+    initial_participants: roster.reduce((sum, entry) => sum + entry.count, 0),
     max_concurrency: Number(value("concurrency")),
   };
 };

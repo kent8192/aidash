@@ -7,12 +7,14 @@ use aidash_domain::{
 };
 use serde_json::{Value, json};
 
-fn duty(row: Duties) -> Result<Duty> {
+fn duty(mut row: Duties) -> Result<Duty> {
+	let roster = serde_json::from_value(take(&mut row, "roster").unwrap_or_default())?;
 	Ok(Duty {
 		id: row.id.into(),
 		workspace_id: row.workspace_id.into(),
 		requester_identity_id: row.requester_identity_id.map(Into::into),
 		definition: Definition {
+			roster,
 			title: row.title,
 			goal: row.goal.try_into()?,
 			input: serde_json::from_value(row.input)?,
@@ -175,6 +177,7 @@ pub(super) async fn load(
 fn duty_row(state: &WorkspaceState, meta: &Metadata, duty: &Duty) -> Duties {
 	let def = &duty.definition;
 	let mut config = json!(def.trigger)["trigger_config"].take();
+	config["roster"] = json!(def.roster);
 	if let Some(cursor) = state.duties.cursors.get(&duty.id) {
 		config["cursor"] = cursor.clone();
 	}

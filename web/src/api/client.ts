@@ -40,6 +40,8 @@ import type {
   GoalRevision,
   HistoryDisclosure,
   InboxResponse,
+  InboxItem,
+  Revision,
   Invitation,
   InvitationPreview,
   Json,
@@ -172,11 +174,30 @@ const recordPage = (
  * Every route of the API, in the order the contract lists them. A first
  * argument named `tenant` or `ws` says which of the two owns the data.
  */
+const revisionPath = (item: InboxItem) =>
+  item.workspace_id && item.task_id
+    ? path`/api/workspaces/${item.workspace_id}/tasks/${item.task_id}/improvements/${item.id}`
+    : path`/api/tenants/${item.tenant_id}/improvements/${item.id}`;
 export const api = {
   session: {
     get: (options?: Options) => get<Session>("/api/session", options),
   },
   inbox: {
+    revision: (item: InboxItem, options?: Options) =>
+      get<Revision>(revisionPath(item), options),
+    resolve: (item: InboxItem, decision: unknown) =>
+      send("POST", revisionPath(item), decision),
+    proposal: (ws: string, task: string, id: string, options?: Options) =>
+      get<{ start: NewTask; reason: string }>(
+        path`/api/workspaces/${ws}/tasks/${task}/proposals/${id}`,
+        options,
+      ),
+    decide: (ws: string, task: string, id: string, body: unknown) =>
+      send(
+        "POST",
+        path`/api/workspaces/${ws}/tasks/${task}/proposals/${id}`,
+        body,
+      ),
     get: (options?: Options) => get<InboxResponse>("/api/inbox", options),
   },
   tenants: {
@@ -694,6 +715,13 @@ export const api = {
       ),
   },
   memory: {
+    policy: (ws: string, options?: Options) =>
+      get<{ max_hops: number; equivalents: string[][]; rejected: string[][] }>(
+        path`/api/workspaces/${ws}/memory/policy`,
+        options,
+      ),
+    updatePolicy: (ws: string, body: unknown) =>
+      send("PATCH", path`/api/workspaces/${ws}/memory/policy`, body),
     search: (ws: string, query: string, options?: Options) =>
       get<FoundNotes>(
         path`/api/workspaces/${ws}/memory/search?q=${query}`,

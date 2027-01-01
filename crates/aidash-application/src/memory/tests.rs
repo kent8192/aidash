@@ -99,7 +99,39 @@ fn dreaming_defers_then_bills_only_the_workspace_and_saves_only_supplied_facts()
 		state.memory[&ids[0]].source,
 		Some(SourceItem::of_task(task))
 	);
+	let second = state
+		.create_note(
+			Principal::Person(owner),
+			content("An independent observation"),
+			None,
+			now,
+		)
+		.unwrap();
+	let conclusions=serde_json::from_value(json!([{"title":"Double check","text":"Check both observations","support":[0,1],"proposed_goal":"Check both invoices"}])).unwrap();
+	state
+		.synthesize(auth, &[(ids[0], 1), (second, 1)], conclusions, now)
+		.unwrap();
+	let proposal = *state
+		.task(task)
+		.unwrap()
+		.discovery
+		.proposals
+		.keys()
+		.next()
+		.unwrap();
+	assert!(state.pending_task(owner, task, proposal).is_ok());
+	let cached = state
+		.memory_lookup(Principal::Person(owner), &Lookup::default(), now)
+		.unwrap();
+	assert_eq!(cached.notes.len(), 3);
 	state.delete_note(owner, ids[0], 1, now).unwrap();
+	assert!(state.pending_task(owner, task, proposal).is_err());
+	let remaining = state
+		.recheck_lookup(Principal::Person(owner), cached, now)
+		.unwrap();
+	assert_eq!(remaining.notes.len(), 1);
+	assert_eq!(remaining.notes[0].id, second);
+	state.delete_note(owner, second, 1, now).unwrap();
 	assert!(
 		state
 			.save_extraction(auth, &sources, extracted, now)
@@ -181,4 +213,70 @@ fn concurrent_edits_and_distinct_sources_are_fenced_at_synthesis() {
 	assert_eq!(current.notes[0].id, manual);
 	assert_eq!(state.memory[&one].content.body, "corrected");
 	assert!(state.memory[&two].deleted_at.is_some());
+}
+
+#[test]
+fn mixed_queries_rank_a_tagged_customer_above_a_generic_match() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, runs) = participants(1, now);
+	let owner = Principal::Person(state.tenant.owner_identity_id);
+	let mut customer = content("山田商事への請求書には発注番号が必要");
+	customer.tags.insert("invoice".into());
+	let expected = state.create_note(owner, customer, None, now).unwrap();
+	state
+		.create_note(owner, content("generic invoice"), None, now)
+		.unwrap();
+	let result = state
+		.memory_lookup(
+			Principal::Run(runs[0]),
+			&Lookup {
+				query: Some("山田商事 INVOICE".into()),
+				limit: Some(1),
+				..Default::default()
+			},
+			now,
+		)
+		.unwrap();
+	assert_eq!(result.notes[0].id, expected);
+	assert!(result.has_more);
+}
+
+#[test]
+fn manual_terms_match_without_dreaming_and_recall_respects_withdrawal_and_room() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, runs) = participants(1, now);
+	let owner = state.tenant.owner_identity_id;
+	let key = state
+		.create_note(
+			Principal::Person(owner),
+			content("山田商事への請求書"),
+			None,
+			now,
+		)
+		.unwrap();
+	let query = Lookup {
+		query: Some("invoice".into()),
+		..Default::default()
+	};
+	assert!(
+		state
+			.memory_lookup(Principal::Run(runs[0]), &query, now)
+			.unwrap()
+			.notes
+			.is_empty()
+	);
+	state
+		.discovery_policy
+		.equivalents
+		.insert(("請求書".into(), "invoice".into()));
+	let found = state
+		.memory_lookup(Principal::Run(runs[0]), &query, now)
+		.unwrap();
+	assert_eq!(found.notes[0].id, key);
+	state.task_mut(runs[0].task_id).unwrap().duty_input = Some(json!("山田商事 invoice"));
+	assert!(state.recall(runs[0], 32, now).unwrap().is_none());
+	let summary = state.recall(runs[0], 2500, now).unwrap().unwrap();
+	assert!(summary.to_string().len() <= 2500);
+	state.delete_note(owner, key, 1, now).unwrap();
+	assert!(state.recall(runs[0], 2500, now).unwrap().is_none());
 }

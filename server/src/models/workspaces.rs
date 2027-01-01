@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 #[model(app_label = "workspaces", table_name = "tenants")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tenants {
+	#[field]
+	pub registry_proposals: serde_json::Value,
 	#[field(primary_key = true)]
 	pub id: Uuid,
 	#[field]
@@ -75,6 +77,8 @@ tenant_rows!(TenantInvitations, field_tenant_id);
 #[model(app_label = "workspaces", table_name = "workspaces")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workspaces {
+	#[field]
+	pub discovery_policy: serde_json::Value,
 	#[field(primary_key = true)]
 	pub id: Uuid,
 	#[field]

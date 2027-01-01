@@ -92,6 +92,12 @@ export const DutyFacts = ({ definition }: { definition: DutyDefinition }) => {
       </Loaded>,
     ],
     [words.participants, initial_participants, true],
+    ...definition.roster.map(
+      ({ agent, count, auto_update }): Fact => [
+        agent.agent_id,
+        "v" + agent.agent_version + (auto_update ? " ↻" : "") + " × " + count,
+      ],
+    ),
     [words.concurrency, max_concurrency, true],
   );
   return (

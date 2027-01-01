@@ -99,6 +99,7 @@ pub fn token_hash(token: &SecretString) -> [u8; 32] {
 /// One locked Tenant. The rows of a Workspace stay out: it can add some, and change none.
 #[derive(Clone)]
 pub struct TenantState {
+	pub registry_proposals: BTreeMap<Uuid, crate::coordination::improvements::Revision>,
 	pub tenant: Tenant,
 	pub members: BTreeMap<IdentityId, TenantMembership>,
 	pub invitations: BTreeMap<InvitationId, InvitationRecord>,
@@ -169,6 +170,7 @@ impl TenantState {
 		let owner = tenant.owner_membership();
 		Self {
 			tenant,
+			registry_proposals: Default::default(),
 			members: BTreeMap::from([(owner.identity_id, owner)]),
 			invitations: BTreeMap::new(),
 			workspaces: BTreeMap::new(),

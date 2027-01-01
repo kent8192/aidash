@@ -327,7 +327,7 @@ pub(super) async fn handle(
 				.await?;
 			Reply::json(view(store, outside, person, made.id).await?)
 		}
-		(_, ["models" | "skills" | "agents", ..]) => {
+		(_, ["models" | "skills" | "agents" | "improvements", ..]) => {
 			definitions::handle(store, outside, person, id, tail, req).await
 		}
 		(_, ["plugins" | "scripts", ..]) => {

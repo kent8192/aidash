@@ -522,7 +522,7 @@ fn each_wake_reason_is_visible_at_zero_workers_without_counting_a_run_twice() {
 		.unwrap()
 		.mark_delivered(after)
 		.unwrap();
-	let def:Definition=serde_json::from_value(json!({"title":"Inbox","goal":"Review inbox","trigger":{"trigger_kind":"webhook","trigger_config":{}}})).unwrap();
+	let def:Definition=serde_json::from_value(json!({"title":"Inbox","goal":"Review inbox","roster":[{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":3}],"initial_participants":3,"trigger":{"trigger_kind":"webhook","trigger_config":{}}})).unwrap();
 	let duty = ws
 		.draft_duty(Principal::Person(owner), def.clone(), after)
 		.unwrap();

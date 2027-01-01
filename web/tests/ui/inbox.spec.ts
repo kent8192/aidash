@@ -123,3 +123,66 @@ test.describe("one person with one Workspace", () => {
     ]);
   });
 });
+
+test("a Requester edits the proposed Goal before creating an independent Task", async ({
+  page,
+}) => {
+  const id = uuid(9001);
+  let pending = true;
+  await page.route("**/api/inbox", (route) =>
+    route.fulfill({
+      json: pending
+        ? {
+            total: 1,
+            items: [
+              {
+                id,
+                kind: "task_proposal",
+                workspace_id: sharedId,
+                tenant_id: sharedTenant,
+                task_id: taskId,
+                summary: "Check invoices",
+                workspace_label: "Research",
+                task_title: "Collect receipts",
+                created_at: minutes(-2),
+                run_id: null,
+                alert_kind: null,
+              },
+            ],
+          }
+        : { total: 0, items: [] },
+    }),
+  );
+  const endpoint = "**/tasks/" + taskId + "/proposals/" + id;
+  await page.route(endpoint, (route) => {
+    if (route.request().method() === "GET")
+      return route.fulfill({
+        json: {
+          reason: "New invoice",
+          start: {
+            title: "Check invoices",
+            request: "Check payment",
+            initial_participants: 1,
+            max_concurrency: 3,
+          },
+        },
+      });
+    pending = false;
+    return route.fulfill({ json: { task: uuid(9002) } });
+  });
+  await page.goto("/inbox");
+  await page.getByRole("button", { name: /Check invoices/ }).click();
+  const modal = page.getByRole("dialog");
+  await modal.getByLabel("Goal").fill("Verify payment terms");
+  const posted = page.waitForRequest(
+    (req) => req.method() === "POST" && req.url().endsWith("/proposals/" + id),
+  );
+  await modal.getByRole("button", { name: "Create Task" }).click();
+  expect((await posted).postDataJSON()).toMatchObject({
+    request: "Verify payment terms",
+    initial_participants: 1,
+    max_concurrency: 3,
+  });
+  await expect(modal).toBeHidden();
+  await expect(page.getByText("You're all caught up")).toBeVisible();
+});

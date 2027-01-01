@@ -84,7 +84,7 @@ fn a_response_under_an_advance_consent_ends_with_the_duty_or_the_consent() {
 	let connection_id = connect(&mut state, "mail", &["mail.example"], &["send"], NOW);
 	let definition: Definition = serde_json::from_value(json!({
 		"title":"Notify","goal":"Send the receipt","connection_id":connection_id,
-		"trigger":{"trigger_kind":"webhook","trigger_config":{}}
+		"roster":[{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":3}],"initial_participants":3,"trigger":{"trigger_kind":"webhook","trigger_config":{}}
 	}))
 	.unwrap();
 	let duty = state

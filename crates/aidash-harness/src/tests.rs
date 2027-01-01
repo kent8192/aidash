@@ -1442,7 +1442,20 @@ fn agent_discover_tells_peers_what_each_agent_is_and_runs_on() {
 			engine,
 			uses: Default::default(),
 		};
-		state.create_specialist(auth, new, now).unwrap();
+		// A peer cannot borrow another Agent's engine to create a specialist.
+		assert!(state.create_specialist(auth, new.clone(), now).is_err());
+		let task = state.task_mut(auth.task_id).unwrap();
+		let specialist = aidash_domain::task::specialist::Specialist::create(
+			&task.task,
+			&task.runs[&auth.run_id],
+			&auth,
+			&task.available,
+			new,
+			now,
+		)
+		.unwrap();
+		task.specialists
+			.insert(specialist.agent.clone(), specialist);
 	}
 
 	let effect = coordination::carry_out(
@@ -1772,7 +1785,7 @@ async fn a_refused_renewal_cuts_the_step_at_once() {
 fn duty(title: &str) -> Value {
 	json!({
 		"title": title, "goal": "Review new messages",
-		"trigger": {"trigger_kind": "webhook", "trigger_config": {}}
+		"roster":[{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":3}],"initial_participants":3,"trigger": {"trigger_kind": "webhook", "trigger_config": {}}
 	})
 }
 
