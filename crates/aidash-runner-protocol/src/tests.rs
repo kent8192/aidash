@@ -457,6 +457,10 @@ fn every_known_refusal_code_keeps_its_wire_name() {
 	for wire in [
 		"termination_unconfirmed",
 		"pod_unavailable",
+		"pod_discarded",
+		"pod_suspended",
+		"runtime_unavailable",
+		"accelerator_unavailable",
 		"stale_generation",
 		"layer_gone",
 		"layer_present",
@@ -547,4 +551,59 @@ fn every_known_refusal_code_keeps_its_wire_name() {
 		assert_eq!(refusal.code.to_string(), wire);
 		assert_eq!(serde_json::to_value(refusal).unwrap(), body);
 	}
+}
+
+#[test]
+fn pod_platform_wire_types_round_trip() {
+	let suspend = json!({
+		"scratch_space_id": uuid::Uuid::nil(),
+		"pod_generation": 2,
+		"run_id": uuid::Uuid::from_u128(2),
+	});
+	assert_eq!(round_trip::<SuspendPod>(&suspend), suspend);
+	for reply in [
+		json!({"outcome": "suspended", "terminated": 3}),
+		json!({"outcome": "discarded", "terminated": 1, "reason": "termination_unconfirmed"}),
+		json!({"outcome": "absent", "terminated": 0}),
+	] {
+		assert_eq!(round_trip::<PodSuspended>(&reply), reply);
+	}
+	let renew = json!({"scratch_space_id": uuid::Uuid::nil(), "pod_generation": 1});
+	assert_eq!(round_trip::<RenewPod>(&renew), renew);
+	let renewed = json!({"lease_expires_at": 1_800_000_030});
+	assert_eq!(round_trip::<PodRenewed>(&renewed), renewed);
+
+	let mut ensure = by_scenario(&fixture!("server-requests"))["pod_ensure"]["body"].clone();
+	ensure["runtime"] = json!("micro_vm");
+	ensure["accelerators"] = json!([{"resource": "nvidia.com/gpu", "count": 2}]);
+	assert_eq!(round_trip::<TaskRequest<EnsurePod>>(&ensure), ensure);
+	ensure["accelerators"] = json!([{"resource": "nvidia.com/gpu", "count": 0}]);
+	assert!(serde_json::from_value::<TaskRequest<EnsurePod>>(ensure.clone()).is_err());
+	ensure["accelerators"] = json!([{"resource": "nvidia.com/gpu", "count": 1, "extra": true}]);
+	assert!(serde_json::from_value::<TaskRequest<EnsurePod>>(ensure).is_err());
+
+	let receipt = json!({
+		"protocol": "aidash-runner/3",
+		"pod": "scratch-1",
+		"claim": "scratch-1-scratch",
+		"pod_uid": "pod-uid-1",
+		"node": "node-1",
+		"reused": true,
+		"reset": false,
+		"image_changed": false,
+	});
+	assert_eq!(round_trip::<PodReceipt>(&receipt), receipt);
+
+	let lifecycle = json!({
+		"scratch_space_id": uuid::Uuid::nil(),
+		"pod_generation": 2,
+		"reason": "idle_expired",
+	});
+	assert_eq!(round_trip::<PodLifecycle>(&lifecycle), lifecycle);
+	let retire = json!({
+		"scratch_space_id": uuid::Uuid::nil(),
+		"through_generation": 2,
+		"reason": "run_ended",
+	});
+	assert_eq!(round_trip::<RetirePods>(&retire), retire);
 }

@@ -3,7 +3,6 @@
 //! The [ledger](super::ledger) names the verified checkpoints. No checkpoint publishes files.
 
 pub mod observation;
-pub mod pod;
 
 use crate::Result;
 use crate::ids::{RunId, TaskId, WorkspaceId};
@@ -71,27 +70,6 @@ impl TaskRun {
 		self.scratch_gap_detected = has_gap;
 		Ok(())
 	}
-}
-
-/// What the host must do after persisting a Pod transition.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Command {
-	StopPod {
-		pod_generation: std::num::NonZeroU64,
-	},
-	DeletePod {
-		pod_generation: std::num::NonZeroU64,
-	},
-	ForgetPod,
-}
-
-/// Why a Runner observation did not advance a Pod.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ignored {
-	Stale,
-	Duplicate,
-	Unrelated,
-	Unexpected,
 }
 
 #[cfg(test)]

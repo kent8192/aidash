@@ -555,6 +555,7 @@ mod tests {
 			last_progress_at: now,
 			stall_warned_at: None,
 			stall_paused_at: None,
+			paused_at: None,
 			peer_wait: None,
 			peer_wait_history: Default::default(),
 			scratch_checkpoint_id: None,

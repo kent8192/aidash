@@ -65,6 +65,27 @@ pub struct ReservationPolicy {
 	pub floor_memory_bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeKind {
+	#[default]
+	Gvisor,
+	MicroVm,
+}
+
+impl RuntimeKind {
+	pub fn is_default(&self) -> bool {
+		*self == Self::Gvisor
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceleratorRequest {
+	pub resource: String,
+	pub count: std::num::NonZeroU32,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct EnsurePod {
 	pub scratch_space_id: String,
@@ -76,10 +97,12 @@ pub struct EnsurePod {
 	pub memory_bytes: u64,
 	pub capacity_bytes: u64,
 	pub docker_enabled: bool,
+	#[serde(default, skip_serializing_if = "RuntimeKind::is_default")]
+	pub runtime: RuntimeKind,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub accelerators: Vec<AcceleratorRequest>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub tenant_id: Option<String>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub fallback_images: Option<Vec<String>>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub task_reservation: Option<ReservationPolicy>,
 	/// Absent from Warm Pod settings and from a worker's own request; the
@@ -492,11 +515,50 @@ pub struct Versions {
 	pub inherited: Option<Uuid>,
 }
 
+/// `pods/suspend`: stop all guest processes and fence new starts/writes while keeping the volume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuspendPod {
+	pub scratch_space_id: Uuid,
+	pub pod_generation: u64,
+	pub run_id: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuspendOutcome {
+	Suspended,
+	Discarded,
+	Absent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodSuspended {
+	pub outcome: SuspendOutcome,
+	#[serde(default)]
+	pub terminated: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<String>,
+}
+
+/// `pods/renew`: extend the Pod's execution lease while a Worker still holds the Run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenewPod {
+	pub scratch_space_id: Uuid,
+	pub pod_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodRenewed {
+	pub lease_expires_at: i64,
+}
+
 /// `pods/stop` and `pods/delete`: the Space and the generation to end.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PodLifecycle {
 	pub scratch_space_id: Uuid,
 	pub pod_generation: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<String>,
 }
 
 /// What `pods/stop` or `pods/delete` ended; `gone` when no Pod was there.
@@ -516,6 +578,8 @@ pub struct PodEnded {
 pub struct RetirePods {
 	pub scratch_space_id: Uuid,
 	pub through_generation: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<String>,
 }
 
 /// The generations that still had a Pod, newest first.

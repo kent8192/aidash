@@ -284,6 +284,7 @@ pub(crate) fn run_from_row(row: &TaskRuns) -> Result<TaskRun> {
 		last_progress_at: row.last_progress_at,
 		stall_warned_at: row.stall_warned_at,
 		stall_paused_at: row.stall_paused_at,
+		paused_at: None,
 		peer_wait: None,
 		peer_wait_history: Default::default(),
 		scratch_checkpoint_id: row.scratch_checkpoint_id,

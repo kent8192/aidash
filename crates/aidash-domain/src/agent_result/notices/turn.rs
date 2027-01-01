@@ -28,6 +28,9 @@ impl Notify for NoticeKind {
 					Interrupt::AccessLost => statement!(
 						"This Run lost its access to the Workspace. It takes no further step."
 					),
+					Interrupt::Paused => statement!(
+						"A person paused this Run. It saves its work and yields until resumed."
+					),
 				},
 			),
 			Self::Mention {

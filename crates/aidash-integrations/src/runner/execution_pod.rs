@@ -270,8 +270,9 @@ impl ExecutionPod<'_> {
 			memory_bytes: capacity.memory_bytes,
 			capacity_bytes: capacity.storage_bytes,
 			docker_enabled: false,
+			runtime: task::RuntimeKind::Gvisor,
+			accelerators: Vec::new(),
 			tenant_id: None,
-			fallback_images: None,
 			task_reservation: None,
 			incarnation: Some(task::Incarnation {
 				pod_generation: self.lease.pod_generation.get(),
@@ -855,6 +856,7 @@ impl ExecutionPod<'_> {
 				&task::RetirePods {
 					scratch_space_id: self.run_id(),
 					through_generation: through.get(),
+					reason: None,
 				},
 			)
 			.await?;

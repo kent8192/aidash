@@ -21,6 +21,7 @@ pub mod deployment;
 pub mod digest;
 pub mod duties;
 pub mod egress;
+pub mod execution_pod;
 pub mod exposure;
 pub mod external_agent;
 pub mod external_operations;
@@ -123,6 +124,9 @@ pub use consent::{
 	WorkspaceConnection,
 };
 pub use duties::Duty;
+pub use execution_pod::{
+	AcceleratorRequest, Attach, PodNeeds, PodReason, RunPod, RunPodState, RuntimeKind,
+};
 pub use external_operations::ExternalOperation;
 pub use ids::{ArtifactId, CandidateId, ExecutionGeneration, RunId, TaskId, TenantId, WorkspaceId};
 pub use judgment::JudgmentAttempt;

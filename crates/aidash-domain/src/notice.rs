@@ -18,6 +18,7 @@ text_enum! {
 	pub enum Interrupt {
 		Stopped => "stopped",
 		AccessLost => "access_lost",
+		Paused => "paused",
 	}
 	#[derive(Default)]
 	pub enum NoticePriority {

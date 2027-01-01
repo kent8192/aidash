@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 pub enum ExecutionPodErrorCode {
 	TerminationUnconfirmed,
 	PodUnavailable,
+	PodDiscarded,
+	PodSuspended,
+	RuntimeUnavailable,
+	AcceleratorUnavailable,
 	StaleGeneration,
 	/// The Task Layer volume no longer exists, so its bytes cannot be read or pruned.
 	LayerGone,
@@ -106,6 +110,10 @@ impl From<&str> for ExecutionPodErrorCode {
 		match value {
 			"termination_unconfirmed" => Self::TerminationUnconfirmed,
 			"pod_unavailable" => Self::PodUnavailable,
+			"pod_discarded" => Self::PodDiscarded,
+			"pod_suspended" => Self::PodSuspended,
+			"runtime_unavailable" => Self::RuntimeUnavailable,
+			"accelerator_unavailable" => Self::AcceleratorUnavailable,
 			"stale_generation" => Self::StaleGeneration,
 			"layer_gone" => Self::LayerGone,
 			"layer_present" => Self::LayerPresent,
@@ -195,6 +203,10 @@ impl ExecutionPodErrorCode {
 		match self {
 			Self::TerminationUnconfirmed => "termination_unconfirmed",
 			Self::PodUnavailable => "pod_unavailable",
+			Self::PodDiscarded => "pod_discarded",
+			Self::PodSuspended => "pod_suspended",
+			Self::RuntimeUnavailable => "runtime_unavailable",
+			Self::AcceleratorUnavailable => "accelerator_unavailable",
 			Self::StaleGeneration => "stale_generation",
 			Self::LayerGone => "layer_gone",
 			Self::LayerPresent => "layer_present",
