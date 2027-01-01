@@ -2,6 +2,7 @@
 pub mod build;
 pub use build::{Build, Extension};
 mod configurator_model;
+mod dependency_policy;
 pub mod management;
 pub mod migrations;
 mod workload;
@@ -139,6 +140,9 @@ async fn execute() -> Result<()> {
 	let mut args = env::args().skip(1);
 	let command = args.next().unwrap_or_default();
 	let args = args.collect::<Vec<_>>();
+	if command == dependency_policy::NAME {
+		return dependency_policy::execute(&args);
+	}
 	let settings = settings::load()?;
 	let url = &settings.core.databases["default"];
 	match command.as_str() {
@@ -176,7 +180,7 @@ async fn execute() -> Result<()> {
 		"server" | "serve" | "worker" | "preview-gateway" | "egress-gateway" | "issuer-only"
 		| configurator_model::NAME => {}
 		_ => return Err(Error::Invalid(
-			"expected server, worker, preview-gateway, egress-gateway, issuer-only, migrate, setup-roles, configurator-model or openapi"
+			"expected server, worker, preview-gateway, egress-gateway, issuer-only, migrate, setup-roles, configurator-model, dependency-policy or openapi"
 				.into(),
 		)),
 	}
@@ -334,7 +338,10 @@ async fn execute() -> Result<()> {
 pub async fn run(distribution: &'static Build) -> Result<()> {
 	management::install(distribution)?;
 	let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-	if env::args().nth(1).as_deref() == Some("openapi") {
+	if matches!(
+		env::args().nth(1).as_deref(),
+		Some("openapi" | dependency_policy::NAME)
+	) {
 		return execute().await;
 	}
 	crate::telemetry::initialize();

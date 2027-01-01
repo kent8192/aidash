@@ -927,6 +927,13 @@ export type MonitoringUsageBucket = {
   top_run: MonitoringRunLink | null;
 };
 export type WorkspaceMonitoring = {
+  scratch?: {
+    run: MonitoringRunLink;
+    saved_at: string | null;
+    archive_bytes: number | null;
+    failed_at: string | null;
+    recovery_gap: boolean;
+  }[];
   notice_delivery?: {
     p50_ms: number | null;
     p95_ms: number | null;

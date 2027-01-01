@@ -174,11 +174,21 @@ impl Progress {
 		task.keep(auth.run_id, MORE, &self.more)
 	}
 
-	pub fn scratch_gap(&mut self, restored: u64) {
-		self.gap = Some(json!({
-			"scratch_gap_detected":true, "restored_through_step":restored, "last_step":self.steps,
-			"message":"Scratch files changed after this checkpoint may be missing. Recheck them before use."
-		}));
+	pub fn scratch_restored(&mut self, copy: Option<&aidash_domain::ScratchCheckpoint>, gap: bool) {
+		let mut report = json!({
+			"scratch_restored": copy.is_some(),
+			"checkpoint_time":copy.map(|c| c.saved_at),
+			"restored_through_step":copy.map_or(0, |c| c.through_step),
+			"last_step":self.steps,
+			"dependencies":"Check .archiveignore and installed tools. Rebuild excluded dependencies only as needed, respecting pinned versions."
+		});
+		if gap {
+			report["scratch_gap_detected"] = json!(true);
+			report["message"] = json!(
+				"Scratch files changed after this checkpoint may be missing. Recheck them before use."
+			);
+		}
+		self.gap = Some(report);
 	}
 
 	fn notice(&mut self, source: Source, content: Value) {

@@ -70,6 +70,86 @@ async fn discard(store: &Store, outside: &mut OutsideTx, ws: WorkspaceId, unused
 }
 
 /// The archive that `turn` goes on from, if there is one.
+/// Verify only committed work. A transient storage error must not discard a checkpoint.
+pub(super) async fn verified_turn(
+	store: &Store,
+	outside: &mut OutsideTx,
+	turn: aidash_harness::acp::Turn,
+) -> app::Result<aidash_harness::acp::Turn> {
+	let Some(expected) = turn.work else {
+		return Ok(turn);
+	};
+	let auth = turn.authority;
+	let operation = turn.operation;
+	let (saved, copies) = store
+		.read_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| {
+				aidash_harness::acp::turn(state, auth, operation, now)?;
+				Ok((
+					index(state, auth)?,
+					aidash_harness::acp::WorkCheckpoints::load(
+						state.task(auth.task_id)?,
+						auth.run_id,
+					)?,
+				))
+			},
+		)
+		.await?;
+	let Some(latest) = copies.latest else {
+		return Ok(turn);
+	};
+	if latest.operation != expected {
+		return Err(app::Error::Conflict("Work checkpoint changed".into()));
+	}
+	let mut fallback = None;
+	for copy in std::iter::once(latest).chain(copies.fallback) {
+		let Some(file) = saved
+			.iter()
+			.find(|entry| entry.kind == Kind::Work && entry.operation == copy.operation)
+		else {
+			continue;
+		};
+		let generation = StorageGeneration::from_column(file.generation)?;
+		match store
+			.blobs
+			.verify_generation(
+				outside,
+				auth.workspace_id,
+				file.digest,
+				generation,
+				file.size,
+			)
+			.await
+		{
+			Ok(true) if copy.operation == expected => {
+				let mut turn = turn;
+				turn.prompt.push_str(&format!("\n\nA new Pod restores /work from {}. Check .archiveignore and rebuild excluded dependencies only as needed. Respect pinned versions.",copy.saved_at));
+				return Ok(turn);
+			}
+			Ok(true) => {
+				fallback = Some(copy.operation);
+				break;
+			}
+			Ok(false) => (),
+			Err(app::Error::Conflict(reason)) if reason == "OBJECT_INTEGRITY" => (),
+			Err(error) => return Err(error),
+		}
+	}
+	store
+		.transact_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| {
+				aidash_harness::acp::recover_work(state, auth, operation, expected, fallback, now)
+			},
+		)
+		.await
+}
+
 pub(super) async fn restore(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -181,9 +261,12 @@ pub(super) async fn save<B: Upload>(
 	};
 	let kept = new.clone();
 	let unused = store
-		.transact(outside, ws, move |state, _| {
+		.transact(outside, ws, move |state, now| {
 			if over(state, auth)? {
 				return Ok(vec![kept]);
+			}
+			if kind == Kind::Work {
+				aidash_harness::acp::stage_work(state, auth, operation, size, digest, now)?;
 			}
 			let is_old = |saved: &Saved| saved.operation == operation && saved.kind == kind;
 			let (old, mut saved): (Index, Index) =
@@ -223,11 +306,16 @@ pub(super) async fn prune(
 	let session = turn.session.as_ref().map(|(_, saved_by)| *saved_by);
 	let (operation, work) = (turn.operation, turn.work);
 	let split = move |state: &WorkspaceState| -> app::Result<(Index, Index)> {
+		let copies =
+			aidash_harness::acp::WorkCheckpoints::load(state.task(auth.task_id)?, auth.run_id)?;
+		let fallback = copies.fallback.map(|copy| copy.operation);
 		let is_used = |saved: &Saved| {
 			saved.operation == operation
 				|| match saved.kind {
 					Kind::Session => Some(saved.operation) == session,
-					Kind::Work => Some(saved.operation) == work,
+					Kind::Work => {
+						Some(saved.operation) == work || Some(saved.operation) == fallback
+					}
 				}
 		};
 		Ok(index(state, auth)?.into_iter().partition(is_used))

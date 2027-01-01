@@ -50,6 +50,110 @@ use uuid::Uuid;
 
 /// Where a Run's context keeps the exchange with its External Agent.
 const CONTEXT: &str = "acp";
+const CHECKPOINTS: &str = "acp_work_checkpoints";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WorkCopy {
+	pub operation: OperationId,
+	pub size: u64,
+	pub saved_at: DateTime<Utc>,
+	digest: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct WorkCheckpoints {
+	pub latest: Option<WorkCopy>,
+	pub fallback: Option<WorkCopy>,
+	pub failed_at: Option<DateTime<Utc>>,
+	pub recovery_gap: bool,
+}
+
+impl WorkCheckpoints {
+	pub fn load(
+		task: &aidash_application::coordination::TaskState,
+		run: aidash_domain::RunId,
+	) -> Result<Self> {
+		Ok(task.kept(run, CHECKPOINTS)?.unwrap_or_default())
+	}
+
+	fn commit(&mut self, copy: WorkCopy) {
+		if let Some(old) = self.latest.replace(copy)
+			&& self
+				.latest
+				.as_ref()
+				.is_some_and(|new| new.digest != old.digest)
+		{
+			self.fallback = Some(old);
+		}
+		self.failed_at = None;
+	}
+}
+
+/// Fence a recovery decision against both a new turn and a concurrent restore.
+pub fn recover_work(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	operation: OperationId,
+	expected: OperationId,
+	fallback: Option<OperationId>,
+	now: DateTime<Utc>,
+) -> Result<Turn> {
+	let current = turn(state, auth, operation, now)?;
+	let mut copies = WorkCheckpoints::load(state.task(auth.task_id)?, auth.run_id)?;
+	if current.work != Some(expected)
+		|| copies.latest.as_ref().map(|c| c.operation) != Some(expected)
+		|| fallback.is_some() && fallback != copies.fallback.as_ref().map(|c| c.operation)
+	{
+		return Err(Error::Conflict(
+			"Work checkpoint changed during recovery".into(),
+		));
+	}
+	let mut exchange = Exchange::load(state, auth)?;
+	copies.latest = copies
+		.fallback
+		.take()
+		.filter(|c| Some(c.operation) == fallback);
+	copies.recovery_gap = true;
+	exchange.work = fallback;
+	let open = exchange
+		.turn_mut(operation)
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
+	let notice = match &copies.latest {
+		Some(copy) => format!("The newest /work checkpoint failed verification. Restored the copy from {}. Recheck missing changes before continuing.", copy.saved_at),
+		None => "No /work checkpoint passed verification. The working directory is empty. Recheck missing changes before continuing.".to_owned(),
+	};
+	open.prompt.push_str("\n\n");
+	open.prompt.push_str(&notice);
+	state
+		.task_mut(auth.task_id)?
+		.keep(auth.run_id, CHECKPOINTS, &copies)?;
+	exchange.save(state, auth)?;
+	turn(state, auth, operation, now)
+}
+
+/// Record the blob in the open operation. Only closing that operation can promote it.
+pub fn stage_work(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	operation: OperationId,
+	size: u64,
+	digest: aidash_domain::capabilities::Digest,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	state.admit(auth, now)?;
+	let mut exchange = Exchange::load(state, auth)?;
+	let open = exchange
+		.turn_mut(operation)
+		.filter(|open| open.generation == auth.generation)
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
+	open.pending_work = Some(WorkCopy {
+		operation,
+		size,
+		digest: digest.to_string(),
+		saved_at: now,
+	});
+	exchange.save(state, auth)
+}
 
 /// What one job needs to take a turn. The manifest is made from it.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +213,7 @@ struct Session {
 /// The turn whose job runs.
 #[derive(Serialize, Deserialize)]
 struct Open {
+	pending_work: Option<WorkCopy>,
 	operation: OperationId,
 	generation: ExecutionGeneration,
 	started_at: DateTime<Utc>,
@@ -391,6 +496,7 @@ fn begin(
 		},
 	)?;
 	let open = Open {
+		pending_work: None,
 		operation,
 		generation: auth.generation,
 		started_at: now,

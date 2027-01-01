@@ -42,7 +42,17 @@ struct NoticeDelivery {
 }
 
 #[derive(Serialize)]
+struct ScratchStatus {
+	run: RunLink,
+	saved_at: Option<DateTime<Utc>>,
+	archive_bytes: Option<u64>,
+	failed_at: Option<DateTime<Utc>>,
+	recovery_gap: bool,
+}
+
+#[derive(Serialize)]
 struct Monitoring {
+	scratch: Vec<ScratchStatus>,
 	notice_delivery: NoticeDelivery,
 	generated_at: DateTime<Utc>,
 	window_minutes: i64,
@@ -57,6 +67,7 @@ struct Monitoring {
 
 /// What the state of the Workspace itself tells.
 struct Now {
+	scratch: Vec<ScratchStatus>,
 	peer_waiting_runs: u64,
 	deferred: u64,
 	at: DateTime<Utc>,
@@ -82,6 +93,7 @@ impl Now {
 		// This also checks that the person may look at all.
 		let alerts = state.run_alerts(person, at)?;
 		let window = Window::of(minutes, at);
+		let mut scratch = Vec::new();
 		let mut peer_waiting_runs = 0;
 		let mut deferrals = 0;
 		let (mut runs, mut alive, mut stalled) = (BTreeMap::new(), Vec::new(), Vec::new());
@@ -97,6 +109,36 @@ impl Now {
 					run_id: run.id,
 					agent_id: run.agent_id.clone(),
 				};
+				if !run.phase.has_ended() {
+					let work = aidash_harness::acp::WorkCheckpoints::load(task, run.id)?;
+					let failed_at = task.scratch_save_failed_at(run.id)?.max(work.failed_at);
+					if run.scratch_checkpoint_id.is_some()
+						|| work.latest.is_some()
+						|| failed_at.is_some()
+						|| work.recovery_gap
+						|| run.scratch_gap_detected
+					{
+						let space = aidash_domain::ScratchSpace {
+							workspace_id: run.workspace_id,
+							task_id: run.task_id,
+							run_id: run.id,
+						};
+						scratch.push(ScratchStatus {
+							run: link.clone(),
+							saved_at: task
+								.committed_scratch(run.id)?
+								.first()
+								.and_then(|copy| copy.saved_at)
+								.or_else(|| work.latest.as_ref().map(|c| c.saved_at)),
+							archive_bytes: aidash_integrations::scratch::checkpoint_bytes(
+								state, space,
+							)?
+							.or_else(|| work.latest.map(|c| c.size)),
+							failed_at,
+							recovery_gap: run.scratch_gap_detected || work.recovery_gap,
+						});
+					}
+				}
 				runs.insert(run.id, link);
 				let changed = task.run_phase_changed_at.get(&run.id);
 				if !run.phase.has_ended() || changed.is_some_and(|at| *at >= window.start) {
@@ -130,6 +172,7 @@ impl Now {
 			}
 		}
 		Ok(Self {
+			scratch,
 			peer_waiting_runs,
 			deferred: deferrals,
 			at,
@@ -209,6 +252,7 @@ pub(super) async fn read(
 		})
 	}));
 	Reply::json(Monitoring {
+		scratch: now.scratch,
 		notice_delivery,
 		generated_at: now.at,
 		window_minutes: minutes,

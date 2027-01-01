@@ -160,7 +160,10 @@ fn close(
 			.as_ref()
 			.is_some_and(|c| !c.write_back_failed.iter().any(|failed| failed == archive))
 	};
-	let (saves_session, saves_work) = (is_saved("session"), is_saved("work"));
+	let (saves_session, saves_work) = (
+		is_saved("session"),
+		is_saved("work") && open.pending_work.is_some(),
+	);
 	let (mut outcome, mut session, mut words) = (None, None, String::new());
 	if let Some(Completion { reply, .. }) = completion {
 		open.model = reply.model.or(open.model);
@@ -209,9 +212,16 @@ fn close(
 		open.parts.append(&mut exchange.parts);
 		exchange.parts = std::mem::take(&mut open.parts);
 	}
-	if saves_work {
+	let mut copies = WorkCheckpoints::load(state.task(auth.task_id)?, auth.run_id)?;
+	if let Some(copy) = open.pending_work.take().filter(|_| saves_work) {
+		copies.commit(copy);
 		exchange.work = Some(operation);
+	} else if !never_left {
+		copies.failed_at = Some(now);
 	}
+	state
+		.task_mut(auth.task_id)?
+		.keep(auth.run_id, CHECKPOINTS, &copies)?;
 	let is_whole = knows_it && saves_work;
 	if !(never_left || is_whole || reconsider) {
 		exchange.parts.push(note(json!({

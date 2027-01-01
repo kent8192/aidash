@@ -16,6 +16,7 @@ pub mod configuration;
 pub mod consent;
 pub mod context;
 pub mod data_protection;
+pub mod dependency_policy;
 pub mod deployment;
 pub mod digest;
 pub mod duties;

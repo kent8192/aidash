@@ -2084,6 +2084,28 @@
   "WorkspaceMonitoring": {
     "type": "object",
     "properties": {
+      "scratch": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "run": { "$ref": "#/components/schemas/MonitoringRunLink" },
+            "saved_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+            "archive_bytes": {
+              "anyOf": [{ "type": "number" }, { "const": null }]
+            },
+            "failed_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+            "recovery_gap": { "type": "boolean" }
+          },
+          "required": [
+            "run",
+            "saved_at",
+            "archive_bytes",
+            "failed_at",
+            "recovery_gap"
+          ]
+        }
+      },
       "notice_delivery": {
         "type": "object",
         "properties": {
