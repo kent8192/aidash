@@ -1812,3 +1812,29 @@ fn a_repeated_work_upload_keeps_the_last_distinct_checkpoint() {
 	assert_eq!(copies.latest.unwrap().size, 2);
 	assert_eq!(copies.fallback.unwrap().size, 0);
 }
+
+#[tokio::test]
+async fn external_recall_is_data_at_the_end_of_the_turn() {
+	let fx = Fixture::new(vec![Ok(vec![says("Done")])]);
+	OutsideTx::test_root(async |outside| {
+		fx.change(outside, |state, now| {
+			state.create_note(
+				aidash_domain::identity::Principal::Person(state.tenant.owner_identity_id),
+				aidash_domain::NoteContent {
+					title: "List the differences".into(),
+					body: "Use the margin index".into(),
+					tags: Default::default(),
+				},
+				None,
+				now,
+			)?;
+			Ok(())
+		})
+		.await;
+		assert_eq!(fx.work(outside).await, RunPhase::Retired);
+		let turn = &fx.turns()[0];
+		assert!(turn.prompt.starts_with("Compare the editions."));
+		assert!(turn.prompt.contains("Use the margin index"));
+	})
+	.await;
+}

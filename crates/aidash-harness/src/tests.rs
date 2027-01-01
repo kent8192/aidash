@@ -1902,3 +1902,45 @@ fn a_tool_of_the_shared_state_answers_with_what_it_made_or_the_words_of_its_refu
 	}
 	assert_eq!(state.tasks[&auth.task_id].messages.len(), 1);
 }
+
+#[tokio::test]
+async fn first_inference_uses_only_the_volatile_suffix_for_automatic_recall() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		fx.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				state.create_note(
+					Principal::Person(state.tenant.owner_identity_id),
+					NoteContent {
+						title: "List the missing pages".into(),
+						body: "A short-lived margin hint".into(),
+						tags: Default::default(),
+					},
+					None,
+					now,
+				)?;
+				Ok(())
+			})
+			.await
+			.unwrap();
+		let model = &fx.runtime.model;
+		model.reply(vec![call("participant_list", json!({}))], "");
+		model.reply(vec![call("retire", json!({}))], "");
+		fx.run(outside, fx.space).await.unwrap();
+		let requests = model.prompts.lock().unwrap();
+		assert_eq!(requests.len(), 2);
+		for (i, request) in requests.iter().enumerate() {
+			let ModelContext::Native(native) = &request.context else {
+				panic!("Native context")
+			};
+			assert_eq!(native.volatile.contains("short-lived margin hint"), i == 0);
+			assert!(
+				!serde_json::to_string(&(&native.attachments, &native.history))
+					.unwrap()
+					.contains("short-lived margin hint")
+			);
+		}
+		assert_eq!(requests[0].instructions, requests[1].instructions);
+	})
+	.await;
+}
