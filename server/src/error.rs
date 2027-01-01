@@ -332,10 +332,14 @@ impl Error {
 			_ if self.has_database_code("23505") => {
 				(S::CONFLICT, json!({"error":"already exists"}))
 			}
-			_ if self.is_transient_database() || matches!(self, Self::Unavailable(_)) => (
-				S::SERVICE_UNAVAILABLE,
-				json!({"error":"temporarily unavailable"}),
-			),
+			_ if self.is_transient_database() || matches!(self, Self::Unavailable(_)) => {
+				let body = if self.is_database_unreachable() {
+					json!({"error":"database connection failed","code":"database_connection_failed"})
+				} else {
+					json!({"error":"temporarily unavailable"})
+				};
+				(S::SERVICE_UNAVAILABLE, body)
+			}
 			// The client learns nothing of the cause, so only this line tells it.
 			_ => {
 				tracing::error!(error = %self, debug = ?self, "HTTP 500 internal request failure");

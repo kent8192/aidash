@@ -345,7 +345,7 @@ async fn open(
 	};
 	let session_auth = super::workload::current_session_auth(&options)?;
 	let session_auth_mode = session_auth.mode;
-	let driver = pool_options(max_connections, session_auth)
+	let driver = match pool_options(max_connections, session_auth)
 		.min_connections(1)
 		.max_lifetime(Some(Duration::from_secs(55 * 60)))
 		.after_release(|connection, meta| {
@@ -359,15 +359,19 @@ async fn open(
 				.await
 			})
 		})
-		.connect_with(options)
+		.connect_with(options.clone())
 		.await
-		.map_err(|error| match (name, error) {
-			(Some(name), sqlx::Error::PoolTimedOut) => {
-				Error::from(fair_share::pool_busy(name, max_connections as usize))
-			}
-			(_, error) => Error::from(error),
-		})?;
-	super::lineage::verify(&mut *driver.acquire().await?).await?;
+	{
+		Ok(driver) => driver,
+		Err(error) => return Err(limits::startup_error(&options, error).await),
+	};
+	{
+		let mut connection = match driver.acquire().await {
+			Ok(connection) => connection,
+			Err(error) => return Err(limits::startup_error(&options, error).await),
+		};
+		super::lineage::verify(&mut connection).await?;
+	}
 	let pool = Pool::new(driver.clone(), name, fair);
 	refuse_bypass(&pool.connection(), login).await?;
 	super::workload::spawn_cloud_sql_token_refresher(driver, base_options, session_auth_mode);

@@ -105,6 +105,7 @@ pub(super) fn pool_backend_with_deadline(
 	// until their disposal is confirmed (ADR 0234).
 	Arc::new(Bounded {
 		inner: PostgresBackend::new(pool.clone()),
+		probe: Default::default(),
 		pool,
 		active: Arc::default(),
 		deadline,
@@ -422,6 +423,7 @@ fn bounded_stream<'a>(deadline: Option<Duration>, stream: RowStream<'a>) -> RowS
 
 pub(super) struct Bounded {
 	inner: PostgresBackend,
+	probe: tokio::sync::Mutex<Option<Probe>>,
 	pool: sqlx::PgPool,
 	active: Arc<AtomicUsize>,
 	deadline: Option<Duration>,
@@ -434,6 +436,79 @@ pub(super) struct Bounded {
 	begin_pause: std::sync::Mutex<Option<TestBeginPause>>,
 }
 
+/// SQLx retries refused connections, 53300 and 57P03 until the original error is lost.
+/// A single short handshake, without a pool or a statement, recovers the cause.
+/// Concurrent waiters on this pool share the answer for one second.
+struct Probe {
+	finished: tokio::time::Instant,
+	failure: Option<Arc<sqlx::Error>>,
+}
+
+impl Probe {
+	async fn connect(options: &PgConnectOptions) -> Self {
+		use sqlx::Connection;
+		let failure = match tokio::time::timeout(
+			Duration::from_millis(500),
+			sqlx::PgConnection::connect_with(options),
+		)
+		.await
+		{
+			Ok(Ok(_)) => None,
+			Ok(Err(error)) => Some(error),
+			Err(_) => Some(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into())),
+		};
+		Self {
+			finished: tokio::time::Instant::now(),
+			failure: failure.map(Arc::new),
+		}
+	}
+	fn error(&self) -> Option<reinhardt::core::exception::Error> {
+		let cause = self.failure.as_ref()?;
+		let code = cause.as_database_error().and_then(|error| error.code());
+		if code.as_deref() == Some("53300") {
+			return Some(connections_exhausted());
+		}
+		let mut error = DatabaseError::new(DatabaseErrorKind::Connection, cause.to_string())
+			.with_source(cause.clone());
+		if let Some(code) = code {
+			error = error.with_code(code.into_owned());
+		}
+		Some(error.into())
+	}
+}
+
+/// Startup has no borrowers. A successful subsequent handshake still cannot
+/// explain the original failure as contention for a pool slot.
+pub(super) async fn startup_error(options: &PgConnectOptions, error: sqlx::Error) -> Error {
+	match error {
+		sqlx::Error::PoolTimedOut => Probe::connect(options)
+			.await
+			.error()
+			.map(Error::from)
+			.unwrap_or_else(|| Error::from(error)),
+		sqlx::Error::Database(ref db) if db.code().as_deref() == Some("53300") => {
+			Error::from(connections_exhausted())
+		}
+		error => Error::from(error),
+	}
+}
+
+pub(super) fn pool_timeout() -> reinhardt::core::exception::Error {
+	map_sqlx_error(sqlx::Error::PoolTimedOut)
+}
+
+fn acquisition_cause(error: &reinhardt::core::exception::Error) -> Option<&sqlx::Error> {
+	use std::error::Error as _;
+	let mut source = error.database_error()?.source();
+	while let Some(cause) = source {
+		if let Some(driver) = cause.downcast_ref::<sqlx::Error>() {
+			return Some(driver);
+		}
+		source = cause.source();
+	}
+	None
+}
+
 /// Name what ran out (ADR 0152, ADR 0153): a pool that could not hand out a
 /// connection, wherever SQLx's timeout sits in the source chain, or Postgres
 /// refusing a new backend at `max_connections`.
@@ -442,21 +517,13 @@ fn named_acquire_error(
 	size: usize,
 	error: reinhardt::core::exception::Error,
 ) -> reinhardt::core::exception::Error {
-	use std::error::Error as _;
-
-	let mut source = error.database_error().and_then(|error| error.source());
-	while let Some(cause) = source {
-		match cause.downcast_ref::<sqlx::Error>() {
-			Some(sqlx::Error::PoolTimedOut) => return pool_busy(name.unwrap_or("unnamed"), size),
-			Some(sqlx::Error::Database(database))
-				if database.code().as_deref() == Some("53300") =>
-			{
-				return connections_exhausted();
-			}
-			_ => source = cause.source(),
+	match acquisition_cause(&error) {
+		Some(sqlx::Error::PoolTimedOut) => pool_busy(name.unwrap_or("unnamed"), size),
+		Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("53300") => {
+			connections_exhausted()
 		}
+		_ => error,
 	}
-	error
 }
 
 pub(crate) const CONNECTIONS_EXHAUSTED_CODE: &str = "database_connections_exhausted";
@@ -535,6 +602,9 @@ fn not_opened(
 	size: usize,
 	error: reinhardt::core::exception::Error,
 ) -> reinhardt::core::exception::Error {
+	if error.database_error().is_some_and(never_opened) {
+		return error;
+	}
 	let error = named_acquire_error(name, size, error);
 	let Some((kind, message, code)) = error.database_error().map(|error| {
 		(
@@ -615,11 +685,36 @@ impl Bounded {
 			.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
 	}
 
+	async fn diagnose<T>(&self, result: DriverResult<T>) -> DriverResult<T> {
+		let error = match result {
+			Ok(value) => return Ok(value),
+			Err(error) => error,
+		};
+		if matches!(acquisition_cause(&error), Some(sqlx::Error::PoolTimedOut))
+			|| error
+				.database_error()
+				.is_some_and(|db| db.code() == Some(super::fair_share::FAIR_SHARE_CODE))
+		{
+			let mut last = self.probe.lock().await;
+			if last
+				.as_ref()
+				.is_none_or(|probe| probe.finished.elapsed() >= Duration::from_secs(1))
+			{
+				*last = Some(Probe::connect(&self.pool.connect_options()).await);
+			}
+			if let Some(error) = last.as_ref().and_then(Probe::error) {
+				// Neither a gate refusal nor a failed acquisition sent BEGIN.
+				return Err(not_opened(self.name, self.size, error));
+			}
+		}
+		Err(named_acquire_error(self.name, self.size, error))
+	}
+
 	async fn admit(&self) -> DriverResult<Admission> {
 		let independent = super::native::ownership::independent()?;
 		let permit = match &self.fair {
 			Some(fair) if independent => Some(fair.continuation()?),
-			Some(fair) => Some(fair.borrow().await?),
+			Some(fair) => Some(self.diagnose(fair.borrow().await).await?),
 			None => None,
 		};
 		let previous = self.active.fetch_add(1, Ordering::Relaxed);
@@ -635,9 +730,8 @@ impl Bounded {
 
 	async fn run<T>(&self, work: impl Future<Output = DriverResult<T>>) -> DriverResult<T> {
 		let _permit = bounded(within(None), self.admit()).await?;
-		bounded(within(self.deadline), work)
+		self.diagnose(bounded(within(self.deadline), work).await)
 			.await
-			.map_err(|error| named_acquire_error(self.name, self.size, error))
 	}
 
 	/// Keep the concrete owner for native callers. ORM entry points erase it
@@ -669,11 +763,12 @@ impl Bounded {
 		}
 		let _beginning = aidash_application::outside_tx::OpenTransaction::enter();
 		let limit = within(self.deadline);
-		let inner = match isolation {
-			Some(level) => bounded(limit, self.inner.begin_with_isolation(level)).await,
-			None => bounded(limit, self.inner.begin()).await,
-		}
-		.map_err(|error| named_acquire_error(self.name, self.size, error))?;
+		let inner = self
+			.diagnose(match isolation {
+				Some(level) => bounded(limit, self.inner.begin_with_isolation(level)).await,
+				None => bounded(limit, self.inner.begin()).await,
+			})
+			.await?;
 		Ok(Opening {
 			disposal: None,
 			tx: BoundedTransaction {
@@ -695,11 +790,15 @@ impl Bounded {
 		permit: Admission,
 		isolation: Option<IsolationLevel>,
 	) -> DriverResult<Opening> {
-		let mut conn = bounded(within(self.deadline), async {
-			self.inner.pool().acquire().await.map_err(map_sqlx_error)
-		})
-		.await
-		.map_err(|error| not_opened(self.name, self.size, error))?;
+		let mut conn = self
+			.diagnose(
+				bounded(within(self.deadline), async {
+					self.inner.pool().acquire().await.map_err(map_sqlx_error)
+				})
+				.await,
+			)
+			.await
+			.map_err(|error| not_opened(self.name, self.size, error))?;
 
 		let mut select = Query::select();
 		super::disposal::select_backend_identity(&mut select);
@@ -797,10 +896,10 @@ impl Bounded {
 			futures_util::stream::once(async move {
 				let permit = self.admit().await?;
 				Ok::<_, reinhardt::core::exception::Error>(
-					bounded_stream(self.deadline, stream).map(move |result| {
+					bounded_stream(self.deadline, stream).then(move |result| {
 						// The stream owns admission until terminated or dropped.
 						let _permit = &permit;
-						result.map_err(|error| named_acquire_error(self.name, self.size, error))
+						self.diagnose(result)
 					}),
 				)
 			})
