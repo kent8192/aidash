@@ -42,6 +42,7 @@ aidash-application.workspace = true
 aidash-capability.workspace = true
 aidash-harness.workspace = true
 aidash-runner-protocol.workspace = true
+aidash-scratch-archive.workspace = true
 aidash-runtime.workspace = true
 aidash-integrations = { workspace = true, features = [
   "cloud-adapters",

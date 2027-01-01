@@ -2,8 +2,9 @@
 use super::*;
 use crate::kube_transport::Execution;
 use aidash_runner_protocol::task::{
-	PackageInventoryResponse, ScratchArchiveFacts, ScratchArchiveWriteRequest,
-	ScratchArchiveWritten, ScratchFingerprint,
+	PackageInventoryResponse, ScratchArchiveFacts, ScratchArchiveReadRequest,
+	ScratchArchiveWriteRequest, ScratchArchiveWritten, ScratchFingerprint,
+	scratch_archive_stream_limit,
 };
 use axum::body::{Body, Bytes};
 use futures::{StreamExt, stream};
@@ -88,22 +89,49 @@ impl Bound {
 			.map_err(unwritten)
 	}
 
-	pub(crate) async fn scratch_archive(&self, quota: u64) -> Reply<(ScratchArchiveFacts, Body)> {
+	pub(crate) async fn scratch_archive(
+		&self,
+		request: ScratchArchiveReadRequest,
+	) -> Reply<(ScratchArchiveFacts, Body)> {
+		if let Some(expected) = request.expected_fingerprint.as_deref()
+			&& (expected.len() != 64
+				|| !expected
+					.bytes()
+					.all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+		{
+			return Err(bad());
+		}
 		let _copy = self
 			.scope
 			.session_lock(format!("checkpoint:{}", self.pod))?
 			.lock_owned()
 			.await;
-		let request = self
-			.scratch_exec(&["scratch-archive", WORK, &quota.to_string()])
-			.await?;
+		let quota = request.quota_bytes.to_string();
+		let mut args = vec!["scratch-archive", WORK, &quota];
+		if request.unfiltered {
+			args.push("--unfiltered");
+		}
+		if request.require_quiet {
+			args.push("--require-quiet");
+		}
+		if let Some(expected) = request.expected_fingerprint.as_deref() {
+			args.push("--expected-fingerprint");
+			args.push(expected);
+		}
+		let exec = self.scratch_exec(&args).await?;
 		let (tx, rx) = mpsc::channel(4);
 		// Do not release even the headers until both the helper's final status
 		// and the transfer of the verified file have been confirmed.
+		let pod_storage_bytes = self
+			.scope
+			.placement
+			.as_ref()
+			.and_then(|p| p["capacity"]["storage_bytes"].as_u64());
+		let stream_limit = scratch_archive_stream_limit(request.quota_bytes, pod_storage_bytes);
 		let mut file = self.spool()?;
 		let (done, received) = tokio::join!(
-			self.scope.kube.exec_output(request, tx),
-			receive(rx, &mut file, quota)
+			self.scope.kube.exec_output(exec, tx),
+			receive(rx, &mut file, request.quota_bytes, stream_limit)
 		);
 		completed(done)?;
 		let facts = received?;
@@ -120,18 +148,28 @@ impl Bound {
 
 	pub(crate) async fn scratch_restore(
 		&self,
+		controller: &Controller,
 		request: ScratchArchiveWriteRequest,
-		expires: i64,
 		body: Body,
 	) -> Reply<ScratchArchiveWritten> {
+		let p = self.scope.placement.as_ref().ok_or_else(bad)?;
+		let pod_storage_bytes = p["capacity"]["storage_bytes"].as_u64();
+		let stream_limit = scratch_archive_stream_limit(request.quota_bytes, pod_storage_bytes);
 		// An interrupted HTTP upload must not start a destructive replacement.
 		// Do not hold the checkpoint lock while waiting for a slow client.
 		let mut file = self.spool()?;
 		let mut chunks = body.into_data_stream();
+		let mut received_bytes = 0u64;
 		while let Some(chunk) = chunks.next().await {
 			let chunk = chunk.map_err(|_| {
 				crate::too_large("Scratch archive upload exceeded its limit or was interrupted")
 			})?;
+			received_bytes = received_bytes.saturating_add(chunk.len() as u64);
+			if received_bytes > stream_limit {
+				return Err(crate::too_large(
+					"Scratch archive upload exceeded Pod storage/quota stream limit",
+				));
+			}
 			file.write_all(&chunk).await.map_err(unwritten)?;
 		}
 		file.flush().await.map_err(unwritten)?;
@@ -141,7 +179,7 @@ impl Bound {
 			.session_lock(format!("checkpoint:{}", self.pod))?
 			.lock_owned()
 			.await;
-		still_granted(self.scope.placement.as_ref().ok_or_else(bad)?, expires)?;
+		controller.confirm_live_restore(p).await?;
 		let quota = request.quota_bytes.to_string();
 		let mut args = vec!["scratch-restore", WORK, &quota];
 		if request.replace {
@@ -158,6 +196,7 @@ async fn receive(
 	mut chunks: mpsc::Receiver<Bytes>,
 	file: &mut File,
 	quota: u64,
+	stream_limit: u64,
 ) -> Reply<ScratchArchiveFacts> {
 	#[derive(serde::Deserialize)]
 	struct Frame {
@@ -183,7 +222,10 @@ async fn receive(
 			frame = Some(serde_json::from_slice(&line).map_err(|_| unavailable())?);
 			data = &data[end + 1..];
 		}
-		size += data.len() as u64;
+		size = size.saturating_add(data.len() as u64);
+		if size > stream_limit {
+			return Err(unavailable());
+		}
 		hash.update(data);
 		file.write_all(data).await.map_err(unwritten)?;
 	}
@@ -192,4 +234,30 @@ async fn receive(
 		return Err(unavailable());
 	}
 	Ok(frame.facts)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn archive_stream_limit_scales_beyond_2gib_with_quota_and_bounds_by_pod_storage() {
+		let four_gib = 4u64 << 30;
+		let ten_gib = 10u64 << 30;
+		// R2-M4 & R3-L1: 4 GiB quota on a 10 GiB Pod allows >4 GiB compressed stream + overhead.
+		let limit = scratch_archive_stream_limit(four_gib, Some(ten_gib));
+		assert!(limit > four_gib);
+		assert!(limit < ten_gib);
+		// Requested quota above Pod storage is still bounded by Pod storage + overhead.
+		let bounded = scratch_archive_stream_limit(100u64 << 30, Some(ten_gib));
+		assert_eq!(
+			bounded,
+			scratch_archive_stream_limit(ten_gib, Some(ten_gib))
+		);
+		// Hard ceiling protects against absurd quota without Pod storage info.
+		assert_eq!(
+			scratch_archive_stream_limit(u64::MAX, None),
+			aidash_runner_protocol::task::ARCHIVE_STREAM_CEILING_BYTES
+		);
+	}
 }

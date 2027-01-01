@@ -409,8 +409,7 @@ pub(super) fn list(root: &File, op: &str, q: &Value) -> Result<Value> {
 			json!(path)
 		} else {
 			if !include.iter().any(|r| r.matches(path, false))
-				&& (path.split('/').any(|p| p == ".git")
-					|| exclude.iter().any(|r| r.matches(path, false))
+				&& (exclude.iter().any(|r| r.matches(path, false))
 					|| ignored(root, path, &names, &mut cache)?)
 			{
 				return Ok(true);

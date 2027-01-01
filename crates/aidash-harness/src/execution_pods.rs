@@ -5,6 +5,14 @@ pub use aidash_domain::PodLeave;
 use aidash_domain::RunAuthority;
 use async_trait::async_trait;
 
+/// Execution Pod replacement and base image facts attached to a recovery report (ADR 0295).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PodRecoveryFacts {
+	pub pod_replaced: bool,
+	pub replacement_reason: Option<String>,
+	pub current_image: Option<String>,
+}
+
 /// Execution Pod lease renewal, suspension, and release hooks for the harness loop.
 #[async_trait]
 pub trait ExecutionPods: Send + Sync {
@@ -20,6 +28,15 @@ pub trait ExecutionPods: Send + Sync {
 	/// Record the Pod's post-lease state (`Idle` after a committed save, or immediate `Release`).
 	async fn leave(&self, outside: &mut OutsideTx, auth: RunAuthority, how: PodLeave)
 	-> Result<()>;
+
+	/// Inspect durable Pod state to enrich the resume [`aidash_domain::RecoveryReport`].
+	async fn recovery_facts(
+		&self,
+		_outside: &mut OutsideTx,
+		_auth: RunAuthority,
+	) -> Result<PodRecoveryFacts> {
+		Ok(PodRecoveryFacts::default())
+	}
 }
 
 /// Test/default implementation for Runs without Execution Pods.

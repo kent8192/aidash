@@ -41,6 +41,7 @@ const tools = {
   plugin_check: "plugin",
   live_preview_start: "preview",
   memory_lookup: "memory",
+  recovery_details: "read",
   file_read: "read",
   skill_asset_read: "read",
   read: "read",

@@ -34,6 +34,7 @@ mod demand;
 pub mod discovery;
 mod discussion;
 mod engine;
+mod environment;
 mod execution;
 pub mod improvements;
 mod judgment;
@@ -47,6 +48,9 @@ pub use billing::{InferenceRoute, InferenceUsage, Spending};
 pub use contexts::{CONVERSATION, Contexts};
 pub use demand::worker_demand;
 pub use engine::RunDefinition;
+pub use environment::{
+	MAX_RECOVERY_DETAILS_PACKAGES, PodPackageBaseline, RecoveryDetails, SeededPod,
+};
 
 #[derive(Clone)]
 pub struct WorkspaceState {
@@ -126,6 +130,8 @@ pub struct TaskState {
 	pub activities: Vec<RunActivity>,
 	/// What these steps took in and gave out, and news of earlier ones.
 	pub activity_contents: Vec<RunActivityContent>,
+	/// OS package changes observed in this transaction (persisted atomically to `run_package_events`).
+	pub package_events: Vec<(RunId, aidash_domain::OsPackageChange)>,
 	/// What came to an end in this transaction, for the metrics of the process.
 	pub counted_calls: Vec<CountedCall>,
 	pub counted_replies: Vec<CountedReply>,
@@ -286,6 +292,7 @@ impl WorkspaceState {
 			discovery: Default::default(),
 			activities: Vec::new(),
 			activity_contents: Vec::new(),
+			package_events: Vec::new(),
 			counted_calls: Vec::new(),
 			counted_replies: Vec::new(),
 			pod_leaves: BTreeMap::new(),

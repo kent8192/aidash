@@ -18,7 +18,7 @@ mod urgent;
 pub(crate) use urgent::urgent_cancellation;
 pub use urgent::{UrgentCancel, poll_urgent_cancellation};
 
-pub use ending::{Completion, Outcome, Report, complete};
+pub use ending::{Completion, Outcome, Report, complete, complete_with_quota};
 pub(crate) use ending::{returned, settle};
 pub use events::{Record, observe};
 pub use gateway::{Grant, admit_request, settle_request};
@@ -76,6 +76,15 @@ impl WorkCheckpoints {
 		Ok(task.kept(run, CHECKPOINTS)?.unwrap_or_default())
 	}
 
+	/// Total compressed archive bytes currently retained by ACP `WorkCheckpoints`
+	/// (`latest` plus `fallback` when both exist).
+	pub fn retained_bytes(&self) -> u64 {
+		self.latest
+			.as_ref()
+			.map_or(0, |c| c.size)
+			.saturating_add(self.fallback.as_ref().map_or(0, |c| c.size))
+	}
+
 	fn commit(&mut self, copy: WorkCopy) {
 		if let Some(old) = self.latest.replace(copy)
 			&& self
@@ -96,6 +105,27 @@ pub fn recover_work(
 	operation: OperationId,
 	expected: OperationId,
 	fallback: Option<OperationId>,
+	now: DateTime<Utc>,
+) -> Result<Turn> {
+	recover_work_with_quota(
+		state,
+		auth,
+		operation,
+		expected,
+		fallback,
+		aidash_domain::CheckpointPolicy::default().quota_bytes,
+		now,
+	)
+}
+
+/// Same as [`recover_work`], persisting the Deployment's configured `quota_bytes`.
+pub fn recover_work_with_quota(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	operation: OperationId,
+	expected: OperationId,
+	fallback: Option<OperationId>,
+	quota_bytes: u64,
 	now: DateTime<Utc>,
 ) -> Result<Turn> {
 	let current = turn(state, auth, operation, now)?;
@@ -127,6 +157,8 @@ pub fn recover_work(
 	state
 		.task_mut(auth.task_id)?
 		.keep(auth.run_id, CHECKPOINTS, &copies)?;
+	let restored = copies.latest.as_ref().map(|c| (c.saved_at, c.size));
+	state.record_acp_work_recovered(auth, restored, copies.retained_bytes(), quota_bytes, now)?;
 	exchange.save(state, auth)?;
 	turn(state, auth, operation, now)
 }

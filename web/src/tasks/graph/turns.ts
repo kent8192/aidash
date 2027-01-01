@@ -214,6 +214,7 @@ export const readActivity = (
       case "notice_delivered":
       case "source_read":
       case "execution_pod":
+      case "environment":
         start(row.activity_kind, row);
         break;
       default:

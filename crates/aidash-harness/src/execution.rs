@@ -106,6 +106,7 @@ pub struct Settings {
 
 pub struct Worker<R> {
 	checkpoint_retry: Duration,
+	checkpoint_quota: u64,
 	repository: Arc<R>,
 	runtime: Arc<dyn Runtime>,
 	scratch: Arc<dyn ScratchStorage>,
@@ -133,6 +134,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		}
 		Ok(Self {
 			checkpoint_retry: Duration::from_secs(300),
+			checkpoint_quota: aidash_domain::CheckpointPolicy::default().quota_bytes,
 			repository,
 			runtime,
 			scratch,
@@ -146,6 +148,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 	/// The supervisor keeps renewing the lease while Scratch storage recovers.
 	pub fn with_checkpoint_retry(mut self, window: Duration) -> Self {
 		self.checkpoint_retry = window;
+		self
+	}
+
+	/// Persistent checkpoint storage quota per checkpoint, recorded in `RunEnvironment`.
+	pub fn with_checkpoint_quota(mut self, quota_bytes: u64) -> Self {
+		self.checkpoint_quota = quota_bytes;
 		self
 	}
 
@@ -601,6 +609,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		}
 		let copy_for_tx = saved_copy.clone();
 		let error_ref = &error;
+		let quota = self.checkpoint_quota;
 		let (is_held, ended) = self
 			.repository
 			.transact_task(
@@ -609,7 +618,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				auth.task_id,
 				move |state, now| {
 					if let Some(copy) = &copy_for_tx {
-						state.commit_checkpoint(auth, copy.clone(), now)?;
+						state.commit_checkpoint_with_quota(auth, copy.clone(), quota, now)?;
 					}
 					let held = if state.wait_model_unbound(auth, now)? {
 						true
@@ -665,8 +674,15 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		let Some(starting_step) = starting_step else {
 			return Ok(());
 		};
-		let is_complete =
-			recovery::restore(outside, &*self.repository, &*self.scratch, auth).await?;
+		let is_complete = recovery::restore(
+			outside,
+			&*self.repository,
+			&*self.scratch,
+			&*self.pods,
+			auth,
+			self.checkpoint_quota,
+		)
+		.await?;
 		let mut last = Completed {
 			step: starting_step,
 			is_saved: is_complete || starting_step == 0,
@@ -731,7 +747,18 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			)) => {
 				let id = invocation.id;
 				let outcome = timings::tool(async {
-					if recovering {
+					if aidash_domain::tool::BuiltinTool::parse(&invocation.call.name)
+						== Some(aidash_domain::tool::BuiltinTool::RecoveryDetails)
+					{
+						coordination::recovery_details(
+							outside,
+							self.repository.as_ref(),
+							auth,
+							&invocation.call.arguments,
+							self.checkpoint_quota,
+						)
+						.await
+					} else if recovering {
 						self.runtime.reconcile(outside, *invocation).await
 					} else {
 						self.runtime.invoke(outside, *invocation).await
@@ -757,6 +784,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					self.copy(outside, auth, step).await
 				};
 				let is_saved = copy.is_some();
+				let quota = self.checkpoint_quota;
 				let done = self
 					.repository
 					.transact_task(
@@ -765,7 +793,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 						auth.task_id,
 						move |state, now| {
 							if let Some(copy) = &copy {
-								state.commit_checkpoint(auth, copy.clone(), now)?;
+								state.commit_checkpoint_with_quota(
+									auth,
+									copy.clone(),
+									quota,
+									now,
+								)?;
 							}
 							let done = Progress::tool(state, auth, id, outcome, now)?;
 							if waits
@@ -791,6 +824,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			}
 			Err(error) => {
 				let refusal = coordination::refused(error)?;
+				let quota = self.checkpoint_quota;
 				let (done, is_saved) = self
 					.repository
 					.transact_task(
@@ -803,7 +837,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 								(Action::Progress(reached), Saving::Saved(copy, step))
 									if reached == step =>
 								{
-									state.commit_checkpoint(auth, copy.clone(), now)?;
+									state.commit_checkpoint_with_quota(
+										auth,
+										copy.clone(),
+										quota,
+										now,
+									)?;
 									true
 								}
 								_ => false,
@@ -894,8 +933,9 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		let _context = timings::context();
 		let free_slots = self.runtime.free_slots();
 		let saving = saving.clone();
+		let quota = self.checkpoint_quota;
 		let step = move |state: &mut WorkspaceState, now| {
-			let action = Progress::next(state, auth, free_slots, &saving, now)?;
+			let action = Progress::next(state, auth, free_slots, &saving, quota, now)?;
 			let run = state.task(auth.task_id)?.run(auth.run_id)?;
 			let committed = run.scratch_checkpoint_id;
 			let is_saved = matches!(&saving, Saving::Saved(copy, _) if committed == Some(copy.id));
@@ -1033,12 +1073,15 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		let Some(copy) = self.copy(outside, auth, step).await else {
 			return Ok(false);
 		};
+		let quota = self.checkpoint_quota;
 		self.repository
 			.transact_task(
 				outside,
 				auth.workspace_id,
 				auth.task_id,
-				move |state, now| state.commit_checkpoint(auth, copy.clone(), now),
+				move |state, now| {
+					state.commit_checkpoint_with_quota(auth, copy.clone(), quota, now)
+				},
 			)
 			.await?;
 		Ok(true)
@@ -1067,6 +1110,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		} else {
 			how
 		};
+		let quota = self.checkpoint_quota;
 		self.repository
 			.transact_task(
 				outside,
@@ -1074,7 +1118,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				auth.task_id,
 				move |state, now| {
 					if let Some(copy) = &copy {
-						state.commit_checkpoint(auth, copy.clone(), now)?;
+						state.commit_checkpoint_with_quota(auth, copy.clone(), quota, now)?;
 					}
 					state.leave(auth, Leave::Yield, now)?;
 					state.note_pod_leave(auth, leave_how)

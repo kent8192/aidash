@@ -6,8 +6,12 @@ mod stdio;
 mod tls;
 
 use aidash_application::{Error, OutsideTx, Result, upstream::Service};
-use aidash_runner_protocol::ExecutionPodErrorCode;
-pub use execution_pod::{ExecutionPod, PodLease, RunnerTimeout, SnapshotStream};
+use aidash_domain::SaveFailureKind;
+use aidash_runner_protocol::{ExecutionPodErrorCode, task::ScratchArchiveErrorDetail};
+pub use execution_pod::{
+	DownloadedArchive, ExecutionPod, PodLease, RunnerTimeout, ScratchArchiveReadOptions,
+	SnapshotStream,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 pub use stdio::{PluginAccess, PluginAction, StdioHost};
@@ -55,9 +59,64 @@ impl RunnerRefusal {
 						| Code::PodDiscarded
 						| Code::RuntimeUnavailable
 						| Code::AcceleratorUnavailable
-						| Code::McpBusy
+						| Code::McpBusy | Code::ScratchArchiveInvalidRules
+						| Code::ScratchArchiveQuotaExceeded
+						| Code::ScratchArchiveTooManyFiles
+						| Code::ScratchArchiveUnsupportedFile
+						| Code::ScratchArchiveUnstable
 				)
 		})
+	}
+
+	/// Map a typed Runner scratch-archive refusal into the domain's [`SaveFailureKind`].
+	pub fn scratch_save_failure(&self) -> Option<SaveFailureKind> {
+		use ExecutionPodErrorCode as Code;
+		let detail = self
+			.detail
+			.clone()
+			.and_then(|value| serde_json::from_value::<ScratchArchiveErrorDetail>(value).ok());
+		match (&self.code, detail) {
+			(
+				Code::ScratchArchiveInvalidRules,
+				Some(ScratchArchiveErrorDetail::InvalidRules { line }),
+			) => Some(SaveFailureKind::InvalidRules { line }),
+			(Code::ScratchArchiveInvalidRules, _) => {
+				Some(SaveFailureKind::InvalidRules { line: None })
+			}
+			(
+				Code::ScratchArchiveQuotaExceeded,
+				Some(ScratchArchiveErrorDetail::QuotaExceeded {
+					bytes,
+					limit,
+					largest,
+				}),
+			) => Some(SaveFailureKind::QuotaExceeded {
+				bytes,
+				limit,
+				largest,
+			}),
+			(Code::ScratchArchiveQuotaExceeded, _) => Some(SaveFailureKind::QuotaExceeded {
+				bytes: 0,
+				limit: 0,
+				largest: Vec::new(),
+			}),
+			(
+				Code::ScratchArchiveTooManyFiles,
+				Some(ScratchArchiveErrorDetail::TooManyFiles { limit }),
+			) => Some(SaveFailureKind::TooManyFiles { limit }),
+			(Code::ScratchArchiveTooManyFiles, _) => Some(SaveFailureKind::TooManyFiles {
+				limit: aidash_scratch_archive::MAX_WORK_ENTRIES,
+			}),
+			(
+				Code::ScratchArchiveUnsupportedFile,
+				Some(ScratchArchiveErrorDetail::UnsupportedFile { path }),
+			) => Some(SaveFailureKind::UnsupportedFile { path }),
+			(Code::ScratchArchiveUnsupportedFile, _) => Some(SaveFailureKind::UnsupportedFile {
+				path: self.message.clone(),
+			}),
+			(Code::ScratchArchiveUnstable, _) => Some(SaveFailureKind::Unstable),
+			_ => None,
+		}
 	}
 }
 

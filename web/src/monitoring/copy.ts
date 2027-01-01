@@ -1,4 +1,11 @@
-import type { RunAlert, RunAlertKind } from "../api/types";
+import type {
+  CheckpointPurpose,
+  EnvironmentPodState,
+  OsPackageChangeKind,
+  RecoveryStatus,
+  RunAlert,
+  RunAlertKind,
+} from "../api/types";
 import { formatDateTime } from "../format";
 import { taskWords } from "../tasks/copy";
 import { localized, useCopy, useI18n } from "../ui";
@@ -27,7 +34,7 @@ export const alertKinds = localized<Record<RunAlertKind, string>>(
 );
 
 /** Why changed files are in no checkpoint. */
-const unsavedReasons = {
+export const unsavedReasons = {
   en: {
     invalid_rules:
       "Changed files are not saved because /.archiveignore is invalid.",
@@ -145,6 +152,28 @@ export const monitoringCopy = localized<{
   table: string;
   period: string;
   run: string;
+  // Environments & checkpoints
+  environments: string;
+  environmentsBody: string;
+  baseImage: string;
+  imageReplaced: string;
+  podStates: Record<EnvironmentPodState, string>;
+  replacements: (count: number) => string;
+  idleUntil: (time: string) => string;
+  diskUse: string;
+  diskRootNote: (root: string) => string;
+  storageUse: string;
+  checkpoint: string;
+  purposes: Record<CheckpointPurpose, string>;
+  recoveryStatuses: Record<RecoveryStatus, string>;
+  recoveryGap: string;
+  rebuildNeeded: string;
+  osPackages: (installed: number, upgraded: number, removed: number) => string;
+  packageChanges: Record<OsPackageChangeKind, string>;
+  unsavedPending: string;
+  unsavedRecoverable: (savedAt: string, unsavedSince: string) => string;
+  unsavedSinceOnly: (unsavedSince: string) => string;
+  saveRetrying: (since: string) => string;
   // Alerts
   scratch: string;
   saved: string;
@@ -202,6 +231,52 @@ export const monitoringCopy = localized<{
     table: "Show as a table",
     period: "Period",
     run: "Run",
+    environments: "Run environments",
+    environmentsBody:
+      "Base image, Execution Pod state, temporary disk, persistent checkpoints, recovery status, and OS package changes for active Runs.",
+    baseImage: "Base image",
+    imageReplaced: "Replaced",
+    podStates: {
+      none: "No Pod",
+      starting: "Starting",
+      running: "Running",
+      idle: "Idle",
+      releasing: "Releasing",
+      gone: "Released",
+    },
+    replacements: (count) =>
+      count === 1 ? "1 replacement" : `${count} replacements`,
+    idleUntil: (time) => `Idle until ${time}`,
+    diskUse: "Pod disk",
+    diskRootNote: (root) => `Includes ${root} writable rootfs`,
+    storageUse: "Checkpoints",
+    checkpoint: "Latest checkpoint",
+    purposes: {
+      step: "Step",
+      periodic: "Periodic",
+      release: "Release",
+    },
+    recoveryStatuses: {
+      none: "Not recovered",
+      latest: "Restored latest",
+      previous: "Restored previous",
+      lost: "Recovery incomplete",
+    },
+    recoveryGap: "Unsaved changes lost",
+    rebuildNeeded: "Dependencies may need rebuilding",
+    osPackages: (installed, upgraded, removed) =>
+      `OS packages (+${installed} / ~${upgraded} / -${removed})`,
+    packageChanges: {
+      installed: "Installed",
+      upgraded: "Upgraded",
+      removed: "Removed",
+    },
+    unsavedPending: "Unsaved changes",
+    unsavedRecoverable: (savedAt, unsavedSince) =>
+      `Work up to ${savedAt} can be recovered; changes since ${unsavedSince} are not saved.`,
+    unsavedSinceOnly: (unsavedSince) =>
+      `No checkpoint is saved yet; changes since ${unsavedSince} cannot be recovered.`,
+    saveRetrying: (since) => `Retrying checkpoint save since ${since}.`,
     scratch: "Scratch checkpoints",
     saved: "Last saved",
     failedSave: "Save failed",
@@ -264,6 +339,52 @@ export const monitoringCopy = localized<{
     table: "表で見る",
     period: "期間",
     run: "Run",
+    environments: "Run の実行環境",
+    environmentsBody:
+      "稼働中の Run のベースイメージ、実行 Pod の状態、一時ディスク、永続チェックポイント、復旧状況、OS パッケージ変更を表示します。",
+    baseImage: "ベースイメージ",
+    imageReplaced: "置換済み",
+    podStates: {
+      none: "Pod なし",
+      starting: "起動中",
+      running: "実行中",
+      idle: "待機中",
+      releasing: "解放中",
+      gone: "解放済み",
+    },
+    replacements: (count) => `置換 ${count} 回`,
+    idleUntil: (time) => `${time} まで待機`,
+    diskUse: "Pod ディスク",
+    diskRootNote: (root) => `書き込み可能なルート FS ${root} を含む`,
+    storageUse: "チェックポイント容量",
+    checkpoint: "最新チェックポイント",
+    purposes: {
+      step: "ステップ",
+      periodic: "定期",
+      release: "解放時",
+    },
+    recoveryStatuses: {
+      none: "復旧なし",
+      latest: "最新から復旧",
+      previous: "一つ前から復旧",
+      lost: "一部未復旧",
+    },
+    recoveryGap: "未保存の変更が欠落",
+    rebuildNeeded: "依存関係の再構築が必要",
+    osPackages: (installed, upgraded, removed) =>
+      `OS パッケージ (+${installed} / ~${upgraded} / -${removed})`,
+    packageChanges: {
+      installed: "追加",
+      upgraded: "更新",
+      removed: "削除",
+    },
+    unsavedPending: "未保存の変更があります",
+    unsavedRecoverable: (savedAt, unsavedSince) =>
+      `${savedAt} までの作業は復旧できます。${unsavedSince} 以降の変更は未保存です。`,
+    unsavedSinceOnly: (unsavedSince) =>
+      `チェックポイントがまだありません。${unsavedSince} 以降の変更は復旧できません。`,
+    saveRetrying: (since) =>
+      `${since} からチェックポイント保存を再試行しています。`,
     scratch: "Scratch のチェックポイント",
     saved: "最終保存",
     failedSave: "保存失敗",

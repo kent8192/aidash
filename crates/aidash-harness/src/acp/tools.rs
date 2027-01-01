@@ -22,7 +22,7 @@ const RUNNING: Duration = Duration::seconds(60);
 pub(super) const MOST_RECEIPTS: usize = 512;
 
 /// The builtins that reach an External Agent. The others work inside a Pod, and it has its own.
-const OFFERED: [BuiltinTool; 21] = [
+const OFFERED: [BuiltinTool; 22] = [
 	BuiltinTool::ParticipantList,
 	BuiltinTool::PeerWait,
 	BuiltinTool::MessageRead,
@@ -31,6 +31,7 @@ const OFFERED: [BuiltinTool; 21] = [
 	BuiltinTool::WorkClaim,
 	BuiltinTool::WorkClaimRenew,
 	BuiltinTool::WorkClaimRelease,
+	BuiltinTool::RecoveryDetails,
 	BuiltinTool::FileSearch,
 	BuiltinTool::FileImport,
 	BuiltinTool::FileRead,
@@ -158,7 +159,17 @@ pub async fn call_tool(
 		// Nothing of it was kept.
 		Err(error) => return refuse(outside, repo, auth, operation, &call, error).await,
 	};
-	let outcome = if is_repeated {
+	let outcome = if BuiltinTool::parse(&invocation.call.name) == Some(BuiltinTool::RecoveryDetails)
+	{
+		coordination::recovery_details(
+			outside,
+			repo,
+			auth,
+			&invocation.call.arguments,
+			runtime.checkpoint_quota(),
+		)
+		.await
+	} else if is_repeated {
 		runtime.reconcile(outside, *invocation).await
 	} else {
 		runtime.invoke(outside, *invocation).await

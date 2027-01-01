@@ -168,7 +168,7 @@ impl Controller {
 		))
 	}
 
-	async fn live_placement(&self, p: &V) -> Reply<V> {
+	pub(super) async fn live_placement(&self, p: &V) -> Reply<V> {
 		self.refuse_retired(p)?;
 		let (pod, claim) = self.held(p).await?;
 		let effective = match &pod {

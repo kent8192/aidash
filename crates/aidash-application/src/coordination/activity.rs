@@ -88,7 +88,9 @@ fn copies(step: &NewActivity, harness: HarnessKind) -> BTreeSet<SharedSource> {
 /// concerns the others are the words of the Agent.
 fn works_on_copies(step: &NewActivity) -> bool {
 	match step.kind {
-		RunActivityKind::CoordinationCall => false,
+		RunActivityKind::CoordinationCall
+		| RunActivityKind::ExecutionPod
+		| RunActivityKind::Environment => false,
 		RunActivityKind::SourceRead => SharedSource::named_in(&step.payload).is_empty(),
 		_ => true,
 	}

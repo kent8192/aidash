@@ -164,6 +164,20 @@
     }
   },
   {
+    "name": "recovery_details",
+    "description": "Inspect the Run's environment and recovery details: pinned base image, Execution Pod replacement state, latest verified checkpoint, excluded directories, and OS package installation/upgrade/removal history.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "peer_wait",
     "description": "Release your Worker Slot and any held Work Claims until any condition in any_of matches, an Urgent Notice arrives, or timeout_seconds elapses.",
     "inputSchema": {

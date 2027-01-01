@@ -732,13 +732,18 @@ class ChartsTest(unittest.TestCase):
             'accelerators': []})
         self.assertEqual(runner_profile['runner']['default_runtime'], 'gvisor')
         for role in ('server', 'worker'):
-            self.assertEqual(self.container_env(objects, '-aidash-' + role)['AIDASH_EXECUTION_POD_IDLE_SECONDS'], '300')
-        # Zero idle grace, micro_vm runtime, and accelerator requests pass through cleanly.
+            env = self.container_env(objects, '-aidash-' + role)
+            self.assertEqual(env['AIDASH_EXECUTION_POD_IDLE_SECONDS'], '300')
+            self.assertEqual(env['AIDASH_CHECKPOINT_INTERVAL_SECONDS'], '60')
+            self.assertEqual(env['AIDASH_CHECKPOINT_RETRY_SECONDS'], '300')
+            self.assertEqual(env['AIDASH_CHECKPOINT_QUOTA_BYTES'], '1073741824')
+        # Zero idle grace, micro_vm runtime, accelerators, and checkpoint settings pass through cleanly.
         tuned_execution = dict(
             execution,
             runtime='micro_vm',
             accelerators=[{'resource': 'nvidia.com/gpu', 'count': 1}],
             pods={'idleSeconds': 0},
+            checkpoints={'intervalSeconds': 120, 'retrySeconds': 600, 'quotaBytes': 2147483648},
         )
         tuned = render(self.aidash, dict(values, execution=tuned_execution))
         tuned_profile = json.loads(self.mounted(tuned, 'server', 'AIDASH_CAPABILITY_PROFILE'))
@@ -747,10 +752,18 @@ class ChartsTest(unittest.TestCase):
         tuned_runner_profile = json.loads(select(tuned, 'ConfigMap', '-execution-profile')['data']['profile.json'])
         self.assertEqual(tuned_runner_profile['runner']['default_runtime'], 'micro_vm')
         for role in ('server', 'worker'):
-            self.assertEqual(self.container_env(tuned, '-aidash-' + role)['AIDASH_EXECUTION_POD_IDLE_SECONDS'], '0')
+            env = self.container_env(tuned, '-aidash-' + role)
+            self.assertEqual(env['AIDASH_EXECUTION_POD_IDLE_SECONDS'], '0')
+            self.assertEqual(env['AIDASH_CHECKPOINT_INTERVAL_SECONDS'], '120')
+            self.assertEqual(env['AIDASH_CHECKPOINT_RETRY_SECONDS'], '600')
+            self.assertEqual(env['AIDASH_CHECKPOINT_QUOTA_BYTES'], '2147483648')
         for invalid_execution in (
             dict(execution, pods={'idleSeconds': -1}),
             dict(execution, pods={'idleSeconds': 86401}),
+            dict(execution, checkpoints={'intervalSeconds': 9}),
+            dict(execution, checkpoints={'intervalSeconds': 3601}),
+            dict(execution, checkpoints={'retrySeconds': 1801}),
+            dict(execution, checkpoints={'quotaBytes': 1024}),
             dict(execution, runtime='kata'),
             dict(execution, accelerators=[{'resource': 'gpu', 'count': 1}]),
         ):

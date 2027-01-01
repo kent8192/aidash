@@ -185,7 +185,11 @@ impl TaskLayerControl for Controller {
 		call: TaskRequest<PackagesRequest>,
 	) -> Reply<PackageInventoryResponse> {
 		placed(task, &call)?;
-		Ok(PackageInventoryResponse { packages: vec![] })
+		Ok(PackageInventoryResponse {
+			packages: vec![],
+			complete: true,
+			present_managers: vec![],
+		})
 	}
 	async fn release(&self, task: Uuid, request: TaskRequest<LayerRelease>) -> Reply<Released> {
 		placed(task, &request)?;

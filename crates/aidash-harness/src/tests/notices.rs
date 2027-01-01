@@ -239,8 +239,14 @@ async fn a_batch_keeps_confirmed_receipts_and_discards_only_unstarted_calls_on_u
 			.unwrap();
 		fx.repo
 			.transact(outside, space.workspace_id, |state, now| {
-				let crate::agent::Action::Invoke { invocation, .. } =
-					Progress::next(state, auth, 1, &crate::agent::Saving::Unasked, now)?
+				let crate::agent::Action::Invoke { invocation, .. } = Progress::next(
+					state,
+					auth,
+					1,
+					&crate::agent::Saving::Unasked,
+					aidash_domain::CheckpointPolicy::default().quota_bytes,
+					now,
+				)?
 				else {
 					panic!("expected second read")
 				};

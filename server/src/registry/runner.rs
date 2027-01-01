@@ -149,6 +149,17 @@ pub(crate) struct Runner {
 	external_agents: std::result::Result<ExternalAgents, &'static str>,
 }
 
+/// Server-side attachment metadata returned alongside [`PodReceipt`] so callers can
+/// distinguish initial Pod seeding and replacement recovery from same-Pod re-ensures
+/// (ADR 0295 R2-H1, R2-M7, R3-L2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnsuredPodMeta {
+	/// Replacement reason when this incarnation replaced a previous Pod (`pod_generation > 1`).
+	pub replaced_reason: Option<PodReason>,
+	/// Resolved base image pinned for this Pod.
+	pub image: String,
+}
+
 impl Runner {
 	/// One that a test answers for.
 	#[cfg(test)]
@@ -259,6 +270,7 @@ impl Runner {
 		&self,
 		before: &WorkspaceState,
 		state: &mut WorkspaceState,
+		now: DateTime<Utc>,
 	) -> app::Result<()> {
 		let mut pins = Vec::new();
 		for (&id, task) in &state.tasks {
@@ -293,8 +305,13 @@ impl Runner {
 				pins.push((id, run.id, image));
 			}
 		}
+		let pins: Vec<(aidash_domain::TaskId, aidash_domain::RunId, String)> = pins
+			.into_iter()
+			.map(|(id, run, image)| (id, run, image.to_owned()))
+			.collect();
 		for (id, run, image) in pins {
 			state.task_mut(id)?.keep(run, "execution_image", &image)?;
+			state.pin_run_image(id, run, &image, now)?;
 		}
 		Ok(())
 	}
@@ -306,6 +323,19 @@ impl Runner {
 		lease: &PodLease,
 		slots: u32,
 	) -> app::Result<(PodLease, PodReceipt)> {
+		let (current, receipt, _) = self
+			.ensure_pod_with_meta(store, outside, lease, slots)
+			.await?;
+		Ok((current, receipt))
+	}
+
+	pub(crate) async fn ensure_pod_with_meta(
+		&self,
+		store: &Store,
+		outside: &mut OutsideTx,
+		lease: &PodLease,
+		slots: u32,
+	) -> app::Result<(PodLease, PodReceipt, EnsuredPodMeta)> {
 		self.needs.validate()?;
 		let SessionScope::Run(auth) = lease.scope else {
 			let tenant_id = match lease.scope.place() {
@@ -322,7 +352,14 @@ impl Runner {
 				.pod(lease)
 				.ensure_with_needs(outside, &self.image, slots, None, &self.needs, &tenant_id)
 				.await?;
-			return Ok((*lease, receipt));
+			return Ok((
+				*lease,
+				receipt,
+				EnsuredPodMeta {
+					replaced_reason: None,
+					image: self.image.clone(),
+				},
+			));
 		};
 		let image = {
 			let pin = store
@@ -365,6 +402,7 @@ impl Runner {
 								"execution_image",
 								&image,
 							)?;
+							state.pin_run_image(auth.task_id, auth.run_id, &image, now)?;
 							Ok(image)
 						},
 					)
@@ -374,6 +412,11 @@ impl Runner {
 		let (mut row, _attach) = store
 			.attach_pod(outside, auth, &image, self.needs.runtime)
 			.await?;
+		// R3-L2: Preserve the prior incarnation's true loss/disposal reason from
+		// `RunPod.replaced_reason` instead of `row.reason` (which becomes Created/Reused).
+		let mut replaced_reason = row
+			.replaced_reason
+			.or_else(|| (row.pod_generation.get() > 1).then_some(PodReason::PodLost));
 		let tenant_id = store
 			.scope(outside, auth.workspace_id)
 			.await?
@@ -418,7 +461,17 @@ impl Runner {
 							receipt.reused,
 						)
 						.await?;
-					return Ok((current, receipt));
+					// R2-H1 & R2-M7: Return attachment metadata so `pod_tools` restores `/work`
+					// into a replacement Pod BEFORE recording `RecoveryReport`, and never
+					// re-notifies or re-restores on subsequent same-Pod `ensure` calls.
+					return Ok((
+						current,
+						receipt,
+						EnsuredPodMeta {
+							replaced_reason,
+							image,
+						},
+					));
 				}
 				Err(err) => {
 					if let Some(refusal) = RunnerRefusal::of(&err) {
@@ -454,6 +507,7 @@ impl Runner {
 							row = store
 								.replace_pod(outside, auth, row.pod_generation, why)
 								.await?;
+							replaced_reason = row.replaced_reason.or(Some(why));
 							continue;
 						}
 					}

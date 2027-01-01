@@ -3,6 +3,7 @@ pub(crate) use configurator::lent_key_name;
 pub(crate) mod demand;
 mod directory;
 pub(crate) mod execution_pods;
+mod package_events;
 pub(crate) mod registry;
 mod retention;
 pub(crate) mod tenants;
@@ -578,10 +579,10 @@ impl Store {
 					check_scope(&before, &state, id)?;
 				}
 				if let Some(runner) = &self.runner {
-					runner.pin_images(&before, &mut state)?;
+					runner.pin_images(&before, &mut state, now)?;
 				}
 				state.note_phase_changes(&before, now);
-				let pod_leave_releasing = crate::store::execution_pods::prepare_pod_leaves(
+				let pod_leave = crate::store::execution_pods::prepare_pod_leaves(
 					tx,
 					&mut state,
 					&mut metadata.tasks,
@@ -612,17 +613,15 @@ impl Store {
 				} else {
 					Box::pin(save(tx, &before, &state, metadata, now)).await?;
 				}
-				Ok(Some((
-					output,
-					Box::new((before, state)),
-					now,
-					pod_leave_releasing,
-				)))
+				Ok(Some((output, Box::new((before, state)), now, pod_leave)))
 			})
 			.await?;
-		let Some((output, committed, now, pod_leave_releasing)) = result else {
+		let Some((output, committed, now, pod_leave)) = result else {
 			return Ok(None);
 		};
+		for (run_id, exec_gen, pod_gen) in pod_leave.released_merged_runs {
+			crate::worker::scratch::clear_released_merged_pod(run_id, exec_gen, pod_gen);
+		}
 		let (before, state) = &*committed;
 		let counted = telemetry::should_sample_metrics()
 			.then(|| Counted::between(before, state, now))
@@ -632,7 +631,7 @@ impl Store {
 				None
 			});
 		let changes = tasks_db::signals::Changes::between(before, state, now);
-		let wake_pods = pod_leave_releasing
+		let wake_pods = pod_leave.wake_pods
 			|| state.tasks.iter().any(|(task_id, task)| {
 				let old_task = before.tasks.get(task_id);
 				task.runs.iter().any(|(run_id, run)| {
@@ -880,5 +879,24 @@ impl WorkspaceRepository for Store {
 		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
 		Store::read_workspace(self, outside, workspace, inspect).await
+	}
+
+	async fn package_history(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		limit: usize,
+	) -> app::Result<(Vec<aidash_domain::OsPackageChange>, u32)> {
+		self.list_package_events(outside, auth, limit).await
+	}
+
+	async fn execution_pod(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+	) -> app::Result<Option<aidash_domain::RunPod>> {
+		self.get_execution_pod(outside, auth.workspace_id, auth.run_id)
+			.await
+			.map_err(Into::into)
 	}
 }

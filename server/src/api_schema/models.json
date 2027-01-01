@@ -258,9 +258,9 @@
       { "const": "consent" },
       { "const": "judge_question" },
       { "const": "limit_reached" },
-      { "const": "task_proposal" },
-      { "const": "improvement" },
       { "const": "registry_proposal" },
+      { "const": "improvement" },
+      { "const": "task_proposal" },
       { "const": "duty_attention" },
       { "const": "connection_reconnect" },
       { "const": "run_alert" }
@@ -299,6 +299,33 @@
       "summary",
       "created_at"
     ]
+  },
+  "Revision": {
+    "type": "object",
+    "properties": {
+      "change": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "anyOf": [
+              { "const": "skill" },
+              { "const": "agent" },
+              { "const": "new_agent" },
+              { "const": "duty" }
+            ]
+          },
+          "target": { "type": "string" },
+          "replacement": { "type": "string" },
+          "rationale": { "type": "string" },
+          "benefit": { "type": "string" }
+        },
+        "required": ["kind", "target", "replacement", "rationale", "benefit"]
+      },
+      "before": { "type": "string" },
+      "version": { "type": "string" },
+      "created_at": { "type": "string" }
+    },
+    "required": ["change", "before", "version", "created_at"]
   },
   "InboxResponse": {
     "type": "object",
@@ -1345,9 +1372,9 @@
       "initial_participants": { "type": "number" },
       "max_concurrency": { "type": "number" },
       "max_judgment_attempts": { "type": "number" },
+      "input_file_ids": { "type": "array", "items": { "type": "string" } },
       "case_keys": { "type": "array", "items": { "type": "string" } },
-      "max_all_retired_review_rounds": { "type": "number" },
-      "input_file_ids": { "type": "array", "items": { "type": "string" } }
+      "max_all_retired_review_rounds": { "type": "number" }
     },
     "required": ["request", "initial_participants", "max_concurrency"]
   },
@@ -1783,7 +1810,8 @@
       { "const": "coordination_call" },
       { "const": "notice_delivered" },
       { "const": "source_read" },
-      { "const": "execution_pod" }
+      { "const": "execution_pod" },
+      { "const": "environment" }
     ]
   },
   "RunActivityItem": {
@@ -2097,31 +2125,186 @@
       "top_run"
     ]
   },
+  "OsPackageChangeKind": {
+    "anyOf": [
+      { "const": "installed" },
+      { "const": "upgraded" },
+      { "const": "removed" }
+    ]
+  },
+  "OsPackageManager": {
+    "anyOf": [{ "const": "dpkg" }, { "const": "apk" }, { "const": "rpm" }]
+  },
+  "OsPackageChange": {
+    "type": "object",
+    "properties": {
+      "change": { "$ref": "#/components/schemas/OsPackageChangeKind" },
+      "manager": { "$ref": "#/components/schemas/OsPackageManager" },
+      "name": { "type": "string" },
+      "previous": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "version": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "source": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "at": { "type": "string" }
+    },
+    "required": ["change", "manager", "name", "at"]
+  },
+  "EnvironmentPodState": {
+    "anyOf": [
+      { "const": "none" },
+      { "const": "starting" },
+      { "const": "running" },
+      { "const": "idle" },
+      { "const": "releasing" },
+      { "const": "gone" }
+    ]
+  },
+  "CheckpointPurpose": {
+    "anyOf": [
+      { "const": "step" },
+      { "const": "periodic" },
+      { "const": "release" }
+    ]
+  },
+  "SaveState": {
+    "anyOf": [
+      { "const": "saved" },
+      { "const": "failed" },
+      { "const": "unsaved" }
+    ]
+  },
+  "RecoveryStatus": {
+    "anyOf": [
+      { "const": "none" },
+      { "const": "latest" },
+      { "const": "previous" },
+      { "const": "lost" }
+    ]
+  },
+  "RunEnvironmentStatus": {
+    "type": "object",
+    "properties": {
+      "run": { "$ref": "#/components/schemas/MonitoringRunLink" },
+      "base_image": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "name": { "type": "string" },
+              "digest": { "anyOf": [{ "type": "string" }, { "const": null }] }
+            },
+            "required": ["name"]
+          },
+          { "const": null }
+        ]
+      },
+      "image_replaced_at": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "pod": {
+        "type": "object",
+        "properties": {
+          "state": { "$ref": "#/components/schemas/EnvironmentPodState" },
+          "pod_generation": {
+            "anyOf": [{ "type": "number" }, { "const": null }]
+          },
+          "node": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "since": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "idle_until": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "replacements": { "type": "number" },
+          "reason": { "anyOf": [{ "type": "string" }, { "const": null }] }
+        },
+        "required": ["state", "replacements"]
+      },
+      "os_packages": {
+        "type": "object",
+        "properties": {
+          "installed": { "type": "number" },
+          "upgraded": { "type": "number" },
+          "removed": { "type": "number" },
+          "last_changed_at": {
+            "anyOf": [{ "type": "string" }, { "const": null }]
+          },
+          "recent": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OsPackageChange" }
+          }
+        },
+        "required": ["installed", "upgraded", "removed", "recent"]
+      },
+      "temporary_disk": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "used_bytes": { "type": "number" },
+              "root_bytes": { "type": "number" },
+              "limit_bytes": { "type": "number" },
+              "measured_at": { "type": "string" }
+            },
+            "required": [
+              "used_bytes",
+              "root_bytes",
+              "limit_bytes",
+              "measured_at"
+            ]
+          },
+          { "const": null }
+        ]
+      },
+      "storage": {
+        "type": "object",
+        "properties": {
+          "used_bytes": { "type": "number" },
+          "quota_bytes": { "type": "number" }
+        },
+        "required": ["used_bytes", "quota_bytes"]
+      },
+      "checkpoint": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "saved_at": { "type": "string" },
+              "bytes": { "type": "number" },
+              "archive_bytes": { "type": "number" },
+              "purpose": { "$ref": "#/components/schemas/CheckpointPurpose" }
+            },
+            "required": ["saved_at", "bytes", "archive_bytes", "purpose"]
+          },
+          { "const": null }
+        ]
+      },
+      "save": {
+        "type": "object",
+        "properties": {
+          "state": { "$ref": "#/components/schemas/SaveState" },
+          "since": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "reason": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "unsaved_since": {
+            "anyOf": [{ "type": "string" }, { "const": null }]
+          }
+        },
+        "required": ["state"]
+      },
+      "recovery": {
+        "type": "object",
+        "properties": {
+          "status": { "$ref": "#/components/schemas/RecoveryStatus" },
+          "at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "gap": { "type": "boolean" },
+          "rebuild_needed": { "type": "boolean" }
+        },
+        "required": ["status", "gap", "rebuild_needed"]
+      }
+    },
+    "required": ["run", "pod", "os_packages", "storage", "save", "recovery"]
+  },
   "WorkspaceMonitoring": {
     "type": "object",
     "properties": {
-      "scratch": {
+      "environments": {
         "type": "array",
-        "items": {
-          "type": "object",
-          "properties": {
-            "image": { "anyOf": [{ "type": "string" }, { "const": null }] },
-            "run": { "$ref": "#/components/schemas/MonitoringRunLink" },
-            "saved_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
-            "archive_bytes": {
-              "anyOf": [{ "type": "number" }, { "const": null }]
-            },
-            "failed_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
-            "recovery_gap": { "type": "boolean" }
-          },
-          "required": [
-            "run",
-            "saved_at",
-            "archive_bytes",
-            "failed_at",
-            "recovery_gap"
-          ]
-        }
+        "items": { "$ref": "#/components/schemas/RunEnvironmentStatus" }
       },
       "notice_delivery": {
         "type": "object",
@@ -2835,19 +3018,19 @@
       "filter_script_tool_id": {
         "anyOf": [{ "type": "string" }, { "const": null }]
       },
+      "coalesce_by_key": { "type": "boolean" },
       "roster": {
         "type": "array",
         "items": {
           "type": "object",
           "properties": {
             "agent": { "$ref": "#/components/schemas/AgentRef" },
-            "count": { "type": "integer", "minimum": 0 },
+            "count": { "type": "number" },
             "auto_update": { "type": "boolean" }
           },
-          "required": ["agent", "count"]
+          "required": ["agent", "count", "auto_update"]
         }
       },
-      "coalesce_by_key": { "type": "boolean" },
       "initial_participants": { "type": "number" },
       "max_concurrency": { "type": "number" }
     },
@@ -2859,8 +3042,8 @@
       "connection_id",
       "poll_script_tool_id",
       "filter_script_tool_id",
-      "roster",
       "coalesce_by_key",
+      "roster",
       "initial_participants",
       "max_concurrency"
     ]

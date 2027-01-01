@@ -126,7 +126,7 @@ entities!(Identities => "id", OidcExchanges => "id", Tenants => "id", Workspaces
     TaskSpecialists => "id", TaskHelpRequests => "id", ScriptCalls => "id", WorkClaims => "id",
     Messages => "id", RunNotices => "id", CompletionCandidates => "id",
     JudgmentAttempts => "id", ToolConsents => "id", InferenceAttempts => "id",
-    ExternalOperations => "id", RunActivities => "id", RunPhaseTransitions => "id", TenantAgents => "id",
+    ExternalOperations => "id", RunActivities => "id", RunPackageEvents => "id", RunPhaseTransitions => "id", TenantAgents => "id",
     TenantPlugins => "id", Uploads => "id", MemoryNotes => "id", Collections => "id",
     CollectionRules => "id", CollectionRecords => "id", ConfiguratorMessages => "id");
 entities!(ExecutionPods => "run_id");

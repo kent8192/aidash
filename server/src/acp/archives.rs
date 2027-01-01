@@ -138,13 +138,23 @@ pub(super) async fn verified_turn(
 			Err(error) => return Err(error),
 		}
 	}
+	let quota_bytes = crate::worker::checkpoint_quota()
+		.unwrap_or_else(|_| aidash_domain::CheckpointPolicy::default().quota_bytes);
 	store
 		.transact_task(
 			outside,
 			auth.workspace_id,
 			auth.task_id,
 			move |state, now| {
-				aidash_harness::acp::recover_work(state, auth, operation, expected, fallback, now)
+				aidash_harness::acp::recover_work_with_quota(
+					state,
+					auth,
+					operation,
+					expected,
+					fallback,
+					quota_bytes,
+					now,
+				)
 			},
 		)
 		.await

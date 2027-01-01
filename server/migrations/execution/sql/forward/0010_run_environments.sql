@@ -1,6 +1,6 @@
 ALTER TABLE public.run_activities DROP CONSTRAINT run_activities_activity_kind_check;
 ALTER TABLE public.run_activities ADD CONSTRAINT run_activities_activity_kind_check
-    CHECK (activity_kind IN ('dispatch_started', 'dispatch_finished', 'acp_turn_started', 'acp_turn_finished', 'tool_call', 'tool_update', 'plan_update', 'coordination_call', 'notice_delivered', 'source_read', 'execution_pod'));
+    CHECK (activity_kind IN ('dispatch_started', 'dispatch_finished', 'acp_turn_started', 'acp_turn_finished', 'tool_call', 'tool_update', 'plan_update', 'coordination_call', 'notice_delivered', 'source_read', 'execution_pod', 'environment'));
 
 CREATE OR REPLACE FUNCTION public.aidash_admit_egress_grant() RETURNS trigger
 LANGUAGE plpgsql

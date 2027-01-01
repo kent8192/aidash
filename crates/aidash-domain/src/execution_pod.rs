@@ -66,9 +66,12 @@ impl PodReason {
 	}
 
 	/// Prefer an already-confirmed specific Pod-loss cause over a stale generic
-	/// [`Self::PodLost`] supplied concurrently.
+	/// [`Self::PodLost`] or [`Self::TerminationUnconfirmed`] supplied concurrently (M4-1, R4-L1).
 	pub const fn resolve_loss(current: Self, incoming: Self) -> Self {
-		if matches!(incoming, Self::PodLost) && current.is_specific_loss() {
+		if (matches!(current, Self::OutOfMemory | Self::Evicted)
+			&& matches!(incoming, Self::PodLost | Self::TerminationUnconfirmed))
+			|| (matches!(incoming, Self::PodLost) && current.is_specific_loss())
+		{
 			current
 		} else {
 			incoming
@@ -200,6 +203,12 @@ pub struct RunPod {
 	pub release_at: Option<DateTime<Utc>>,
 	pub replacements: u32,
 	pub reason: PodReason,
+	/// Why the previous Pod incarnation was replaced when `pod_generation > 1`.
+	/// Preserved across `attach()` (`Created`) and `attached()` (`Reused`) so recovery
+	/// reports record the real loss/disposal reason (e.g. `out_of_memory`, `paused`,
+	/// `idle_expired`, `pod_lost`) instead of `created`/`reused` (ADR 0295 R3-L2).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub replaced_reason: Option<PodReason>,
 	pub updated_at: DateTime<Utc>,
 }
 
@@ -228,6 +237,7 @@ impl RunPod {
 			release_at: None,
 			replacements: 0,
 			reason: PodReason::Created,
+			replaced_reason: None,
 			updated_at: now,
 		}
 	}
@@ -248,6 +258,7 @@ impl RunPod {
 		image: &str,
 		runtime: RuntimeKind,
 		reason: PodReason,
+		replaced_reason: PodReason,
 		now: DateTime<Utc>,
 	) -> Result<NonZeroU64> {
 		let previous = self.pod_generation;
@@ -269,6 +280,7 @@ impl RunPod {
 		self.release_at = None;
 		self.replacements = self.replacements.saturating_add(1);
 		self.reason = reason;
+		self.replaced_reason = Some(replaced_reason);
 		self.updated_at = now;
 		Ok(previous)
 	}
@@ -289,14 +301,35 @@ impl RunPod {
 		let same_spec = self.image == image && self.runtime == runtime;
 		match self.state {
 			RunPodState::Releasing => {
-				let previous =
-					self.begin_new_incarnation(authority, image, runtime, PodReason::Created, now)?;
+				let prior = match self.reason {
+					PodReason::Created | PodReason::Reused => PodReason::PodLost,
+					other => other,
+				};
+				let previous = self.begin_new_incarnation(
+					authority,
+					image,
+					runtime,
+					PodReason::Created,
+					prior,
+					now,
+				)?;
 				Ok(Attach::Create {
 					retire_through: Some(previous),
 				})
 			}
 			RunPodState::Gone => {
-				self.begin_new_incarnation(authority, image, runtime, PodReason::Created, now)?;
+				let prior = match self.reason {
+					PodReason::Created | PodReason::Reused => PodReason::PodLost,
+					other => other,
+				};
+				self.begin_new_incarnation(
+					authority,
+					image,
+					runtime,
+					PodReason::Created,
+					prior,
+					now,
+				)?;
 				Ok(Attach::Create {
 					retire_through: None,
 				})
@@ -308,6 +341,7 @@ impl RunPod {
 						image,
 						runtime,
 						PodReason::Created,
+						PodReason::ImageRevoked,
 						now,
 					)?;
 					return Ok(Attach::Create {
@@ -337,6 +371,7 @@ impl RunPod {
 						image,
 						runtime,
 						PodReason::Created,
+						PodReason::ImageRevoked,
 						now,
 					)?;
 					return Ok(Attach::Create {
@@ -436,7 +471,12 @@ impl RunPod {
 		}
 		let image = self.image.clone();
 		let runtime = self.runtime;
-		self.begin_new_incarnation(authority, &image, runtime, why, now)?;
+		let effective = if self.state == RunPodState::Releasing {
+			PodReason::resolve_loss(self.reason, why)
+		} else {
+			why
+		};
+		self.begin_new_incarnation(authority, &image, runtime, effective, effective, now)?;
 		Ok(self.pod_generation)
 	}
 

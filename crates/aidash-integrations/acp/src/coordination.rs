@@ -27,7 +27,7 @@ static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
 });
 
 /// A Goal judge examines the Task and changes nothing in it.
-const JUDGE_TOOLS: [&str; 7] = [
+const JUDGE_TOOLS: [&str; 8] = [
 	"message_read",
 	"message_search",
 	"file_search",
@@ -35,6 +35,7 @@ const JUDGE_TOOLS: [&str; 7] = [
 	"file_read",
 	"memory_lookup",
 	"plugin_check",
+	"recovery_details",
 ];
 
 /// What the Run is on its Task.

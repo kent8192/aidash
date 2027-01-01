@@ -65,11 +65,22 @@ async fn behind(
 ) -> (Fixture, MockServiceWorker) {
 	let upstream = MockServiceWorker::new();
 	let route = regex::Regex::new("/v3/tasks/").unwrap();
+	upstream.handle(rest::put(route.clone()).respond_with(|_| {
+		MockResponse::json(json!({
+			"code": "route_not_found",
+			"message": "not implemented in mock"
+		}))
+		.with_status(404)
+	}));
 	upstream.handle(rest::post(route).respond_with(move |request| {
-		let mut parts = request.url.rsplit('/');
-		let (action, group) = (parts.next().unwrap(), parts.next().unwrap());
+		let action = request
+			.url
+			.split_once("/v3/tasks/")
+			.and_then(|(_, rest)| rest.split_once('/'))
+			.map(|(_, action)| action.split('?').next().unwrap_or(action))
+			.unwrap_or_default();
 		let ask: Value = request.body_json().unwrap();
-		answer(&format!("{group}/{action}"), &ask)
+		answer(action, &ask)
 	}));
 	upstream.start().await;
 	(Fixture::new(&upstream.url()).await, upstream)
@@ -168,6 +179,12 @@ impl Sandbox {
 			}
 			"mcp/start" => json!({"operation_id": operation}),
 			"mcp/call" => json!({"message": self.serve(&ask["message"])}),
+			"packages" | "scratch/fingerprint" | "scratch/archive" => {
+				return MockResponse::json(
+					json!({"code": "route_not_found", "message": "not implemented in mock"}),
+				)
+				.with_status(404);
+			}
 			_ => on_files(&self.files, route, ask),
 		})
 	}
@@ -767,8 +784,16 @@ async fn a_sync_moves_large_files_in_parts_and_leaves_out_what_the_pod_has() {
 	let (_db, store, ws, person) = workspace().await;
 	let pod = Arc::new(Parts::default());
 	let answering = pod.clone();
-	let (front, _upstream) =
-		behind(move |route, ask| MockResponse::json(answering.answer(route, ask))).await;
+	let (front, _upstream) = behind(move |route, ask| {
+		if route == "scratch/archive" {
+			return MockResponse::json(
+				json!({"code": "route_not_found", "message": "unsupported"}),
+			)
+			.with_status(404);
+		}
+		MockResponse::json(answering.answer(route, ask))
+	})
+	.await;
 	let runner = runner_at(&front);
 	test_root(async |outside| {
 		let auth = run_at_work(&store, outside, ws, person).await;
@@ -784,9 +809,14 @@ async fn a_sync_moves_large_files_in_parts_and_leaves_out_what_the_pod_has() {
 		}
 		let small = ("small.txt".to_owned(), b"same".to_vec());
 		*pod.files.files.lock().unwrap() = [small].into();
-		let known = sync_to_pod(&host, outside, &runner, NonZeroU64::MIN)
-			.await
-			.unwrap();
+		let synced = sync_to_pod(
+			&host,
+			outside,
+			&runner,
+			&EnsuredPod::reused(NonZeroU64::MIN),
+		)
+		.await
+		.unwrap();
 		let parts = [0, CHUNK_BYTES, 2 * CHUNK_BYTES].map(|at| ("large.bin".to_owned(), at));
 		assert_eq!(*pod.written.lock().unwrap(), parts);
 		assert!(pod.files.files.lock().unwrap()["large.bin"] == large);
@@ -797,7 +827,7 @@ async fn a_sync_moves_large_files_in_parts_and_leaves_out_what_the_pod_has() {
 			.lock()
 			.unwrap()
 			.insert("large.bin".into(), large.clone());
-		sync_from_pod(&host, outside, &runner, NonZeroU64::MIN, &known)
+		sync_from_pod(&host, outside, &runner, NonZeroU64::MIN, &synced.known)
 			.await
 			.unwrap();
 		let back = scratch::read(&store, outside, auth, "large.bin")
@@ -821,6 +851,12 @@ async fn a_sync_with_a_pod_that_loses_data_fails_and_changes_no_private_file(
 ) {
 	let (_db, store, ws, person) = workspace().await;
 	let (front, _upstream) = behind(move |route, _| {
+		if route == "scratch/archive" {
+			return MockResponse::json(
+				json!({"code": "route_not_found", "message": "unsupported"}),
+			)
+			.with_status(404);
+		}
 		MockResponse::json(match route {
 			"files/manifest" if broken == route => {
 				json!({"files": [], "skipped_symlinks": [], "truncated": true})
@@ -846,9 +882,14 @@ async fn a_sync_with_a_pod_that_loses_data_fails_and_changes_no_private_file(
 			let nothing = Inventory::new();
 			sync_from_pod(&host, outside, &runner, NonZeroU64::MIN, &nothing).await
 		} else {
-			sync_to_pod(&host, outside, &runner, NonZeroU64::MIN)
-				.await
-				.map(drop)
+			sync_to_pod(
+				&host,
+				outside,
+				&runner,
+				&EnsuredPod::reused(NonZeroU64::MIN),
+			)
+			.await
+			.map(drop)
 		};
 		assert!(
 			matches!(&failure, Err(SyncError::Other(Error::Conflict(words))) if words.contains(why)),

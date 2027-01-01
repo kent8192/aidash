@@ -7,7 +7,7 @@ use crate::{
 };
 use aidash_application::{Error, OutsideTx, Result, ports::tools::SessionScope};
 use aidash_domain::{ForbiddenReason, PodReason, RunAuthority, RunPodState};
-use aidash_harness::{ExecutionPods, PodLeave};
+use aidash_harness::{ExecutionPods, PodLeave, PodRecoveryFacts};
 use aidash_integrations::runner::RunnerRefusal;
 use aidash_runner_protocol::{ExecutionPodErrorCode, task::SuspendOutcome};
 use async_trait::async_trait;
@@ -200,6 +200,7 @@ impl ExecutionPods for WorkerExecutionPods {
 			pod.pod_generation,
 			Utc::now() + Duration::seconds(30),
 		);
+		let mut used_lease = primary_lease;
 		let mut suspend_res = runner.http.pod(&primary_lease).suspend(outside).await;
 		if let Err(ref error) = suspend_res
 			&& RunnerRefusal::of(error)
@@ -216,11 +217,23 @@ impl ExecutionPods for WorkerExecutionPods {
 				pod.pod_generation,
 				Utc::now() + Duration::seconds(30),
 			);
+			used_lease = fallback_lease;
 			suspend_res = runner.http.pod(&fallback_lease).suspend(outside).await;
 		}
 		match suspend_res {
 			Ok(reply) => match reply.outcome {
-				SuspendOutcome::Suspended => Ok(true),
+				SuspendOutcome::Suspended => {
+					super::pod_tools::sync_packages_if_tracked(
+						&self.store,
+						outside,
+						&runner,
+						&used_lease,
+						auth,
+						pod.pod_generation,
+					)
+					.await;
+					Ok(true)
+				}
 				SuspendOutcome::Discarded => {
 					let why = map_pod_end_reason(
 						reply.reason.as_deref(),
@@ -287,8 +300,21 @@ impl ExecutionPods for WorkerExecutionPods {
 	) -> Result<()> {
 		match how {
 			PodLeave::Idle => {
-				let grace = configured_idle_grace()?;
-				self.store.pod_idle(outside, auth, grace).await?;
+				if let Some((pod_gen, ..)) =
+					super::scratch::peek_merged_dirty_pod(auth.run_id, auth.generation)
+				{
+					self.store
+						.release_pod_for(outside, auth, Some(pod_gen), PodReason::LeaseEnded)
+						.await?;
+					super::scratch::clear_released_merged_pod(
+						auth.run_id,
+						auth.generation,
+						pod_gen,
+					);
+				} else {
+					let grace = configured_idle_grace()?;
+					self.store.pod_idle(outside, auth, grace).await?;
+				}
 			}
 			PodLeave::Release(reason) => {
 				self.store
@@ -297,6 +323,26 @@ impl ExecutionPods for WorkerExecutionPods {
 			}
 		}
 		Ok(())
+	}
+
+	async fn recovery_facts(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+	) -> Result<PodRecoveryFacts> {
+		let Some(pod) = self
+			.store
+			.get_execution_pod(outside, auth.workspace_id, auth.run_id)
+			.await?
+		else {
+			return Ok(PodRecoveryFacts::default());
+		};
+		let pod_replaced = matches!(pod.state, RunPodState::Gone | RunPodState::Releasing);
+		Ok(PodRecoveryFacts {
+			pod_replaced,
+			replacement_reason: pod_replaced.then(|| pod.reason.to_string()),
+			current_image: Some(pod.image),
+		})
 	}
 }
 

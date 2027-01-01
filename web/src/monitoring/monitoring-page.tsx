@@ -1,6 +1,4 @@
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
-import { historyOf } from "../tasks/model";
 import { useState } from "react";
 import { queries } from "../api/queries";
 import type { WorkspaceMonitoring } from "../api/types";
@@ -14,7 +12,6 @@ import {
   Section,
 } from "../components/patterns";
 import {
-  formatBytes,
   formatCredits,
   formatDateTime,
   formatDuration,
@@ -27,6 +24,7 @@ import { costWords } from "../usage/model";
 import { useWorkspace } from "../workspaces/context";
 import { Alerts } from "./alerts";
 import { monitoringCopy } from "./copy";
+import { EnvironmentRows } from "./environments";
 import { DEFAULT_WINDOW, missingBefore, windows, type Window } from "./model";
 import { TimeChart } from "./time-chart";
 import { ToolFailures } from "./tool-failures";
@@ -103,59 +101,14 @@ const Refresh = ({ failed }: { failed: boolean }) => {
 
 const Panels = ({ monitoring }: { monitoring: WorkspaceMonitoring }) => {
   const copy = useCopy(monitoringCopy);
-  const { locale } = useI18n();
-  const { workspace } = useWorkspace();
   return (
     <>
       <Section title={copy.alerts} description={copy.alertsBody}>
         <Alerts alerts={monitoring.alerts} />
       </Section>
-      {monitoring.scratch?.length ? (
-        <Section title={copy.scratch}>
-          <div className="max-h-80 divide-y overflow-y-auto">
-            {monitoring.scratch.map(
-              ({
-                run,
-                image,
-                saved_at,
-                archive_bytes,
-                failed_at,
-                recovery_gap,
-              }) => (
-                <Link
-                  key={run.run_id}
-                  {...historyOf(workspace.id, run)}
-                  className="flex flex-wrap items-center gap-x-4 gap-y-1 px-2 py-2 text-xs hover:bg-accent"
-                >
-                  <span className="mr-auto truncate font-medium">
-                    {run.task_title} · {run.agent_id}
-                  </span>
-                  {image && (
-                    <code className="max-w-xs truncate" title={image}>
-                      {image}
-                    </code>
-                  )}
-                  {failed_at && (
-                    <span className="text-destructive">
-                      {copy.failedSave} {formatDateTime(failed_at, locale)}
-                    </span>
-                  )}
-                  {recovery_gap && (
-                    <span className="text-destructive">{copy.gap}</span>
-                  )}
-                  <span className="tabular text-muted-foreground">
-                    {copy.saved}{" "}
-                    {saved_at ? formatDateTime(saved_at, locale) : "—"}
-                  </span>
-                  {archive_bytes !== null && (
-                    <span className="tabular">
-                      {formatBytes(archive_bytes, locale)}
-                    </span>
-                  )}
-                </Link>
-              ),
-            )}
-          </div>
+      {monitoring.environments?.length ? (
+        <Section title={copy.environments} description={copy.environmentsBody}>
+          <EnvironmentRows environments={monitoring.environments} />
         </Section>
       ) : null}
       {monitoring.notice_delivery && (

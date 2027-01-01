@@ -2983,3 +2983,350 @@ async fn memory_lookup_after_save_yields_idle_not_save_failed() {
 	})
 	.await;
 }
+
+#[tokio::test]
+async fn recovery_details_tool_returns_full_package_history_and_restore_uses_pod_facts() {
+	struct ReplacedPod;
+	#[async_trait::async_trait]
+	impl crate::ExecutionPods for ReplacedPod {
+		async fn renew(&self, _: &mut OutsideTx, _: RunAuthority) -> Result<()> {
+			Ok(())
+		}
+		async fn suspend(&self, _: &mut OutsideTx, _: RunAuthority) -> Result<bool> {
+			Ok(false)
+		}
+		async fn leave(
+			&self,
+			_: &mut OutsideTx,
+			_: RunAuthority,
+			_: crate::PodLeave,
+		) -> Result<()> {
+			Ok(())
+		}
+		async fn recovery_facts(
+			&self,
+			_: &mut OutsideTx,
+			_: RunAuthority,
+		) -> Result<crate::PodRecoveryFacts> {
+			Ok(crate::PodRecoveryFacts {
+				pod_replaced: true,
+				replacement_reason: Some("out_of_memory".into()),
+				current_image: Some(
+					"ghcr.io/aidash/base@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+						.into(),
+				),
+			})
+		}
+	}
+
+	let now = Utc::now();
+	let (mut state, leases) = aidash_application::test_support::participants(1, now);
+	let auth = leases[0];
+	state
+		.pin_image(
+			auth,
+			"ghcr.io/aidash/base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			now,
+		)
+		.unwrap();
+	let changes: Vec<_> = (0..24)
+		.map(|i| aidash_domain::OsPackageChange {
+			change: aidash_domain::PackageChangeKind::Installed,
+			manager: aidash_domain::OsPackageManager::Dpkg,
+			name: format!("tool-pkg-{i}"),
+			previous: None,
+			version: Some("2.0".into()),
+			source: Some("deb.debian.org/debian bookworm/main".into()),
+			at: now,
+		})
+		.collect();
+	state.record_packages(auth, changes, now).unwrap();
+	let mut copy = CheckpointRecord {
+		id: Uuid::new_v4(),
+		purpose: CheckpointPurpose::Step,
+		through_step: 1,
+		generation: auth.generation,
+		sha256: "c".repeat(64),
+		bytes: 512,
+		archive: aidash_domain::StoredArchive {
+			sha256: "d".repeat(64),
+			size: 256,
+			generation: 2,
+		},
+		saved_at: now,
+		excluded: vec!["node_modules/".into()],
+		excluded_more: 0,
+	};
+	state.commit_checkpoint(auth, copy.clone(), now).unwrap();
+	state
+		.leave(auth, aidash_domain::task::Leave::Yield, now)
+		.unwrap();
+	let next = state
+		.acquire(
+			auth.task_id,
+			auth.run_id,
+			"w2",
+			chrono::Duration::hours(1),
+			now,
+		)
+		.unwrap();
+
+	let repo = Arc::new(MemoryRepository::new(state));
+	let storage = Storage {
+		is_gone: AtomicBool::new(true),
+		..Default::default()
+	};
+	copy.generation = next.generation;
+	OutsideTx::test_root(async |outside| {
+		let custom_quota = 2 * 1024 * 1024 * 1024;
+		// Recovery must enrich the report with PodRecoveryFacts from ExecutionPods
+		// and store the Deployment's configured checkpoint quota (R2-L1).
+		crate::recovery::restore(
+			outside,
+			repo.as_ref(),
+			&storage,
+			&ReplacedPod,
+			next,
+			custom_quota,
+		)
+		.await
+		.unwrap();
+		// `recovery_details` rejects unexpected arguments.
+		assert!(
+			crate::coordination::recovery_details(
+				outside,
+				repo.as_ref(),
+				next,
+				&json!({"unexpected": true}),
+				custom_quota,
+			)
+			.await
+			.is_err()
+		);
+		let ToolOutcome::Returned(AgentResult::Done { data }) =
+			crate::coordination::recovery_details(
+				outside,
+				repo.as_ref(),
+				next,
+				&json!({}),
+				custom_quota,
+			)
+			.await
+			.unwrap()
+		else {
+			panic!("expected Done from recovery_details");
+		};
+		assert_eq!(data["os_packages"].as_array().unwrap().len(), 24);
+		assert_eq!(data["excluded"], json!(["node_modules/"]));
+		assert_eq!(data["recovery"]["pod_replaced"], true);
+		assert_eq!(data["recovery"]["pod_replacement_reason"], "out_of_memory");
+		assert_eq!(data["recovery"]["rebuild_needed"], true);
+		assert_eq!(data["recovery"]["os_packages_changed"], 24);
+		assert_eq!(data["environment"]["storage"]["quota_bytes"], custom_quota);
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn acp_work_checkpoints_surface_in_recovery_details_with_fallback_size_and_previous_status() {
+	let now = Utc::now();
+	let (mut state, leases) = aidash_application::test_support::participants(1, now);
+	let auth = leases[0];
+	let t1 = now + chrono::Duration::seconds(10);
+	let t2 = now + chrono::Duration::seconds(20);
+	let op1: aidash_domain::ids::OperationId = Uuid::new_v4().into();
+	let op2: aidash_domain::ids::OperationId = Uuid::new_v4().into();
+	// Seed pre-existing ACP WorkCheckpoints with both latest and fallback copies (M6).
+	state
+		.task_mut(auth.task_id)
+		.unwrap()
+		.keep(
+			auth.run_id,
+			"acp_work_checkpoints",
+			&json!({
+				"latest": { "operation": op2, "size": 300, "saved_at": t2, "digest": "2".repeat(64) },
+				"fallback": { "operation": op1, "size": 200, "saved_at": t1, "digest": "1".repeat(64) },
+				"failed_at": null,
+				"recovery_gap": false
+			}),
+		)
+		.unwrap();
+	let custom_quota = 2 * 1024 * 1024 * 1024;
+	let repo = Arc::new(MemoryRepository::new(state));
+	OutsideTx::test_root(async |outside| {
+		let ToolOutcome::Returned(AgentResult::Done { data }) =
+			crate::coordination::recovery_details(
+				outside,
+				repo.as_ref(),
+				auth,
+				&json!({}),
+				custom_quota,
+			)
+			.await
+			.unwrap()
+		else {
+			panic!("expected Done from recovery_details");
+		};
+		assert_eq!(data["environment"]["checkpoint"]["archive_bytes"], 300);
+		assert_eq!(data["environment"]["storage"]["used_bytes"], 500);
+		assert_eq!(data["environment"]["storage"]["quota_bytes"], custom_quota);
+		assert_eq!(data["environment"]["recovery"]["status"], "none");
+
+		// Simulate fallback recovery where latest failed verification and fallback survived -> status = "previous".
+		repo.transact(outside, auth.workspace_id, move |state, now| {
+			state.task_mut(auth.task_id)?.keep(
+				auth.run_id,
+				"acp_work_checkpoints",
+				&json!({
+					"latest": { "operation": op1, "size": 200, "saved_at": t1, "digest": "1".repeat(64) },
+					"fallback": null,
+					"failed_at": null,
+					"recovery_gap": true
+				}),
+			)?;
+			state.record_acp_work_recovered(auth, Some((t1, 200)), 200, custom_quota, now)
+		})
+		.await
+		.unwrap();
+		let ToolOutcome::Returned(AgentResult::Done { data }) =
+			crate::coordination::recovery_details(
+				outside,
+				repo.as_ref(),
+				auth,
+				&json!({}),
+				custom_quota,
+			)
+			.await
+			.unwrap()
+		else {
+			panic!("expected Done from recovery_details");
+		};
+		assert_eq!(data["environment"]["checkpoint"]["archive_bytes"], 200);
+		assert_eq!(data["environment"]["storage"]["used_bytes"], 200);
+		assert_eq!(data["environment"]["storage"]["quota_bytes"], custom_quota);
+		assert_eq!(data["environment"]["recovery"]["status"], "previous");
+		assert_eq!(data["environment"]["recovery"]["gap"], true);
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn delayed_acp_completion_commits_work_and_environment_after_lease_takeover() {
+	let now = Utc::now();
+	let (mut state, leases) = aidash_application::test_support::participants(1, now);
+	let first = leases[0];
+	let op: aidash_domain::ids::OperationId = Uuid::new_v4().into();
+	let custom_quota = 2 * 1024 * 1024 * 1024;
+	state
+		.reserve_inference(
+			aidash_domain::budgets::NewReservation {
+				attempt_id: op.get().into(),
+				tenant_id: state.tenant.id,
+				authority: first,
+				purpose: aidash_domain::RunKind::Participant.into(),
+				request_digest: aidash_domain::digest::raw_hex_sha256(b"hello"),
+				payment: aidash_domain::budgets::Payment::Included,
+			},
+			aidash_application::coordination::InferenceRoute {
+				model: "claude_code".into(),
+				connection_id: None,
+			},
+			now,
+		)
+		.unwrap();
+	// Open a turn under the first lease and stage its pending work archive.
+	let agent = aidash_domain::external_agent::ExternalAgentSnapshot {
+		entry: aidash_domain::registry::EntityRef {
+			id: "agent-1".into(),
+			version: "1".into(),
+		},
+		harness: aidash_domain::external_agent::Harness::ClaudeCode,
+		model: None,
+		connection_id: None,
+		guidance: None,
+	};
+	state
+		.task_mut(first.task_id)
+		.unwrap()
+		.keep(
+			first.run_id,
+			"acp",
+			&json!({
+				"open": {
+					"pending_work": {
+						"operation": op,
+						"size": 4096,
+						"saved_at": now,
+						"digest": "a".repeat(64)
+					},
+					"operation": op,
+					"generation": first.generation,
+					"started_at": now,
+					"role": aidash_domain::RunKind::Participant,
+					"goal": 1,
+					"agent": agent,
+					"auth_mode": aidash_domain::external_agent::ExternalAgentAuthMode::SubscriptionOAuth,
+					"uses": aidash_domain::task::specialist::WorkingSet::default(),
+					"prompt": "hello",
+					"parts": [],
+					"seen": null,
+					"model": null,
+					"context": null,
+					"receipts": [],
+					"parting": null,
+					"orphaned_at": null,
+					"active_gateway_attempts": []
+				}
+			}),
+		)
+		.unwrap();
+	// Lease moves to a second Worker (new ExecutionGeneration) BEFORE the delayed completion arrives.
+	state
+		.leave(first, aidash_domain::task::Leave::Yield, now)
+		.unwrap();
+	let second = state
+		.acquire(
+			first.task_id,
+			first.run_id,
+			"w2",
+			chrono::Duration::hours(1),
+			now,
+		)
+		.unwrap();
+	assert_ne!(first.generation, second.generation);
+	let repo = Arc::new(MemoryRepository::new(state));
+	OutsideTx::test_root(async |outside| {
+		// R2-H4: Delayed completion under `first` authority MUST succeed and update RunEnvironment.
+		crate::acp::complete_with_quota(
+			outside,
+			repo.as_ref(),
+			first,
+			op,
+			crate::acp::Completion {
+				reply: crate::acp::Report {
+					outcome: crate::acp::Outcome::Stopped {
+						reason: "end_turn".into(),
+					},
+					final_text: Some("done".into()),
+					model: None,
+					session: None,
+					prompt_queued: Some(true),
+				},
+				write_back_failed: vec![],
+			},
+			custom_quota,
+		)
+		.await
+		.unwrap();
+		let env = repo
+			.read_task(outside, second.workspace_id, second.task_id, move |s, _| {
+				s.task(second.task_id)?.environment(second.run_id)
+			})
+			.await
+			.unwrap();
+		assert_eq!(env.checkpoint.as_ref().unwrap().archive_bytes, 4096);
+		assert_eq!(env.storage.used_bytes, 4096);
+		assert_eq!(env.storage.quota_bytes, custom_quota);
+	})
+	.await;
+}

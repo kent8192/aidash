@@ -2024,7 +2024,9 @@ impl Controller {
 				&current,
 				mounted_uid,
 				image_changed,
-				state["reused"] == true,
+				// An already-admitted Pod incarnation is always reused (whether re-ensured
+				// within the same execution generation or rebound to a higher generation).
+				true,
 			);
 		}
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);

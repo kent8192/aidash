@@ -620,6 +620,8 @@ def app_values(cluster, identity, output, release, sha, settings):
         execution["runtime"] = execution_settings["runtime"]
     if "accelerators" in execution_settings:
         execution["accelerators"] = execution_settings["accelerators"]
+    if "checkpoints" in execution_settings:
+        execution["checkpoints"] = dict(execution_settings["checkpoints"])
 
     values = {
         "image": {"repository": repository, "digest": digest},

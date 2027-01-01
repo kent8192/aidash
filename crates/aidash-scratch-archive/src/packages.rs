@@ -5,12 +5,23 @@
 //! as untrusted: userinfo, query strings, fragments, and control characters are
 //! stripped from every source string.
 
-use std::{collections::BTreeMap, fs, io::Read, path::Path};
+use std::{
+	collections::BTreeMap,
+	fs,
+	io::{self, Read},
+	path::Path,
+};
 
 /// Maximum bytes read from a single dpkg/apk database or apt list file (16 MiB).
 const MAX_DB_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum total bytes scanned across `/var/lib/apt/lists` (64 MiB).
 const MAX_APT_LISTS_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum directory entries inspected in `/var/lib/apt/lists` before treating sources as unknown.
+const MAX_APT_LIST_ENTRIES: usize = 4_096;
+/// Maximum `*_Packages` files collected from `/var/lib/apt/lists`.
+const MAX_APT_LIST_FILES: usize = 512;
+/// Maximum combined filename/path bytes collected from `/var/lib/apt/lists`.
+const MAX_APT_LIST_PATH_BYTES: usize = 256 * 1024;
 /// Maximum bytes accepted from guest `rpm -qa` output (4 MiB).
 pub const MAX_RPM_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum packages tracked in one inventory snapshot.
@@ -67,6 +78,16 @@ pub struct PackageRecord {
 	pub name: String,
 	pub version: String,
 	pub source: Option<String>,
+}
+
+/// Snapshot of installed packages together with whether every present package
+/// database was read in full. Callers must not emit `Removed` deltas from an
+/// incomplete snapshot or for a previously observed manager absent from `present_managers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageInventory {
+	pub packages: Vec<PackageRecord>,
+	pub complete: bool,
+	pub present_managers: Vec<PackageManager>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +164,38 @@ fn sanitize_token(raw: &str, max_len: usize) -> Option<String> {
 	}
 }
 
+enum ReadOutcome {
+	Missing,
+	Complete(String),
+	Incomplete,
+}
+
+fn read_bounded_checked(path: &Path, limit: u64) -> ReadOutcome {
+	let file = match fs::File::open(path) {
+		Ok(file) => file,
+		Err(error) if error.kind() == io::ErrorKind::NotFound => return ReadOutcome::Missing,
+		Err(_) => return ReadOutcome::Incomplete,
+	};
+	let Ok(meta) = file.metadata() else {
+		return ReadOutcome::Incomplete;
+	};
+	if !meta.is_file() {
+		return ReadOutcome::Incomplete;
+	}
+	let mut buf = Vec::new();
+	if file
+		.take(limit.saturating_add(1))
+		.read_to_end(&mut buf)
+		.is_err()
+	{
+		return ReadOutcome::Incomplete;
+	}
+	if (buf.len() as u64) > limit {
+		return ReadOutcome::Incomplete;
+	}
+	ReadOutcome::Complete(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn read_bounded(path: &Path, limit: u64) -> Option<String> {
 	let file = fs::File::open(path).ok()?;
 	let meta = file.metadata().ok()?;
@@ -178,19 +231,38 @@ fn apt_list_source_from_filename(file_name: &str) -> Option<String> {
 }
 
 /// Scan `<rootfs>/var/lib/apt/lists/*_Packages` for `(name, version) -> source`.
+/// Returns an empty map (unknown source) if directory enumeration exceeds bounded caps.
 fn load_apt_sources(rootfs: &Path) -> BTreeMap<(String, String), String> {
 	let mut sources = BTreeMap::new();
 	let lists_dir = rootfs.join("var/lib/apt/lists");
 	let Ok(entries) = fs::read_dir(lists_dir) else {
 		return sources;
 	};
-	let mut files: Vec<_> = entries
-		.flatten()
-		.filter_map(|entry| {
-			let name = entry.file_name().to_string_lossy().into_owned();
-			name.ends_with("_Packages").then_some((name, entry.path()))
-		})
-		.collect();
+	let mut files = Vec::new();
+	let mut entries_seen = 0usize;
+	let mut path_bytes = 0usize;
+	for entry in entries {
+		entries_seen += 1;
+		if entries_seen > MAX_APT_LIST_ENTRIES {
+			return BTreeMap::new();
+		}
+		let Ok(entry) = entry else {
+			continue;
+		};
+		let name = entry.file_name().to_string_lossy().into_owned();
+		if !name.ends_with("_Packages") {
+			continue;
+		}
+		let path = entry.path();
+		let cost = name.len().saturating_add(path.as_os_str().len());
+		if files.len() >= MAX_APT_LIST_FILES
+			|| path_bytes.saturating_add(cost) > MAX_APT_LIST_PATH_BYTES
+		{
+			return BTreeMap::new();
+		}
+		path_bytes += cost;
+		files.push((name, path));
+	}
 	files.sort_by(|a, b| a.0.cmp(&b.0));
 
 	let mut budget = MAX_APT_LISTS_TOTAL_BYTES;
@@ -227,69 +299,130 @@ fn load_apt_sources(rootfs: &Path) -> BTreeMap<(String, String), String> {
 	sources
 }
 
+/// Parse a dpkg `Status: <want> <eflag> <status>` field strictly, returning `None`
+/// on truncated or unrecognized status lines so incomplete DB reads fail closed (R3-M5).
+fn parse_dpkg_status_value(rest: &str) -> Option<bool> {
+	let mut parts = rest.split_whitespace();
+	let want = parts.next()?;
+	let eflag = parts.next()?;
+	let status = parts.next()?;
+	if parts.next().is_some() {
+		return None;
+	}
+	if !matches!(want, "unknown" | "install" | "hold" | "deinstall" | "purge")
+		|| !matches!(eflag, "ok" | "reinstreq")
+		|| !matches!(
+			status,
+			"not-installed"
+				| "config-files"
+				| "half-installed"
+				| "unpacked" | "half-configured"
+				| "triggers-awaited"
+				| "triggers-pending"
+				| "installed"
+		) {
+		return None;
+	}
+	Some(eflag == "ok" && status == "installed")
+}
+
 fn parse_dpkg_status(
 	content: &str,
 	apt_sources: &BTreeMap<(String, String), String>,
 	out: &mut BTreeMap<(PackageManager, String), PackageRecord>,
-) {
+) -> bool {
 	let mut pkg: Option<String> = None;
 	let mut ver: Option<String> = None;
 	let mut installed = false;
+	let mut has_lines = false;
+	let mut has_status = false;
 	for line in content.lines().chain(std::iter::once("")) {
 		if line.is_empty() {
-			if installed && let (Some(name), Some(version)) = (pkg.take(), ver.take()) {
-				let source = apt_sources.get(&(name.clone(), version.clone())).cloned();
-				out.insert(
-					(PackageManager::Dpkg, name.clone()),
-					PackageRecord {
-						manager: PackageManager::Dpkg,
-						name,
-						version,
-						source,
-					},
-				);
-			} else {
-				pkg = None;
-				ver = None;
+			if has_lines {
+				if !has_status {
+					// Truncated or malformed stanza: do not treat this inventory as complete.
+					return false;
+				}
+				if installed {
+					let (Some(name), Some(version)) = (pkg.take(), ver.take()) else {
+						// Installed record missing required Package or Version field.
+						return false;
+					};
+					let key = (PackageManager::Dpkg, name.clone());
+					if !out.contains_key(&key) && out.len() >= MAX_PACKAGES {
+						return false;
+					}
+					let source = apt_sources.get(&(name.clone(), version.clone())).cloned();
+					out.insert(
+						key,
+						PackageRecord {
+							manager: PackageManager::Dpkg,
+							name,
+							version,
+							source,
+						},
+					);
+				} else {
+					pkg = None;
+					ver = None;
+				}
 			}
 			installed = false;
-			if out.len() >= MAX_PACKAGES {
-				break;
-			}
+			has_lines = false;
+			has_status = false;
 			continue;
 		}
+		has_lines = true;
 		if let Some(rest) = line.strip_prefix("Package:") {
 			pkg = sanitize_token(rest, 128);
 		} else if let Some(rest) = line.strip_prefix("Version:") {
 			ver = sanitize_token(rest, 128);
 		} else if let Some(rest) = line.strip_prefix("Status:") {
-			installed =
-				rest.split_whitespace().collect::<Vec<_>>() == ["install", "ok", "installed"];
+			let Some(is_installed) = parse_dpkg_status_value(rest) else {
+				return false;
+			};
+			has_status = true;
+			installed = is_installed;
 		}
 	}
+	true
 }
 
 fn load_apk_default_source(rootfs: &Path) -> Option<String> {
 	let content = read_bounded(&rootfs.join("etc/apk/repositories"), 64 * 1024)?;
-	content
+	let mut active = content
 		.lines()
 		.map(str::trim)
-		.find(|line| !line.is_empty() && !line.starts_with('#'))
-		.and_then(sanitize_source)
+		.filter(|line| !line.is_empty() && !line.starts_with('#'));
+	let first = active.next()?;
+	// Multiple repositories make per-package origin ambiguous from `lib/apk/db/installed` alone.
+	if active.next().is_some() {
+		return None;
+	}
+	sanitize_source(first)
 }
 
 fn parse_apk_installed(
 	content: &str,
 	default_source: Option<&str>,
 	out: &mut BTreeMap<(PackageManager, String), PackageRecord>,
-) {
+) -> bool {
 	let mut pkg: Option<String> = None;
 	let mut ver: Option<String> = None;
+	let mut has_lines = false;
 	for line in content.lines().chain(std::iter::once("")) {
 		if line.is_empty() {
-			if let (Some(name), Some(version)) = (pkg.take(), ver.take()) {
+			if has_lines {
+				let (Some(name), Some(version)) = (pkg.take(), ver.take()) else {
+					// Truncated or malformed APK stanza missing P: or V:.
+					return false;
+				};
+				let key = (PackageManager::Apk, name.clone());
+				if !out.contains_key(&key) && out.len() >= MAX_PACKAGES {
+					return false;
+				}
 				out.insert(
-					(PackageManager::Apk, name.clone()),
+					key,
 					PackageRecord {
 						manager: PackageManager::Apk,
 						name,
@@ -297,41 +430,55 @@ fn parse_apk_installed(
 						source: default_source.map(str::to_owned),
 					},
 				);
-			} else {
-				pkg = None;
-				ver = None;
 			}
-			if out.len() >= MAX_PACKAGES {
-				break;
-			}
+			has_lines = false;
 			continue;
 		}
+		has_lines = true;
 		if let Some(rest) = line.strip_prefix("P:") {
 			pkg = sanitize_token(rest, 128);
 		} else if let Some(rest) = line.strip_prefix("V:") {
 			ver = sanitize_token(rest, 128);
 		}
 	}
+	true
 }
 
 /// Read installed dpkg and apk packages directly from `rootfs` without executing
 /// untrusted code in the guest.
-pub fn inventory(rootfs: &Path) -> Vec<PackageRecord> {
+pub fn inventory(rootfs: &Path) -> PackageInventory {
 	let mut map = BTreeMap::new();
-	if let Some(dpkg) = read_bounded(&rootfs.join("var/lib/dpkg/status"), MAX_DB_BYTES) {
-		let apt_sources = load_apt_sources(rootfs);
-		parse_dpkg_status(&dpkg, &apt_sources, &mut map);
+	let mut complete = true;
+	let mut present_managers = Vec::new();
+	match read_bounded_checked(&rootfs.join("var/lib/dpkg/status"), MAX_DB_BYTES) {
+		ReadOutcome::Missing => {}
+		ReadOutcome::Incomplete => complete = false,
+		ReadOutcome::Complete(dpkg) => {
+			present_managers.push(PackageManager::Dpkg);
+			let apt_sources = load_apt_sources(rootfs);
+			complete &= parse_dpkg_status(&dpkg, &apt_sources, &mut map);
+		}
 	}
-	if let Some(apk) = read_bounded(&rootfs.join("lib/apk/db/installed"), MAX_DB_BYTES) {
-		let default_source = load_apk_default_source(rootfs);
-		parse_apk_installed(&apk, default_source.as_deref(), &mut map);
+	match read_bounded_checked(&rootfs.join("lib/apk/db/installed"), MAX_DB_BYTES) {
+		ReadOutcome::Missing => {}
+		ReadOutcome::Incomplete => complete = false,
+		ReadOutcome::Complete(apk) => {
+			present_managers.push(PackageManager::Apk);
+			let default_source = load_apk_default_source(rootfs);
+			complete &= parse_apk_installed(&apk, default_source.as_deref(), &mut map);
+		}
 	}
-	map.into_values().collect()
+	PackageInventory {
+		packages: map.into_values().collect(),
+		complete,
+		present_managers,
+	}
 }
 
 /// Parse bounded output of `rpm -qa --qf '%{NAME}\t%{EVR}\t%{VENDOR}\n'`,
 /// treating all lines as untrusted guest output.
-pub fn parse_rpm_qa(raw: &str) -> Vec<PackageRecord> {
+pub fn parse_rpm_qa(raw: &str) -> PackageInventory {
+	let mut complete = raw.len() <= MAX_RPM_OUTPUT_BYTES;
 	let slice = if raw.len() > MAX_RPM_OUTPUT_BYTES {
 		&raw[..raw.floor_char_boundary(MAX_RPM_OUTPUT_BYTES)]
 	} else {
@@ -339,16 +486,23 @@ pub fn parse_rpm_qa(raw: &str) -> Vec<PackageRecord> {
 	};
 	let mut map = BTreeMap::new();
 	for line in slice.lines() {
-		if map.len() >= MAX_PACKAGES {
-			break;
+		if line.trim().is_empty() {
+			continue;
 		}
 		let mut cols = line.splitn(3, '\t');
 		let Some(name) = cols.next().and_then(|s| sanitize_token(s, 128)) else {
+			complete = false;
 			continue;
 		};
 		let Some(version) = cols.next().and_then(|s| sanitize_token(s, 128)) else {
+			complete = false;
 			continue;
 		};
+		let key = (PackageManager::Rpm, name.clone());
+		if !map.contains_key(&key) && map.len() >= MAX_PACKAGES {
+			complete = false;
+			break;
+		}
 		let source = cols
 			.next()
 			.filter(|s| {
@@ -357,7 +511,7 @@ pub fn parse_rpm_qa(raw: &str) -> Vec<PackageRecord> {
 			})
 			.and_then(sanitize_source);
 		map.insert(
-			(PackageManager::Rpm, name.clone()),
+			key,
 			PackageRecord {
 				manager: PackageManager::Rpm,
 				name,
@@ -366,7 +520,11 @@ pub fn parse_rpm_qa(raw: &str) -> Vec<PackageRecord> {
 			},
 		);
 	}
-	map.into_values().collect()
+	PackageInventory {
+		packages: map.into_values().collect(),
+		complete,
+		present_managers: vec![PackageManager::Rpm],
+	}
 }
 
 /// Compute the deterministic package diff from `before` to `after`.

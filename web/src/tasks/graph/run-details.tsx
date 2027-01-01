@@ -5,6 +5,7 @@ import {
   Box,
   Cpu,
   FileText,
+  Layers,
   ListTodo,
   MessageSquare,
   Network,
@@ -301,6 +302,7 @@ type Kind = {
     | "kindPlan"
     | "kindNotice"
     | "kindExecutionPod"
+    | "kindEnvironment"
     | "kindMessage";
 };
 const message: Kind = {
@@ -337,6 +339,11 @@ const kinds: Record<
     icon: Box,
     tint: "text-muted-foreground",
     name: "kindExecutionPod",
+  },
+  environment: {
+    icon: Layers,
+    tint: "text-muted-foreground",
+    name: "kindEnvironment",
   },
 };
 const kindOf = (entry: ThreadEntry): Kind => {

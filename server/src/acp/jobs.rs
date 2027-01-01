@@ -329,5 +329,7 @@ pub(super) async fn complete(
 			}
 		}
 	}
-	acp::complete(outside, store, auth, operation, completion).await
+	let quota_bytes = crate::worker::checkpoint_quota()
+		.unwrap_or_else(|_| aidash_domain::CheckpointPolicy::default().quota_bytes);
+	acp::complete_with_quota(outside, store, auth, operation, completion, quota_bytes).await
 }

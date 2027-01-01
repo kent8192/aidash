@@ -83,6 +83,7 @@ resources! {
 	RunActivityContents = 642 => "run_activity_contents",
 	RunPhaseTransitions = 644 => "run_phase_transitions",
 	TaskStateEvents = 646 => "task_state_events",
+	RunPackageEvents = 648 => "run_package_events",
 	// What outlives a Task. A Run can save each of these while it holds its Task.
 	TenantAgents = 700 => "tenant_agents",
 	TenantPlugins = 710 => "tenant_plugins",

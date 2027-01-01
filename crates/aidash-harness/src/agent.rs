@@ -176,6 +176,7 @@ impl Progress {
 	pub fn scratch_recovered(&mut self, report: &RecoveryReport, role: RunKind) {
 		if let Some(existing) = &self.gap
 			&& !report.fallback_used
+			&& !report.pod_replaced
 			&& report.failure.is_none()
 			&& existing.get("scratch_recovery").is_some()
 		{
@@ -304,6 +305,7 @@ impl Progress {
 		auth: RunAuthority,
 		free_slots: u64,
 		saving: &Saving,
+		checkpoint_quota: u64,
 		now: DateTime<Utc>,
 	) -> Result<Action> {
 		let run = state.admit(auth, now)?.clone();
@@ -401,7 +403,12 @@ impl Progress {
 					if let Saving::Saved(copy, step) = saving
 						&& *step == progress.next_step()?
 					{
-						state.commit_checkpoint(auth, copy.clone(), now)?;
+						state.commit_checkpoint_with_quota(
+							auth,
+							copy.clone(),
+							checkpoint_quota,
+							now,
+						)?;
 					}
 					coordination::carry_out(state, auth, tool, &call.arguments, free_slots, now)?
 				}

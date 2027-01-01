@@ -172,3 +172,453 @@ fn people_hear_at_once_of_a_save_that_waiting_cannot_cure() {
 		saved_alert.summary
 	);
 }
+
+#[test]
+fn run_environment_tracks_images_packages_disk_unsaved_and_recovery_details() {
+	let (mut ws, leases) = participants(1, NOW);
+	let auth = leases[0];
+
+	ws.pin_image(
+		auth,
+		"https://user:secret@ghcr.io/aidash/base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?token=1",
+		NOW,
+	)
+	.unwrap();
+	// Re-pinning the same image must not emit a duplicate activity.
+	let activities_after_pin = ws.task(auth.task_id).unwrap().activities.len();
+	ws.pin_image(
+		auth,
+		"https://ghcr.io/aidash/base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		NOW,
+	)
+	.unwrap();
+	assert_eq!(
+		ws.task(auth.task_id).unwrap().activities.len(),
+		activities_after_pin
+	);
+	let env = ws
+		.task(auth.task_id)
+		.unwrap()
+		.environment(auth.run_id)
+		.unwrap();
+	assert_eq!(
+		env.base_image.as_ref().map(|i| i.name.as_str()),
+		Some("https://ghcr.io/aidash/base")
+	);
+	assert_eq!(
+		env.base_image.as_ref().and_then(|i| i.digest.as_deref()),
+		Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	);
+
+	// Record 25 OS package changes: recent caps at 20 while full package_events retains all 25.
+	let changes: Vec<_> = (0..25)
+		.map(|i| aidash_domain::OsPackageChange {
+			change: aidash_domain::PackageChangeKind::Installed,
+			manager: if i < 20 {
+				aidash_domain::OsPackageManager::Dpkg
+			} else {
+				aidash_domain::OsPackageManager::Apk
+			},
+			name: format!("pkg-{i}"),
+			previous: None,
+			version: Some("1.0.0".into()),
+			source: Some("deb.debian.org/debian bookworm/main".into()),
+			at: NOW,
+		})
+		.collect();
+	ws.record_packages(auth, changes, NOW).unwrap();
+	let task = ws.task(auth.task_id).unwrap();
+	assert_eq!(task.package_events.len(), 25);
+	let env = task.environment(auth.run_id).unwrap();
+	assert_eq!(env.os_packages.installed, 25);
+	assert_eq!(env.os_packages.recent.len(), 20);
+	assert_eq!(env.os_packages.recent[0].name, "pkg-5");
+
+	// Disk usage updates temporary_disk without emitting an activity row.
+	let activities_before_disk = ws.task(auth.task_id).unwrap().activities.len();
+	ws.record_disk_usage(auth, 8192, 2048, 1 << 20, NOW)
+		.unwrap();
+	assert_eq!(
+		ws.task(auth.task_id).unwrap().activities.len(),
+		activities_before_disk
+	);
+	assert_eq!(
+		ws.task(auth.task_id)
+			.unwrap()
+			.environment(auth.run_id)
+			.unwrap()
+			.temporary_disk
+			.as_ref()
+			.map(|d| (d.used_bytes, d.root_bytes)),
+		Some((8192, 2048))
+	);
+
+	// Unsaved change pins earliest timestamp and clears when a checkpoint commits.
+	let t1 = NOW + chrono::Duration::seconds(30);
+	let t2 = NOW + chrono::Duration::seconds(60);
+	ws.note_unsaved_change(auth, t1).unwrap();
+	ws.note_unsaved_change(auth, t2).unwrap();
+	assert_eq!(
+		ws.task(auth.task_id)
+			.unwrap()
+			.environment(auth.run_id)
+			.unwrap()
+			.save
+			.unsaved_since,
+		Some(t1)
+	);
+
+	let mut copy = record(auth, 1, 'a');
+	copy.excluded = vec!["node_modules/".into()];
+	let quota = 512 << 20;
+	ws.commit_checkpoint_with_quota(auth, copy.clone(), quota, t2)
+		.unwrap();
+	let activities_after_commit = ws.task(auth.task_id).unwrap().activities.len();
+	// Committing identical contents emits no duplicate CheckpointSaved activity.
+	let mut same = copy.clone();
+	same.id = Uuid::new_v4();
+	same.purpose = CheckpointPurpose::Periodic;
+	ws.commit_checkpoint_with_quota(auth, same.clone(), quota, t2)
+		.unwrap();
+	assert_eq!(
+		ws.task(auth.task_id).unwrap().activities.len(),
+		activities_after_commit
+	);
+
+	// Enriched recovery populates Pod replacement, image change, package count, and rebuild_needed.
+	let t3 = NOW + chrono::Duration::seconds(120);
+	ws.leave(auth, aidash_domain::task::Leave::Yield, t3)
+		.unwrap();
+	let next = ws
+		.acquire(
+			auth.task_id,
+			auth.run_id,
+			"w2",
+			chrono::Duration::hours(1),
+			t3,
+		)
+		.unwrap();
+	let report = ws
+		.recover_scratch_with_facts(
+			next,
+			Some(same.id),
+			1,
+			true,
+			Some("out_of_memory".into()),
+			Some("ghcr.io/aidash/base@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+			quota,
+			t3,
+		)
+		.unwrap()
+		.unwrap();
+	assert!(report.pod_replaced);
+	assert_eq!(
+		report.pod_replacement_reason.as_deref(),
+		Some("out_of_memory")
+	);
+	assert_eq!(report.os_packages_changed, 25);
+	assert!(report.rebuild_needed);
+
+	let details = ws.recovery_details_with_quota(next, quota, t3).unwrap();
+	assert_eq!(details.excluded, vec!["node_modules/"]);
+	assert_eq!(details.environment.storage.quota_bytes, quota);
+	assert!(details.recovery.as_ref().is_some_and(|r| r.rebuild_needed));
+
+	// R2-L2: Deduplicated Periodic checkpoint with same digest keeps Step purpose in environment.
+	let t4 = t3 + chrono::Duration::seconds(10);
+	let periodic_same = CheckpointRecord {
+		id: Uuid::new_v4(),
+		purpose: CheckpointPurpose::Periodic,
+		through_step: 1,
+		generation: next.generation,
+		sha256: same.sha256.clone(),
+		bytes: same.bytes,
+		archive: same.archive.clone(),
+		excluded: same.excluded.clone(),
+		excluded_more: 0,
+		saved_at: t4,
+	};
+	ws.commit_checkpoint_with_quota(next, periodic_same, quota, t4)
+		.unwrap();
+	let env_after_periodic = ws
+		.task(next.task_id)
+		.unwrap()
+		.environment(next.run_id)
+		.unwrap();
+	assert_eq!(
+		env_after_periodic.checkpoint.as_ref().unwrap().purpose,
+		CheckpointPurpose::Step
+	);
+
+	// R2-M7: After committing a newer checkpoint B, a subsequent Pod replacement must
+	// construct a fresh RecoveryReport from B instead of cloning A's stale recovery report.
+	let t5 = t4 + chrono::Duration::seconds(10);
+	let b = CheckpointRecord {
+		id: Uuid::new_v4(),
+		purpose: CheckpointPurpose::Step,
+		through_step: 5,
+		generation: next.generation,
+		sha256: "b".repeat(64),
+		bytes: 8_192,
+		archive: StoredArchive {
+			sha256: "c".repeat(64),
+			generation: 3,
+			size: 2_048,
+		},
+		excluded: vec!["target/".into()],
+		excluded_more: 0,
+		saved_at: t5,
+	};
+	ws.commit_checkpoint_with_quota(next, b.clone(), quota, t5)
+		.unwrap();
+	let (replaced_report, _) = ws
+		.note_pod_replaced(
+			next,
+			"pod_lost".into(),
+			"",
+			t5 + chrono::Duration::seconds(5),
+		)
+		.unwrap();
+	assert!(replaced_report.pod_replaced);
+	assert!(!replaced_report.fallback_used);
+	assert_eq!(
+		replaced_report.checkpoint.as_ref().unwrap().saved_at,
+		b.saved_at
+	);
+	assert_eq!(
+		replaced_report.checkpoint.as_ref().unwrap().excluded,
+		vec!["target/"]
+	);
+}
+
+#[test]
+fn recovery_rebuilds_checkpoint_and_storage_on_fallback_or_loss_and_carries_unsaved_since() {
+	let t0 = Utc::now();
+	let (mut ws, leases) = participants(1, t0);
+	let auth = leases[0];
+	let quota = 1024 * 1024 * 1024;
+
+	let c1 = CheckpointRecord {
+		id: Uuid::new_v4(),
+		purpose: CheckpointPurpose::Step,
+		through_step: 1,
+		generation: auth.generation,
+		sha256: "1".repeat(64),
+		bytes: 1_000,
+		archive: StoredArchive {
+			sha256: "a".repeat(64),
+			size: 400,
+			generation: 2,
+		},
+		saved_at: t0,
+		excluded: Vec::new(),
+		excluded_more: 0,
+	};
+	let t1 = t0 + Duration::minutes(1);
+	let c2 = CheckpointRecord {
+		id: Uuid::new_v4(),
+		purpose: CheckpointPurpose::Step,
+		through_step: 2,
+		generation: auth.generation,
+		sha256: "2".repeat(64),
+		bytes: 5_000,
+		archive: StoredArchive {
+			sha256: "b".repeat(64),
+			size: 2_000,
+			generation: 3,
+		},
+		saved_at: t1,
+		excluded: Vec::new(),
+		excluded_more: 0,
+	};
+	ws.commit_checkpoint_with_quota(auth, c1.clone(), quota, t0)
+		.unwrap();
+	ws.commit_checkpoint_with_quota(auth, c2.clone(), quota, t1)
+		.unwrap();
+
+	// Mark deferred periodic unsaved change without any save failure (M3).
+	let t2 = t1 + Duration::seconds(45);
+	ws.note_unsaved_change(auth, t2).unwrap();
+	assert_eq!(
+		ws.task(auth.task_id)
+			.unwrap()
+			.environment(auth.run_id)
+			.unwrap()
+			.save
+			.unsaved_since,
+		Some(t2)
+	);
+
+	// Fallback to c1 (c2 corrupt): env.checkpoint must revert to c1 and storage drop to 400 (M4),
+	// while unsaved_since is carried into RecoveryReport (M3).
+	ws.leave(auth, Leave::Yield, t2).unwrap();
+	let next = ws
+		.acquire(
+			auth.task_id,
+			auth.run_id,
+			"w2",
+			Duration::minutes(5),
+			t2 + Duration::seconds(1),
+		)
+		.unwrap();
+	let report = ws
+		.recover_scratch(next, Some(c1.id), 2, t2 + Duration::seconds(2))
+		.unwrap()
+		.unwrap();
+	assert!(report.fallback_used);
+	assert!(report.has_gap());
+	assert_eq!(report.unsaved_since, Some(t2));
+	let env = ws
+		.task(next.task_id)
+		.unwrap()
+		.environment(next.run_id)
+		.unwrap();
+	assert_eq!(env.checkpoint.as_ref().map(|c| c.saved_at), Some(t0));
+	assert_eq!(env.checkpoint.as_ref().map(|c| c.bytes), Some(1_000));
+	assert_eq!(env.storage.used_bytes, 400);
+
+	// Lose all checkpoints (intact = None): env.checkpoint becomes None and used_bytes becomes 0 (M4).
+	let t3 = t2 + Duration::seconds(10);
+	ws.leave(next, Leave::Yield, t3).unwrap();
+	let third = ws
+		.acquire(
+			next.task_id,
+			next.run_id,
+			"w3",
+			Duration::minutes(5),
+			t3 + Duration::seconds(1),
+		)
+		.unwrap();
+	let lost = ws
+		.recover_scratch(third, None, 2, t3 + Duration::seconds(2))
+		.unwrap()
+		.unwrap();
+	assert!(lost.checkpoint.is_none());
+	let env = ws
+		.task(third.task_id)
+		.unwrap()
+		.environment(third.run_id)
+		.unwrap();
+	assert!(env.checkpoint.is_none());
+	assert_eq!(env.storage.used_bytes, 0);
+
+	// Mid-lease Pod replacement updates RecoveryReport and RunEnvironment (M5).
+	let t4 = t3 + Duration::seconds(20);
+	let (replaced, _) = ws
+		.note_pod_replaced(
+			third,
+			"pod_lost".into(),
+			"ghcr.io/aidash/base@sha256:2222",
+			t4,
+		)
+		.unwrap();
+	assert!(replaced.pod_replaced);
+	assert_eq!(replaced.pod_replacement_reason.as_deref(), Some("pod_lost"));
+	let details = ws.recovery_details(third, t4).unwrap();
+	assert!(details.recovery.as_ref().is_some_and(|r| r.pod_replaced));
+}
+
+#[test]
+fn record_pod_packages_is_idempotent_per_observation_id_and_rejects_stale_revisions() {
+	let t0 = Utc::now();
+	let (mut ws, leases) = participants(1, t0);
+	let auth = leases[0];
+
+	let init_obs = Uuid::new_v4();
+	let init_baseline = crate::coordination::PodPackageBaseline {
+		pod_generation: 1,
+		revision: 0,
+		last_observation_id: None,
+		snapshot_gz_b64: "init".into(),
+	};
+	let rev1 = ws
+		.record_pod_packages(auth, None, init_obs, init_baseline.clone(), Vec::new(), t0)
+		.unwrap();
+	assert_eq!(rev1, 1);
+	// Replaying the initial baseline commit with the same observation_id is a no-op.
+	assert_eq!(
+		ws.record_pod_packages(auth, None, init_obs, init_baseline, Vec::new(), t0)
+			.unwrap(),
+		1
+	);
+
+	let install_obs = Uuid::new_v4();
+	let change = aidash_domain::OsPackageChange {
+		change: aidash_domain::PackageChangeKind::Installed,
+		manager: aidash_domain::OsPackageManager::Dpkg,
+		name: "jq".into(),
+		previous: None,
+		version: Some("1.7-1".into()),
+		source: Some("deb.debian.org/debian bookworm/main".into()),
+		at: t0,
+	};
+	let after_baseline = crate::coordination::PodPackageBaseline {
+		pod_generation: 1,
+		revision: 0,
+		last_observation_id: None,
+		snapshot_gz_b64: "after-jq".into(),
+	};
+	let rev2 = ws
+		.record_pod_packages(
+			auth,
+			Some(rev1),
+			install_obs,
+			after_baseline.clone(),
+			vec![change.clone()],
+			t0,
+		)
+		.unwrap();
+	assert_eq!(rev2, 2);
+	let activities_after = ws.task(auth.task_id).unwrap().activities.len();
+	assert_eq!(ws.task(auth.task_id).unwrap().package_events.len(), 1);
+	assert_eq!(
+		ws.task(auth.task_id)
+			.unwrap()
+			.environment(auth.run_id)
+			.unwrap()
+			.os_packages
+			.installed,
+		1
+	);
+
+	// R3-M4: Retrying the same observation_id after a lost DB commit response must NOT
+	// duplicate package_events, activities, or os_packages counters.
+	let replayed = ws
+		.record_pod_packages(
+			auth,
+			Some(rev1),
+			install_obs,
+			after_baseline.clone(),
+			vec![change.clone()],
+			t0,
+		)
+		.unwrap();
+	assert_eq!(replayed, 2);
+	assert_eq!(ws.task(auth.task_id).unwrap().package_events.len(), 1);
+	assert_eq!(
+		ws.task(auth.task_id).unwrap().activities.len(),
+		activities_after
+	);
+	assert_eq!(
+		ws.task(auth.task_id)
+			.unwrap()
+			.environment(auth.run_id)
+			.unwrap()
+			.os_packages
+			.installed,
+		1
+	);
+
+	// A different observation_id with stale expected_revision is rejected with Conflict.
+	let err = ws
+		.record_pod_packages(
+			auth,
+			Some(rev1),
+			Uuid::new_v4(),
+			after_baseline,
+			vec![change],
+			t0,
+		)
+		.unwrap_err();
+	assert!(matches!(err, Error::Conflict(_)));
+}

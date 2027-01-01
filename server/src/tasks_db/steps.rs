@@ -156,6 +156,23 @@ pub(super) async fn save(tx: &mut Tx, old: Option<&TaskState>, s: &TaskState) ->
 	for content in &s.activity_contents {
 		keep(tx, s, content).await?;
 	}
+	for (run_id, change) in &s.package_events {
+		RunPackageEvents {
+			id: Uuid::now_v7(),
+			workspace_id: s.task.workspace_id.get(),
+			task_id: s.task.id.get(),
+			run_id: run_id.get(),
+			change: change.change.to_string(),
+			manager: change.manager.to_string(),
+			package_name: change.name.clone(),
+			previous_version: change.previous.clone(),
+			version: change.version.clone(),
+			source: change.source.clone(),
+			recorded_at: crate::database::postgres_timestamp(change.at),
+		}
+		.add(tx)
+		.await?;
+	}
 	let withdrawn: Vec<_> = s
 		.withdrawn
 		.iter()

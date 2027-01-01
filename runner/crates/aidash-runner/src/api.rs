@@ -21,18 +21,19 @@ use aidash_runner_protocol::{
 	task::{
 		Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, BrowserRequest,
 		Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus, ClearThread, Cleared,
-		Deleted, EnsurePod, ExpandRequest, ExpandResponse, LayerRelease, McpReply, ObservationPoll,
-		OperationRequest, PackageInventoryResponse, PackagesRequest, PodEnded, PodLifecycle,
-		PodRenewed, PodSuspended, PodsRetired, PoolRequest, PoolResponse, Prune, PruneChunk,
-		Quiesce, Quiescent, RefuseCommand, Released, RenewPod, RetirePods, RunRequest,
-		ScratchArchiveFacts, ScratchArchiveReadRequest, ScratchArchiveWriteRequest,
-		ScratchArchiveWritten, ScratchFingerprint, ScratchFingerprintRequest, SnapshotRequest,
-		SpaceRequest, StopRun, Stopped, StorageCapacity, SuspendPod, SystemReset, TaskRequest,
-		ThreadWipeProbe, Usage, ViewerHeartbeat,
+		Deleted, EnsurePod, ExpandRequest, ExpandResponse, LayerRelease,
+		MAX_ARCHIVE_FACTS_HEADER_BYTES, McpReply, ObservationPoll, OperationRequest,
+		PackageInventoryResponse, PackagesRequest, PodEnded, PodLifecycle, PodRenewed,
+		PodSuspended, PodsRetired, PoolRequest, PoolResponse, Prune, PruneChunk, Quiesce,
+		Quiescent, RefuseCommand, Released, RenewPod, RetirePods, RunRequest, ScratchArchiveFacts,
+		ScratchArchiveReadRequest, ScratchArchiveWriteRequest, ScratchArchiveWritten,
+		ScratchFingerprint, ScratchFingerprintRequest, SnapshotRequest, SpaceRequest, StopRun,
+		Stopped, StorageCapacity, SuspendPod, SystemReset, TaskRequest, ThreadWipeProbe, Usage,
+		ViewerHeartbeat,
 	},
 };
 use axum::{
-	Json, RequestExt, Router,
+	Json, Router,
 	body::{Body, Bytes},
 	extract::{DefaultBodyLimit, Path, Query, Request, State},
 	http::{StatusCode, header::CONTENT_TYPE, request::Parts},
@@ -49,8 +50,6 @@ const BODY_LIMIT: usize = 8192;
 const PURGE_BODY_LIMIT: usize = 512;
 /// One request of a resumable upload.
 const BLOB_LIMIT: usize = 16 << 20;
-/// Allow gzip framing and tar headers above the default 1 GiB content quota.
-const SCRATCH_BODY_LIMIT: usize = 2 << 30;
 /// One 4 MiB input chunk in Base64 (5.34 MiB) and its manifest, or the message
 /// of one MCP or browser call.
 const CHUNK_BODY_LIMIT: usize = 6 << 20;
@@ -490,7 +489,14 @@ async fn scratch_archive(
 		let (facts, gzip) = p
 			.scratch_archive(uuid(&task)?, parse_within(BODY_LIMIT, &body)?)
 			.await?;
-		let encoded = STANDARD.encode(serde_json::to_vec(&facts).map_err(|_| unavailable())?);
+		let raw = serde_json::to_vec(&facts).map_err(|_| unavailable())?;
+		if raw.len() > MAX_ARCHIVE_FACTS_HEADER_BYTES {
+			return Err(unavailable());
+		}
+		let encoded = STANDARD.encode(&raw);
+		if encoded.len() > MAX_ARCHIVE_FACTS_HEADER_BYTES * 2 {
+			return Err(unavailable());
+		}
 		Ok::<_, crate::Failure>((
 			[
 				("content-type", "application/gzip".to_owned()),
@@ -522,7 +528,7 @@ async fn scratch_restore(
 	let envelope = Bytes::from(STANDARD.decode(encoded.as_bytes()).map_err(|_| bad())?);
 	let call = parse_within(BODY_LIMIT, &envelope)?;
 	let result = p
-		.scratch_restore(uuid(&task)?, call, request.into_limited_body())
+		.scratch_restore(uuid(&task)?, call, request.into_body())
 		.await;
 	Ok(answer(&envelope, result))
 }
@@ -567,7 +573,9 @@ pub(crate) fn task_layers(plane: TaskLayers) -> Router<Plane> {
 		.route("/v3/tasks/{task}/scratch/archive", post(scratch_archive))
 		.route(
 			"/v3/tasks/{task}/scratch/archive",
-			put(scratch_restore).layer(DefaultBodyLimit::max(SCRATCH_BODY_LIMIT)),
+			// Streaming byte limit is enforced dynamically against Pod storage capacity
+			// and request quota_bytes inside `Bound::scratch_restore` (ADR 0295 R2-M4).
+			put(scratch_restore).layer(DefaultBodyLimit::disable()),
 		)
 		.route(
 			"/v3/tasks/{task}/packages",

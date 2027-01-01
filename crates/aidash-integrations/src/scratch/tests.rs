@@ -885,3 +885,613 @@ async fn failed_loose_delete_refuses_new_upload_and_ended_run_cleans_up_in_fligh
 	})
 	.await;
 }
+
+#[tokio::test]
+async fn publish_pod_archive_verifies_digest_deduplicates_and_rejects_tampered_facts() {
+	let disk = tempfile::tempdir().unwrap();
+	let pod_tree = tempfile::tempdir().unwrap();
+	fs::write(pod_tree.path().join("hello.txt"), "from pod").unwrap();
+	fs::create_dir_all(pod_tree.path().join(".git")).unwrap();
+	fs::write(pod_tree.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+	let (state, leases) = participants(1, Utc::now());
+	let auth = leases[0];
+	let repository = Arc::new(MemoryRepository::new(state));
+	let blobs = Arc::new(MemoryBlobStore::default());
+	let store = pod(&repository, &blobs, &disk);
+
+	OutsideTx::test_root(async |outside| {
+		store.mount(outside, auth, None).await.unwrap();
+		let spool1 = store
+			.prepare_pod_archive_spool(outside, auth)
+			.await
+			.unwrap();
+		let spool1_path = spool1.path().to_path_buf();
+		let mut out = Measured {
+			output: BufWriter::new(File::create(spool1.path()).unwrap()),
+			hash: Sha256::new(),
+			size: 0,
+		};
+		let written = archive::write(pod_tree.path(), &Options::work(QUOTA), &mut out).unwrap();
+		drop(out.output);
+		let compressed_sha256 = format!("{:x}", out.hash.finalize());
+		let compressed_bytes = out.size;
+		let facts = aidash_runner_protocol::task::ScratchArchiveFacts {
+			sha256: written.sha256.clone(),
+			bytes: written.bytes,
+			fingerprint: written.fingerprint.clone(),
+			excluded: written.excluded.clone(),
+			excluded_more: written.excluded_more,
+		};
+
+		// Tampered sha256 in header must be refused and the pending spool removed.
+		let mut bad_facts = facts.clone();
+		bad_facts.sha256 = "0".repeat(64);
+		let bad = store
+			.publish_pod_archive(
+				outside,
+				auth,
+				1,
+				CheckpointPurpose::Periodic,
+				spool1,
+				crate::runner::DownloadedArchive {
+					facts: bad_facts,
+					compressed_bytes,
+					compressed_sha256: compressed_sha256.clone(),
+				},
+			)
+			.await;
+		assert!(bad.is_err());
+		assert!(!spool1_path.exists());
+
+		// Dropping an unused SpoolPath removes its file immediately (M7 RAII cancellation safety).
+		let dropped = store
+			.prepare_pod_archive_spool(outside, auth)
+			.await
+			.unwrap();
+		let dropped_path = dropped.path().to_path_buf();
+		fs::write(&dropped_path, b"partial-download").unwrap();
+		assert!(dropped_path.exists());
+		drop(dropped);
+		assert!(!dropped_path.exists());
+
+		// Legitimate archive verifies, uploads to BlobStore, and commits cleanly.
+		let spool2 = store
+			.prepare_pod_archive_spool(outside, auth)
+			.await
+			.unwrap();
+		let mut out2 = Measured {
+			output: BufWriter::new(File::create(spool2.path()).unwrap()),
+			hash: Sha256::new(),
+			size: 0,
+		};
+		archive::write(pod_tree.path(), &Options::work(QUOTA), &mut out2).unwrap();
+		drop(out2.output);
+		let record = store
+			.publish_pod_archive(
+				outside,
+				auth,
+				1,
+				CheckpointPurpose::Periodic,
+				spool2,
+				crate::runner::DownloadedArchive {
+					facts: facts.clone(),
+					compressed_bytes: out2.size,
+					compressed_sha256: format!("{:x}", out2.hash.finalize()),
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(record.purpose, CheckpointPurpose::Periodic);
+		assert_eq!(record.sha256, written.sha256);
+		let committed = record.clone();
+		repository
+			.transact(outside, auth.workspace_id, move |state, now| {
+				state.commit_checkpoint(auth, record, now)
+			})
+			.await
+			.unwrap();
+
+		// Identical content reuses the newest archive without re-uploading a new generation.
+		let spool3 = store
+			.prepare_pod_archive_spool(outside, auth)
+			.await
+			.unwrap();
+		let spool3_path = spool3.path().to_path_buf();
+		let mut out3 = Measured {
+			output: BufWriter::new(File::create(spool3.path()).unwrap()),
+			hash: Sha256::new(),
+			size: 0,
+		};
+		archive::write(pod_tree.path(), &Options::work(QUOTA), &mut out3).unwrap();
+		drop(out3.output);
+		let deduped = store
+			.publish_pod_archive(
+				outside,
+				auth,
+				1,
+				CheckpointPurpose::Periodic,
+				spool3,
+				crate::runner::DownloadedArchive {
+					facts,
+					compressed_bytes: out3.size,
+					compressed_sha256: format!("{:x}", out3.hash.finalize()),
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(deduped.archive, committed.archive);
+		assert!(!spool3_path.exists());
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn live_pod_archive_round_trip_preserves_git_symlinks_modes_node_modules_and_aidash() {
+	let disk = tempfile::tempdir().unwrap();
+	let (state, leases) = participants(1, Utc::now());
+	let auth = leases[0];
+	let repository = Arc::new(MemoryRepository::new(state));
+	let blobs = Arc::new(MemoryBlobStore::default());
+	let store = pod(&repository, &blobs, &disk);
+
+	OutsideTx::test_root(async |outside| {
+		store.mount(outside, auth, None).await.unwrap();
+		let live = store.volume(outside, auth).await.unwrap();
+		// Empty live tree (only Worker-private `.aidash`) packs to None.
+		fs::create_dir_all(live.join(".aidash/plugin-data")).unwrap();
+		fs::write(live.join(".aidash/plugin-data/state"), b"keep-me").unwrap();
+		assert!(
+			store
+				.pack_live_for_pod(outside, auth, QUOTA)
+				.await
+				.unwrap()
+				.is_none()
+		);
+
+		// Populate `.git` hook (0o755), symlink, `node_modules/`, and broken `.archiveignore`.
+		fs::create_dir_all(live.join(".git/hooks")).unwrap();
+		fs::write(live.join(".git/hooks/pre-commit"), b"#!/bin/sh\n").unwrap();
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::{PermissionsExt, symlink};
+			fs::set_permissions(
+				live.join(".git/hooks/pre-commit"),
+				fs::Permissions::from_mode(0o755),
+			)
+			.unwrap();
+			symlink("node_modules/pkg/index.js", live.join("entry")).unwrap();
+			symlink("stale-target", live.join("stale-link")).unwrap();
+		}
+		fs::create_dir_all(live.join("node_modules/pkg")).unwrap();
+		fs::write(live.join("node_modules/pkg/index.js"), b"v1").unwrap();
+		fs::write(live.join(".archiveignore"), b"[broken\n").unwrap();
+
+		let upload_spool = store
+			.pack_live_for_pod(outside, auth, QUOTA)
+			.await
+			.unwrap()
+			.expect("non-empty live volume packs");
+		let pod_work = tempfile::tempdir().unwrap();
+		let upload_file = File::open(upload_spool.path()).unwrap();
+		archive::read(upload_file, pod_work.path(), &Options::raw(QUOTA)).unwrap();
+		drop(upload_spool);
+		assert!(!pod_work.path().join(".aidash").exists());
+		assert_eq!(
+			fs::read(pod_work.path().join("node_modules/pkg/index.js")).unwrap(),
+			b"v1"
+		);
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			assert_eq!(
+				fs::metadata(pod_work.path().join(".git/hooks/pre-commit"))
+					.unwrap()
+					.permissions()
+					.mode() & 0o777,
+				0o755
+			);
+			assert_eq!(
+				fs::read_link(pod_work.path().join("entry")).unwrap(),
+				Path::new("node_modules/pkg/index.js")
+			);
+		}
+
+		// Simulate Pod deleting `stale-link` and updating `node_modules/pkg/index.js`.
+		#[cfg(unix)]
+		fs::remove_file(pod_work.path().join("stale-link")).unwrap();
+		fs::write(pod_work.path().join("node_modules/pkg/index.js"), b"v2").unwrap();
+
+		let sync_spool = store.prepare_pod_sync_spool(outside, auth).await.unwrap();
+		let sync_path = sync_spool.path().to_path_buf();
+		let mut sync_file = BufWriter::new(File::create(sync_spool.path()).unwrap());
+		let written =
+			archive::write(pod_work.path(), &Options::raw(QUOTA), &mut sync_file).unwrap();
+		drop(sync_file);
+
+		store
+			.replace_live_from_archive(outside, auth, sync_spool, written.sha256, QUOTA)
+			.await
+			.unwrap();
+		assert!(!sync_path.exists());
+		let live = store.volume(outside, auth).await.unwrap();
+		assert_eq!(
+			fs::read(live.join("node_modules/pkg/index.js")).unwrap(),
+			b"v2"
+		);
+		assert!(live.join("stale-link").symlink_metadata().is_err());
+		assert_eq!(
+			fs::read(live.join(".aidash/plugin-data/state")).unwrap(),
+			b"keep-me"
+		);
+
+		// R3-M2: Packing over max_bytes returns typed SaveError::Refused(QuotaExceeded).
+		let err = store.pack_live_for_pod(outside, auth, 1).await.unwrap_err();
+		assert!(
+			matches!(
+				err,
+				aidash_harness::recovery::SaveError::Refused(
+					aidash_domain::SaveFailureKind::QuotaExceeded { .. }
+				)
+			),
+			"expected typed QuotaExceeded refusal, got {err:?}"
+		);
+
+		// R3-H1: remount_from_checkpoint replaces stale live mirror with a verified newer
+		// checkpoint while preserving Worker-private `.aidash/`.
+		let newer_tree = tempfile::tempdir().unwrap();
+		fs::write(newer_tree.path().join("fresh.txt"), b"from-periodic").unwrap();
+		let spool = store
+			.prepare_pod_archive_spool(outside, auth)
+			.await
+			.unwrap();
+		let mut out = Measured {
+			output: BufWriter::new(File::create(spool.path()).unwrap()),
+			hash: Sha256::new(),
+			size: 0,
+		};
+		let written = archive::write(newer_tree.path(), &Options::work(QUOTA), &mut out).unwrap();
+		drop(out.output);
+		let facts = aidash_runner_protocol::task::ScratchArchiveFacts {
+			sha256: written.sha256,
+			fingerprint: written.fingerprint,
+			bytes: written.bytes,
+			excluded: written.excluded,
+			excluded_more: written.excluded_more,
+		};
+		let periodic = store
+			.publish_pod_archive(
+				outside,
+				auth,
+				2,
+				CheckpointPurpose::Periodic,
+				spool,
+				crate::runner::DownloadedArchive {
+					facts,
+					compressed_bytes: out.size,
+					compressed_sha256: format!("{:x}", out.hash.finalize()),
+				},
+			)
+			.await
+			.unwrap();
+		store
+			.remount_from_checkpoint(outside, auth, Some(&periodic))
+			.await
+			.unwrap();
+		let live = store.volume(outside, auth).await.unwrap();
+		assert_eq!(fs::read(live.join("fresh.txt")).unwrap(), b"from-periodic");
+		assert!(!live.join("node_modules/pkg/index.js").exists());
+		assert_eq!(
+			fs::read(live.join(".aidash/plugin-data/state")).unwrap(),
+			b"keep-me"
+		);
+
+		// R4-H2: publish_pod_archive_merging_dirty merges pending local Agent edits on top of
+		// a downloaded Pod archive and overlay_archive_into_live preserves skip_paths.
+		fs::write(live.join("fresh.txt"), b"edited-by-agent").unwrap();
+		fs::write(live.join("new_agent.txt"), b"brand-new").unwrap();
+		let spool2 = store
+			.prepare_pod_archive_spool(outside, auth)
+			.await
+			.unwrap();
+		let mut out2 = Measured {
+			output: BufWriter::new(File::create(spool2.path()).unwrap()),
+			hash: Sha256::new(),
+			size: 0,
+		};
+		let written2 = archive::write(newer_tree.path(), &Options::work(QUOTA), &mut out2).unwrap();
+		drop(out2.output);
+		// R6-H1: Pre-existing excluded files (`env/existing.txt`) and newly edited excluded
+		// working files (`env/input.txt`) MUST remain readable in `live` after a merged save,
+		// while non-excluded files deleted on the Pod (`stale_deleted.txt`) are removed.
+		fs::create_dir_all(live.join("env")).unwrap();
+		fs::write(live.join("env/existing.txt"), b"keep-existing-env").unwrap();
+		fs::write(live.join("env/input.txt"), b"agent-env-input").unwrap();
+		fs::write(live.join("stale_deleted.txt"), b"deleted-on-pod").unwrap();
+
+		let facts2 = aidash_runner_protocol::task::ScratchArchiveFacts {
+			sha256: written2.sha256,
+			fingerprint: written2.fingerprint,
+			bytes: written2.bytes,
+			excluded: vec!["node_modules/".to_owned()],
+			excluded_more: 2,
+		};
+		let dirty = std::collections::BTreeSet::from([
+			"fresh.txt".to_owned(),
+			"new_agent.txt".to_owned(),
+			"env/input.txt".to_owned(),
+		]);
+		let merged = store
+			.publish_pod_archive_merging_dirty(
+				outside,
+				auth,
+				3,
+				CheckpointPurpose::Release,
+				spool2,
+				crate::runner::DownloadedArchive {
+					facts: facts2,
+					compressed_bytes: out2.size,
+					compressed_sha256: format!("{:x}", out2.hash.finalize()),
+				},
+				dirty.clone(),
+				false,
+			)
+			.await
+			.unwrap();
+		// R5-H3: Merging dirty edits over a filtered Pod archive MUST preserve the Pod's
+		// original `excluded` list and `excluded_more` count (and include newly excluded `env/`).
+		assert_eq!(
+			merged.excluded,
+			vec!["env/".to_owned(), "node_modules/".to_owned()]
+		);
+		assert_eq!(merged.excluded_more, 2);
+		// R6-H1: Live mirror MUST keep unfiltered working files (`env/existing.txt`, `env/input.txt`)
+		// and Agent edits while dropping non-excluded Pod deletions (`stale_deleted.txt`).
+		assert_eq!(
+			fs::read(live.join("env/existing.txt")).unwrap(),
+			b"keep-existing-env"
+		);
+		assert_eq!(
+			fs::read(live.join("env/input.txt")).unwrap(),
+			b"agent-env-input"
+		);
+		assert!(!live.join("stale_deleted.txt").exists());
+		// Verify overlay_archive_into_live skips dirty paths even when overlaying an older record.
+		store
+			.overlay_archive_into_live(outside, auth, &periodic, dirty)
+			.await
+			.unwrap();
+		assert_eq!(
+			fs::read(live.join("fresh.txt")).unwrap(),
+			b"edited-by-agent"
+		);
+		assert_eq!(fs::read(live.join("new_agent.txt")).unwrap(), b"brand-new");
+		// Verify the published archive contains BOTH the Pod file update and new_agent.txt.
+		let unpacked = tempfile::tempdir().unwrap();
+		let cached_file = File::open(
+			store
+				.directory(
+					repository
+						.read_workspace(outside, auth.workspace_id, move |state, now| {
+							Ok(state.admit(auth, now)?.scratch_space(&auth, now)?)
+						})
+						.await
+						.unwrap(),
+				)
+				.join("archives")
+				.join(&merged.archive.sha256),
+		)
+		.unwrap();
+		archive::read(cached_file, unpacked.path(), &Options::work(QUOTA)).unwrap();
+		assert_eq!(
+			fs::read(unpacked.path().join("fresh.txt")).unwrap(),
+			b"edited-by-agent"
+		);
+		assert_eq!(
+			fs::read(unpacked.path().join("new_agent.txt")).unwrap(),
+			b"brand-new"
+		);
+
+		// R6-H3: An I/O error reading a dirty edit (e.g., EACCES on parent dir or non-file) MUST
+		// fail the save instead of silently dropping the edit and keeping stale Pod contents.
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let locked_dir = live.join("locked_dirty");
+			fs::create_dir_all(&locked_dir).unwrap();
+			fs::write(locked_dir.join("edit.txt"), b"cannot-skip").unwrap();
+			fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+			let spool_err = store
+				.prepare_pod_archive_spool(outside, auth)
+				.await
+				.unwrap();
+			let mut out_err = Measured {
+				output: BufWriter::new(File::create_new(spool_err.path()).unwrap()),
+				hash: Sha256::new(),
+				size: 0,
+			};
+			let written_err =
+				archive::write(newer_tree.path(), &Options::work(QUOTA), &mut out_err).unwrap();
+			drop(out_err.output);
+			let err_res = store
+				.publish_pod_archive_merging_dirty(
+					outside,
+					auth,
+					4,
+					CheckpointPurpose::Step,
+					spool_err,
+					crate::runner::DownloadedArchive {
+						facts: aidash_runner_protocol::task::ScratchArchiveFacts {
+							sha256: written_err.sha256,
+							fingerprint: written_err.fingerprint,
+							bytes: written_err.bytes,
+							excluded: Vec::new(),
+							excluded_more: 0,
+						},
+						compressed_bytes: out_err.size,
+						compressed_sha256: format!("{:x}", out_err.hash.finalize()),
+					},
+					std::collections::BTreeSet::from(["locked_dirty/edit.txt".to_owned()]),
+					false,
+				)
+				.await;
+			fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+			let _ = fs::remove_dir_all(&locked_dir);
+			assert!(
+				err_res.is_err(),
+				"R6-H3: I/O error reading dirty file must fail save rather than skipping"
+			);
+		}
+
+		// R5-H3: When `.archiveignore` is modified to re-include `!node_modules/`, merging over
+		// an unfiltered Pod archive (`source_unfiltered = true`) keeps `node_modules/pkg.js` and
+		// recomputes `excluded` against the full tree.
+		let raw_tree = tempfile::tempdir().unwrap();
+		fs::create_dir_all(raw_tree.path().join("node_modules")).unwrap();
+		fs::write(raw_tree.path().join("node_modules/pkg.js"), b"export 1;").unwrap();
+		fs::write(raw_tree.path().join("app.txt"), b"v1").unwrap();
+		fs::write(live.join(".archiveignore"), b"!node_modules/\n").unwrap();
+		let spool3 = store
+			.prepare_pod_archive_spool(outside, auth)
+			.await
+			.unwrap();
+		let mut out3 = Measured {
+			output: BufWriter::new(File::create_new(spool3.path()).unwrap()),
+			hash: Sha256::new(),
+			size: 0,
+		};
+		let written3 = archive::write(raw_tree.path(), &Options::raw(QUOTA), &mut out3).unwrap();
+		drop(out3.output);
+		let facts3 = aidash_runner_protocol::task::ScratchArchiveFacts {
+			sha256: written3.sha256,
+			fingerprint: written3.fingerprint,
+			bytes: written3.bytes,
+			excluded: Vec::new(),
+			excluded_more: 0,
+		};
+		let merged_rules = store
+			.publish_pod_archive_merging_dirty(
+				outside,
+				auth,
+				4,
+				CheckpointPurpose::Release,
+				spool3,
+				crate::runner::DownloadedArchive {
+					facts: facts3,
+					compressed_bytes: out3.size,
+					compressed_sha256: format!("{:x}", out3.hash.finalize()),
+				},
+				std::collections::BTreeSet::from([".archiveignore".to_owned()]),
+				true,
+			)
+			.await
+			.unwrap();
+		assert!(merged_rules.excluded.is_empty());
+		assert_eq!(merged_rules.excluded_more, 0);
+		let unpacked3 = tempfile::tempdir().unwrap();
+		let cached_file3 = File::open(
+			store
+				.directory(
+					repository
+						.read_workspace(outside, auth.workspace_id, move |state, now| {
+							Ok(state.admit(auth, now)?.scratch_space(&auth, now)?)
+						})
+						.await
+						.unwrap(),
+				)
+				.join("archives")
+				.join(&merged_rules.archive.sha256),
+		)
+		.unwrap();
+		archive::read(cached_file3, unpacked3.path(), &Options::work(QUOTA)).unwrap();
+		assert_eq!(
+			fs::read(unpacked3.path().join("node_modules/pkg.js")).unwrap(),
+			b"export 1;"
+		);
+
+		// R5-M3 (publish failure, rollback succeeds): `dest -> backup` succeeds, `temp -> dest`
+		// fails, `.aidash/` moves back to `backup`, and `backup -> dest` restores everything.
+		let swap_root = tempfile::tempdir().unwrap();
+		let swap_dest = swap_root.path().join("dest");
+		let swap_temp = swap_root.path().join("temp");
+		fs::create_dir_all(swap_dest.join(".aidash")).unwrap();
+		fs::create_dir_all(&swap_temp).unwrap();
+		fs::write(swap_dest.join(".aidash/meta"), b"keep-meta").unwrap();
+		fs::write(swap_dest.join("orig.txt"), b"original").unwrap();
+		fs::write(swap_temp.join("new.txt"), b"incoming").unwrap();
+		let fail_pub = swap_live_dir_with(
+			swap_root.path(),
+			&swap_dest,
+			&swap_temp,
+			|path| optional_symlink_metadata(path).map(|m| m.is_some()),
+			|_, _| Err(io::Error::other("injected publish rename failure")),
+			|from, to| fs::rename(from, to),
+		)
+		.unwrap_err();
+		assert!(!fail_pub.preserve_temp);
+		assert_eq!(fs::read(swap_dest.join("orig.txt")).unwrap(), b"original");
+		assert_eq!(
+			fs::read(swap_dest.join(".aidash/meta")).unwrap(),
+			b"keep-meta"
+		);
+
+		// R7-M1: Transient I/O error inspecting `backup/.aidash` MUST roll back `backup -> dest`
+		// and fail the swap rather than treating `.aidash/` as absent and deleting it with backup!
+		let fail_meta = swap_live_dir_with(
+			swap_root.path(),
+			&swap_dest,
+			&swap_temp,
+			|_| {
+				Err(io::Error::new(
+					io::ErrorKind::PermissionDenied,
+					"injected stat error",
+				))
+			},
+			|from, to| fs::rename(from, to),
+			|from, to| fs::rename(from, to),
+		)
+		.unwrap_err();
+		assert!(!fail_meta.preserve_temp);
+		assert_eq!(fail_meta.error.kind(), io::ErrorKind::PermissionDenied);
+		assert_eq!(fs::read(swap_dest.join("orig.txt")).unwrap(), b"original");
+		assert_eq!(
+			fs::read(swap_dest.join(".aidash/meta")).unwrap(),
+			b"keep-meta"
+		);
+
+		// R5-M3 (publish failure + `.aidash/` rollback failure): `preserve_temp` MUST be `true`
+		// so callers do NOT delete `temp` while `.aidash/` is still inside it.
+		let swap_root2 = tempfile::tempdir().unwrap();
+		let swap_dest2 = swap_root2.path().join("dest");
+		let swap_temp2 = swap_root2.path().join("temp");
+		fs::create_dir_all(swap_dest2.join(".aidash")).unwrap();
+		fs::create_dir_all(&swap_temp2).unwrap();
+		fs::write(swap_dest2.join(".aidash/meta"), b"precious-meta").unwrap();
+		fs::write(swap_dest2.join("orig.txt"), b"original").unwrap();
+		let fail_both = swap_live_dir_with(
+			swap_root2.path(),
+			&swap_dest2,
+			&swap_temp2,
+			|path| optional_symlink_metadata(path).map(|m| m.is_some()),
+			|_, _| Err(io::Error::other("injected publish failure")),
+			|_, _| Err(io::Error::other("injected aidash rollback failure")),
+		)
+		.unwrap_err();
+		assert!(fail_both.preserve_temp);
+		assert_eq!(
+			fs::read(swap_temp2.join(".aidash/meta")).unwrap(),
+			b"precious-meta"
+		);
+		let backups: Vec<_> = fs::read_dir(swap_root2.path())
+			.unwrap()
+			.filter_map(|e| e.ok())
+			.filter(|e| e.file_name().to_string_lossy().starts_with("backup-"))
+			.collect();
+		assert_eq!(backups.len(), 1);
+		assert_eq!(
+			fs::read(backups[0].path().join("orig.txt")).unwrap(),
+			b"original"
+		);
+	})
+	.await;
+}

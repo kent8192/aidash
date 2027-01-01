@@ -177,8 +177,8 @@ fn reuse_across_execution_generations_keeps_pod_generation_and_replaces_after_re
 	direct_lost.gone(PodReason::PodLost, at(23)).unwrap();
 	assert_eq!(direct_lost.reason, PodReason::PodLost);
 
-	// M4-1: Once already Releasing(OutOfMemory), stale PodLost in release() or gone()
-	// preserves OutOfMemory.
+	// M4-1 & R4-L1: Once already Releasing(OutOfMemory), stale PodLost or
+	// TerminationUnconfirmed in release(), replace(), or gone() preserves OutOfMemory.
 	let mut oom_pod = pod.clone();
 	oom_pod
 		.retired(
@@ -190,7 +190,18 @@ fn reuse_across_execution_generations_keeps_pod_generation_and_replaces_after_re
 		.unwrap();
 	oom_pod.release(PodReason::OutOfMemory, at(23));
 	oom_pod.release(PodReason::PodLost, at(24));
+	oom_pod.release(PodReason::TerminationUnconfirmed, at(24));
 	assert_eq!(oom_pod.reason, PodReason::OutOfMemory);
+	let mut oom_replaced = oom_pod.clone();
+	oom_replaced
+		.replace(
+			&gen2,
+			oom_replaced.pod_generation,
+			PodReason::TerminationUnconfirmed,
+			at(25),
+		)
+		.unwrap();
+	assert_eq!(oom_replaced.replaced_reason, Some(PodReason::OutOfMemory));
 	oom_pod.gone(PodReason::PodLost, at(25)).unwrap();
 	assert_eq!(oom_pod.reason, PodReason::OutOfMemory);
 
@@ -223,7 +234,8 @@ fn reuse_across_execution_generations_keeps_pod_generation_and_replaces_after_re
 	)
 	.unwrap();
 
-	// Gone -> attach creates pod_generation 4 with no retire_through needed.
+	// Gone -> attach creates pod_generation 4 with no retire_through needed,
+	// preserving the prior incarnation's OutOfMemory reason in replaced_reason across attach() and attached() (R3-L2).
 	pod.gone(PodReason::OutOfMemory, at(30)).unwrap();
 	assert_eq!(pod.state, RunPodState::Gone);
 	assert_eq!(pod.bound_execution_generation, None);
@@ -238,6 +250,19 @@ fn reuse_across_execution_generations_keeps_pod_generation_and_replaces_after_re
 	);
 	assert_eq!(pod.pod_generation.get(), 4);
 	assert_eq!(pod.replacements, 3);
+	assert_eq!(pod.reason, PodReason::Created);
+	assert_eq!(pod.replaced_reason, Some(PodReason::OutOfMemory));
+	pod.attached(
+		&gen3,
+		pod.pod_generation,
+		Some("uid-4".into()),
+		Some("node-b".into()),
+		false,
+		at(32),
+	)
+	.unwrap();
+	assert_eq!(pod.reason, PodReason::Created);
+	assert_eq!(pod.replaced_reason, Some(PodReason::OutOfMemory));
 }
 
 #[test]

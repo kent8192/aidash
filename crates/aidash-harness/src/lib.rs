@@ -18,7 +18,27 @@ pub mod execution;
 pub mod execution_pods;
 pub mod recovery;
 pub use execution::{Settings, Worker};
-pub use execution_pods::{ExecutionPods, NoopExecutionPods, PodLeave};
+pub use execution_pods::{ExecutionPods, NoopExecutionPods, PodLeave, PodRecoveryFacts};
+
+/// Compute the updated `harness.gap` JSON payload after a mid-lease Execution Pod
+/// replacement, preserving any earlier unacknowledged `"Last save failed"` advice (ADR 0295 M5).
+pub fn pod_replacement_gap(
+	existing: Option<&serde_json::Value>,
+	report: &aidash_domain::RecoveryReport,
+	role: aidash_domain::RunKind,
+) -> serde_json::Value {
+	let mut told = serde_json::json!({ "scratch_recovery": report.summary(role) });
+	if report.has_gap() || existing.is_some_and(|prior| prior["scratch_gap_detected"] == true) {
+		told["scratch_gap_detected"] = serde_json::json!(true);
+	}
+	if report.failure.is_none()
+		&& let Some(prior) = existing.and_then(|prior| prior["scratch_recovery"].as_str())
+		&& prior.contains("Last save failed")
+	{
+		told["prior_scratch_recovery"] = serde_json::json!(prior);
+	}
+	told
+}
 
 use aidash_application::{
 	OutsideTx, Result,
@@ -122,6 +142,11 @@ pub trait Runtime: Send + Sync {
 	/// Latest effective spare capacity, excluding occupied or draining Slots.
 	/// With none, a help request is kept as demand for the scheduler.
 	fn free_slots(&self) -> u64;
+
+	/// Deployment's configured checkpoint quota in bytes (`AIDASH_CHECKPOINT_QUOTA_BYTES`).
+	fn checkpoint_quota(&self) -> u64 {
+		aidash_domain::CheckpointPolicy::default().quota_bytes
+	}
 
 	/// Binds the provider's credentials and late usage callback to this attempt.
 	/// No model dispatch or effect is made here.

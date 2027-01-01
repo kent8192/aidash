@@ -9,7 +9,7 @@ use std::{collections::BTreeSet, fmt};
 use crate::{Error, Result};
 pub use ledger::{
 	CheckpointLedger, CheckpointPolicy, CheckpointPurpose, CheckpointRecord, RecoveryReport,
-	SaveFailure, SaveFailureKind, StoredArchive,
+	RestoredCheckpoint, SaveFailure, SaveFailureKind, StoredArchive,
 };
 pub use lifecycle::ScratchSpace;
 use serde::{Deserialize, Serialize};

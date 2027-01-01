@@ -78,13 +78,41 @@ pub async fn complete(
 	operation: OperationId,
 	completion: Completion,
 ) -> Result<()> {
+	complete_with_quota(
+		outside,
+		repo,
+		auth,
+		operation,
+		completion,
+		aidash_domain::CheckpointPolicy::default().quota_bytes,
+	)
+	.await
+}
+
+/// Same as [`complete`], persisting the Deployment's configured `quota_bytes` into
+/// the Run's kept `RunEnvironment` (ADR 0295 R2-L1).
+pub async fn complete_with_quota(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+	operation: OperationId,
+	completion: Completion,
+	quota_bytes: u64,
+) -> Result<()> {
 	let goes_on = repo
 		.transact_task(
 			outside,
 			auth.workspace_id,
 			auth.task_id,
 			move |state, now| {
-				close(state, auth, operation, End::Reported(completion), now)?;
+				close(
+					state,
+					auth,
+					operation,
+					End::Reported(completion),
+					quota_bytes,
+					now,
+				)?;
 				Ok(state.admit(auth, now).is_ok())
 			},
 		)
@@ -104,11 +132,12 @@ pub(crate) async fn returned(
 	was_sent: bool,
 ) -> Result<()> {
 	let end = if was_sent { End::Lost } else { End::Unsent };
+	let quota_bytes = aidash_domain::CheckpointPolicy::default().quota_bytes;
 	repo.transact_task(
 		outside,
 		auth.workspace_id,
 		auth.task_id,
-		move |state, now| close(state, auth, operation, end, now),
+		move |state, now| close(state, auth, operation, end, quota_bytes, now),
 	)
 	.await
 }
@@ -118,6 +147,7 @@ fn close(
 	auth: RunAuthority,
 	operation: OperationId,
 	end: End,
+	quota_bytes: u64,
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let mut exchange = Exchange::load(state, auth)?;
@@ -213,15 +243,31 @@ fn close(
 		exchange.parts = std::mem::take(&mut open.parts);
 	}
 	let mut copies = WorkCheckpoints::load(state.task(auth.task_id)?, auth.run_id)?;
+	let mut saved_work_copy = None;
+	let mut failed_work_save = false;
 	if let Some(copy) = open.pending_work.take().filter(|_| saves_work) {
+		saved_work_copy = Some((copy.saved_at, copy.size));
 		copies.commit(copy);
 		exchange.work = Some(operation);
 	} else if !never_left {
 		copies.failed_at = Some(now);
+		failed_work_save = true;
 	}
 	state
 		.task_mut(auth.task_id)?
 		.keep(auth.run_id, CHECKPOINTS, &copies)?;
+	if let Some((saved_at, size)) = saved_work_copy {
+		state.record_acp_work_saved(
+			auth,
+			saved_at,
+			size,
+			copies.retained_bytes(),
+			quota_bytes,
+			now,
+		)?;
+	} else if failed_work_save {
+		state.record_acp_work_failed(auth, now)?;
+	}
 	let is_whole = knows_it && saves_work;
 	if !(never_left || is_whole || reconsider) {
 		exchange.parts.push(note(json!({
@@ -377,7 +423,14 @@ fn decide(state: &mut WorkspaceState, auth: RunAuthority, now: DateTime<Utc>) ->
 			state.wait_model_retry(auth, left, now)?;
 			return Ok(false);
 		}
-		close(state, auth, operation, End::Lost, now)?;
+		close(
+			state,
+			auth,
+			operation,
+			End::Lost,
+			aidash_domain::CheckpointPolicy::default().quota_bytes,
+			now,
+		)?;
 		exchange = Exchange::load(state, auth)?;
 	}
 	let Some(ended) = exchange.ended.take() else {

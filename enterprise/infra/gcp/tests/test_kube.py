@@ -611,10 +611,15 @@ class SealAndMigrationTests(unittest.TestCase):
                     "runtime": "micro_vm",
                     "accelerators": [{"resource": "nvidia.com/gpu", "count": 1}],
                     "pods": {"idleSeconds": 120},
+                    "checkpoints": {"intervalSeconds": 90, "retrySeconds": 450, "quotaBytes": 2147483648},
                 },
             },
         )
         self.assertEqual(tuned_vals["execution"]["pods"], {"storageClassName": "standard-rwo", "idleSeconds": 120})
+        self.assertEqual(
+            tuned_vals["execution"]["checkpoints"],
+            {"intervalSeconds": 90, "retrySeconds": 450, "quotaBytes": 2147483648},
+        )
         self.assertEqual(tuned_vals["execution"]["runtime"], "micro_vm")
         self.assertEqual(tuned_vals["execution"]["accelerators"], [{"resource": "nvidia.com/gpu", "count": 1}])
         self.assertEqual(env_vals["nats"]["replicas"], 3)

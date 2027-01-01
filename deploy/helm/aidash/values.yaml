@@ -220,6 +220,11 @@ execution:
   runtime: gvisor
   # Optional extended-resource accelerator requests (for example, [{resource: nvidia.com/gpu, count: 1}]).
   accelerators: []
+  # Scratch checkpoint cadence, transient retry budget, and per-checkpoint uncompressed quota (ADR 0295).
+  checkpoints:
+    intervalSeconds: 60
+    retrySeconds: 300
+    quotaBytes: 1073741824
   runtimeClass:
     create: false
     name: ""

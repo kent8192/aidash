@@ -467,6 +467,7 @@ dependencies = [
  "aidash-integrations",
  "aidash-runner-protocol",
  "aidash-runtime",
+ "aidash-scratch-archive",
  "async-stream",
  "async-trait",
  "base64 0.22.1",

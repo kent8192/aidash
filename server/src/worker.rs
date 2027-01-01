@@ -35,8 +35,8 @@ mod execution_pods;
 mod pod_tools;
 #[cfg(test)]
 mod required_checks_tests;
-mod scratch;
-pub(crate) use scratch::{read as read_private, volume};
+pub(crate) mod scratch;
+pub(crate) use scratch::{checkpoint_quota, read as read_private, volume};
 mod tools;
 pub(crate) use tools::shared_files;
 
@@ -169,7 +169,8 @@ fn executor(
 		Err(std::env::VarError::NotPresent) => aidash_domain::CheckpointPolicy::default().retry,
 		Err(error) => return Err(Error::Invalid(error.to_string())),
 	};
-	scratch::checkpoint_quota()?;
+	let quota = scratch::checkpoint_quota()?;
+	scratch::checkpoint_interval()?;
 	crate::execution_pods::configured_idle_grace()?;
 	let steps_per_slot = std::env::var("AIDASH_WORKER_STEPS_PER_SLOT")
 		.ok()
@@ -190,7 +191,8 @@ fn executor(
 			},
 			drain,
 		)?
-		.with_checkpoint_retry(retry),
+		.with_checkpoint_retry(retry)
+		.with_checkpoint_quota(quota),
 	))
 }
 

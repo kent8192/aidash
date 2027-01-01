@@ -216,6 +216,25 @@ impl Controller {
 			&json!(deadline),
 		)
 	}
+	/// Re-verify live placement, non-suspended state, and the latest renewed
+	/// lease after a potentially slow archive upload finishes (ADR 0295).
+	pub(super) async fn confirm_live_restore(&self, p: &V) -> Reply<()> {
+		self.live_placement(p).await?;
+		let _lease = self.lease_lock(p)?.lock_owned().await;
+		self.require_running(p)?;
+		let generation = positive(&p["pod_generation"])?;
+		let stored = load(
+			&self
+				.task_folder(p)?
+				.join(format!("lease-{generation}.json")),
+		)?
+		.as_u64()
+		.unwrap_or(0);
+		if stored <= now() {
+			return Err(stale_placement(p, "lease_expired_while_waiting"));
+		}
+		Ok(())
+	}
 	pub(crate) async fn pool(&self, request: PoolRequest) -> Reply<PoolResponse> {
 		let (pod_id, generation, space, settings) = match request {
 			PoolRequest::Warm {

@@ -293,6 +293,11 @@ impl aidash_harness::Runtime for Runtime {
 		}
 	}
 
+	fn checkpoint_quota(&self) -> u64 {
+		super::scratch::checkpoint_quota()
+			.unwrap_or_else(|_| aidash_domain::CheckpointPolicy::default().quota_bytes)
+	}
+
 	async fn bind(
 		&self,
 		outside: &mut OutsideTx,

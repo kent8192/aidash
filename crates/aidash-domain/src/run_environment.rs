@@ -336,6 +336,7 @@ impl RunEnvironment {
 			|| self.temporary_disk.is_some()
 			|| self.checkpoint.is_some()
 			|| self.save.state != SaveState::Saved
+			|| self.save.unsaved_since.is_some()
 			|| self.recovery.status != RecoveryStatus::None
 	}
 

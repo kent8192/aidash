@@ -1632,3 +1632,154 @@ async fn trial_script_observe_renews_pod_lease_while_running_and_stops_when_rene
 	))
 	.await;
 }
+
+#[tokio::test]
+async fn execution_pod_s3_scratch_archive_fingerprint_packages_and_usage_round_trip() {
+	use axum::http::HeaderMap;
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	use std::sync::{Arc, Mutex};
+
+	type ReceivedPut = Option<(Value, Vec<u8>)>;
+	let received_put: Arc<Mutex<ReceivedPut>> = Arc::new(Mutex::new(None));
+	let received_put_route = received_put.clone();
+	let archive_bytes = b"\x1f\x8b\x08\x00fake-gzip-stream".to_vec();
+	let archive_reply = archive_bytes.clone();
+	let expected_facts = aidash_runner_protocol::task::ScratchArchiveFacts {
+		sha256: "a".repeat(64),
+		bytes: 42,
+		fingerprint: "fp-123".into(),
+		excluded: vec!["node_modules/".into()],
+		excluded_more: 0,
+	};
+	let encoded_facts = STANDARD.encode(serde_json::to_vec(&expected_facts).unwrap());
+	let fail_archive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let fail_archive_route = fail_archive.clone();
+
+	let app = Router::new()
+		.route(
+			&task_route("files/usage"),
+			post(|| async { Json(json!({"bytes": 4096, "root_bytes": 16384})) }),
+		)
+		.route(
+			&task_route("scratch/fingerprint"),
+			post(|| async {
+				Json(json!({
+					"digest": "fp-123",
+					"newest_change_unix": 1700000000,
+					"bytes": 42,
+					"open_writers": 0,
+					"excluded": ["node_modules/"],
+					"excluded_more": 0
+				}))
+			}),
+		)
+		.route(
+			&task_route("packages"),
+			post(|| async {
+				Json(json!({
+					"packages": [
+						{"manager": "dpkg", "name": "curl", "version": "8.5.0", "source": "https://deb.debian.org/debian"}
+					]
+				}))
+			}),
+		)
+		.route(
+			&task_route("scratch/archive"),
+			post(move || {
+				let archive_reply = archive_reply.clone();
+				let encoded_facts = encoded_facts.clone();
+				let fail_archive_route = fail_archive_route.clone();
+				async move {
+					if fail_archive_route.load(std::sync::atomic::Ordering::SeqCst) {
+						return (
+							StatusCode::PAYLOAD_TOO_LARGE,
+							Json(json!({
+								"code": "scratch_archive_quota_exceeded",
+								"message": "quota exceeded",
+								"detail": {
+									"kind": "quota_exceeded",
+									"bytes": 2048,
+									"limit": 1024,
+									"largest": [["big.bin", 2048]]
+								}
+							})),
+						)
+							.into_response();
+					}
+					let mut response = Response::new(Body::from(archive_reply));
+					response.headers_mut().insert(
+						"x-aidash-archive-facts",
+						encoded_facts.parse().unwrap(),
+					);
+					response
+				}
+			})
+			.put(move |headers: HeaderMap, body: axum::body::Bytes| {
+				let received_put_route = received_put_route.clone();
+				async move {
+					let raw = headers
+						.get("x-aidash-task-request")
+						.unwrap()
+						.to_str()
+						.unwrap();
+					let envelope: Value =
+						serde_json::from_slice(&STANDARD.decode(raw).unwrap()).unwrap();
+					*received_put_route.lock().unwrap() = Some((envelope, body.to_vec()));
+					Json(json!({"bytes": 42, "sha256": "b".repeat(64)}))
+				}
+			}),
+		);
+	let (_server, client, _keys) = serve(app).await;
+	let lease = lease();
+	let pod = client.pod(&lease);
+	let dir = tempfile::tempdir().unwrap();
+	let dest = dir.path().join("downloaded.tar.gz");
+
+	OutsideTx::test_root(async |outside| {
+		let usage = pod.scratch_usage(outside, SPACE).await.unwrap();
+		assert_eq!(usage.bytes, 4096);
+		assert_eq!(usage.root_bytes, 16384);
+
+		let fp = pod.scratch_fingerprint(outside, 1 << 20).await.unwrap();
+		assert_eq!(fp.digest, "fp-123");
+		assert_eq!(fp.open_writers, Some(0));
+
+		let pkgs = pod.packages(outside).await.unwrap();
+		assert_eq!(pkgs.packages.len(), 1);
+		assert_eq!(pkgs.packages[0].name, "curl");
+
+		let downloaded = pod
+			.scratch_archive_read(outside, 1 << 20, &dest)
+			.await
+			.unwrap();
+		assert_eq!(downloaded.facts, expected_facts);
+		assert_eq!(downloaded.compressed_bytes, archive_bytes.len() as u64);
+		assert_eq!(std::fs::read(&dest).unwrap(), archive_bytes);
+
+		let written = pod
+			.scratch_archive_write(outside, 1 << 20, true, &dest)
+			.await
+			.unwrap();
+		assert_eq!(written.bytes, 42);
+		let (envelope, sent_bytes) = received_put.lock().unwrap().take().unwrap();
+		assert_eq!(envelope["replace"], true);
+		assert_eq!(sent_bytes, archive_bytes);
+
+		// Typed scratch_archive_quota_exceeded refusal decodes into SaveFailureKind::QuotaExceeded.
+		fail_archive.store(true, std::sync::atomic::Ordering::SeqCst);
+		let refused = pod
+			.scratch_archive_read(outside, 1024, &dir.path().join("refused.tar.gz"))
+			.await
+			.unwrap_err();
+		let refusal = RunnerRefusal::of(&refused).unwrap();
+		assert_eq!(
+			refusal.scratch_save_failure(),
+			Some(aidash_domain::SaveFailureKind::QuotaExceeded {
+				bytes: 2048,
+				limit: 1024,
+				largest: vec![("big.bin".into(), 2048)],
+			})
+		);
+	})
+	.await;
+}

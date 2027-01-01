@@ -320,6 +320,7 @@ dependencies = [
  "aidash-integrations",
  "aidash-runner-protocol",
  "aidash-runtime",
+ "aidash-scratch-archive",
  "aidash-server-test-support",
  "aidash-test-infra",
  "async-stream",

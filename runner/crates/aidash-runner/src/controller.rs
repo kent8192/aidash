@@ -931,7 +931,7 @@ impl TaskLayerControl for Controller {
 		call: TaskRequest<ScratchArchiveReadRequest>,
 	) -> Reply<(ScratchArchiveFacts, Body)> {
 		let (at, request) = self.bind(task, call, task_pods::Gate::Read).await?;
-		at.scratch_archive(request.quota_bytes).await
+		at.scratch_archive(request).await
 	}
 	async fn scratch_restore(
 		&self,
@@ -939,9 +939,8 @@ impl TaskLayerControl for Controller {
 		call: TaskRequest<ScratchArchiveWriteRequest>,
 		body: Body,
 	) -> Reply<ScratchArchiveWritten> {
-		let expires = call.lease_expires_at;
 		let (at, request) = self.bind(task, call, task_pods::Gate::Placement).await?;
-		at.scratch_restore(request, expires, body).await
+		at.scratch_restore(self, request, body).await
 	}
 	async fn packages(
 		&self,

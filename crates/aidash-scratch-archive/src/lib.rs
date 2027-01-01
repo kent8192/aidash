@@ -31,11 +31,14 @@ use rustix::{
 
 pub use read::{empty, read, remove_tree, verify};
 pub use rules::{RULES_FILE, Rules};
-pub use write::{fingerprint, parse_fdinfo_write_flag, write};
+pub use write::{fingerprint, parse_fdinfo_write_flag, write, write_checked};
 
 pub(crate) const MAX_DEPTH: usize = 128;
 /// How many excluded paths a [`Written`] names.
 pub const MAX_EXCLUDED: usize = 50;
+/// Total serialized byte budget for named excluded paths, keeping wire metadata headers
+/// well below `aidash_runner_protocol::task::MAX_ARCHIVE_FACTS_HEADER_BYTES` (64 KiB).
+pub const MAX_EXCLUDED_BYTES: usize = 16 * 1024;
 /// How many of the largest places a [`ArchiveError::QuotaExceeded`] names.
 const LARGEST: usize = 5;
 /// The most files, links and directories in one Scratch checkpoint.
@@ -65,9 +68,11 @@ pub struct Options {
 	pub max_entries: usize,
 	/// Paths below the root that Aidash writes itself.
 	pub skip: Vec<PathBuf>,
-	/// Whether links, modes and times are kept and `.archiveignore` applies.
-	/// Without them an archive has only private files, and a link in one is refused.
+	/// Whether links, modes and times are kept. Without them an archive has only
+	/// private files, and a link in one is refused.
 	faithful: bool,
+	/// Whether default checkpoint exclusions and `.archiveignore` apply.
+	apply_rules: bool,
 	/// Set by a caller that drops a timed-out save, so blocking I/O stops at once.
 	cancel: Option<Arc<AtomicBool>>,
 }
@@ -80,6 +85,20 @@ impl Options {
 			max_entries: MAX_WORK_ENTRIES,
 			skip: Vec::new(),
 			faithful: true,
+			apply_rules: true,
+			cancel: None,
+		}
+	}
+
+	/// A faithful directory transfer (keeping links, modes and times) without
+	/// applying checkpoint exclusion defaults or `.archiveignore` (ADR 0295 CK5).
+	pub fn raw(quota_bytes: u64) -> Self {
+		Self {
+			quota_bytes,
+			max_entries: MAX_WORK_ENTRIES,
+			skip: Vec::new(),
+			faithful: true,
+			apply_rules: false,
 			cancel: None,
 		}
 	}
@@ -91,6 +110,7 @@ impl Options {
 			max_entries,
 			skip: Vec::new(),
 			faithful: false,
+			apply_rules: false,
 			cancel: None,
 		}
 	}

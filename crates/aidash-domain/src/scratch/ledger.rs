@@ -214,6 +214,10 @@ pub struct RecoveryReport {
 	pub fallback_used: bool,
 	/// Why the changes after the checkpoint were not saved, if a save had failed.
 	pub failure: Option<SaveFailureKind>,
+	/// Earliest time when `/work` had unsaved changes (e.g., periodic checkpoint deferred
+	/// while a writer stayed active) before recovery ran.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub unsaved_since: Option<DateTime<Utc>>,
 	/// Whether the Run received a replacement Execution Pod (so OS filesystem changes expired).
 	#[serde(default)]
 	pub pod_replaced: bool,
@@ -248,7 +252,10 @@ impl RecoveryReport {
 	/// Whether files of completed steps can be missing.
 	pub fn has_gap(&self) -> bool {
 		let through = self.checkpoint.as_ref().map_or(0, |copy| copy.through_step);
-		self.fallback_used || self.failure.is_some() || self.last_step > through
+		self.fallback_used
+			|| self.failure.is_some()
+			|| self.unsaved_since.is_some()
+			|| self.last_step > through
 	}
 
 	/// Whether the files can differ from what the last step left.
@@ -349,6 +356,16 @@ impl RecoveryReport {
 			let piece = fit_chars(&full, budget);
 			budget = budget.saturating_sub(piece.chars().count());
 			words.push_str(&piece);
+		} else if let Some(since) = self.unsaved_since
+			&& budget > 32
+		{
+			let full = format!(
+				" Unsaved changes were pending since {}.",
+				since.to_rfc3339_opts(SecondsFormat::Secs, true)
+			);
+			let piece = fit_chars(&full, budget);
+			budget = budget.saturating_sub(piece.chars().count());
+			words.push_str(&piece);
 		}
 		if let Some(copy) = &self.checkpoint
 			&& !copy.excluded.is_empty()
@@ -418,6 +435,10 @@ pub struct CheckpointLedger {
 	loose: Vec<StoredArchive>,
 	failure: Option<SaveFailure>,
 	recovery: Option<RecoveryReport>,
+	/// Execution generation in which `recovery` was recorded; cleared when a newer
+	/// checkpoint is committed so later Pod replacements never reuse a stale report (R2-M7).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	recovery_generation: Option<ExecutionGeneration>,
 }
 
 impl CheckpointLedger {
@@ -449,6 +470,25 @@ impl CheckpointLedger {
 
 	pub fn recovery(&self) -> Option<&RecoveryReport> {
 		self.recovery.as_ref()
+	}
+
+	pub fn recovery_generation(&self) -> Option<ExecutionGeneration> {
+		self.recovery_generation
+	}
+
+	/// Replace the kept recovery report after enriching it with Pod/image/OS-package facts.
+	pub fn set_recovery(&mut self, report: RecoveryReport) {
+		self.recovery = Some(report);
+	}
+
+	/// Replace the kept recovery report and bind it to `generation`.
+	pub fn set_recovery_for_generation(
+		&mut self,
+		report: RecoveryReport,
+		generation: ExecutionGeneration,
+	) {
+		self.recovery = Some(report);
+		self.recovery_generation = Some(generation);
 	}
 
 	pub fn is_empty(&self) -> bool {
@@ -500,6 +540,7 @@ impl CheckpointLedger {
 		debug_assert!(self.records.len() <= KEPT_CHECKPOINTS);
 		self.loosen(replaced);
 		self.failure = None;
+		self.recovery_generation = None;
 	}
 
 	/// Note that the files could not be saved.
@@ -563,6 +604,18 @@ impl CheckpointLedger {
 		last_step: u64,
 		now: DateTime<Utc>,
 	) -> Option<RecoveryReport> {
+		self.recover_with_unsaved(intact, last_step, None, now)
+	}
+
+	/// Same as [`Self::recover`], also carrying any deferred unsaved-change timestamp (`unsaved_since`)
+	/// from before recovery so pending periodic saves are reported as a recovery gap.
+	pub fn recover_with_unsaved(
+		&mut self,
+		intact: Option<Uuid>,
+		last_step: u64,
+		unsaved_since: Option<DateTime<Utc>>,
+		now: DateTime<Utc>,
+	) -> Option<RecoveryReport> {
 		let place = self
 			.records
 			.iter()
@@ -583,7 +636,12 @@ impl CheckpointLedger {
 			excluded: record.excluded.clone(),
 			excluded_more: record.excluded_more,
 		});
-		if checkpoint.is_none() && !fallback_used && failure.is_none() && last_step == 0 {
+		if checkpoint.is_none()
+			&& !fallback_used
+			&& failure.is_none()
+			&& unsaved_since.is_none()
+			&& last_step == 0
+		{
 			return None;
 		}
 		let report = RecoveryReport {
@@ -592,6 +650,7 @@ impl CheckpointLedger {
 			last_step,
 			fallback_used,
 			failure,
+			unsaved_since,
 			pod_replaced: false,
 			pod_replacement_reason: None,
 			image_before: None,

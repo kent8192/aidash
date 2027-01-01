@@ -57,6 +57,11 @@ async fn suspension_keeps_only_files_and_results_until_the_next_grant() {
 	);
 	assert_eq!(first["node"], "test");
 	assert_ne!(first["reused"], true);
+	// R2-H1: A second ensure on the same already-admitted Pod within the same
+	// execution generation keeps the same UID and reports `reused: true`.
+	let again = accepted(server, &request("pod_ensure")).await;
+	assert_eq!(again["pod_uid"], first["pod_uid"]);
+	assert_eq!(again["reused"], true);
 	let command = accepted(server, &request("command_submit")).await;
 	assert_eq!(command["status"], "running");
 	let interpreter = accepted(server, &request("python_start")).await;

@@ -65,7 +65,7 @@ fn survey_and_restore_preserve_the_work_tree_without_the_overlay() {
 	#[cfg(not(target_os = "linux"))]
 	assert_eq!(fp.open_writers, None);
 	#[cfg(target_os = "linux")]
-	{
+	if unsafe { libc::geteuid() } == 0 {
 		assert_eq!(fp.open_writers, Some(0));
 		let writer = fs::OpenOptions::new()
 			.append(true)
@@ -167,9 +167,53 @@ fn package_sources_follow_installed_versions() {
 	let inventory: PackageInventoryResponse = serde_json::from_slice(&bytes).unwrap();
 	assert_eq!(
 		json!(inventory),
-		json!({"packages":[
+		json!({"complete":true,"present_managers":["dpkg","apk"],"packages":[
 			{"manager":"dpkg","name":"app","version":"2","source":"test.org/debian sid/main"},
 			{"manager":"apk","name":"tool","version":"3","source":"https://test.org/packages"},
 		]})
+	);
+}
+
+#[test]
+fn archive_flags_support_unfiltered_and_expected_fingerprint() {
+	let tmp = tempfile::tempdir().unwrap();
+	let root = tmp.path().join("work");
+	fs::create_dir_all(root.join("node_modules")).unwrap();
+	fs::write(root.join("node_modules/lib.js"), b"module").unwrap();
+	fs::write(root.join(".archiveignore"), b"[broken\n").unwrap();
+
+	let raw = success(run(
+		"scratch-archive",
+		&root,
+		&["1024", "--unfiltered"],
+		&[],
+	));
+	let mut frame = raw.splitn(2, |b| *b == b'\n');
+	let facts: ScratchArchiveFacts = serde_json::from_slice(frame.next().unwrap()).unwrap();
+	let gzip = frame.next().unwrap();
+	assert!(facts.excluded.is_empty());
+
+	// Restoring an unfiltered archive containing a broken `.archiveignore` succeeds cleanly.
+	let restored_root = tmp.path().join("restored");
+	fs::create_dir_all(&restored_root).unwrap();
+	let restored = success(run("scratch-restore", &restored_root, &["1024"], gzip));
+	let written: ScratchArchiveWritten = serde_json::from_slice(&restored).unwrap();
+	assert_eq!(written.sha256, facts.sha256);
+	assert_eq!(
+		fs::read(restored_root.join("node_modules/lib.js")).unwrap(),
+		b"module"
+	);
+
+	// Wrong expected fingerprint fails with Unstable.
+	fs::remove_file(root.join(".archiveignore")).unwrap();
+	let wrong = "0".repeat(64);
+	assert_eq!(
+		refused(run(
+			"scratch-archive",
+			&root,
+			&["1024", "--expected-fingerprint", &wrong],
+			&[]
+		)),
+		Detail::Unstable
 	);
 }

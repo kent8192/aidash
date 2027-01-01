@@ -216,6 +216,16 @@ spec:
             {{- $idleSeconds := 300 }}
             {{- if and (hasKey $.Values.execution.pods "idleSeconds") (not (kindIs "invalid" $.Values.execution.pods.idleSeconds)) }}{{- $idleSeconds = int64 $.Values.execution.pods.idleSeconds }}{{- end }}
             - { name: AIDASH_EXECUTION_POD_IDLE_SECONDS, value: {{ $idleSeconds | toString | quote }} }
+            {{- $checkpoints := $.Values.execution.checkpoints | default dict }}
+            {{- $checkpointInterval := 60 }}
+            {{- if and (hasKey $checkpoints "intervalSeconds") (not (kindIs "invalid" $checkpoints.intervalSeconds)) }}{{- $checkpointInterval = int64 $checkpoints.intervalSeconds }}{{- end }}
+            {{- $checkpointRetry := 300 }}
+            {{- if and (hasKey $checkpoints "retrySeconds") (not (kindIs "invalid" $checkpoints.retrySeconds)) }}{{- $checkpointRetry = int64 $checkpoints.retrySeconds }}{{- end }}
+            {{- $checkpointQuota := 1073741824 }}
+            {{- if and (hasKey $checkpoints "quotaBytes") (not (kindIs "invalid" $checkpoints.quotaBytes)) }}{{- $checkpointQuota = int64 $checkpoints.quotaBytes }}{{- end }}
+            - { name: AIDASH_CHECKPOINT_INTERVAL_SECONDS, value: {{ $checkpointInterval | toString | quote }} }
+            - { name: AIDASH_CHECKPOINT_RETRY_SECONDS, value: {{ $checkpointRetry | toString | quote }} }
+            - { name: AIDASH_CHECKPOINT_QUOTA_BYTES, value: {{ $checkpointQuota | toString | quote }} }
             {{- with (include "aidash.memoryRecoveryEnv" $) }}
             {{- . | nindent 12 }}
             {{- end }}

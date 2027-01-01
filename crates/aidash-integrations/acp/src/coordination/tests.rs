@@ -122,6 +122,7 @@ async fn a_client_initializes_calls_a_tool_and_leaves() {
 		"connection_call",
 		"script_invoke",
 		"plugin_check",
+		"recovery_details",
 	] {
 		assert!(names.contains(&tool), "{tool} is missing");
 	}

@@ -2,7 +2,7 @@
 //! output. Everything is opened beneath the root and never through a link.
 use crate::{
 	ArchiveError, CancelledIo, DIRECTORY, Fingerprint, Hashed, LARGEST, MAX_DEPTH, MAX_EXCLUDED,
-	Options, Rules, Tree, open_file,
+	MAX_EXCLUDED_BYTES, Options, Rules, Tree, open_file,
 };
 use rustix::{
 	fs::{
@@ -37,6 +37,7 @@ pub(crate) struct Walk<'a, W: Write> {
 	/// The bytes below the first two levels, to name what takes the space.
 	places: BTreeMap<PathBuf, u64>,
 	pub(crate) excluded: Vec<String>,
+	excluded_bytes: usize,
 	pub(crate) excluded_more: u32,
 }
 
@@ -47,11 +48,12 @@ impl<'a, W: Write> Walk<'a, W> {
 		output: Option<Builder<W>>,
 	) -> Result<Self, ArchiveError> {
 		let root = rustix::fs::open(root, DIRECTORY, Mode::empty())?;
-		let rules = if options.faithful {
+		let rules = if options.faithful && options.apply_rules {
 			Rules::load(|name| open_file(&root, name, OFlags::RDONLY))?
 		} else {
 			Rules::default()
 		};
+		let root_stat = fstat(&root)?;
 		let mut walk = Self {
 			options,
 			rules,
@@ -59,11 +61,12 @@ impl<'a, W: Write> Walk<'a, W> {
 			tree: Tree::default(),
 			pre_stamps: Sha256::new(),
 			stamps: Sha256::new(),
-			newest: None,
+			newest: mtime_of(&root_stat),
 			entries: 0,
 			bytes: 0,
 			places: BTreeMap::new(),
 			excluded: Vec::new(),
+			excluded_bytes: 0,
 			excluded_more: 0,
 		};
 		walk.directory(&root, Path::new(""), 0)?;
@@ -151,6 +154,9 @@ impl<'a, W: Write> Walk<'a, W> {
 					};
 					self.count()?;
 					self.stamp(&path, b'd', &found, &found, false);
+					// Track directory mtime for quiet-window detection (catches deletions)
+					// without feeding directory times into the fingerprint digest.
+					self.newest = self.newest.max(mtime_of(&found));
 					let mode = self.mode(found.st_mode);
 					self.tree.directory(&path, mode);
 					if let Some(tar) = &mut self.output {
@@ -283,7 +289,7 @@ impl<'a, W: Write> Walk<'a, W> {
 	}
 
 	fn exclude(&mut self, path: &Path, is_directory: bool) {
-		if self.excluded.len() == MAX_EXCLUDED {
+		if self.excluded_more > 0 || self.excluded.len() == MAX_EXCLUDED {
 			self.excluded_more = self.excluded_more.saturating_add(1);
 			return;
 		}
@@ -291,6 +297,12 @@ impl<'a, W: Write> Walk<'a, W> {
 		if is_directory {
 			name.push('/');
 		}
+		let cost = json_string_bytes(&name).saturating_add(1);
+		if self.excluded_bytes.saturating_add(cost) > MAX_EXCLUDED_BYTES {
+			self.excluded_more = self.excluded_more.saturating_add(1);
+			return;
+		}
+		self.excluded_bytes += cost;
 		self.excluded.push(name);
 	}
 
@@ -317,6 +329,12 @@ impl<'a, W: Write> Walk<'a, W> {
 			self.newest = self.newest.max(time);
 		}
 	}
+}
+
+fn mtime_of(stat: &Stat) -> Option<SystemTime> {
+	let seconds = u64::try_from(stat.st_mtime).ok()?;
+	let nanos = u32::try_from(stat.st_mtime_nsec).ok()?;
+	Some(UNIX_EPOCH + Duration::new(seconds, nanos))
 }
 
 fn stamp_into(stamps: &mut Sha256, path: &Path, kind: u8, found: &Stat, has_times: bool) {
@@ -389,6 +407,19 @@ fn link(tar: &mut Builder<impl Write>, path: &Path, target: &[u8]) -> io::Result
 
 pub(crate) fn is_valid_entry_name(bytes: &[u8]) -> bool {
 	std::str::from_utf8(bytes).is_ok()
+}
+
+/// Conservative UTF-8 byte length of `value` once JSON-quoted (including quotes and escapes).
+fn json_string_bytes(value: &str) -> usize {
+	let mut total = 2usize;
+	for byte in value.bytes() {
+		total = total.saturating_add(match byte {
+			b'"' | b'\\' => 2,
+			0x00..=0x1f => 6,
+			_ => 1,
+		});
+	}
+	total
 }
 
 /// An entry that may have been opened to its owner to be read. Its mode is restored even on error.

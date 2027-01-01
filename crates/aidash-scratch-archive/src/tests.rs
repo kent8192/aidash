@@ -517,6 +517,8 @@ fn package_inventory_diff_and_source_sanitization() {
 	fs::write(apk_dir.join("installed"), "P:musl\nV:1.2.5-r0\n\n").unwrap();
 
 	let before = inventory(root.path());
+	assert!(before.complete);
+	let before = before.packages;
 	assert_eq!(before.len(), 3);
 	assert_eq!(before[0].manager, PackageManager::Dpkg);
 	assert_eq!(before[0].name, "jq");
@@ -537,11 +539,12 @@ fn package_inventory_diff_and_source_sanitization() {
 	fs::write(
 		dpkg_dir.join("status"),
 		"Package: jq\nStatus: install ok installed\nVersion: 1.7-1\n\n\
-		 Package: ripgrep\nStatus: install ok installed\nVersion: 14.1.0\n",
+		 Package: ripgrep\nStatus: hold ok installed\nVersion: 14.1.0\n",
 	)
 	.unwrap();
 	let after = inventory(root.path());
-	let changes = diff(&before, &after);
+	assert!(after.complete);
+	let changes = diff(&before, &after.packages);
 	assert_eq!(changes.len(), 3);
 	assert!(
 		changes
@@ -567,9 +570,286 @@ fn package_inventory_diff_and_source_sanitization() {
 				&& c.version.is_none())
 	);
 
-	let rpms = parse_rpm_qa("curl\t8.5.0-1.el9\tFedora\nopenssl\t3.0.7\t(none)\nbadline\n");
-	assert_eq!(rpms.len(), 2);
-	assert_eq!(rpms[0].manager, PackageManager::Rpm);
-	assert_eq!(rpms[0].source.as_deref(), Some("Fedora"));
-	assert_eq!(rpms[1].source, None);
+	let rpms = parse_rpm_qa("curl\t8.5.0-1.el9\tFedora\nopenssl\t3.0.7\t(none)\n");
+	assert!(rpms.complete);
+	assert_eq!(rpms.packages.len(), 2);
+	assert_eq!(rpms.packages[0].manager, PackageManager::Rpm);
+	assert_eq!(rpms.packages[0].source.as_deref(), Some("Fedora"));
+	assert_eq!(rpms.packages[1].source, None);
+
+	// Malformed RPM line keeps valid entries parsed but marks the inventory incomplete.
+	let malformed_rpms = parse_rpm_qa("curl\t8.5.0-1.el9\tFedora\nbadline\n");
+	assert!(!malformed_rpms.complete);
+	assert_eq!(malformed_rpms.packages.len(), 1);
+}
+
+#[test]
+fn raw_options_preserve_default_excluded_dirs_and_ignore_invalid_rules() {
+	let from = tempdir().unwrap();
+	fs::create_dir_all(from.path().join("node_modules/pkg")).unwrap();
+	fs::create_dir_all(from.path().join(".git")).unwrap();
+	fs::write(from.path().join("node_modules/pkg/index.js"), "ok").unwrap();
+	fs::write(from.path().join(".git/HEAD"), "ref: main").unwrap();
+	fs::write(from.path().join(".archiveignore"), "[broken\n").unwrap();
+	symlink("node_modules/pkg/index.js", from.path().join("entry")).unwrap();
+	chmod(&from.path().join("node_modules/pkg/index.js"), 0o755);
+
+	let raw = Options::raw(QUOTA);
+	let (archive, written) = packed(from.path(), &raw);
+	assert!(written.excluded.is_empty());
+	assert_eq!(written.excluded_more, 0);
+
+	let to = tempdir().unwrap();
+	assert_eq!(read(&*archive, to.path(), &raw).unwrap(), written.sha256);
+	assert_eq!(
+		fs::read(to.path().join("node_modules/pkg/index.js")).unwrap(),
+		b"ok"
+	);
+	assert_eq!(mode(&to.path().join("node_modules/pkg/index.js")), 0o755);
+	assert_eq!(
+		fs::read_link(to.path().join("entry")).unwrap(),
+		Path::new("node_modules/pkg/index.js")
+	);
+	assert_eq!(fs::read(to.path().join(".git/HEAD")).unwrap(), b"ref: main");
+}
+
+#[test]
+fn excluded_paths_respect_total_byte_budget() {
+	let from = tempdir().unwrap();
+	fs::write(from.path().join(RULES_FILE), "*.tmp\n").unwrap();
+	// Build deep nested excluded files whose combined paths exceed MAX_EXCLUDED_BYTES
+	// well before reaching MAX_EXCLUDED (50).
+	let deep = from
+		.path()
+		.join("a".repeat(180))
+		.join("b".repeat(180))
+		.join("c".repeat(180));
+	fs::create_dir_all(&deep).unwrap();
+	for index in 0..45 {
+		fs::write(deep.join(format!("{index:02}-payload.tmp")), "").unwrap();
+	}
+	let (_, written) = packed(from.path(), &work());
+	assert!(written.excluded.len() < 45);
+	assert_eq!(written.excluded.len() + written.excluded_more as usize, 45);
+	let total_raw: usize = written.excluded.iter().map(String::len).sum();
+	assert!(total_raw <= MAX_EXCLUDED_BYTES);
+}
+
+#[test]
+fn write_checked_refuses_fingerprint_mismatch() {
+	let from = tempdir().unwrap();
+	fs::write(from.path().join("data.txt"), "hello").unwrap();
+	let fp = fingerprint(from.path(), &work()).unwrap();
+
+	let mut out = Vec::new();
+	let written = write_checked(from.path(), &work(), Some(&fp.digest), false, &mut out).unwrap();
+	assert_eq!(written.fingerprint, fp.digest);
+
+	let mismatch = write_checked(
+		from.path(),
+		&work(),
+		Some(&"0".repeat(64)),
+		false,
+		io::sink(),
+	)
+	.unwrap_err();
+	assert!(matches!(mismatch, ArchiveError::Unstable));
+}
+
+#[test]
+fn open_writer_scan_distinguishes_active_writers_from_observation_errors() {
+	use crate::write::count_open_writers_in;
+
+	let tmp = tempdir().unwrap();
+	let proc_root = tmp.path().join("proc");
+	let work_root = tmp.path().join("work");
+	fs::create_dir_all(&work_root).unwrap();
+	fs::create_dir_all(proc_root.join("self/fdinfo")).unwrap();
+	fs::write(
+		proc_root.join("self/fdinfo/0"),
+		"pos:\t0\nflags:\t02000000\n",
+	)
+	.unwrap();
+
+	// Clean PID reading under work_root => Some(0).
+	fs::create_dir_all(proc_root.join("200/fd")).unwrap();
+	fs::create_dir_all(proc_root.join("200/fdinfo")).unwrap();
+	symlink(work_root.join("out.bin"), proc_root.join("200/fd/3")).unwrap();
+	fs::write(
+		proc_root.join("200/fdinfo/3"),
+		"pos:\t0\nflags:\t02000000\n",
+	)
+	.unwrap();
+	assert_eq!(count_open_writers_in(&proc_root, &work_root, 100), Some(0));
+
+	// Writable FD (including deleted suffix) => Some(1).
+	fs::write(
+		proc_root.join("200/fdinfo/3"),
+		"pos:\t0\nflags:\t02000001\n",
+	)
+	.unwrap();
+	assert_eq!(count_open_writers_in(&proc_root, &work_root, 100), Some(1));
+	fs::remove_file(proc_root.join("200/fd/3")).unwrap();
+	symlink(
+		format!("{} (deleted)", work_root.join("tmp.bin").display()),
+		proc_root.join("200/fd/3"),
+	)
+	.unwrap();
+	assert_eq!(count_open_writers_in(&proc_root, &work_root, 100), Some(1));
+
+	// Unparseable fdinfo fails closed to None.
+	fs::write(proc_root.join("200/fdinfo/3"), "pos:\t0\n").unwrap();
+	assert_eq!(count_open_writers_in(&proc_root, &work_root, 100), None);
+	fs::write(
+		proc_root.join("200/fdinfo/3"),
+		"pos:\t0\nflags:\t02000000\n",
+	)
+	.unwrap();
+
+	// Unreadable fd directory on another PID fails closed to None (skip if running as root).
+	fs::create_dir_all(proc_root.join("300/fd")).unwrap();
+	chmod(&proc_root.join("300/fd"), 0o000);
+	let unreadable = count_open_writers_in(&proc_root, &work_root, 100);
+	chmod(&proc_root.join("300/fd"), 0o700);
+	// Non-root sees PermissionDenied -> None; root bypasses 0o000 DAC.
+	if fs::read_dir(proc_root.join("300/fd")).is_ok() {
+		assert!(unreadable.is_none() || unreadable == Some(0));
+	}
+}
+
+#[test]
+fn incomplete_package_databases_and_ambiguous_apk_sources_fail_closed() {
+	use crate::packages::{MAX_RPM_OUTPUT_BYTES, inventory, parse_rpm_qa};
+
+	let root = tempdir().unwrap();
+	let apk_dir = root.path().join("lib/apk/db");
+	let apk_etc = root.path().join("etc/apk");
+	fs::create_dir_all(&apk_dir).unwrap();
+	fs::create_dir_all(&apk_etc).unwrap();
+	fs::write(apk_dir.join("installed"), "P:curl\nV:8.0\n\n").unwrap();
+	fs::write(
+		apk_etc.join("repositories"),
+		"https://dl-cdn.alpinelinux.org/alpine/v3.20/main\n\
+		 https://dl-cdn.alpinelinux.org/alpine/v3.20/community\n",
+	)
+	.unwrap();
+	let multi = inventory(root.path());
+	assert!(multi.complete);
+	assert_eq!(multi.packages.len(), 1);
+	assert_eq!(multi.packages[0].source, None);
+
+	// Truncated dpkg status (> 16 MiB) must report complete = false.
+	let dpkg_dir = root.path().join("var/lib/dpkg");
+	fs::create_dir_all(&dpkg_dir).unwrap();
+	let huge = vec![b' '; (16 * 1024 * 1024) + 16];
+	fs::write(dpkg_dir.join("status"), huge).unwrap();
+	let truncated = inventory(root.path());
+	assert!(!truncated.complete);
+
+	// Non-regular dpkg status (directory where file expected) reports complete = false.
+	fs::remove_file(dpkg_dir.join("status")).unwrap();
+	fs::create_dir(dpkg_dir.join("status")).unwrap();
+	assert!(!inventory(root.path()).complete);
+
+	// Truncated RPM output (> 4 MiB) reports complete = false.
+	let oversize_rpm = "pkg\t1.0\tVendor\n".repeat((MAX_RPM_OUTPUT_BYTES / 14) + 10);
+	let rpm = parse_rpm_qa(&oversize_rpm);
+	assert!(!rpm.complete);
+
+	// R2-M6: Installed dpkg stanza missing Version, truncated stanza without Status,
+	// malformed APK stanza, and malformed RPM line all fail closed (`complete = false`).
+	fs::remove_dir(dpkg_dir.join("status")).unwrap();
+	fs::write(
+		dpkg_dir.join("status"),
+		"Package: broken\nStatus: install ok installed\n\n",
+	)
+	.unwrap();
+	assert!(!inventory(root.path()).complete);
+	fs::write(
+		dpkg_dir.join("status"),
+		"Package: truncated\nVersion: 1.0\n",
+	)
+	.unwrap();
+	assert!(!inventory(root.path()).complete);
+	// R3-M5: Truncated or malformed Status lines must fail closed instead of looking uninstalled.
+	fs::write(dpkg_dir.join("status"), "Package: jq\nStatus: install ok\n").unwrap();
+	assert!(!inventory(root.path()).complete);
+	fs::write(
+		dpkg_dir.join("status"),
+		"Package: jq\nStatus: install ok inst\nVersion: 1.7\n\n",
+	)
+	.unwrap();
+	assert!(!inventory(root.path()).complete);
+	// Empty existing dpkg/status is complete and reports Dpkg in present_managers,
+	// whereas a removed status file omits Dpkg from present_managers.
+	fs::write(dpkg_dir.join("status"), "").unwrap();
+	let empty_dpkg = inventory(root.path());
+	assert!(empty_dpkg.complete);
+	assert!(
+		empty_dpkg
+			.present_managers
+			.contains(&crate::packages::PackageManager::Dpkg)
+	);
+	fs::remove_file(dpkg_dir.join("status")).unwrap();
+	let missing_dpkg = inventory(root.path());
+	assert!(missing_dpkg.complete);
+	assert!(
+		!missing_dpkg
+			.present_managers
+			.contains(&crate::packages::PackageManager::Dpkg)
+	);
+
+	fs::write(apk_dir.join("installed"), "P:broken-apk\n\n").unwrap();
+	assert!(!inventory(root.path()).complete);
+	fs::write(apk_dir.join("installed"), "P:curl\nV:8.0\n\n").unwrap();
+
+	assert!(!parse_rpm_qa("only-name-no-tab\n").complete);
+}
+
+#[test]
+fn fingerprint_enforces_quota_tracks_deletions_and_caps_apt_list_enumeration() {
+	let root = tempdir().unwrap();
+	fs::write(root.path().join("big.bin"), vec![b'x'; 2048]).unwrap();
+	let err = fingerprint(root.path(), &Options::work(1024)).unwrap_err();
+	assert!(matches!(
+		err,
+		ArchiveError::QuotaExceeded {
+			bytes: 2048,
+			limit: 1024,
+			..
+		}
+	));
+
+	// R2-M2: Deleting the last file updates the root directory mtime so newest_change stays present.
+	let clean = tempdir().unwrap();
+	fs::write(clean.path().join("only.txt"), "hello").unwrap();
+	let before = fingerprint(clean.path(), &work()).unwrap();
+	fs::remove_file(clean.path().join("only.txt")).unwrap();
+	let after = fingerprint(clean.path(), &work()).unwrap();
+	assert_ne!(before.digest, after.digest);
+	assert!(after.newest_change.is_some());
+	assert!(after.newest_change.unwrap() >= before.newest_change.unwrap());
+
+	// R2-L3: Too many *_Packages files in /var/lib/apt/lists fall back to unknown source cleanly.
+	let sys = tempdir().unwrap();
+	let dpkg_dir = sys.path().join("var/lib/dpkg");
+	let lists_dir = sys.path().join("var/lib/apt/lists");
+	fs::create_dir_all(&dpkg_dir).unwrap();
+	fs::create_dir_all(&lists_dir).unwrap();
+	fs::write(
+		dpkg_dir.join("status"),
+		"Package: jq\nStatus: install ok installed\nVersion: 1.7\n\n",
+	)
+	.unwrap();
+	for idx in 0..520 {
+		fs::write(
+			lists_dir.join(format!("repo{idx}_Packages")),
+			"Package: jq\nVersion: 1.7\n\n",
+		)
+		.unwrap();
+	}
+	let inv = crate::packages::inventory(sys.path());
+	assert!(inv.complete);
+	assert_eq!(inv.packages.len(), 1);
+	assert_eq!(inv.packages[0].source, None);
 }

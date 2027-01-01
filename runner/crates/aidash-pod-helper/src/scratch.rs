@@ -32,7 +32,8 @@ pub fn run(args: &[&str]) -> Result<()> {
 	let [op, root, quota, flags @ ..] = args else {
 		bail!("invalid scratch arguments")
 	};
-	let options = Options::work(quota.parse()?);
+	let quota: u64 = quota.parse()?;
+	let options = Options::work(quota);
 	let root = Path::new(root);
 	let invalid_root = || refusal(ArchiveError::UnsupportedFile { path: ".".into() });
 	directory(root).map_err(|_| invalid_root())?;
@@ -48,9 +49,43 @@ pub fn run(args: &[&str]) -> Result<()> {
 	};
 	let result = match (*op, flags) {
 		("scratch-fingerprint", []) => fingerprint(root, &options),
-		("scratch-archive", []) => capture(root, &options, &spool),
+		("scratch-archive", flags) => {
+			let mut unfiltered = false;
+			let mut require_quiet = false;
+			let mut expected_fingerprint: Option<&str> = None;
+			let mut iter = flags.iter().copied();
+			while let Some(flag) = iter.next() {
+				match flag {
+					"--unfiltered" if !unfiltered => unfiltered = true,
+					"--require-quiet" if !require_quiet => require_quiet = true,
+					"--expected-fingerprint" if expected_fingerprint.is_none() => {
+						let digest = iter
+							.next()
+							.filter(|d| {
+								d.len() == 64
+									&& d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+							})
+							.ok_or_else(|| anyhow::anyhow!("invalid expected fingerprint"))?;
+						expected_fingerprint = Some(digest);
+					}
+					_ => bail!("invalid scratch arguments"),
+				}
+			}
+			let capture_options = if unfiltered {
+				Options::raw(quota)
+			} else {
+				options
+			};
+			capture(
+				root,
+				&capture_options,
+				&spool,
+				expected_fingerprint,
+				require_quiet,
+			)
+		}
 		("scratch-restore", [] | ["--replace"]) => {
-			restore(root, &options, &spool, !flags.is_empty())
+			restore(root, &Options::raw(quota), &spool, !flags.is_empty())
 		}
 		_ => bail!("invalid scratch arguments"),
 	};
@@ -59,12 +94,22 @@ pub fn run(args: &[&str]) -> Result<()> {
 
 fn fingerprint(root: &Path, options: &Options) -> Result<(), ArchiveError> {
 	let fp = archive::fingerprint(root, options)?;
+	let newest_duration = fp
+		.newest_change
+		.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+	let newest_change_unix = newest_duration.map(|d| d.as_secs() as i64);
+	// Round up sub-millisecond remainders so quiet-window enforcement never
+	// cuts short a 5-second quiet period due to truncation (ADR 0295 R2-M2).
+	let newest_change_unix_ms = newest_duration.map(|d| {
+		(d.as_secs() as i64)
+			.saturating_mul(1_000)
+			.saturating_add(i64::from(d.subsec_millis()))
+			.saturating_add(i64::from(d.subsec_nanos() % 1_000_000 != 0))
+	});
 	let answer = ScratchFingerprint {
 		digest: fp.digest,
-		newest_change_unix: fp
-			.newest_change
-			.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-			.map(|d| d.as_secs() as i64),
+		newest_change_unix,
+		newest_change_unix_ms,
 		bytes: fp.bytes,
 		open_writers: fp.open_writers,
 		excluded: fp.excluded,
@@ -74,9 +119,21 @@ fn fingerprint(root: &Path, options: &Options) -> Result<(), ArchiveError> {
 	Ok(())
 }
 
-fn capture(root: &Path, options: &Options, spool: &Path) -> Result<(), ArchiveError> {
+fn capture(
+	root: &Path,
+	options: &Options,
+	spool: &Path,
+	expected_fingerprint: Option<&str>,
+	require_quiet: bool,
+) -> Result<(), ArchiveError> {
 	let mut file = tempfile::tempfile_in(spool)?;
-	let written = archive::write(root, options, &mut file)?;
+	let written = archive::write_checked(
+		root,
+		options,
+		expected_fingerprint,
+		require_quiet,
+		&mut file,
+	)?;
 	file.rewind()?;
 	let mut hash = Sha256::new();
 	io::copy(&mut file, &mut hash)?;
@@ -138,14 +195,29 @@ fn restore(
 
 pub fn packages(rootfs: &Path) -> Result<()> {
 	directory(rootfs)?;
-	let packages = archive::packages::inventory(rootfs);
+	#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+	let mut inventory = archive::packages::inventory(rootfs);
 	#[cfg(target_os = "linux")]
-	let packages = if packages.is_empty() && rootfs.join("var/lib/rpm").try_exists()? {
-		rpm(rootfs)?
-	} else {
-		packages
-	};
-	let packages = packages
+	if inventory.packages.is_empty()
+		&& (rootfs.join("var/lib/rpm").try_exists()?
+			|| rootfs.join("usr/lib/sysimage/rpm").try_exists()?)
+	{
+		let rpm_inventory = rpm(rootfs)?;
+		inventory.complete &= rpm_inventory.complete;
+		inventory.packages = rpm_inventory.packages;
+		for manager in rpm_inventory.present_managers {
+			if !inventory.present_managers.contains(&manager) {
+				inventory.present_managers.push(manager);
+			}
+		}
+	}
+	let present_managers = inventory
+		.present_managers
+		.into_iter()
+		.map(|m| m.as_str().into())
+		.collect();
+	let packages = inventory
+		.packages
 		.into_iter()
 		.map(|p| ObservedPackage {
 			manager: p.manager.as_str().into(),
@@ -154,12 +226,19 @@ pub fn packages(rootfs: &Path) -> Result<()> {
 			source: p.source,
 		})
 		.collect();
-	serde_json::to_writer(io::stdout().lock(), &PackageInventoryResponse { packages })?;
+	serde_json::to_writer(
+		io::stdout().lock(),
+		&PackageInventoryResponse {
+			packages,
+			complete: inventory.complete,
+			present_managers,
+		},
+	)?;
 	Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn rpm(rootfs: &Path) -> Result<Vec<archive::packages::PackageRecord>> {
+fn rpm(rootfs: &Path) -> Result<archive::packages::PackageInventory> {
 	use archive::packages::{MAX_RPM_OUTPUT_BYTES, parse_rpm_qa};
 	use std::{
 		os::unix::process::CommandExt,

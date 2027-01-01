@@ -238,6 +238,32 @@ impl WorkspaceRepository for MemoryRepository {
 			})
 			.await
 	}
+
+	async fn package_history(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		limit: usize,
+	) -> Result<(Vec<aidash_domain::OsPackageChange>, u32)> {
+		self.read_workspace(outside, auth.workspace_id, move |state, now| {
+			state.admit(auth, now)?;
+			let mut all: Vec<_> = state
+				.task(auth.task_id)?
+				.package_events
+				.iter()
+				.filter(|(run_id, _)| *run_id == auth.run_id)
+				.map(|(_, change)| change.clone())
+				.collect();
+			if all.len() > limit {
+				let omitted = all.len() - limit;
+				all.drain(..omitted);
+				Ok((all, u32::try_from(omitted).unwrap_or(u32::MAX)))
+			} else {
+				Ok((all, 0))
+			}
+		})
+		.await
+	}
 }
 
 #[async_trait::async_trait]

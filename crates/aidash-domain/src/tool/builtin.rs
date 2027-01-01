@@ -86,6 +86,7 @@ builtin_tools! {
 		RecordQuery = "record_query",
 		RecordWrite = "record_write",
 		// Files, documents and programs in the Run's own Scratch Space.
+		RecoveryDetails = "recovery_details",
 		FileRead = "file_read",
 		FileSearch = "file_search",
 		FileImport = "file_import",
@@ -162,6 +163,7 @@ impl BuiltinTool {
 			| Self::MemoryLookup
 			| Self::DutyList
 			| Self::RecordQuery
+			| Self::RecoveryDetails
 			| Self::FileRead
 			| Self::FileSearch
 			| Self::ProcessList
@@ -254,6 +256,7 @@ impl BuiltinTool {
 				| Self::MemoryLookup
 				| Self::PluginCheck
 				| Self::RecordQuery
+				| Self::RecoveryDetails
 				| Self::FileRead
 				| Self::FileSearch
 				| Self::FileImport

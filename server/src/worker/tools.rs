@@ -80,6 +80,11 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 			"",
 		),
 		spec(
+			"recovery_details",
+			"Inspect the Run's environment and recovery details: base image, Pod replacement state, latest checkpoint, excluded directories, and OS package history.",
+			"",
+		),
+		spec(
 			"peer_wait",
 			"Release this Slot until a peer condition matches or the timeout expires.",
 			"any_of:array timeout_seconds?:integer",

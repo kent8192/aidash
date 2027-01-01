@@ -385,6 +385,10 @@ pub struct ScratchFingerprint {
 	pub digest: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub newest_change_unix: Option<i64>,
+	/// Sub-second newest change timestamp in Unix milliseconds (rounded up so
+	/// quiet-window checks never under-wait due to sub-second truncation).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub newest_change_unix_ms: Option<i64>,
 	pub bytes: u64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub open_writers: Option<u32>,
@@ -394,11 +398,49 @@ pub struct ScratchFingerprint {
 	pub excluded_more: u32,
 }
 
+/// Maximum decoded JSON bytes allowed in `X-Aidash-Archive-Facts` (shared sender/receiver bound).
+pub const MAX_ARCHIVE_FACTS_HEADER_BYTES: usize = 64 * 1024;
+/// Headroom for tar headers and gzip framing on top of the archive quota (shared sender/receiver).
+pub const ARCHIVE_STREAM_OVERHEAD_BYTES: u64 = 128 << 20;
+/// Hard ceiling on a single archive stream to protect spool disk even on huge quotas.
+pub const ARCHIVE_STREAM_CEILING_BYTES: u64 = 64 << 30;
+
+/// Compute the unified compressed archive stream ceiling shared by Runner (`POST`/`PUT`)
+/// and Worker client (`scratch_archive_read_with_options`) so both ends agree on valid
+/// tar+gzip sizes across all configured quotas and Pod capacities (ADR 0295 R3-L1).
+pub const fn scratch_archive_stream_limit(quota_bytes: u64, pod_storage_bytes: Option<u64>) -> u64 {
+	let base = match pod_storage_bytes {
+		Some(cap) if cap < quota_bytes => cap,
+		_ => quota_bytes,
+	};
+	let with_overhead = base
+		.saturating_add(base / 16)
+		.saturating_add(ARCHIVE_STREAM_OVERHEAD_BYTES);
+	if with_overhead > ARCHIVE_STREAM_CEILING_BYTES {
+		ARCHIVE_STREAM_CEILING_BYTES
+	} else {
+		with_overhead
+	}
+}
+
+fn default_true() -> bool {
+	true
+}
+
 /// `POST /v3/tasks/{task}/scratch/archive`: pack `/work` as a verified gzip tar stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScratchArchiveReadRequest {
 	pub scratch_space_id: String,
 	pub quota_bytes: u64,
+	/// When set, refuse with `scratch_archive_unstable` if `/work` changed since this fingerprint.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub expected_fingerprint: Option<String>,
+	/// When true, require `open_writers == Some(0)` before and after packing.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub require_quiet: bool,
+	/// When true, skip default checkpoint exclusions and `.archiveignore` (live Pod sync).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub unfiltered: bool,
 }
 
 /// Metadata header (`X-Aidash-Archive-Facts`, base64 JSON) returned by `POST scratch/archive`.
@@ -472,6 +514,12 @@ pub struct ObservedPackage {
 pub struct PackageInventoryResponse {
 	#[serde(default)]
 	pub packages: Vec<ObservedPackage>,
+	/// False when a present package database was truncated, unreadable, or capped.
+	#[serde(default = "default_true")]
+	pub complete: bool,
+	/// Package managers whose databases existed on disk during this scan.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub present_managers: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

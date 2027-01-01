@@ -40,6 +40,7 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_default(Some("0".to_owned())),
 				ColumnDefinition::new("reason", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("replaced_reason", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("updated_at", FieldType::TimestampTz)
 					.with_not_null(true)
 					.with_default(Some("now()".to_owned())),
@@ -91,6 +92,14 @@ pub(super) fn migration() -> Migration {
 						.into(),
 				},
 				Constraint::Check {
+					name: "execution_pods_replaced_reason_check".into(),
+					expression: "replaced_reason IS NULL OR replaced_reason IN ('created', 'reused', \
+						'lease_ended', 'idle_expired', 'resource_pressure', 'paused', 'run_ended', \
+						'save_failed', 'termination_unconfirmed', 'pod_lost', 'out_of_memory', \
+						'evicted', 'image_revoked', 'helper_incompatible')"
+						.into(),
+				},
+				Constraint::Check {
 					name: "execution_pods_idle_check".into(),
 					expression: "state <> 'idle' OR (idle_since IS NOT NULL AND release_at IS NOT NULL)"
 						.into(),
@@ -116,6 +125,74 @@ pub(super) fn migration() -> Migration {
 			table: "execution_pods".into(),
 			name: "execution_pods_workspace_task".into(),
 			columns: vec!["workspace_id".into(), "task_id".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: None,
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
+		.add_operation(Operation::CreateTable {
+			name: "run_package_events".into(),
+			columns: vec![
+				ColumnDefinition::new("id", FieldType::Uuid)
+					.with_not_null(true)
+					.with_primary_key(true),
+				ColumnDefinition::new("workspace_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("task_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("run_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("change", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("manager", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("package_name", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("previous_version", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("version", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("source", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("recorded_at", FieldType::TimestampTz)
+					.with_not_null(true)
+					.with_default(Some("now()".to_owned())),
+			],
+			constraints: vec![
+				Constraint::ForeignKey {
+					name: "run_package_events_workspace_fkey".into(),
+					columns: vec!["workspace_id".into()],
+					referenced_table: "workspaces".into(),
+					referenced_columns: vec!["id".into()],
+					on_delete: ForeignKeyAction::Cascade,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::ForeignKey {
+					name: "run_package_events_run_fkey".into(),
+					columns: vec!["workspace_id".into(), "task_id".into(), "run_id".into()],
+					referenced_table: "task_runs".into(),
+					referenced_columns: vec!["workspace_id".into(), "task_id".into(), "id".into()],
+					on_delete: ForeignKeyAction::Cascade,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::Check {
+					name: "run_package_events_change_check".into(),
+					expression: "change IN ('installed', 'upgraded', 'removed')".into(),
+				},
+				Constraint::Check {
+					name: "run_package_events_manager_check".into(),
+					expression: "manager IN ('dpkg', 'apk', 'rpm')".into(),
+				},
+			],
+			without_rowid: None,
+			interleave_in_parent: None,
+			partition: None,
+		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "run_package_events".into(),
+			name: "run_package_events_run_recorded".into(),
+			columns: vec![
+				"workspace_id".into(),
+				"run_id".into(),
+				"recorded_at".into(),
+				"id".into(),
+			],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: None,

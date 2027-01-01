@@ -783,7 +783,8 @@ export type RunActivityKind =
   | "coordination_call"
   | "notice_delivered"
   | "source_read"
-  | "execution_pod";
+  | "execution_pod"
+  | "environment";
 /** One thing a Run did. Secrets and sign-in profiles are never in it. */
 export type RunActivityItem = {
   id: string;
@@ -932,15 +933,81 @@ export type MonitoringUsageBucket = {
   /** The Run that used the most tokens. */
   top_run: MonitoringRunLink | null;
 };
+export type OsPackageChangeKind = "installed" | "upgraded" | "removed";
+export type OsPackageManager = "dpkg" | "apk" | "rpm";
+export type OsPackageChange = {
+  change: OsPackageChangeKind;
+  manager: OsPackageManager;
+  name: string;
+  previous?: string | null;
+  version?: string | null;
+  source?: string | null;
+  at: string;
+};
+export type EnvironmentPodState =
+  | "none"
+  | "starting"
+  | "running"
+  | "idle"
+  | "releasing"
+  | "gone";
+export type CheckpointPurpose = "step" | "periodic" | "release";
+export type SaveState = "saved" | "failed" | "unsaved";
+export type RecoveryStatus = "none" | "latest" | "previous" | "lost";
+export type RunEnvironmentStatus = {
+  run: MonitoringRunLink;
+  base_image?: {
+    name: string;
+    digest?: string | null;
+  } | null;
+  image_replaced_at?: string | null;
+  pod: {
+    state: EnvironmentPodState;
+    pod_generation?: number | null;
+    node?: string | null;
+    since?: string | null;
+    idle_until?: string | null;
+    replacements: number;
+    reason?: string | null;
+  };
+  os_packages: {
+    installed: number;
+    upgraded: number;
+    removed: number;
+    last_changed_at?: string | null;
+    recent: OsPackageChange[];
+  };
+  temporary_disk?: {
+    used_bytes: number;
+    root_bytes: number;
+    limit_bytes: number;
+    measured_at: string;
+  } | null;
+  storage: {
+    used_bytes: number;
+    quota_bytes: number;
+  };
+  checkpoint?: {
+    saved_at: string;
+    bytes: number;
+    archive_bytes: number;
+    purpose: CheckpointPurpose;
+  } | null;
+  save: {
+    state: SaveState;
+    since?: string | null;
+    reason?: string | null;
+    unsaved_since?: string | null;
+  };
+  recovery: {
+    status: RecoveryStatus;
+    at?: string | null;
+    gap: boolean;
+    rebuild_needed: boolean;
+  };
+};
 export type WorkspaceMonitoring = {
-  scratch?: {
-    image?: string | null;
-    run: MonitoringRunLink;
-    saved_at: string | null;
-    archive_bytes: number | null;
-    failed_at: string | null;
-    recovery_gap: boolean;
-  }[];
+  environments?: RunEnvironmentStatus[];
   notice_delivery?: {
     p50_ms: number | null;
     p95_ms: number | null;

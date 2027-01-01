@@ -96,7 +96,9 @@ pub(crate) async fn restore(
 	outside: &mut OutsideTx,
 	repo: &impl WorkspaceRepository,
 	storage: &dyn ScratchStorage,
+	pods: &dyn crate::ExecutionPods,
 	auth: RunAuthority,
+	quota_bytes: u64,
 ) -> Result<bool> {
 	if storage.is_mounted(outside, auth).await? {
 		return Ok(false);
@@ -120,6 +122,7 @@ pub(crate) async fn restore(
 		}
 		tracing::warn!(run_id = %auth.run_id, checkpoint = %record.id, "a Scratch checkpoint is damaged");
 	}
+	let facts = pods.recovery_facts(outside, auth).await?;
 	let id = intact.map(|record| record.id);
 	// The steps are counted in the conversation, which only a transaction has.
 	let is_complete = repo
@@ -130,7 +133,16 @@ pub(crate) async fn restore(
 			move |state, now| {
 				let role = state.task(auth.task_id)?.run(auth.run_id)?.role_kind;
 				let mut progress = Progress::load(state, auth)?;
-				let report = state.recover_scratch(auth, id, progress.steps, now)?;
+				let report = state.recover_scratch_with_facts(
+					auth,
+					id,
+					progress.steps,
+					facts.pod_replaced,
+					facts.replacement_reason.clone(),
+					facts.current_image.clone(),
+					quota_bytes,
+					now,
+				)?;
 				if let Some(report) = &report {
 					progress.scratch_recovered(report, role);
 					progress.save(state, auth)?;

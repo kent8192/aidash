@@ -780,8 +780,39 @@ pub struct ExecutionPods {
 	pub replacements: i32,
 	#[field(field_type = "text")]
 	pub reason: String,
+	#[field(field_type = "text", null = true)]
+	pub replaced_reason: Option<String>,
 	#[field]
 	pub updated_at: DateTime<Utc>,
 }
 write_row!(ExecutionPods, run_id: field_run_id);
 workspace_rows!(ExecutionPods, field_workspace_id);
+
+#[model(app_label = "execution", table_name = "run_package_events")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunPackageEvents {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub workspace_id: Uuid,
+	#[field]
+	pub task_id: Uuid,
+	#[field]
+	pub run_id: Uuid,
+	#[field(field_type = "text")]
+	pub change: String,
+	#[field(field_type = "text")]
+	pub manager: String,
+	#[field(field_type = "text")]
+	pub package_name: String,
+	#[field(field_type = "text", null = true)]
+	pub previous_version: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub version: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub source: Option<String>,
+	#[field]
+	pub recorded_at: DateTime<Utc>,
+}
+write_row!(RunPackageEvents, id: field_id);
+workspace_rows!(RunPackageEvents, field_workspace_id);

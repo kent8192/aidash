@@ -168,6 +168,32 @@
             }
           }
         },
+        "checkpoints": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "intervalSeconds": {
+              "description": "Periodic checkpoint check interval in seconds (10..=3600).",
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 3600,
+              "default": 60
+            },
+            "retrySeconds": {
+              "description": "Transient checkpoint retry window in seconds (0..=1800).",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1800,
+              "default": 300
+            },
+            "quotaBytes": {
+              "description": "Maximum uncompressed bytes in one Scratch checkpoint (at least 1 MiB).",
+              "type": "integer",
+              "minimum": 1048576,
+              "default": 1073741824
+            }
+          }
+        },
         "pods": {
           "type": "object",
           "properties": {
