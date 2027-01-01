@@ -101,6 +101,22 @@ const records = `${w}/collections/papers/records`;
 /** Every call with what it must send, in the order of the API contract. */
 const calls = [
   ["session.get", [], "GET /api/session"],
+  [
+    "inbox.revision",
+    [{ workspace_id: "w", task_id: "x", id: "i" }],
+    `GET ${task}/improvements/i`,
+  ],
+  [
+    "inbox.resolve",
+    [{ tenant_id: "t", id: "i" }, { decline: true }],
+    `POST ${t}/improvements/i`,
+  ],
+  ["inbox.proposal", ["w", "x", "p"], `GET ${task}/proposals/p`],
+  [
+    "inbox.decide",
+    ["w", "x", "p", { decline: true }],
+    `POST ${task}/proposals/p`,
+  ],
   ["inbox.get", [], "GET /api/inbox"],
   ["tenants.list", [], "GET /api/tenants"],
   ["tenants.create", [{ label: "Lab" }], "POST /api/tenants"],
@@ -281,6 +297,12 @@ const calls = [
   ["candidates.judgments", ["w", "x"], `GET ${task}/judgments`],
   ["approvals.list", ["w"], `GET ${w}/approvals`],
   ["approvals.respond", ["w", "y", consent], `POST ${w}/approvals/y/respond`],
+  ["memory.policy", ["w"], `GET ${w}/memory/policy`],
+  [
+    "memory.updatePolicy",
+    ["w", { max_hops: 4, equivalents: [], rejected: [] }],
+    `PATCH ${w}/memory/policy`,
+  ],
   [
     "memory.search",
     ["w", "cats & dogs"],
