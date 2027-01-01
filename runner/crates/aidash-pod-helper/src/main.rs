@@ -14,6 +14,10 @@ fn manifest() -> serde_json::Value {
 		}),
 		capabilities: [
 			"manifest",
+			"packages",
+			"scratch-archive",
+			"scratch-fingerprint",
+			"scratch-restore",
 			"prepare",
 			"bootstrap",
 			"guest-exec",
@@ -58,6 +62,7 @@ mod files;
 mod mcp;
 mod network;
 mod operations;
+mod scratch;
 mod supervise;
 
 fn pod(expected: &str) -> Result<()> {
@@ -265,6 +270,11 @@ fn run(args: &[&str]) -> Result<()> {
 		] => operations::run(args),
 		["prepare", rest @ ..] => prepare(rest),
 		["checkpoint", rest @ ..] => checkpoint::run(rest),
+		[
+			"scratch-fingerprint" | "scratch-archive" | "scratch-restore",
+			..,
+		] => scratch::run(args),
+		["packages", root] => scratch::packages(Path::new(root)),
 		["changes", offset, size] | ["system-changes", "read", offset, size] => {
 			changes::read_chunk(Path::new("/scratch-system"), offset.parse()?, size.parse()?)
 		}
@@ -309,7 +319,7 @@ fn main() -> std::process::ExitCode {
 fn reports_core() {
 	cli::check_commands(
 		"aidash-pod-helper",
-		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","isolated_tests_v1","manifest","mcp_session","network-canary","network_canary","prepare","probe","rebind-task","rlimit_nproc_lock","sandbox_v2","stop","stop-command","supervise","system_changes","task_layer_v2","terminate-all"],"protocol_version":"2.1.0"}"#,
+		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","isolated_tests_v1","manifest","mcp_session","network-canary","network_canary","packages","prepare","probe","rebind-task","rlimit_nproc_lock","sandbox_v2","scratch-archive","scratch-fingerprint","scratch-restore","stop","stop-command","supervise","system_changes","task_layer_v2","terminate-all"],"protocol_version":"2.1.0"}"#,
 		true,
 	)
 }

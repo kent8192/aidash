@@ -35,13 +35,17 @@ const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
 const BASE: &str = "/opt/aidash/aidash-pod-helper";
 /// What a helper must offer before its Pod runs work, one name for each family
 /// of operations the Runner calls.
-const HELPER_OPERATIONS: [&str; 13] = [
+const HELPER_OPERATIONS: [&str; 17] = [
 	"bootstrap",
 	"checkpoint",
 	"files",
 	"guest-exec",
 	"mcp_session",
 	"network-canary",
+	"packages",
+	"scratch-archive",
+	"scratch-fingerprint",
+	"scratch-restore",
 	"prepare",
 	"probe",
 	"rebind-task",

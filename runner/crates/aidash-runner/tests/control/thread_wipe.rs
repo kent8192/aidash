@@ -239,13 +239,22 @@ async fn a_layer_is_measured_from_its_live_pod_only() {
 	let rig = Rig::new().await;
 	let space = request("pod_stop")["body"]["scratch_space_id"].clone();
 	let usage = files("usage", json!({"scratch_space_id":space}));
-	assert_eq!(accepted(&rig.server, &usage).await, json!({"bytes":0}));
+	assert_eq!(
+		accepted(&rig.server, &usage).await,
+		json!({"bytes":0,"root_bytes":0})
+	);
 
 	let (pod, _) = rig.running().await;
-	assert_eq!(accepted(&rig.server, &usage).await, json!({"bytes":2048}));
+	assert_eq!(
+		accepted(&rig.server, &usage).await,
+		json!({"bytes":2048,"root_bytes":321})
+	);
 	accepted(&rig.server, &request("pod_stop")).await;
 	assert!(rig.cluster.pod(&pod).is_none());
-	assert_eq!(accepted(&rig.server, &usage).await, json!({"bytes":0}));
+	assert_eq!(
+		accepted(&rig.server, &usage).await,
+		json!({"bytes":0,"root_bytes":0})
+	);
 
 	let mut foreign = usage.clone();
 	foreign["body"]["scratch_space_id"] = json!(Uuid::new_v4());

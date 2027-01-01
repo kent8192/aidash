@@ -184,7 +184,7 @@ struct Session<'a> {
 
 impl Bound {
 	/// The running Pod, once `pods/ensure` proved its sandbox.
-	async fn target(&self) -> Reply<Target<'_>> {
+	pub(crate) async fn target(&self) -> Reply<Target<'_>> {
 		let p = self
 			.scope
 			.kube

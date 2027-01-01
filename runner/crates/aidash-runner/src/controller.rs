@@ -3,9 +3,12 @@ use aidash_runner_protocol::{
 	PodReceipt,
 	task::{
 		AllocationHealth, CapacityMetrics, Deleted, EnsurePod, ExpandRequest, ExpandResponse,
-		LayerRelease, ObservationPoll, PodEnded, PodLifecycle, PodRenewed, PodSuspended,
-		PodsRetired, PoolRequest, PoolResponse, Prune, PruneChunk, Quiesce, Quiescent, Released,
-		RenewPod, RetirePods, SnapshotRequest, StorageCapacity, SuspendPod, TaskRequest,
+		LayerRelease, ObservationPoll, PackageInventoryResponse, PackagesRequest, PodEnded,
+		PodLifecycle, PodRenewed, PodSuspended, PodsRetired, PoolRequest, PoolResponse, Prune,
+		PruneChunk, Quiesce, Quiescent, Released, RenewPod, RetirePods, ScratchArchiveFacts,
+		ScratchArchiveReadRequest, ScratchArchiveWriteRequest, ScratchArchiveWritten,
+		ScratchFingerprint, ScratchFingerprintRequest, SnapshotRequest, StorageCapacity,
+		SuspendPod, TaskRequest,
 	},
 };
 use axum::{body::Body, http::request::Parts};
@@ -914,6 +917,40 @@ impl TaskLayerControl for Controller {
 	async fn checkpoint(&self, task: Uuid, request: TaskRequest<SnapshotRequest>) -> Reply<Body> {
 		self.copy_layer(task, request).await
 	}
+	async fn scratch_fingerprint(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchFingerprintRequest>,
+	) -> Reply<ScratchFingerprint> {
+		let (at, request) = self.bind(task, call, task_pods::Gate::Read).await?;
+		at.scratch_fingerprint(request.quota_bytes).await
+	}
+	async fn scratch_archive(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveReadRequest>,
+	) -> Reply<(ScratchArchiveFacts, Body)> {
+		let (at, request) = self.bind(task, call, task_pods::Gate::Read).await?;
+		at.scratch_archive(request.quota_bytes).await
+	}
+	async fn scratch_restore(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveWriteRequest>,
+		body: Body,
+	) -> Reply<ScratchArchiveWritten> {
+		let expires = call.lease_expires_at;
+		let (at, request) = self.bind(task, call, task_pods::Gate::Placement).await?;
+		at.scratch_restore(request, expires, body).await
+	}
+	async fn packages(
+		&self,
+		task: Uuid,
+		call: TaskRequest<PackagesRequest>,
+	) -> Reply<PackageInventoryResponse> {
+		let (at, _) = self.bind(task, call, task_pods::Gate::Read).await?;
+		at.packages().await
+	}
 	async fn release(&self, task: Uuid, request: TaskRequest<LayerRelease>) -> Reply<Released> {
 		let released = self.release_layer(task, request).await?;
 		Ok(Released {
@@ -1009,6 +1046,10 @@ impl ControlPlane for Controller {
 					"checkpoint",
 					"mcp_session",
 					"probe",
+					"packages",
+					"scratch-archive",
+					"scratch-fingerprint",
+					"scratch-restore",
 					"terminate-all",
 					"rebind-task",
 				]

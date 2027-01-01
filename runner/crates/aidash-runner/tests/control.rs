@@ -5,6 +5,8 @@ mod cluster;
 mod external;
 #[path = "control/races.rs"]
 mod races;
+#[path = "control/scratch.rs"]
+mod scratch;
 #[path = "control/scripts.rs"]
 mod scripts;
 #[path = "control/suspend.rs"]

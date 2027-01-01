@@ -155,7 +155,9 @@ pub fn run(args: &[&str]) -> Result<()> {
 				ensure!(
 					matches!(
 						rest,
-						["files", "read" | "manifest" | "usage", _] | ["checkpoint"]
+						["files", "read" | "manifest" | "usage", _]
+							| ["checkpoint"] | ["scratch-fingerprint" | "scratch-archive", _, _]
+							| ["packages", _]
 					),
 					"Pod suspended"
 				);

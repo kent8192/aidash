@@ -9,6 +9,7 @@ mod lifecycle;
 pub(crate) mod live;
 mod observations;
 mod reservation;
+mod scratch;
 mod storage;
 mod thread_wipe;
 use crate::{

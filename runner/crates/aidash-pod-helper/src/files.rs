@@ -242,12 +242,64 @@ fn wipe_thread(root: &File, state: &Path, id: &str, ticket: &str) -> Result<()> 
 	Ok(())
 }
 
+// Count file contents, including ignored files, without following guest links.
+// The two trees share a volume, so statvfs cannot distinguish them.
+fn tree_bytes(root: &File, upper: bool) -> Result<u64> {
+	let mut bytes = 0u64;
+	let mut stack = vec![at::Dir::read_from(root)?];
+	while !stack.is_empty() {
+		let top = stack.len() == 1;
+		let dir = stack.last_mut().unwrap();
+		let Some(entry) = dir.next() else {
+			stack.pop();
+			continue;
+		};
+		let entry = entry?;
+		let name = entry.file_name();
+		let parent = dir.fd()?;
+		if matches!(name.to_bytes(), b"." | b"..") || upper && top && name.to_bytes() == b"work" {
+			continue;
+		}
+		let st = match at::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+			Err(Errno::NOENT) => continue,
+			st => st?,
+		};
+		match FileType::from_raw_mode(st.st_mode) {
+			FileType::Directory => {
+				let fd = match at::openat(
+					parent,
+					name,
+					aidash_scratch_archive::DIRECTORY,
+					Mode::empty(),
+				) {
+					Err(Errno::NOENT) => continue,
+					fd => fd?,
+				};
+				stack.push(at::Dir::new(fd)?);
+			}
+			FileType::RegularFile => bytes = bytes.saturating_add(st.st_size as u64),
+			_ => {}
+		}
+	}
+	Ok(bytes)
+}
+
+fn usage(root: &File, state: &Path) -> Result<Value> {
+	let state = File::open(state)?;
+	let root_bytes = match dir(&state, "image-root/upper", false) {
+		Ok(upper) => tree_bytes(&upper, true)?,
+		Err(e) if errno(&e) == Some(libc::ENOENT) => 0,
+		Err(e) => return Err(e),
+	};
+	Ok(json!(aidash_runner_protocol::task::Usage {
+		bytes: tree_bytes(root, false)?,
+		root_bytes
+	}))
+}
+
 fn dispatch(root: &File, state: &Path, op: &str, q: &Value) -> Result<Value> {
 	match op {
-		"usage" => {
-			let s = at::fstatvfs(root)?;
-			Ok(json!({"bytes":(s.f_blocks-s.f_bfree)*s.f_frsize}))
-		}
+		"usage" => usage(root, state.parent().context("missing volume")?),
 		"clear_thread" | "clear-thread" | "wipe_thread" => {
 			let id = string(&q["thread_id"])?;
 			ensure!(
@@ -347,7 +399,7 @@ extern "C" fn expired(_: i32) {
 pub fn run(op: &str, uid: &str) -> Result<()> {
 	pod(uid)?;
 	let state = operations::base();
-	let bounded = matches!(op, "read" | "search" | "manifest");
+	let bounded = matches!(op, "read" | "search" | "manifest" | "usage");
 	if bounded {
 		unsafe {
 			ensure!(
@@ -386,6 +438,25 @@ pub fn run(op: &str, uid: &str) -> Result<()> {
 mod tests {
 	use super::*;
 	use std::os::unix::fs::symlink;
+	#[test]
+	fn usage_separates_work_from_the_writable_image() -> Result<()> {
+		let tmp = tempfile::tempdir()?;
+		let root = tmp.path();
+		fs::create_dir_all(root.join("scratch/node_modules"))?;
+		fs::write(root.join("scratch/node_modules/a"), b"work")?;
+		let work = File::open(root.join("scratch"))?;
+		let query = || dispatch(&work, &root.join("file-writes"), "usage", &json!({}));
+		assert_eq!(query()?, json!({"bytes":4,"root_bytes":0}));
+		let upper = root.join("image-root/upper");
+		fs::create_dir_all(upper.join("usr/bin"))?;
+		fs::create_dir_all(upper.join("work"))?;
+		fs::write(upper.join("usr/bin/app"), b"package")?;
+		fs::write(upper.join("work/a"), b"work")?;
+		symlink(root, upper.join("link"))?;
+		assert_eq!(query()?, json!({"bytes":4,"root_bytes":7}));
+		Ok(())
+	}
+
 	#[test]
 	fn staged_chunks_and_link_refusal() -> Result<()> {
 		let temp = tempfile::tempdir()?;

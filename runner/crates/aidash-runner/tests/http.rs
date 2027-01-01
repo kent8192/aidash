@@ -154,6 +154,39 @@ impl TaskLayerControl for Controller {
 		placed(task, &request)?;
 		Ok(Body::from(trace().to_string()))
 	}
+	async fn scratch_fingerprint(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchFingerprintRequest>,
+	) -> Reply<ScratchFingerprint> {
+		placed(task, &call)?;
+		Err(stale())
+	}
+	async fn scratch_archive(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveReadRequest>,
+	) -> Reply<(ScratchArchiveFacts, Body)> {
+		placed(task, &call)?;
+		Err(stale())
+	}
+	async fn scratch_restore(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveWriteRequest>,
+		_: Body,
+	) -> Reply<ScratchArchiveWritten> {
+		placed(task, &call)?;
+		Err(stale())
+	}
+	async fn packages(
+		&self,
+		task: Uuid,
+		call: TaskRequest<PackagesRequest>,
+	) -> Reply<PackageInventoryResponse> {
+		placed(task, &call)?;
+		Ok(PackageInventoryResponse { packages: vec![] })
+	}
 	async fn release(&self, task: Uuid, request: TaskRequest<LayerRelease>) -> Reply<Released> {
 		placed(task, &request)?;
 		Ok(Released {
@@ -839,7 +872,7 @@ async fn task_pod_routes_take_their_own_requests_only() {
 		(
 			"files/usage",
 			json!({"scratch_space_id":space}),
-			r#"{"bytes":12}"#,
+			r#"{"bytes":12,"root_bytes":0}"#,
 		),
 		(
 			"files/clear-status",

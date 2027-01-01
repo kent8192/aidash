@@ -112,6 +112,9 @@ pub struct Cluster {
 	pub retain_volumes: Arc<AtomicBool>,
 	/// What the helper reads from a Task Layer. A default is one empty file.
 	pub layer: Arc<Mutex<Option<Vec<u8>>>>,
+	pub scratch_root: Arc<Mutex<Option<std::path::PathBuf>>>,
+	pub scratch_refusal: Arc<Mutex<Option<Value>>>,
+	pub scratch_finished: Gate,
 	/// The copy stops after its first chunk until this is notified.
 	pub hold_copy: Arc<Mutex<Option<Arc<Notify>>>>,
 	/// The connection to the helper breaks after this many bytes.
@@ -1091,7 +1094,14 @@ impl KubeTransport for Cluster {
 		{
 			return failed();
 		}
-		unfence(&mut r.command);
+		let fenced = unfence(&mut r.command);
+		if matches!(
+			r.command.get(1).map(String::as_str),
+			Some("scratch-fingerprint" | "scratch-restore" | "packages")
+		) {
+			assert!(fenced);
+			return self.scratch_helper(r).await;
+		}
 		let cmd = r.command.join(" ");
 		let mut payload = serde_json::from_slice::<Value>(&r.input).unwrap_or(Value::Null);
 		if cmd.contains("script_launch.py") && r.command.last().is_some_and(|s| s == "stdin") {
@@ -1316,7 +1326,7 @@ impl KubeTransport for Cluster {
 				"search" => {
 					json!({"matches":[{"path":"a","line":1,"text":"needle"}],"truncated":false})
 				}
-				"usage" => json!({"bytes":2048}),
+				"usage" => json!({"bytes":2048,"root_bytes":321}),
 				"clear_thread" | "wipe_thread" => json!({"cleared":true}),
 				_ => panic!("unexpected file operation {op}"),
 			};
@@ -1345,7 +1355,7 @@ impl KubeTransport for Cluster {
 				.lock()
 				.unwrap()
 				.clone()
-				.unwrap_or_else(|| json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","prepare","probe","rebind-task","terminate-all","stop","stop-command","supervise"]}))
+				.unwrap_or_else(|| json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","packages","scratch-archive","scratch-fingerprint","scratch-restore","prepare","probe","rebind-task","terminate-all","stop","stop-command","supervise"]}))
 		} else if cmd.contains("prune-layer") {
 			json!(true)
 		} else if cmd.contains("usage-layer") {
@@ -1461,6 +1471,29 @@ impl KubeTransport for Cluster {
 		let pod = self.pod(&r.pod).expect("exec in a Pod that is not there");
 		let containers = pod.spec.unwrap().containers;
 		assert!(containers.iter().any(|c| c.name == r.container));
+		if r.command[1] == "scratch-archive" {
+			let mut done = self.scratch_helper(r).await;
+			let mut frame = std::mem::take(&mut done.stdout.data);
+			if let Some(at) = *self.break_copy.lock().unwrap() {
+				frame.truncate(at);
+			}
+			// Split both the JSON line and the binary payload.
+			let split = frame.len().min(89);
+			for chunk in frame[..split]
+				.chunks(89)
+				.chain(frame[split..].chunks(64 << 10))
+			{
+				if stdout.send(Bytes::copy_from_slice(chunk)).await.is_err() {
+					break;
+				}
+			}
+			pass(&self.scratch_finished).await;
+			if let Some(detail) = self.scratch_refusal.lock().unwrap().take() {
+				done = failed();
+				done.stderr.data = serde_json::to_vec(&detail).unwrap();
+			}
+			return done;
+		}
 		assert_eq!(r.command[1], "checkpoint");
 		let mut layer = self.layer.lock().unwrap().clone().unwrap_or_else(archive);
 		let broken = *self.break_copy.lock().unwrap();
@@ -1580,6 +1613,49 @@ pub fn failed() -> Execution {
 		})),
 	}
 }
+impl Cluster {
+	/// Run the workspace helper against a disposable guest tree. Translate
+	/// only the mount path, leaving the command, flags and bytes intact.
+	async fn scratch_helper(&self, r: Exec) -> Execution {
+		use std::process::Stdio;
+		use tokio::io::AsyncWriteExt;
+		assert_eq!(r.container, "execution");
+		assert_eq!(r.command[0], "/opt/aidash/aidash-pod-helper");
+		let root = self.scratch_root.lock().unwrap().clone().unwrap();
+		let mount = match r.command[2].as_str() {
+			"/scratch-system/image-root/rootfs/work" => root.join("work"),
+			"/scratch-system/image-root/rootfs" => root,
+			other => panic!("unexpected mount {other}"),
+		};
+		let helper = std::path::Path::new(env!("CARGO_BIN_EXE_aidash-runner"))
+			.with_file_name("aidash-pod-helper");
+		let mut child = tokio::process::Command::new(helper)
+			.arg(&r.command[1])
+			.arg(mount)
+			.args(&r.command[3..])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()
+			.expect("build aidash-pod-helper with the Runner workspace");
+		child
+			.stdin
+			.take()
+			.unwrap()
+			.write_all(&r.input)
+			.await
+			.unwrap();
+		let result = child.wait_with_output().await.unwrap();
+		if result.status.success() {
+			output(result.stdout)
+		} else {
+			let mut done = failed();
+			done.stderr.data = result.stderr;
+			done
+		}
+	}
+}
+
 fn output(data: Vec<u8>) -> Execution {
 	Execution {
 		stdout: Output {

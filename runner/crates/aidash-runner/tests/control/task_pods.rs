@@ -1182,6 +1182,7 @@ async fn an_isolated_test_never_shows_what_it_printed() {
 		"capabilities": [
 			"bootstrap", "checkpoint", "files", "guest-exec", "mcp_session", "network-canary",
 			"prepare", "probe", "rebind-task", "terminate-all", "stop", "stop-command", "supervise", "isolated_tests_v1",
+			"packages", "scratch-archive", "scratch-fingerprint", "scratch-restore",
 		],
 	}));
 	let server = Server::start(&cluster, root.path()).await;

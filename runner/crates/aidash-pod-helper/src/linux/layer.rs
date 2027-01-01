@@ -518,6 +518,13 @@ pub fn overlay(state: &Path, b: &Value) -> Result<()> {
 	directory(image)?;
 	let root = dirs(state, "image-root/rootfs")?;
 	let upper = dirs(state, "upper")?;
+	// Keep the Task Layer's checkpoint path and expose the same upper to
+	// the supervisor's image usage meter, outside the guest root.
+	mount(
+		upper.to_str().unwrap(),
+		&dirs(state, "image-root/upper")?,
+		None,
+	)?;
 	let workdir = dirs(state, "overlay-work")?;
 	let mut layers = image.display().to_string();
 	if base != "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a" {

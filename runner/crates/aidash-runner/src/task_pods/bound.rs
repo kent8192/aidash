@@ -7,7 +7,9 @@ use aidash_runner_protocol::{
 	script::{ScriptRun, ScriptStop},
 	task::{
 		BackgroundEndedRequest, BrowserRequest, ChangeRequest, ClearThread, OperationRequest,
-		RefuseCommand, RunRequest, SpaceRequest, StopRun, ViewerHeartbeat,
+		PackagesRequest, RefuseCommand, RunRequest, ScratchArchiveReadRequest,
+		ScratchArchiveWriteRequest, ScratchFingerprintRequest, SpaceRequest, StopRun,
+		ViewerHeartbeat,
 	},
 };
 
@@ -56,6 +58,10 @@ named!(
 	McpStartRequest,
 	PreviewStartRequest,
 	PythonStartRequest,
+	PackagesRequest,
+	ScratchArchiveReadRequest,
+	ScratchArchiveWriteRequest,
+	ScratchFingerprintRequest,
 	RefuseCommand,
 	RunRequest,
 	ScriptRun,
