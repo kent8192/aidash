@@ -110,7 +110,10 @@ impl ToolCall {
 	/// persisted. The marker value names the offending fields so the model can
 	/// correct the call. Returns whether the call must be refused.
 	pub fn quarantine_nul_arguments(&mut self) -> bool {
-		let paths = nul_paths(&self.arguments);
+		let mut paths = nul_paths(&self.arguments);
+		for path in &mut paths {
+			strip_nul_text(path);
+		}
 		if paths.is_empty() {
 			return false;
 		}
