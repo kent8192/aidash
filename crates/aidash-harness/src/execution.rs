@@ -693,7 +693,17 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		let began = Instant::now();
 		let mut delay = Duration::from_secs(1);
 		loop {
-			let error = match self.scratch.checkpoint(outside, auth, step).await {
+			let budget = if self.checkpoint_retry.is_zero() {
+				Duration::from_secs(300)
+			} else {
+				self.checkpoint_retry.saturating_sub(began.elapsed())
+			};
+			let save = self.scratch.checkpoint(outside, auth, step);
+			let Ok(result) = tokio::time::timeout(budget, save).await else {
+				tracing::warn!(run_id=%auth.run_id,step,"Scratch release timed out with unsaved changes");
+				return None;
+			};
+			let error = match result {
 				Ok(copy) => return Some(copy),
 				Err(error) => error,
 			};

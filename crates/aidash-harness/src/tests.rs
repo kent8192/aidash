@@ -220,6 +220,7 @@ pub(crate) struct Storage {
 	/// Whose person sends an Urgent Notice while the copy of this step is saved.
 	urgent_during: Mutex<Option<(u64, Arc<MemoryRepository>)>>,
 	is_broken: AtomicBool,
+	hang_on_step: AtomicU64,
 	failed_copies: AtomicU64,
 }
 impl Storage {
@@ -253,6 +254,9 @@ impl ScratchStorage for Storage {
 		auth: RunAuthority,
 		step: u64,
 	) -> Result<Archive> {
+		if step != 0 && self.hang_on_step.load(Ordering::SeqCst) == step {
+			return std::future::pending().await;
+		}
 		if self.is_broken.load(Ordering::SeqCst) {
 			self.failed_copies.fetch_add(1, Ordering::SeqCst);
 			return Err(Error::Unavailable("no blob store".into()));
@@ -1617,6 +1621,30 @@ async fn a_receipt_is_kept_and_the_run_waits_even_if_its_files_cannot_be_saved()
 		);
 		assert_eq!(fx.saved_and_last_step(), (0, 2));
 		assert!(fx.storage.failed_copies.load(Ordering::SeqCst) >= 2);
+	})
+	.await
+}
+
+#[tokio::test]
+async fn a_stalled_release_save_preserves_the_previous_step_and_releases_the_slot() {
+	OutsideTx::test_root(async |outside| {
+		let mut fx = Fixture::new(10);
+		fx.worker = Arc::new(
+			Arc::try_unwrap(fx.worker)
+				.ok()
+				.unwrap()
+				.with_checkpoint_retry(Duration::from_millis(100)),
+		);
+		fx.storage.hang_on_step.store(2, Ordering::SeqCst);
+		fx.runtime
+			.model
+			.reply(vec![call("slow_tool", json!({}))], "");
+		let phase = tokio::time::timeout(Duration::from_secs(5), fx.run(outside, fx.space))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(phase, Some(RunPhase::WaitingForOperation));
+		assert_eq!(fx.saved_and_last_step(), (1, 2));
 	})
 	.await
 }
