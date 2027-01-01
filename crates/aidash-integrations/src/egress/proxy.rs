@@ -1955,28 +1955,45 @@ async fn forward_http(
 	);
 	let pending_response = sender.send_request(hyper::Request::from_parts(parts, body));
 	tokio::pin!(pending_response);
-	let mut transfer_completed = false;
+	let failed = |code, cause| {
+		let status = match code {
+			"egress_credential_revoked" | "egress_host_revoked" => StatusCode::FORBIDDEN,
+			"egress_budget_exhausted" => StatusCode::TOO_MANY_REQUESTS,
+			"egress_authority_unavailable" | BUDGET_WAIT_TIMEOUT | "egress_shutdown" => {
+				StatusCode::SERVICE_UNAVAILABLE
+			}
+			"egress_idle_timeout" | "egress_lifetime_exceeded" => StatusCode::GATEWAY_TIMEOUT,
+			_ => {
+				report.upstream("request", cause);
+				return fail(StatusCode::BAD_GATEWAY, "egress_upstream_failed");
+			}
+		};
+		fail(status, code)
+	};
 	// allow-same-task-mux: pure egress HTTP proxy send racing duplex transfer completion; no DB tx, provider, or Runner work
-	let response = tokio::select! {
-		response = &mut pending_response => response,
+	let (response, transfer_completed) = tokio::select! {
+		response = &mut pending_response => match response {
+			Ok(response) => (response, false),
+			Err(error) => {
+				// The duplex closes before the relay finishes settling its byte debits.
+				// Check why it closed before blaming the upstream for Hyper's EOF.
+				let code = tokio::time::timeout(super::IDLE, &mut transfer).await
+					.ok().and_then(Result::ok).unwrap_or("interrupted");
+				return failed(code, super::causes(&error));
+			}
+		},
 		outcome = &mut transfer => match outcome {
 			// The transfer may finish after writing the response into the duplex
 			// buffer but before Hyper has parsed its headers.
-			Ok("completed") => { transfer_completed = true; pending_response.await },
-			Ok("egress_budget_exhausted") => return fail(StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted"),
+			Ok("completed") => match pending_response.await {
+				Ok(response) => (response, true),
+				Err(error) => return failed("completed", super::causes(&error)),
+			},
 			ended => {
-				let code = ended.unwrap_or("the transfer stopped");
-				report.upstream("request", format!("ended before a response: {code}"));
-				return fail(StatusCode::BAD_GATEWAY, "egress_upstream_failed");
+				let code = ended.unwrap_or("interrupted");
+				return failed(code, format!("ended before a response: {code}"));
 			}
 		},
-	};
-	let response = match response {
-		Ok(response) => response,
-		Err(error) => {
-			report.upstream("request", super::causes(&error));
-			return fail(StatusCode::BAD_GATEWAY, "egress_upstream_failed");
-		}
 	};
 	let (mut parts, body) = response.into_parts();
 	let close_delimited = !parts.headers.contains_key(header::CONTENT_LENGTH)
@@ -4354,6 +4371,45 @@ mod tests {
 		assert_eq!(tallies.len(), 1);
 		assert_eq!(tallies[0].reason, "egress_client_closed");
 		assert_eq!(tallies[0].count, 1);
+	}
+
+	#[tokio::test]
+	async fn revoking_plain_http_before_the_headers_preserves_the_reason() {
+		let observed = super::super::tests::Observed::start();
+		let settings = test_settings();
+		let scopes = Arc::new(MemoryScopes::new(CREDENTIAL.into(), settings.clone()));
+		let (_stop, manager) = manager();
+		let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = upstream.local_addr().unwrap();
+		let revocations = manager.revocations.clone();
+		let id = settings.id;
+		let generation = settings.execution_generation;
+		let upstream_task = tokio::spawn(async move {
+			let (mut socket, _) = upstream.accept().await.unwrap();
+			let mut head = Vec::new();
+			while !head.ends_with(b"\r\n\r\n") {
+				head.push(socket.read_u8().await.unwrap());
+			}
+			revocations.revoke(id.workspace_id, id.run_id, generation);
+			assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+		});
+		let response = tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			forward_once(&manager, scopes.clone(), &settings, vec![address]),
+		)
+		.await
+		.unwrap();
+		assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+		assert!(response.contains("egress_credential_revoked"), "{response}");
+		upstream_task.await.unwrap();
+		manager.drain().await;
+		let records = scopes.records();
+		assert_eq!(records[0].outcome, "egress_credential_revoked");
+		assert_eq!(
+			records[0].error.as_deref(),
+			Some("egress_credential_revoked")
+		);
+		assert_eq!(observed.count(&failures("request")), 0);
 	}
 
 	#[tokio::test]

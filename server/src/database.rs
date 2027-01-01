@@ -26,6 +26,8 @@ pub(crate) mod provider_io;
 pub use provider_io::{dispatch as dispatch_provider, run_owner, run_root, run_service, test_root};
 mod projections;
 pub(crate) mod retry;
+// Keep process pool wiring checked even when optional database facilities are unused.
+#[deny(dead_code)]
 pub mod runtime;
 pub mod scope;
 pub mod setup_roles;

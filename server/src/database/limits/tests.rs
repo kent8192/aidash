@@ -370,3 +370,95 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 }
 
 mod outcomes;
+
+/// SQLx retries these startup refusals until PoolTimedOut, hiding the SQLSTATE.
+/// Answer real startup packets without requiring a second PostgreSQL cluster.
+#[rstest]
+#[case("53300", "database_connections_exhausted")]
+#[case("57P03", "database_connection_failed")]
+#[tokio::test]
+async fn a_pool_timeout_reports_the_postgres_refusal(
+	#[case] state: &'static str,
+	#[case] expected: &str,
+) {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let options = PgConnectOptions::new()
+		.host("127.0.0.1")
+		.port(listener.local_addr().unwrap().port())
+		.ssl_mode(sqlx::postgres::PgSslMode::Disable);
+	let server = tokio::spawn(async move {
+		let fields = format!("SFATAL\0C{state}\0Mstartup refused\0\0");
+		while let Ok((mut client, _)) = listener.accept().await {
+			let Ok(length) = client.read_u32().await else {
+				continue;
+			};
+			let mut request = vec![0; length as usize - 4];
+			if client.read_exact(&mut request).await.is_err() {
+				continue;
+			}
+			let mut reply = vec![b'E'];
+			reply.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+			reply.extend_from_slice(fields.as_bytes());
+			let _ = client.write_all(&reply).await;
+		}
+	});
+	let driver = sqlx::postgres::PgPoolOptions::new()
+		.max_connections(1)
+		.acquire_timeout(Duration::from_millis(200))
+		.connect_lazy_with(options);
+	let backend = pool_backend(driver.clone(), Some("work"), None);
+	let error = backend
+		.run(async { driver.acquire().await.map(drop).map_err(map_sqlx_error) })
+		.await
+		.unwrap_err();
+	let startup = startup_error(&driver.connect_options(), sqlx::Error::PoolTimedOut).await;
+	server.abort();
+	let startup_body: serde_json::Value =
+		serde_json::from_slice(&startup.http_response().body).unwrap();
+	assert_eq!(startup_body["code"], expected, "{startup_body}");
+	let error = crate::Error::from(error);
+	assert!(error.is_transient_database(), "{error:?}");
+	let response = error.http_response();
+	assert_eq!(response.status, reinhardt::StatusCode::SERVICE_UNAVAILABLE);
+	let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+	assert_eq!(body["code"], expected, "{body}");
+}
+
+/// A gate can fill up with borrowers whose connection attempts never finish.
+/// Only the diagnostic connection should reach this silent endpoint.
+#[tokio::test(start_paused = true)]
+async fn concurrent_gate_timeouts_share_one_bounded_connection_check() {
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	listener.set_nonblocking(true).unwrap();
+	let options = PgConnectOptions::new()
+		.host("127.0.0.1")
+		.port(listener.local_addr().unwrap().port())
+		.ssl_mode(sqlx::postgres::PgSslMode::Disable);
+	let driver = sqlx::postgres::PgPoolOptions::new()
+		.max_connections(1)
+		.connect_lazy_with(options);
+	let fair = Arc::new(FairShare::new(1));
+	let _occupied = fair.borrow().await.unwrap();
+	let backend = pool_backend(driver, Some("work"), Some(fair));
+	let mut first = Box::pin(backend.admit());
+	let mut second = Box::pin(backend.admit());
+	assert!(futures_util::poll!(&mut first).is_pending());
+	assert!(futures_util::poll!(&mut second).is_pending());
+	tokio::time::advance(super::super::fair_share::ACQUIRE_TIMEOUT).await;
+	tokio::time::resume();
+	assert!(futures_util::poll!(&mut first).is_pending());
+	assert!(futures_util::poll!(&mut second).is_pending());
+	for result in [first.await, second.await] {
+		let error = result.err().expect("the database is unreachable");
+		assert!(!crate::database::native::is_unconfirmed_disposal_framework(
+			&error
+		));
+		assert!(crate::Error::from(error).is_database_unreachable());
+	}
+	assert!(listener.accept().is_ok());
+	assert_eq!(
+		listener.accept().unwrap_err().kind(),
+		std::io::ErrorKind::WouldBlock
+	);
+}

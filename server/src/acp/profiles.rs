@@ -558,7 +558,24 @@ pub(super) async fn signed_out(
 }
 
 /// Read the archive that a Pod sends.
-pub(super) async fn receive(body: impl Upload) -> app::Result<Zeroizing<Vec<u8>>> {
+pub(super) async fn receive(
+	store: &Store,
+	tenant: TenantId,
+	body: impl Upload,
+) -> app::Result<(Zeroizing<Vec<u8>>, HttpMemoryPermit)> {
+	// Plaintext, its base64 ciphertext and a working part coexist during sealing.
+	let expected = body
+		.size_hint()
+		.upper()
+		.unwrap_or(MOST_BYTES)
+		.min(MOST_BYTES);
+	let permit = reserve_memory(
+		store,
+		tenant,
+		3 * expected + expected.min(PART as u64) * 2,
+		"acp_large_body",
+	)
+	.await?;
 	let mut bytes = Zeroizing::new(Vec::new());
 	tokio::time::timeout(
 		UPLOAD_TIME,
@@ -567,7 +584,7 @@ pub(super) async fn receive(body: impl Upload) -> app::Result<Zeroizing<Vec<u8>>
 	.await
 	.map_err(|_| app::Error::Unavailable("The archive took too long".into()))?
 	.map_err(unreadable)?;
-	Ok(bytes)
+	Ok((bytes, permit))
 }
 
 fn resource(id: Uuid) -> String {
@@ -658,13 +675,32 @@ async fn store_bundle(
 	})
 }
 
+/// Hyper can retain a chunk after handing it to the socket. Keep the charge until
+/// the last reference to the profile bytes is dropped.
+struct Download {
+	bytes: Zeroizing<Vec<u8>>,
+	_permit: HttpMemoryPermit,
+}
+impl AsRef<[u8]> for Download {
+	fn as_ref(&self) -> &[u8] {
+		&self.bytes
+	}
+}
+
 async fn read_bundle(
 	store: &Store,
 	outside: &mut OutsideTx,
 	tenant: TenantId,
 	bundle: &Bundle,
-) -> app::Result<Vec<u8>> {
+) -> app::Result<Bytes> {
 	let generation = StorageGeneration::from_column(bundle.generation)?;
+	let permit = reserve_memory(
+		store,
+		tenant,
+		bundle.size.saturating_mul(3),
+		"acp_bundle_get",
+	)
+	.await?;
 	let mut sealed = Vec::new();
 	let files = files_of(tenant);
 	store
@@ -677,9 +713,10 @@ async fn read_bundle(
 	{
 		return Err(app::Error::Internal("invalid stored login".into()));
 	}
-	Ok(std::mem::take(&mut *open(
-		store, tenant, bundle.id, &sealed,
-	)?))
+	Ok(Bytes::from_owner(Download {
+		bytes: open(store, tenant, bundle.id, &sealed)?,
+		_permit: permit,
+	}))
 }
 
 async fn discard(store: &Store, outside: &mut OutsideTx, tenant: TenantId, old: Option<Bundle>) {
@@ -717,7 +754,7 @@ pub(super) async fn lend(
 	tenant: TenantId,
 	auth: RunAuthority,
 	operation: OperationId,
-) -> app::Result<Option<Vec<u8>>> {
+) -> app::Result<Option<Bytes>> {
 	let turn = store
 		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			aidash_harness::acp::turn(state, auth, operation, now)
@@ -856,9 +893,10 @@ pub(super) async fn serve(
 		// A new login starts from nothing.
 		("GET", ["archives", _]) => Ok(nothing()),
 		("PUT", ["archives", "profile"]) => {
-			let bytes = receive(body).await?;
+			let (bytes, permit) = receive(&store, tenant, body).await?;
 			detached(move |outside| {
 				Box::pin(async move {
+					let _permit = permit;
 					let new = store_bundle(&store, outside, tenant, &bytes).await?;
 					let kept = new.clone();
 					let saved =

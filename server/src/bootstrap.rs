@@ -180,6 +180,13 @@ async fn execute() -> Result<()> {
 				.into(),
 		)),
 	}
+	if matches!(command.as_str(), "serve" | "server" | "issuer-only")
+		&& let Some(option) = args.first()
+	{
+		return Err(Error::Invalid(format!(
+			"unsupported {command} option {option}"
+		)));
+	}
 	// Wrong arguments are told before anything connects.
 	let lending = (command == configurator_model::NAME)
 		.then(|| configurator_model::Command::parse(&args))
@@ -192,7 +199,8 @@ async fn execute() -> Result<()> {
 	if command == "issuer-only" {
 		let _issuer =
 			issuer.ok_or_else(|| Error::Invalid("issuer-only requires issuer file".into()))?;
-		return Ok(tokio::signal::ctrl_c().await?);
+		stop(watch::channel(false).0).await;
+		return Ok(());
 	}
 	workload::wait_for_database(url, &issuer).await?;
 	if command == "preview-gateway" {
@@ -201,12 +209,11 @@ async fn execute() -> Result<()> {
 		return crate::preview::serve(url, receiver).await;
 	}
 	let gateway = command == "egress-gateway";
-	let pool = if gateway {
-		database::runtime::connect_egress(url).await?
+	let mut store = if gateway {
+		Store::new(database::runtime::connect_egress(url).await?, blobs()?)
 	} else {
-		ProcessPools::connect(url).await?.work
+		Store::from_pools(ProcessPools::connect(url).await?, blobs()?)?
 	};
-	let mut store = Store::new(pool, blobs()?);
 	store.receipt_keys = crate::tasks::ReceiptKeys::from_env()?;
 	if matches!(command.as_str(), "server" | "serve" | "worker") {
 		store.cache_salt = settings::cache_salt()?;
@@ -264,8 +271,12 @@ async fn execute() -> Result<()> {
 			Err(env::VarError::NotPresent) => None,
 			Err(error) => return Err(Error::Invalid(error.to_string())),
 		};
-		let service =
-			crate::scaling::serve(store.clone(), listener, events.take(), stop_rx.clone());
+		let service = crate::scaling::serve(
+			store.for_recovery(),
+			listener,
+			events.take(),
+			stop_rx.clone(),
+		);
 		let shutdown = sender.clone();
 		background.spawn(async move {
 			let result = service.await;

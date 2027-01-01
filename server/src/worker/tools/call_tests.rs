@@ -454,23 +454,30 @@ async fn caller_of(
 	(auth, connection)
 }
 
-/// A call that changes something outside leaves once, after a person agreed to exactly that call,
-/// and the Agent learns what is known about its outcome.
+/// Only a proven-unsent operation can retry, and the same consent must still cover it.
 #[rstest::rstest]
-#[case::accepted(200, "succeeded")]
-#[case::refused_by_the_service(422, "failed_after_send")]
-#[case::unclear(500, "dispatched_outcome_unknown")]
-#[case::too_many_requests(429, "definitely_not_sent")]
+#[case::accepted(200, "succeeded", false)]
+#[case::refused_by_the_service(422, "failed_after_send", false)]
+#[case::unclear(500, "dispatched_outcome_unknown", false)]
+#[case::too_many_requests(429, "definitely_not_sent", false)]
+#[case::new_approval_required(429, "definitely_not_sent", true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_outside_call_waits_for_a_person_and_leaves_once(
+async fn an_outside_call_respects_consent_and_the_dispatch_outcome(
 	#[case] status: u16,
 	#[case] settled: &str,
+	#[case] invalidate: bool,
 ) {
 	let (_database, mut store, ws, person) = workspace().await;
 	let tenant = test_root(async |outside| tenant_of(&store, outside, ws).await).await;
 	let service = MockServiceWorker::new();
 	let route = regex::Regex::new("/v1/forward").unwrap();
+	let first = std::sync::atomic::AtomicBool::new(true);
 	service.handle(rest::post(route).respond_with(move |_| {
+		let status = if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+			status
+		} else {
+			200
+		};
 		MockResponse::json(json!({"order": 7}))
 			.with_status(status)
 			.with_header("retry-after", "7")
@@ -533,7 +540,50 @@ async fn an_outside_call_waits_for_a_person_and_leaves_once(
 			_ => panic!("{status} is not told as {settled}"),
 		}
 
-		// The same call again tells the same outcome and sends nothing.
+		let (settled, requests) = if status == 429 {
+			let ToolOutcome::Returned(AgentResult::Done { data }) = desk
+				.recovered(outside, "connection_call", order.clone())
+				.await
+			else {
+				panic!("recovery should observe the unsent receipt");
+			};
+			assert_eq!(data["operation_id"], json!(id));
+			assert_eq!(data["state"], settled);
+			assert_eq!(service.all_calls().len(), 1);
+			if invalidate {
+				store
+					.transact(outside, ws, move |state, _| {
+						let task = state.task_mut(auth.task_id)?;
+						task.consents.last_mut().unwrap().status =
+							aidash_domain::consent::ConsentStatus::Invalidated;
+						Ok(())
+					})
+					.await
+					.unwrap();
+				assert!(matches!(
+					desk.call(outside, "connection_call", order.clone()).await,
+					ToolOutcome::WaitingForOperation(waiting) if waiting == id
+				));
+				assert_eq!(service.all_calls().len(), 1);
+				agree(&store, outside, auth, person).await;
+			}
+			assert_eq!(
+				desk.done(outside, "connection_call", order.clone()).await,
+				json!({"order": 7})
+			);
+			let sent = service.all_calls();
+			assert_eq!(sent.len(), 2);
+			assert_eq!(
+				sent[1].headers.get("idempotency-key"),
+				sent[0].headers.get("idempotency-key")
+			);
+			assert_eq!(sent[1].body_json::<Value>().unwrap(), order["arguments"]);
+			("succeeded", 2)
+		} else {
+			(settled, 1)
+		};
+
+		// A sent call is never dispatched again.
 		match desk.call(outside, "connection_call", order).await {
 			ToolOutcome::Returned(AgentResult::Done { data }) => {
 				assert_eq!(data["operation_id"], json!(id));
@@ -544,7 +594,7 @@ async fn an_outside_call_waits_for_a_person_and_leaves_once(
 			}
 			_ => panic!("the operation is known"),
 		}
-		assert_eq!(service.all_calls().len(), 1);
+		assert_eq!(service.all_calls().len(), requests);
 		assert_eq!(operations(&store, outside, auth).await, 1);
 	})
 	.await;

@@ -270,6 +270,27 @@ impl Error {
 			{
 				(S::UNPROCESSABLE_ENTITY, json!({"error":e.to_string()}))
 			}
+			Self::Application(e)
+				if let Some(refusal) = aidash_integrations::runner::RunnerRefusal::of(e) =>
+			{
+				if matches!(refusal.status, 408 | 429 | 503) {
+					(
+						S::SERVICE_UNAVAILABLE,
+						json!({"error":"runner unavailable"}),
+					)
+				} else {
+					(
+						S::BAD_GATEWAY,
+						json!({"error":"runner refused the request"}),
+					)
+				}
+			}
+			Self::Application(e) if matches!(e.as_ref(),App::Port(source) if source.is::<aidash_integrations::runner::RunnerTimeout>()) => {
+				(
+					S::SERVICE_UNAVAILABLE,
+					json!({"error":"runner unavailable"}),
+				)
+			}
 			Self::Application(e) if matches!(e.as_ref(), App::Upstream(_) | App::Connection(_)) => {
 				(S::BAD_GATEWAY, json!({"error":"upstream failed"}))
 			}
@@ -311,10 +332,14 @@ impl Error {
 			_ if self.has_database_code("23505") => {
 				(S::CONFLICT, json!({"error":"already exists"}))
 			}
-			_ if self.is_transient_database() || matches!(self, Self::Unavailable(_)) => (
-				S::SERVICE_UNAVAILABLE,
-				json!({"error":"temporarily unavailable"}),
-			),
+			_ if self.is_transient_database() || matches!(self, Self::Unavailable(_)) => {
+				let body = if self.is_database_unreachable() {
+					json!({"error":"database connection failed","code":"database_connection_failed"})
+				} else {
+					json!({"error":"temporarily unavailable"})
+				};
+				(S::SERVICE_UNAVAILABLE, body)
+			}
 			// The client learns nothing of the cause, so only this line tells it.
 			_ => {
 				tracing::error!(error = %self, debug = ?self, "HTTP 500 internal request failure");
@@ -363,6 +388,18 @@ mod tests {
 		let response = tracing::subscriber::with_default(subscriber, || error.http_response());
 		let bytes = log.0.lock().unwrap().clone();
 		(response, String::from_utf8(bytes).unwrap())
+	}
+
+	#[test]
+	fn a_runner_timeout_does_not_disclose_the_route_or_log_a_server_fault() {
+		let timeout = aidash_integrations::runner::RunnerTimeout {
+			route: "private-route".into(),
+			seconds: 10,
+		};
+		let (response, log) = answered(Error::from(App::Port(Box::new(timeout))));
+		assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+		assert!(!String::from_utf8_lossy(&response.body).contains("private-route"));
+		assert!(log.is_empty(), "{log}");
 	}
 
 	/// Regression: 338 answers of this kind left no line in the log.

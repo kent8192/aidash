@@ -360,6 +360,31 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 		StatusCode::NO_CONTENT
 	);
 
+	// A chunked tool upload holds both shares until it finishes or the client goes away.
+	let before = store.admission.memory().snapshot().used_bytes;
+	{
+		let (head, ()) = http::Request::builder()
+			.method("POST")
+			.uri(format!("{}/tools", first.base))
+			.header("authorization", format!("Bearer {}", first.token))
+			.body(())
+			.unwrap()
+			.into_parts();
+		let stalled = StreamBody::new(futures_util::stream::pending::<
+			Result<Frame<Bytes>, std::convert::Infallible>,
+		>());
+		let mut response = Box::pin(respond(store.clone(), &head, stalled));
+		assert!(futures_util::poll!(&mut response).is_pending());
+		let held = store.admission.http_memory().snapshot().used_bytes;
+		assert!(held > 0);
+		assert_eq!(
+			store.admission.memory().snapshot().used_bytes,
+			before + held
+		);
+	}
+	assert_eq!(store.admission.http_memory().snapshot().used_bytes, 0);
+	assert_eq!(store.admission.memory().snapshot().used_bytes, before);
+
 	// The same call twice is one Message.
 	let call_id = Uuid::new_v4();
 	let post = json!({"body": "The second edition has a new chapter.", "board_kind": "finding"});

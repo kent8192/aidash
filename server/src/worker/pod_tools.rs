@@ -8,6 +8,7 @@ use aidash_application::{
 		WorkspaceRepository,
 		tools::{PluginServer, SessionScope, StdioPluginHost, StdioPluginSessions},
 	},
+	worker_budget::{SpoolFile, WorkerSpool},
 };
 use aidash_domain::{
 	ForbiddenReason, RunAuthority, RunKind, agent_code,
@@ -134,6 +135,7 @@ struct PodCommand {
 /// What a command in the Pod needs of its Run.
 #[async_trait]
 trait PodHost: Send + Sync {
+	fn spool(&self) -> &Arc<WorkerSpool>;
 	fn authority(&self) -> RunAuthority;
 	/// A lease of the Pod of `generation`, as long as the Run holds its own authority.
 	async fn lease(
@@ -166,6 +168,9 @@ struct RunHost<'a> {
 
 #[async_trait]
 impl PodHost for RunHost<'_> {
+	fn spool(&self) -> &Arc<WorkerSpool> {
+		self.store.admission.spool()
+	}
 	fn authority(&self) -> RunAuthority {
 		self.auth
 	}
@@ -428,19 +433,36 @@ enum SyncError {
 /// Files from the Pod that wait on the disk until all of them are here.
 struct Spooled {
 	file: fs::File,
+	// Release the bytes only after closing the file, including on cancellation.
+	_quota: Option<SpoolFile>,
 	/// The path and size of each, in order.
 	files: Vec<(String, usize)>,
 }
 
 impl Spooled {
-	fn write(files: Vec<(String, Vec<u8>)>) -> io::Result<Self> {
-		let mut file = scratch::spool()?;
+	fn write(files: Vec<(String, Vec<u8>)>, quota: Option<SpoolFile>) -> io::Result<Self> {
+		let mut file = match &quota {
+			Some(file) => {
+				use std::os::unix::fs::OpenOptionsExt;
+				fs::OpenOptions::new()
+					.read(true)
+					.write(true)
+					.create_new(true)
+					.mode(0o600)
+					.open(file.path())?
+			}
+			None => scratch::spool()?,
+		};
 		let mut sizes = Vec::with_capacity(files.len());
 		for (path, bytes) in files {
 			file.write_all(&bytes)?;
 			sizes.push((path, bytes.len()));
 		}
-		Ok(Self { file, files: sizes })
+		Ok(Self {
+			file,
+			files: sizes,
+			_quota: quota,
+		})
 	}
 
 	fn read(mut self) -> io::Result<Vec<(String, Vec<u8>)>> {
@@ -534,7 +556,22 @@ async fn sync_from_pod(
 		fetched.push((path, bytes));
 		if held >= SAVE_AT_BYTES {
 			let files = std::mem::take(&mut fetched);
-			spooled.push(on_disk(outside, move || Spooled::write(files)).await?);
+			// Earlier batches still hold their bytes. Waiting for them would deadlock.
+			let spool = host.spool();
+			let quota = if spool.directory().is_some() {
+				Some(
+					spool
+						.try_create(
+							&host.authority().workspace_id.to_string(),
+							held as u64,
+							"pod_sync",
+						)
+						.map_err(Error::from)?,
+				)
+			} else {
+				None
+			};
+			spooled.push(on_disk(outside, move || Spooled::write(files, quota)).await?);
 			held = 0;
 		}
 	}
@@ -986,6 +1023,40 @@ fn stdio_pool() -> &'static Mutex<HashMap<SessionKey, Arc<StdioSessions>>> {
 	POOL.get_or_init(Mutex::default)
 }
 
+/// Evict the exact generation even when the slot future is cancelled.
+pub(super) struct PluginLease(pub RunAuthority);
+impl PluginLease {
+	fn take_sessions(&self) -> Vec<Arc<StdioSessions>> {
+		let auth = self.0;
+		stdio_pool()
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.extract_if(|&(ws, task, run, generation, _), _| {
+				(ws, task, run, generation)
+					== (
+						auth.workspace_id.get(),
+						auth.task_id.get(),
+						auth.run_id.get(),
+						auth.generation.get(),
+					)
+			})
+			.map(|(_, session)| session)
+			.collect()
+	}
+	pub(super) async fn close(self, outside: &mut OutsideTx) {
+		for session in self.take_sessions() {
+			if let Err(error) = session.close(outside).await {
+				tracing::debug!(%error,"Run Plugin session was already unavailable");
+			}
+		}
+	}
+}
+impl Drop for PluginLease {
+	fn drop(&mut self) {
+		drop(self.take_sessions());
+	}
+}
+
 struct RunPluginAccess {
 	store: Store,
 	auth: RunAuthority,
@@ -1174,7 +1245,7 @@ pub(super) async fn call_plugin_mcp_tool(
 	invocation_id: Uuid,
 	bound_name: &str,
 	arguments: Value,
-) -> Result<Option<Value>> {
+) -> Result<Option<AgentResult>> {
 	let plugin_ids = store
 		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			let current = state.participant(auth, now)?;
@@ -1189,6 +1260,13 @@ pub(super) async fn call_plugin_mcp_tool(
 			Err(Error::NotFound(_)) => continue,
 			Err(error) => return Err(error),
 		};
+		if !loaded
+			.servers
+			.values()
+			.any(|s| matches!(s, McpServer::Stdio(_)))
+		{
+			continue;
+		}
 		let Some(sessions) = sessions_for(store, auth, plugin_id, files).await? else {
 			continue;
 		};
@@ -1227,7 +1305,7 @@ pub(super) async fn call_plugin_mcp_tool(
 					&invocation_id.to_string(),
 				)
 				.await?;
-				return Ok(Some(answer));
+				return Ok(Some(AgentResult::from_transport(answer)));
 			}
 		}
 	}
@@ -1510,6 +1588,7 @@ mod tests {
 
 	/// A Run without a database, whose Scratch Space and context outlive its Workers.
 	struct Worker {
+		spool: Arc<WorkerSpool>,
 		generation: i64,
 		pod: Arc<Pod>,
 		files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
@@ -1522,6 +1601,7 @@ mod tests {
 			let files = [("kept.txt", "kept"), ("old.txt", "old")]
 				.map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()));
 			Self {
+				spool: WorkerSpool::disabled(),
 				generation: 1,
 				pod: pod.clone(),
 				files: Arc::new(Mutex::new(files.into())),
@@ -1533,6 +1613,7 @@ mod tests {
 		/// The Worker that takes the Run over.
 		fn next(&self) -> Self {
 			Self {
+				spool: self.spool.clone(),
 				generation: self.generation + 1,
 				pod: self.pod.clone(),
 				files: self.files.clone(),
@@ -1552,6 +1633,9 @@ mod tests {
 
 	#[async_trait]
 	impl PodHost for Worker {
+		fn spool(&self) -> &Arc<WorkerSpool> {
+			&self.spool
+		}
 		fn authority(&self) -> RunAuthority {
 			let SessionScope::Run(auth) = sample_lease(self.generation).scope else {
 				unreachable!()
@@ -1995,7 +2079,10 @@ mod tests {
 	async fn files_that_do_not_stay_in_memory_arrive_whole() {
 		let pod = Arc::new(Pod::default());
 		let (runner, _front, _upstream) = runner_of(&pod).await;
-		let worker = Worker::first(&pod);
+		let mut worker = Worker::first(&pod);
+		let dir = tempfile::tempdir().unwrap();
+		let needed = (SAVE_AT_BYTES * 4 + SAVE_AT_BYTES / 2) as u64;
+		worker.spool = WorkerSpool::new(dir.path().to_owned(), needed).unwrap();
 		let there: BTreeMap<String, Vec<u8>> = [
 			("a", SAVE_AT_BYTES / 2),
 			("b", 0),
@@ -2009,12 +2096,22 @@ mod tests {
 		crate::database::test_root(async |outside| {
 			let known = inventory(&worker, outside).await.unwrap();
 			let generation = worker.authority().generation;
+			let other = worker.spool.try_create("other", 1, "test").unwrap();
+			let before = worker.texts();
+			let error=sync_from_pod(&worker, outside, &runner, generation, &known).await.unwrap_err();
+assert!(matches!(&error,SyncError::Other(Error::Unavailable(reason)) if reason.contains("worker_spool")),"{error:?}");
+			assert_eq!(worker.texts(), before);
+			assert_eq!(worker.spool.snapshot().used_bytes, 1);
+			assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+			drop(other);
 			sync_from_pod(&worker, outside, &runner, generation, &known)
 				.await
 				.unwrap();
 		})
 		.await;
 		assert_eq!(*worker.files.lock().unwrap(), there);
+		assert_eq!(worker.spool.snapshot().used_bytes, 0);
+		assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 	}
 
 	/// Regression: the refusal ended the call as an error. So every next Worker sent the same

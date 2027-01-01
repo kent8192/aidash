@@ -165,6 +165,11 @@ pub(crate) async fn handle(
 			};
 			let value = if matches!(tail, ["artifacts"]) {
 				store.transact(outside, ws, change).await
+			} else if actor.run.is_none() && matches!(tail, ["stop"]) {
+				store
+					.for_control()
+					.transact_task(outside, ws, id, change)
+					.await
 			} else {
 				store.transact_task(outside, ws, id, change).await
 			}

@@ -351,7 +351,8 @@ impl FairShare {
 					.with_code(FAIR_SHARE_CODE)
 					.into())
 				} else {
-					Err(pool_busy("work", self.size))
+					// Defer the pressure metric until the backend rules out an outage.
+					Err(super::limits::pool_timeout())
 				}
 			}
 		}

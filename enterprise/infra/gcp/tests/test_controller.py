@@ -428,7 +428,7 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.assertEqual(issuer["spec"]["activeDeadlineSeconds"], 3600)
         pod = issuer["spec"]["template"]["spec"]
         self.assertEqual(pod["serviceAccountName"], "app-aidash-server")
-        self.assertEqual(pod["containers"][0]["args"], ["serve", "--issuer-only"])
+        self.assertEqual(pod["containers"][0]["args"], ["issuer-only"])
         self.assertEqual(migration["spec"]["template"]["spec"]["serviceAccountName"], "app-aidash-migration")
         self.assertIsNone(self.kube.get("job", controller.kube.BOOTSTRAP_ISSUER, "aidash-test"))
         entry = self.store.state["environments"]["test"]

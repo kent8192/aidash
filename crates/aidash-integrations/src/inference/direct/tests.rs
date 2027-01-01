@@ -462,6 +462,7 @@ async fn openai_gets_flat_tools_its_encrypted_reasoning_and_the_key_as_a_bearer(
 	let server = Server::start(vec![
 		completed(json!([
 			reasoning,
+			{"type":"message","content":[{"type":"output_text","text":"Searching."}]},
 			{"type":"function_call","call_id":"call-1","name":"search","arguments":"{\"q\":\"first\"}"}
 		])),
 		completed(json!([{"type":"message","content":[{"type":"output_text","text":"Found."}]}])),
@@ -498,10 +499,14 @@ async fn openai_gets_flat_tools_its_encrypted_reasoning_and_the_key_as_a_bearer(
 	// Only a plan demands its tools in a namespace.
 	assert_eq!(seen[0].body["tools"][0]["type"], "function");
 	assert_eq!(seen[0].body["tools"][0]["name"], "search");
+	let input = seen[1].body["input"].as_array().unwrap();
+	let assistant = input
+		.iter()
+		.find(|item| item["role"] == "assistant")
+		.unwrap();
+	assert_eq!(assistant["content"], "Searching.");
 	assert!(
-		seen[1].body["input"]
-			.as_array()
-			.unwrap()
+		input
 			.iter()
 			.any(|item| item["type"] == "reasoning" && item["encrypted_content"] == "opaque")
 	);

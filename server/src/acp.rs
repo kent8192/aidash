@@ -3,6 +3,7 @@
 //!
 //! A Pod holds one token for one operation. What it may do is read from the Run, or from the
 //! sign-in, on every call.
+use crate::database::admission::{HttpMemoryPermit, HttpMemoryRefusal, acquire_http_memory};
 use crate::{
 	Store,
 	database::{self, provider_io::try_isolated_root},
@@ -182,6 +183,44 @@ async fn detached<T: Send + 'static>(
 		.map_err(|_| app::Error::Unavailable("The server is stopping".into()))?
 }
 
+/// Only authenticated ACP routes buffer more than the ordinary HTTP limit of 16 MiB.
+/// Wait before reading any of the body and outside all database transactions.
+async fn reserve_memory(
+	store: &Store,
+	tenant: TenantId,
+	cost: u64,
+	reason: &'static str,
+) -> app::Result<HttpMemoryPermit> {
+	acquire_http_memory(
+		store.admission.http_memory(),
+		store.admission.memory(),
+		&tenant.to_string(),
+		cost,
+		Duration::from_secs(5),
+		reason,
+	)
+	.await
+	.map_err(|error| match error {
+		HttpMemoryRefusal::Refused(reason) => reason.into(),
+		HttpMemoryRefusal::TimedOut => app::Error::Unavailable("Server memory budget busy".into()),
+	})
+}
+
+async fn read_tool_body<T: DeserializeOwned>(
+	store: &Store,
+	tenant: TenantId,
+	body: impl Upload,
+) -> app::Result<(T, HttpMemoryPermit)> {
+	// Received chunks may coexist with the contiguous buffer.
+	let bytes = body
+		.size_hint()
+		.upper()
+		.unwrap_or(u64::MAX)
+		.min(TOOL_BYTES as u64);
+	let permit = reserve_memory(store, tenant, 2 * bytes, "acp_large_body").await?;
+	Ok((read_json(body, TOOL_BYTES).await?, permit))
+}
+
 async fn collect(body: impl Upload, limit: usize) -> app::Result<Bytes> {
 	let invalid = || app::Error::Invalid("invalid or oversized request body".into());
 	Ok(
@@ -281,9 +320,10 @@ impl Turn {
 				Ok(bundle.map_or_else(nothing, archive))
 			}
 			("PUT", ["archives", "profile"]) => {
-				let bundle = profiles::receive(body).await?;
+				let (bundle, permit) = profiles::receive(&store, tenant, body).await?;
 				detached(move |outside| {
 					Box::pin(async move {
+						let _permit = permit;
 						profiles::take_back(&store, outside, tenant, auth, operation, bundle).await
 					})
 				})
@@ -309,9 +349,11 @@ impl Turn {
 				Ok(nothing())
 			}
 			("POST", ["tools"]) => {
-				let call: aidash_harness::acp::Call = read_json(body, TOOL_BYTES).await?;
+				let (call, permit) =
+					read_tool_body::<aidash_harness::acp::Call>(&store, tenant, body).await?;
 				let answer = detached(move |outside| {
 					Box::pin(async move {
+						let _permit = permit;
 						let runtime = crate::worker::host(&store)?;
 						aidash_harness::acp::call_tool(
 							outside, &store, &runtime, auth, operation, call,
@@ -338,9 +380,10 @@ impl Turn {
 				Ok(reply(StatusCode::OK, &json!({ "interrupt": interrupt })))
 			}
 			("POST", ["complete"]) => {
-				let completion = read_json(body, TOOL_BYTES).await?;
+				let (completion, permit) = read_tool_body(&store, tenant, body).await?;
 				detached(move |outside| {
 					Box::pin(async move {
+						let _permit = permit;
 						jobs::complete(&store, outside, tenant, auth, operation, completion).await
 					})
 				})
@@ -353,8 +396,8 @@ impl Turn {
 }
 
 /// A whole archive that is in memory already.
-fn archive(bytes: Vec<u8>) -> ResponseBody {
-	let mut response = http::Response::new(Full::new(Bytes::from(bytes)).boxed_unsync());
+fn archive(bytes: Bytes) -> ResponseBody {
+	let mut response = http::Response::new(Full::new(bytes).boxed_unsync());
 	response
 		.headers_mut()
 		.insert(CONTENT_TYPE, HeaderValue::from_static("application/gzip"));

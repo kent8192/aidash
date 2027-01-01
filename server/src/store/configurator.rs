@@ -208,6 +208,7 @@ impl Store {
 		tenant: TenantId,
 	) -> app::Result<Option<LentModel>> {
 		self.tenant_tx(outside, tenant, async |tx| {
+			tenants::read_tenant(tx, tenant).await?;
 			Ok(operator(tx, tenant).await?.deployment)
 		})
 		.await

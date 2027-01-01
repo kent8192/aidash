@@ -778,7 +778,7 @@ def start_bootstrap_issuer(cluster, identity):
     spec.pop("affinity", None)
     spec.pop("initContainers", None)
     container = next(item for item in spec["containers"] if item["name"] == "aidash")
-    container["args"] = ["serve", "--issuer-only"]
+    container["args"] = ["issuer-only"]
     for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
         container.pop(probe, None)
     container["readinessProbe"] = {"httpGet": {"path": "/ready", "port": 8081}, "periodSeconds": 5}
