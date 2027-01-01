@@ -25,6 +25,10 @@ Workspaces.
 Script tools, Connections and Tenant secrets available to Workspaces in
 that Tenant.
 
+**Inbox** is a person's view of outstanding decisions and other matters
+that need attention across their Tenants and Workspaces. An item leaves
+the Inbox when the underlying matter is settled.
+
 **Tenant Configurator** is the built-in conversational administration Agent
 for configuring a Tenant's Registry, Workspaces and settings within the
 authority of the administrator running it. Aidash picks the model that
@@ -68,6 +72,14 @@ Only the Requester can agree to a change of Goal.
 
 ### Shared Tasks and participation
 
+**Task proposal** is a suggested Goal for independent work in a Workspace.
+It has no Participants and appears only in the Inbox of the originating
+Task's Requester.
+
+**Originating Task** is the Task whose Participant identified the work or
+whose end prompted Dreaming to discover it. Other Tasks may supply
+evidence without becoming the originating Task.
+
 **Task** is one request with one Goal, one outcome and limits shared by
 all its Runs. Work begins immediately with three Participants by default,
 or any permitted number up to 1,024 that the Requester chooses, including
@@ -97,8 +109,8 @@ assign work to one another or declare success.
 current states, announced work, Work Claims, published Artifacts and
 reasons for waiting. Each entry identifies one Run of an Agent.
 
-**Task-local Agent** is a specialist a Participant creates using resources
-already available to the Task. It gains no extra access or Slot,
+**Task-local Agent** is a specialist a Participant creates within the
+limits of the creating Participant’s capabilities. It gains no extra access or Slot,
 and reuse in another Task requires a person to save its definition.
 
 **External Agent** is an Agent backed by an Agent Client Protocol (ACP)
@@ -132,6 +144,9 @@ stays visible in the Task conversation.
 **Open question** is a question addressed to the Task's Participants
 as a group. An open question alone does not keep a Participant from
 retiring.
+
+**Shared Task Context** is the common view of one Task's Goal, shared
+inputs, discussion, claims and published results available to its peers.
 
 **Board** is a projection of selected Messages showing current Work Claim
 status and referenced Artifact versions. Conversation and Board share
@@ -256,10 +271,9 @@ change, new private disclosure or uncertain effect within a Connection's
 scope. It binds the Connection, destination, operation, target and exact
 arguments, so a change requires new consent.
 
-**External Operation** (`ExternalOperation`) is the single record all Runs
-and retries share for one intended action. Before dispatch, Aidash reserves
-it by Workspace, Task, initiating request or Duty event, Connection,
-operation and target.
+**External Operation** (`ExternalOperation`) is the record of one intended
+action shared by Runs and retries. A distinct request can justify repeating
+the same action even when its arguments match.
 
 **Payload conflict** occurs when peers propose different arguments for
 the same action and requires a decision before sending. An intentional
@@ -288,10 +302,20 @@ is authorized.
 Workspace. Learned, manually written and edited notes have equal standing
 as suggestions and cannot change a Goal, grant access or authorize a call.
 
-**Memory Lookup** (`memory_lookup`) is the only way an Agent retrieves notes.
-It rechecks Workspace access and excludes deleted notes on every read,
-and no titles, note contents or index summaries appear automatically at
-Run startup or recovery.
+**Memory Summary** is a temporary selection from the Workspace Memory
+notes relevant to a Run's current work. It has no authority of its own.
+
+**Memory Lookup** (`memory_lookup`) is an Agent's explicit search for
+Workspace Memory notes. Both lookup and automatic summaries respect the
+reader's current access and each source's availability.
+
+**Memory search terms** are descriptions, keywords, tags and trigger
+phrases that help readers find a note. Generated tags preserve proper
+names in their original spelling and use English for business concepts.
+
+**Workspace synonym dictionary** records equivalent terms and abbreviations
+as used in one Workspace. The same abbreviation can mean something
+different in another Workspace.
 
 **Source item** is the exact shared item and version a note depends on.
 Withdrawing it immediately hides the note, even in cached results.
@@ -299,6 +323,13 @@ Withdrawing it immediately hides the note, even in cached results.
 **Memory note** is an editable suggestion that can stand alone when a
 person writes it without a source. Notes from items that can be withdrawn
 separately stay separate.
+
+**Memory note kind** distinguishes a recorded fact, an inference drawn
+from observations and a recommendation for future work.
+
+**Inference note** is a conclusion drawn from observations in one
+Workspace. It depends on the original observations even when another
+inference led to it.
 
 **Dreaming** is a background Run using an internal Model from the Tenant
 Registry that extracts and organizes notes within one Workspace after a
@@ -392,9 +423,24 @@ the Requester reviews and enables. The Owner can stop it, and if the
 Requester leaves the Workspace, it stops until someone explicitly takes
 over and resumes it.
 
+**Initial Agents** are the required starters for a Duty's Tasks. The
+Requester selects each Agent and the number of Runs it starts.
+
+**Additional Agents** are the Agents the Requester makes available for
+help on that Duty's Tasks. All Participants have equal standing.
+
+**Case key** identifies a business matter across Tasks in one Workspace
+and distinguishes identifiers from different issuers. A shared key signals
+possible overlap and confers no ownership. A manual Task or a Duty's Task
+may concern several cases or none.
+
 **Duty event** is an input from a schedule, webhook, Workspace event or
 poll. Aidash records each distinct event once per Duty and delivers it
 once to a matching explicit wait if one exists.
+
+**Duty event chain** is the sequence of events that led from an initial
+observation to a later Duty event. Each receiving Duty acts for its own
+Requester.
 
 **Watcher** polls a permitted Connection for Duty events without a model
 call. Event data cannot change the Requester, Goal or access.
