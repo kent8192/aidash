@@ -84,8 +84,9 @@ pub fn has_extended_cache_ttl(body: &Value) -> bool {
 struct Framing {
 	/// Tools and calls carry the Aidash namespace (the plan route).
 	namespaced: bool,
-	/// Replay the recorded Provider tool items (OpenRouter).
-	replay_activity: bool,
+	/// Replay Provider tool items and wrap assistant text in input parts.
+	/// The conservative projection also reserves this larger framing.
+	openrouter_history: bool,
 	/// Tool media stay in the tool result (the plan route).
 	inline_tool_media: bool,
 	/// Mark the end of the Stable Prefix (OpenRouter only).
@@ -119,7 +120,7 @@ pub fn input_body(request: &ModelRequest, parts: impl Iterator<Item = Value>) ->
 		parts,
 		Framing {
 			namespaced: true,
-			replay_activity: false,
+			openrouter_history: false,
 			inline_tool_media: true,
 			breakpoints: false,
 		},
@@ -135,7 +136,7 @@ pub(crate) fn projection_input_body(
 ) -> Result<Value> {
 	let framing = Framing {
 		namespaced: true,
-		replay_activity: true,
+		openrouter_history: true,
 		inline_tool_media: false,
 		breakpoints: true,
 	};
@@ -176,7 +177,7 @@ pub fn openrouter_input_body(
 		parts,
 		Framing {
 			namespaced: false,
-			replay_activity: true,
+			openrouter_history: true,
 			inline_tool_media: false,
 			breakpoints: request.cache_breakpoints,
 		},
@@ -190,7 +191,7 @@ fn build(
 ) -> Result<Value> {
 	let Framing {
 		namespaced,
-		replay_activity,
+		openrouter_history,
 		inline_tool_media,
 		..
 	} = framing;
@@ -225,7 +226,7 @@ fn build(
 			}
 			continue;
 		}
-		if replay_activity {
+		if openrouter_history {
 			for item in message["_provider_activity"]
 				.as_array()
 				.into_iter()
@@ -252,10 +253,13 @@ fn build(
 				);
 				// A call-only assistant turn has no text message. Each call is
 				// still an independent input item, followed by its result.
-				if !message["content"].is_null() {
-					input.push(
-						json!({"role":role,"content":content(&message["content"], request.cache_ttl)?}),
-					);
+				let value = &message["content"];
+				if !value.is_null() {
+					input.push(if role == "assistant" && !openrouter_history {
+						json!({"role":role,"content":value})
+					} else {
+						json!({"role":role,"content":content(value, request.cache_ttl)?})
+					});
 				}
 				for call in message["tool_calls"].as_array().into_iter().flatten() {
 					let mut item = json!({
@@ -588,6 +592,10 @@ mod tests {
 	#[test]
 	fn openrouter_input_uses_flat_function_tools_and_calls() {
 		let body = openrouter_input_body(&request(), std::iter::empty()).unwrap();
+		assert_eq!(
+			body["input"][0]["content"],
+			json!([{"type":"input_text","text":"Looking"}])
+		);
 		assert_eq!(body["tools"][0]["type"], "function");
 		assert_eq!(body["tools"][0]["name"], "search");
 		assert!(body["tools"][0].get("tools").is_none());

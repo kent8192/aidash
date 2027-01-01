@@ -199,7 +199,7 @@ fn requests_carry_the_projected_context_without_server_state() {
 		SamplingMessage { role: "user".into(), text: "Server follow-up".into() },
 		SamplingMessage { role: "assistant".into(), text: "Server supplied draft".into() },
 	] }),
-	json!([{"role":"assistant","content":[{"type":"input_text","text":"Earlier answer"}]},{"role":"user","content":[{"type":"input_text","text":"Server follow-up"}]},{"role":"assistant","content":[{"type":"input_text","text":"Server supplied draft"}]}])
+	json!([{"role":"assistant","content":"Earlier answer"},{"role":"user","content":[{"type":"input_text","text":"Server follow-up"}]},{"role":"assistant","content":"Server supplied draft"}])
 )]
 fn request_contexts_preserve_all_content_and_message_roles(
 	#[case] context: ModelContext,
@@ -310,7 +310,7 @@ fn native_requests_preserve_all_messages_calls_results_and_media_in_order() {
 	assert_eq!(data(0)["trust"], "data");
 	assert_eq!(
 		input[1],
-		json!({"role":"assistant","content":[{"type":"input_text","text":"Looking up both sources."}]})
+		json!({"role":"assistant","content":"Looking up both sources."})
 	);
 	for (index, call_id, arguments) in [
 		(2, "call-a", r#"{"q":"first"}"#),
@@ -333,7 +333,7 @@ fn native_requests_preserve_all_messages_calls_results_and_media_in_order() {
 	assert_eq!(data(6)["in_reply_to"]["source"], "human_request");
 	assert_eq!(
 		input[7],
-		json!({"role":"assistant","content":[{"type":"input_text","text":"Continuing after approval."}]})
+		json!({"role":"assistant","content":"Continuing after approval."})
 	);
 	assert_eq!(data(8)["source"], "model_media_observation");
 	assert_eq!(data(9)["content"], json!({"step":1}));
@@ -1362,7 +1362,10 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 		second[1],
 		json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque-reasoning-replayed","summary":[{"type":"summary_text","text":"hidden-summary"}]})
 	);
-	assert_eq!(second[2]["role"], "assistant");
+	assert_eq!(
+		second[2],
+		json!({"role":"assistant","content":"Checking two sources."})
+	);
 	for (index, kind, id) in [
 		(3, "function_call", "step-1-a"),
 		(4, "function_call", "step-1-b"),

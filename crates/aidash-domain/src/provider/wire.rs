@@ -841,8 +841,8 @@ impl ResponsesItem {
 	}
 }
 
-/// Build single-source streaming wire segments for ChatGPT Plan Responses
-/// and OpenRouter Responses without cloning `ModelRequest` or media bytes.
+/// Build streaming wire segments for OpenAI and OpenRouter Responses
+/// without cloning `ModelRequest` or media bytes.
 pub fn build_responses_wire_body(
 	request: &ModelRequest,
 	controls: &ResponsesWireControls<'_>,
@@ -1108,12 +1108,21 @@ pub fn build_responses_wire_body(
 					ResponsesItem::Json(v) => writer.push_json_value(v)?,
 					ResponsesItem::Message { role, content } => {
 						writer.push_raw(br#"{"content":"#);
-						write_framed_content_responses(
-							&mut writer,
-							content,
-							&request.content_parts,
-							request.cache_ttl,
-						)?;
+						// OpenAI accepts assistant history as a string. OpenRouter
+						// needs the parts to carry its cache breakpoints.
+						if !openrouter
+							&& role == "assistant"
+							&& let FramedContent::Text(text) = content
+						{
+							writer.push_json_str(text)?;
+						} else {
+							write_framed_content_responses(
+								&mut writer,
+								content,
+								&request.content_parts,
+								request.cache_ttl,
+							)?;
+						}
 						writer.push_raw(br#","role":"#);
 						writer.push_json_str(role)?;
 						writer.push_raw(b"}");
