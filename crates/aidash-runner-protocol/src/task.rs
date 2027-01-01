@@ -165,6 +165,42 @@ pub struct OperationRequest {
 	pub operation_id: String,
 }
 
+/// `POST /v3/tasks/{task}/acp/start`: run an External Agent turn inside the Run's Execution Pod
+/// (ADR 0295 PL1/PL3/OA8). `aidash-acp control` executes outside the guest rootfs, receives
+/// `control.token` on stdin (never in guest environment), and spawns only the harness child via
+/// `guest-exec`. Status and cancellation use `POST /v3/tasks/{task}/acp/{status,cancel}` with
+/// [`OperationRequest`].
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpStart {
+	pub scratch_space_id: String,
+	pub run_id: String,
+	#[serde(deserialize_with = "crate::job::canonical_id")]
+	pub operation_id: Uuid,
+	pub harness: String,
+	pub timeout_seconds: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub gateway: Option<crate::job::Gateway>,
+	pub control: crate::job::AcpControl,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub proxy_credential: Option<crate::EgressCredential>,
+}
+
+impl std::fmt::Debug for AcpStart {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("AcpStart")
+			.field("scratch_space_id", &self.scratch_space_id)
+			.field("run_id", &self.run_id)
+			.field("operation_id", &self.operation_id)
+			.field("harness", &self.harness)
+			.field("timeout_seconds", &self.timeout_seconds)
+			.field("gateway", &self.gateway)
+			.field("control", &self.control)
+			.field("proxy_credential", &self.proxy_credential)
+			.finish()
+	}
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SpaceRequest {
 	pub scratch_space_id: String,

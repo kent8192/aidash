@@ -173,8 +173,6 @@ fn request_of(
 			gateway,
 		},
 		files: None,
-		profile_mode: None,
-		credential_generation: None,
 		instance: None,
 		control: Some(AcpControl {
 			url: format!("{}{ROUTES}jobs/{operation}", settings.control_url),

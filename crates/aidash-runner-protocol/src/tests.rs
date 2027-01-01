@@ -236,46 +236,85 @@ fn helper_versions_and_capabilities() {
 }
 
 #[test]
-fn job_profile_modes_round_trip_and_older_runners_omit_them() {
+fn job_protocol_types_and_acp_start_round_trip() {
 	let mut request = json!({
 		"operation_id": uuid::Uuid::nil(),
 		"profile_id": "b".repeat(64),
-		"job": {"harness": "codex", "timeout_seconds": 5, "request": {"operation": "authenticate"}},
+		"job": {"harness": "claude_code", "timeout_seconds": 5, "request": {"operation": "authenticate"}},
 	});
 	assert_eq!(round_trip::<JobRequest>(&request), request);
-	request["profile_mode"] = json!("ephemeral_snapshot");
-	request["credential_generation"] = json!(4);
+	request["job"]["request"] = json!({"operation": "renew"});
 	request["control"] = json!({
-		"url": "https://aidash-backend.aidash.svc:8443/internal/acp/v1/jobs/00000000-0000-0000-0000-000000000000",
+		"url": "https://aidash-backend.aidash.svc:8443/internal/acp/v1/auth-jobs/00000000-0000-0000-0000-000000000000",
 		"token": "aidash-acp-op-v1.secret-token",
 		"egress_ip": "10.96.0.10",
 		"egress_port": 8443,
 	});
 	assert_eq!(round_trip::<JobRequest>(&request), request);
-	let parsed: JobRequest = serde_json::from_value(request).unwrap();
+	let parsed: JobRequest = serde_json::from_value(request.clone()).unwrap();
 	assert!(!format!("{:?}", parsed.control.unwrap()).contains("secret-token"));
+	// Retired profile snapshot fields are no longer accepted on JobRequest.
+	for retired in ["profile_mode", "credential_generation"] {
+		let mut old = request.clone();
+		old[retired] = json!(1);
+		assert!(
+			serde_json::from_value::<JobRequest>(old).is_err(),
+			"{retired}"
+		);
+	}
 
 	let mut health =
 		json!({"protocol": "aidash-external-agent-jobs/1", "verified": true, "sign_in": true});
 	assert_eq!(round_trip::<JobHealth>(&health), health);
 	health["capabilities"] = json!({
-		"profile_modes": ["master_serialized", "ephemeral_snapshot"],
-		"snapshot_strategy": "external_storage",
 		"structured_failures": true,
-		"credential_generation": true,
-		"gateway_ephemeral_profile": true,
 		"direct_control": true,
 	});
 	assert_eq!(round_trip::<JobHealth>(&health), health);
-	// Retired CSI clone and snapshotter Pod strategies are no longer accepted.
-	for retired in ["csi_clone", "snapshotter_pod"] {
-		let mut old = health.clone();
-		old["capabilities"]["snapshot_strategy"] = json!(retired);
-		assert!(
-			serde_json::from_value::<JobHealth>(old).is_err(),
-			"{retired}"
-		);
-	}
+
+	let acp_start = json!({
+		"scratch_space_id": uuid::Uuid::nil().to_string(),
+		"run_id": uuid::Uuid::from_u128(2).to_string(),
+		"operation_id": uuid::Uuid::from_u128(3).to_string(),
+		"harness": "claude_code",
+		"timeout_seconds": 1800,
+		"gateway": {
+			"base_url": "https://egress.aidash.svc:8443/v3/external-agent-gateway/anthropic/op",
+			"headers": {"x-aidash-external-agent-gateway": "secret-gw-token"},
+		},
+		"control": {
+			"url": "https://aidash-backend.aidash.svc:8443/internal/acp/v1/jobs/op",
+			"token": "secret-control-token",
+		},
+		"proxy_credential": "secret-proxy-token",
+	});
+	assert_eq!(round_trip::<AcpStart>(&acp_start), acp_start);
+	let parsed_start: AcpStart = serde_json::from_value(acp_start).unwrap();
+	let debug_start = format!("{parsed_start:?}");
+	assert!(!debug_start.contains("secret-gw-token"));
+	assert!(!debug_start.contains("secret-control-token"));
+	assert!(!debug_start.contains("secret-proxy-token"));
+
+	let upload = json!({
+		"access_token": "sk-ant-oat01-secret-access",
+		"refresh_token": "sk-ant-ort01-secret-refresh",
+		"expires_at_ms": 1_800_000_000_000i64,
+		"scopes": ["user:inference"],
+		"account_label": "user@example.com",
+	});
+	assert_eq!(round_trip::<OAuthCredentialUpload>(&upload), upload);
+	let parsed_upload: OAuthCredentialUpload = serde_json::from_value(upload).unwrap();
+	let debug_upload = format!("{parsed_upload:?}");
+	assert!(!debug_upload.contains("secret-access"));
+	assert!(!debug_upload.contains("secret-refresh"));
+
+	let grant = json!({
+		"refresh_token": "sk-ant-ort01-single-use",
+		"scopes": ["user:inference"],
+	});
+	assert_eq!(round_trip::<OAuthRefreshGrant>(&grant), grant);
+	let parsed_grant: OAuthRefreshGrant = serde_json::from_value(grant).unwrap();
+	assert!(!format!("{parsed_grant:?}").contains("single-use"));
 }
 
 #[test]
@@ -425,7 +464,7 @@ fn a_job_with_an_unread_part_is_refused() {
 		changed.pointer_mut(path).unwrap()[field] = value;
 		assert!(!read(&changed), "{path}/{field}");
 	}
-	for operation in ["inspect_authentication", "authenticate"] {
+	for operation in ["inspect_authentication", "authenticate", "renew"] {
 		let mut other = job.clone();
 		other["job"]["request"] = json!({"operation":operation});
 		assert_eq!(round_trip::<JobRequest>(&other), other);

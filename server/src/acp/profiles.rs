@@ -348,8 +348,6 @@ async fn job_of(
 			gateway: None,
 		},
 		files: None,
-		profile_mode: None,
-		credential_generation: None,
 		instance: None,
 		control: Some(AcpControl {
 			url: format!(
