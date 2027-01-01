@@ -63,7 +63,20 @@ impl ScratchStorage for Store {
 		auth: RunAuthority,
 		through_step: u64,
 	) -> Result<Archive> {
-		storage(self).checkpoint(outside, auth, through_step).await
+		let saved = storage(self).checkpoint(outside, auth, through_step).await;
+		if saved.is_err()
+			&& let Err(error) = self
+				.transact_task(
+					outside,
+					auth.workspace_id,
+					auth.task_id,
+					move |state, now| state.scratch_save_failed(auth, now),
+				)
+				.await
+		{
+			tracing::warn!(%error, run_id = %auth.run_id, "could not record Scratch save failure");
+		}
+		saved
 	}
 	async fn purge(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
 		crate::registry::retire_run_pods(self, outside, space).await;

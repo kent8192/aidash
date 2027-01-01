@@ -61,7 +61,7 @@ pub(crate) async fn restore(
 			let measured = copies.iter().map(|(copy, digest)| (copy, digest.as_str()));
 			let selected = state.restore_scratch(auth, progress.steps, measured, now)?;
 			let mut matches = copies.iter().filter(|(copy, _)| Some(copy.id) == selected);
-			let restored = matches.next().map_or(0, |(copy, _)| copy.through_step);
+			let restored = matches.next().map(|(copy, _)| copy);
 			if matches.next().is_some() {
 				return Err(Error::Conflict("duplicate checkpoint identifier".into()));
 			}
@@ -69,8 +69,8 @@ pub(crate) async fn restore(
 				.task(auth.task_id)?
 				.run(auth.run_id)?
 				.scratch_gap_detected;
-			if has_gap {
-				progress.scratch_gap(restored);
+			if has_gap || restored.is_some() {
+				progress.scratch_restored(restored, has_gap);
 				progress.save(state, auth)?;
 			}
 			Ok((selected, !has_gap))

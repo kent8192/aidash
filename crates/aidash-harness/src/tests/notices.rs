@@ -413,6 +413,10 @@ async fn a_copy_for_a_call_that_urgency_discards_never_replaces_the_one_of_the_l
 		assert_eq!(*fx.storage.mounted.lock().unwrap(), [Some(last)]);
 		let told = json!(prompt(model, 2)).to_string();
 		assert!(told.contains("the premise is wrong"), "{told}");
+		assert!(
+			told.contains("checkpoint_time") && told.contains(".archiveignore"),
+			"{told}"
+		);
 		assert!(!told.contains("scratch_gap_detected"), "{told}");
 	})
 	.await;

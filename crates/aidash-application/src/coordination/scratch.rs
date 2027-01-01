@@ -5,7 +5,7 @@ use super::*;
 use aidash_domain::ScratchCheckpoint;
 use serde::{Deserialize, Serialize};
 
-/// Where a Run's context keeps its committed copies.
+const FAILED: &str = "scratch_save_failed_at";
 const COMMITTED: &str = "scratch_committed";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +13,7 @@ pub struct CommittedCopy {
 	pub id: Uuid,
 	/// `None` for a copy that was committed before this list was kept.
 	pub sha256: Option<String>,
+	pub saved_at: Option<DateTime<Utc>>,
 }
 
 impl CommittedCopy {
@@ -20,6 +21,7 @@ impl CommittedCopy {
 		Self {
 			id: copy.id,
 			sha256: Some(copy.sha256.clone()),
+			saved_at: Some(copy.saved_at),
 		}
 	}
 }
@@ -37,6 +39,11 @@ pub fn scratch_fallback<'a>(
 }
 
 impl TaskState {
+	/// Expose the time of an outstanding save failure without disclosing file names.
+	pub fn scratch_save_failed_at(&self, run: RunId) -> Result<Option<DateTime<Utc>>> {
+		self.kept(run, FAILED)
+	}
+
 	/// The copies of the Scratch Space of `run` that recovery may use, the newest first.
 	pub fn committed_scratch(&self, run: RunId) -> Result<Vec<CommittedCopy>> {
 		let Some(newest) = self.run(run)?.scratch_checkpoint_id else {
@@ -49,6 +56,7 @@ impl TaskState {
 		Ok(vec![CommittedCopy {
 			id: newest,
 			sha256: None,
+			saved_at: None,
 		}])
 	}
 
@@ -69,6 +77,12 @@ impl TaskState {
 }
 
 impl WorkspaceState {
+	/// A stale Worker must never mark its replacement's checkpoint as unsaved.
+	pub fn scratch_save_failed(&mut self, auth: RunAuthority, now: DateTime<Utc>) -> Result<()> {
+		self.admit(auth, now)?;
+		self.task_mut(auth.task_id)?.keep(auth.run_id, FAILED, &now)
+	}
+
 	/// Commit a copy of the Scratch Space that goes through `step`.
 	pub fn commit_scratch(
 		&mut self,
@@ -91,6 +105,13 @@ impl WorkspaceState {
 			.chain(fallback)
 			.collect();
 		task.keep(auth.run_id, COMMITTED, &committed)?;
+		if let Some(context) = task
+			.contexts
+			.get_mut(&auth.run_id)
+			.and_then(serde_json::Value::as_object_mut)
+		{
+			context.remove(FAILED);
+		}
 		Ok(copy)
 	}
 

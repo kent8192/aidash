@@ -463,6 +463,20 @@ test.each([
     await mount(<MonitoringPage />, {
       locale,
       monitoring: {
+        scratch: [
+          {
+            run: {
+              task_id: taskId,
+              task_title: "Checkpoint example",
+              run_id: firstRun,
+              agent_id: agentId,
+            },
+            saved_at: minutes(-8),
+            failed_at: minutes(-3),
+            archive_bytes: 8192,
+            recovery_gap: true,
+          },
+        ],
         generated_at: minutes(0),
         window_minutes: 360,
         bucket_minutes: 10,
@@ -493,6 +507,13 @@ test.each([
     expect(
       await screen.findByRole("link", { name: new RegExp(title) }),
     ).toBeTruthy();
+    const checkpoint = screen.getByRole("link", { name: /Checkpoint example/ });
+    expect(checkpoint.textContent).toContain(
+      locale === "ja-JP" ? "保存失敗" : "Save failed",
+    );
+    expect(checkpoint.textContent).toContain(
+      locale === "ja-JP" ? "復元時" : "during recovery",
+    );
     expect(screen.getByText(new RegExp(explanation))).toBeTruthy();
     expect(screen.getAllByRole("article")[1].textContent).toContain(peer);
     for (const [label, value] of [

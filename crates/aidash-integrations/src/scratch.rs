@@ -28,6 +28,23 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Only report the committed archive, never a pending or failed upload.
+pub fn checkpoint_bytes(
+	state: &aidash_application::coordination::WorkspaceState,
+	space: ScratchSpace,
+) -> Result<Option<u64>> {
+	let Some(id) = state
+		.task(space.task_id)?
+		.run(space.run_id)?
+		.scratch_checkpoint_id
+	else {
+		return Ok(None);
+	};
+	Ok(blobs::catalogue(state, space)?
+		.get(&id)
+		.map(blobs::Stored::archive_size))
+}
+
 pub struct RunScratch<R> {
 	repository: Arc<R>,
 	root: PathBuf,

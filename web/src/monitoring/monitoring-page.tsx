@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
+import { historyOf } from "../tasks/model";
 import { useState } from "react";
 import { queries } from "../api/queries";
 import type { WorkspaceMonitoring } from "../api/types";
@@ -12,6 +14,7 @@ import {
   Section,
 } from "../components/patterns";
 import {
+  formatBytes,
   formatCredits,
   formatDateTime,
   formatDuration,
@@ -100,11 +103,49 @@ const Refresh = ({ failed }: { failed: boolean }) => {
 
 const Panels = ({ monitoring }: { monitoring: WorkspaceMonitoring }) => {
   const copy = useCopy(monitoringCopy);
+  const { locale } = useI18n();
+  const { workspace } = useWorkspace();
   return (
     <>
       <Section title={copy.alerts} description={copy.alertsBody}>
         <Alerts alerts={monitoring.alerts} />
       </Section>
+      {monitoring.scratch?.length ? (
+        <Section title={copy.scratch}>
+          <div className="max-h-80 divide-y overflow-y-auto">
+            {monitoring.scratch.map(
+              ({ run, saved_at, archive_bytes, failed_at, recovery_gap }) => (
+                <Link
+                  key={run.run_id}
+                  {...historyOf(workspace.id, run)}
+                  className="flex flex-wrap items-center gap-x-4 gap-y-1 px-2 py-2 text-xs hover:bg-accent"
+                >
+                  <span className="mr-auto truncate font-medium">
+                    {run.task_title} · {run.agent_id}
+                  </span>
+                  {failed_at && (
+                    <span className="text-destructive">
+                      {copy.failedSave} {formatDateTime(failed_at, locale)}
+                    </span>
+                  )}
+                  {recovery_gap && (
+                    <span className="text-destructive">{copy.gap}</span>
+                  )}
+                  <span className="tabular text-muted-foreground">
+                    {copy.saved}{" "}
+                    {saved_at ? formatDateTime(saved_at, locale) : "—"}
+                  </span>
+                  {archive_bytes !== null && (
+                    <span className="tabular">
+                      {formatBytes(archive_bytes, locale)}
+                    </span>
+                  )}
+                </Link>
+              ),
+            )}
+          </div>
+        </Section>
+      ) : null}
       {monitoring.notice_delivery && (
         <Delivery metrics={monitoring.notice_delivery} />
       )}

@@ -75,6 +75,10 @@ export const monitoringCopy = localized<{
   period: string;
   run: string;
   // Alerts
+  scratch: string;
+  saved: string;
+  failedSave: string;
+  gap: string;
   alerts: string;
   alertsBody: string;
   noAlerts: string;
@@ -127,6 +131,10 @@ export const monitoringCopy = localized<{
     table: "Show as a table",
     period: "Period",
     run: "Run",
+    scratch: "Scratch checkpoints",
+    saved: "Last saved",
+    failedSave: "Save failed",
+    gap: "Changes lost during recovery",
     alerts: "Current alerts",
     alertsBody:
       "Runs that look stuck right now. Open one to see what it did, or act on it here.",
@@ -185,6 +193,10 @@ export const monitoringCopy = localized<{
     table: "表で見る",
     period: "期間",
     run: "Run",
+    scratch: "Scratch のチェックポイント",
+    saved: "最終保存",
+    failedSave: "保存失敗",
+    gap: "復元時に未保存の変更が失われました",
     alerts: "いま起きている異常",
     alertsBody:
       "止まっている可能性がある Run です。開いて何をしたか確認するか、ここで対処できます。",

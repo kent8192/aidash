@@ -412,6 +412,17 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 	first.put("archives/session", "what was said").await;
 	first.put("archives/work", "a draft").await;
 	first.put("archives/work", "the newest files").await;
+	state(&store, ws, move |state, _| {
+		let task = state.task(task)?;
+		let run = *task.runs.keys().next().unwrap();
+		assert!(
+			aidash_harness::acp::WorkCheckpoints::load(task, run)?
+				.latest
+				.is_none()
+		);
+		Ok(())
+	})
+	.await;
 	first.stop().await;
 	// This Worker is on its way out, so it does not start the next turn itself.
 	drain.send(true).unwrap();
@@ -420,6 +431,12 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 	assert_eq!(phase, RunPhase::Ready);
 	let kept = state(&store, ws, move |state, _| archives::sizes(state, auth)).await;
 	assert_eq!(kept.len(), 2);
+	let copies = state(&store, ws, move |state, _| {
+		aidash_harness::acp::WorkCheckpoints::load(state.task(task)?, auth.run_id)
+	})
+	.await;
+	assert_eq!(copies.latest.unwrap().size, "the newest files".len() as u64);
+	assert!(copies.fallback.is_none());
 
 	// Another process with nothing on its own disk takes over.
 	let mut other = Store::new(store.pool.clone(), store.blobs.clone());
@@ -431,6 +448,7 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 	assert_eq!(manifest["request"]["session"], "s1");
 	let prompt = manifest["request"]["text"].as_str().unwrap();
 	assert!(prompt.contains("Look at the index too."), "{prompt}");
+	assert!(prompt.contains(".archiveignore"), "{prompt}");
 	for (kind, content) in [("session", "what was said"), ("work", "the newest files")] {
 		let (status, archive) = second.get(&format!("archives/{kind}")).await;
 		assert_eq!((status, archive), (StatusCode::OK, Bytes::from(content)));

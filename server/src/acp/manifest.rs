@@ -62,6 +62,7 @@ pub(super) async fn of(
 			Ok((turn, skills, index(state, auth, now)?))
 		})
 		.await?;
+	let turn = archives::verified_turn(store, outside, turn).await?;
 	archives::prune(store, outside, &turn).await?;
 
 	let mut plugins = Vec::new();

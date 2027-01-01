@@ -71,6 +71,10 @@ pub(super) struct Stored {
 }
 
 impl Stored {
+	pub(super) fn archive_size(&self) -> u64 {
+		self.archive.size
+	}
+
 	pub(super) fn keys(&self) -> Result<[(Digest, StorageGeneration); 2]> {
 		Ok([self.manifest.key()?, self.archive.key()?])
 	}

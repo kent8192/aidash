@@ -167,6 +167,35 @@ impl Pod {
 				}
 				End(completion) => {
 					let completion: Completion = serde_json::from_value(completion).unwrap();
+					if !completion
+						.write_back_failed
+						.iter()
+						.any(|kind| kind == "work")
+					{
+						self.repo
+							.transact_task(
+								outside,
+								auth.workspace_id,
+								auth.task_id,
+								|state, now| {
+									if super::turn(state, auth, operation, now).is_ok() {
+										stage_work(
+											state,
+											auth,
+											operation,
+											1,
+											aidash_domain::capabilities::Digest::from_bytes(
+												[1; 32],
+											),
+											now,
+										)?;
+									}
+									Ok(())
+								},
+							)
+							.await
+							.unwrap();
+					}
 					for _ in 0..2 {
 						complete(outside, &*self.repo, auth, operation, completion.clone())
 							.await
@@ -1388,6 +1417,21 @@ async fn the_next_worker_waits_for_the_report_of_a_turn_that_was_left(#[case] re
 			.await
 			.unwrap();
 		let left = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
+		if reports {
+			fx.repo
+				.transact_task(outside, auth.workspace_id, auth.task_id, |state, now| {
+					stage_work(
+						state,
+						auth,
+						left.operation,
+						1,
+						aidash_domain::capabilities::Digest::from_bytes([1; 32]),
+						now,
+					)
+				})
+				.await
+				.unwrap();
+		}
 		fx.pass(LEASE);
 		assert_eq!(fx.work(outside).await, RunPhase::WaitingForOperation);
 		assert!(fx.turns().is_empty());
@@ -1752,4 +1796,19 @@ async fn a_turn_that_an_earlier_version_opened_goes_on_and_ends() {
 		assert_eq!(fx.rows(RunActivityKind::AcpTurnFinished).len(), 1);
 	})
 	.await;
+}
+
+#[test]
+fn a_repeated_work_upload_keeps_the_last_distinct_checkpoint() {
+	let mut copies = WorkCheckpoints::default();
+	for (i, digest) in ["one", "two", "two"].into_iter().enumerate() {
+		copies.commit(WorkCopy {
+			operation: Uuid::new_v4().into(),
+			size: i as u64,
+			saved_at: Utc::now(),
+			digest: digest.to_owned(),
+		});
+	}
+	assert_eq!(copies.latest.unwrap().size, 2);
+	assert_eq!(copies.fallback.unwrap().size, 0);
 }

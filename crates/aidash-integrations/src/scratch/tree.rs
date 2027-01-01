@@ -12,14 +12,19 @@ use std::{
 
 pub(super) fn measure(source: &Path, destination: Option<&Path>) -> io::Result<String> {
 	let dir = Dir::open_ambient_dir(source, ambient_authority())?;
-	hash_tree(&dir, destination, &ScratchIgnore::default())
+	hash_tree(&dir, destination, &ScratchIgnore::default(), u64::MAX)
 }
 
 pub(super) fn checkpoint(source: &Path, destination: &Path) -> io::Result<String> {
 	let dir = Dir::open_ambient_dir(source, ambient_authority())?;
 	let ignore =
 		ScratchIgnore::load(|name| open_regular(&dir, name.as_ref()).map(|(file, _)| file))?;
-	hash_tree(&dir, Some(destination), &ignore)
+	hash_tree(
+		&dir,
+		Some(destination),
+		&ignore,
+		aidash_runner_protocol::job::WORK_BYTES,
+	)
 }
 
 fn open_regular(
@@ -41,9 +46,13 @@ fn open_regular(
 	Ok((file, metadata))
 }
 
-fn hash_tree(dir: &Dir, destination: Option<&Path>, ignore: &ScratchIgnore) -> io::Result<String> {
+fn hash_tree(
+	dir: &Dir,
+	destination: Option<&Path>,
+	ignore: &ScratchIgnore,
+	mut remaining: u64,
+) -> io::Result<String> {
 	let mut digest = Sha256::new();
-	let mut remaining = aidash_runner_protocol::job::WORK_BYTES;
 	visit(
 		dir,
 		Path::new(""),
