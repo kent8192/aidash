@@ -911,16 +911,28 @@ async fn external(
 		claim: field(&args, "claim")?,
 		attempt_id: None,
 	};
-	let (tenant, op) = store
+	let (tenant, op, dispatch) = store
 		.transact(outside, auth.workspace_id, move |state, now| {
 			let run = state.participant(auth, now)?;
 			if !state.definition(run)?.agent.uses.connections.contains(&id) {
 				return Err(denied());
 			}
-			Ok((state.tenant.id, state.reserve_external(auth, action, now)?))
+			let claim = action.claim;
+			let op = state.reserve_external(auth, action, now)?;
+			// Only a new call may take a proven-unsent operation. The committed
+			// dispatch below checks the current consent and authority again.
+			let dispatch = match op.state {
+				OperationState::DefinitelyNotSent if !recovering && !op.is_stopped() => {
+					state.take_dispatch(auth, op.id, claim, now)?;
+					true
+				}
+				OperationState::Reserved => op.dispatcher_run_id == auth.run_id,
+				_ => false,
+			};
+			Ok((state.tenant.id, op, dispatch))
 		})
 		.await?;
-	if op.state != OperationState::Reserved || op.dispatcher_run_id != auth.run_id {
+	if !dispatch {
 		return Ok(if op.holds_up_dependents() {
 			ToolOutcome::WaitingForOperation(op.id)
 		} else {
