@@ -117,6 +117,7 @@ test("an Agent is a peer with a Model, Skills, Plugins and tools", async ({
   expect(sentTo(world, "POST /api/tenants/:tenant/agents")).toEqual([
     {
       name: "Writer",
+      base_image: "base",
       description: "Finds weak arguments.",
       instructions: "Read what peers publish first.",
       engine: { kind: "internal_model", model_id: uuid(45) },

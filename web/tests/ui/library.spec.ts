@@ -49,10 +49,10 @@ test("every note stands on the same footing, whoever wrote it", async ({
     "Citation style",
   ]);
   await expect(
-    page.getByText(/carry no authority to alter Goals/),
+    page.getByText(/Notes never change permissions or Goals/),
   ).toBeVisible();
   await expect(
-    page.getByText(/never auto-injected at Run start/),
+    page.getByText(/relevant excerpts when they start or the Goal changes/),
   ).toBeVisible();
   for (const [index, who] of [
     "Edited by Agent",
