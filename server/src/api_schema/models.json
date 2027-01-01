@@ -1912,7 +1912,8 @@
       { "const": "waiting_overdue" },
       { "const": "run_stalled" },
       { "const": "repeated_call" },
-      { "const": "consecutive_tool_failures" }
+      { "const": "consecutive_tool_failures" },
+      { "const": "scratch_unsaved" }
     ]
   },
   "RunAlert": {

@@ -1,153 +1,144 @@
-//! Which copies of its Scratch Space a Run has committed. Storage also holds copies that no
-//! transaction ever committed, and nothing in them tells so: only these names lead to one that a
-//! recovery may use.
+//! The checkpoints of a Run's Scratch Space. Storage also holds bytes that no transaction ever
+//! committed, and nothing in them tells so: only the ledger leads to what a recovery may use.
 use super::*;
-use aidash_domain::ScratchCheckpoint;
-use serde::{Deserialize, Serialize};
+use aidash_domain::{
+	CheckpointLedger, CheckpointPolicy, CheckpointPurpose, CheckpointRecord, RecoveryReport,
+	SaveFailureKind, StoredArchive,
+};
 
-const FAILED: &str = "scratch_save_failed_at";
-const COMMITTED: &str = "scratch_committed";
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommittedCopy {
-	pub id: Uuid,
-	/// `None` for a copy that was committed before this list was kept.
-	pub sha256: Option<String>,
-	pub saved_at: Option<DateTime<Utc>>,
-}
-
-impl CommittedCopy {
-	fn of(copy: &ScratchCheckpoint) -> Self {
-		Self {
-			id: copy.id,
-			sha256: Some(copy.sha256.clone()),
-			saved_at: Some(copy.saved_at),
-		}
-	}
-}
-
-/// What to fall back to from a copy with the digest `sha256`. Most steps change no file, and a copy
-/// of the same files is no way back from a damaged one, so the last one that differs comes first.
-pub fn scratch_fallback<'a>(
-	committed: &'a [CommittedCopy],
-	sha256: &str,
-) -> Option<&'a CommittedCopy> {
-	committed
-		.iter()
-		.find(|copy| copy.sha256.as_deref() != Some(sha256))
-		.or(committed.first())
-}
+const LEDGER: &str = "scratch_ledger";
 
 impl TaskState {
-	/// Expose the time of an outstanding save failure without disclosing file names.
-	pub fn scratch_save_failed_at(&self, run: RunId) -> Result<Option<DateTime<Utc>>> {
-		self.kept(run, FAILED)
+	pub fn scratch_ledger(&self, run: RunId) -> Result<CheckpointLedger> {
+		Ok(self.kept(run, LEDGER)?.unwrap_or_default())
 	}
 
-	/// The copies of the Scratch Space of `run` that recovery may use, the newest first.
-	pub fn committed_scratch(&self, run: RunId) -> Result<Vec<CommittedCopy>> {
-		let Some(newest) = self.run(run)?.scratch_checkpoint_id else {
-			return Ok(Vec::new());
+	/// Whether `run` is inside a bounded transient release-save retry window, during which stall
+	/// reclamation must not retire the Run or purge its checkpoints.
+	pub(crate) fn is_retrying_release_save(&self, run: RunId, now: DateTime<Utc>) -> bool {
+		let Ok(ledger) = self.scratch_ledger(run) else {
+			return false;
 		};
-		let committed: Vec<CommittedCopy> = self.kept(run, COMMITTED)?.unwrap_or_default();
-		if committed.first().is_some_and(|copy| copy.id == newest) {
-			return Ok(committed);
-		}
-		Ok(vec![CommittedCopy {
-			id: newest,
-			sha256: None,
-			saved_at: None,
-		}])
+		let Some(failure) = ledger.failure() else {
+			return false;
+		};
+		let max_retry = chrono::Duration::from_std(CheckpointPolicy::MAX_RETRY).unwrap_or_default();
+		failure.purpose == CheckpointPurpose::Release
+			&& !failure.expired
+			&& failure.kind.is_transient()
+			&& failure
+				.retrying_since
+				.is_some_and(|since| now < since + max_retry)
 	}
 
-	/// Forget the copies of a Run whose storage is purged. Returns whether any were kept.
+	/// Forget the checkpoints of a Run whose storage is purged. Returns whether any were kept.
 	pub fn forget_scratch(&mut self, run: RunId) -> bool {
 		self.contexts
 			.get_mut(&run)
 			.and_then(serde_json::Value::as_object_mut)
-			.is_some_and(|context| context.remove(COMMITTED).is_some())
-	}
-
-	/// Whether [`forget_scratch`](Self::forget_scratch) has anything to forget.
-	pub fn keeps_scratch(&self, run: RunId) -> bool {
-		self.contexts
-			.get(&run)
-			.is_some_and(|context| context.get(COMMITTED).is_some())
+			.is_some_and(|context| context.remove(LEDGER).is_some())
 	}
 }
 
 impl WorkspaceState {
-	/// A stale Worker must never mark its replacement's checkpoint as unsaved.
-	pub fn scratch_save_failed(&mut self, auth: RunAuthority, now: DateTime<Utc>) -> Result<()> {
-		self.admit(auth, now)?;
-		self.task_mut(auth.task_id)?.keep(auth.run_id, FAILED, &now)
-	}
-
-	/// Commit a copy of the Scratch Space that goes through `step`.
-	pub fn commit_scratch(
+	/// Change the ledger under the current lease. A stale Worker must never touch what its
+	/// replacement goes on from.
+	fn change_ledger<T>(
 		&mut self,
 		auth: RunAuthority,
-		id: Uuid,
-		step: u64,
-		sha256: &str,
 		now: DateTime<Utc>,
-	) -> Result<ScratchCheckpoint> {
+		change: impl FnOnce(&mut CheckpointLedger) -> T,
+	) -> Result<T> {
 		self.admit(auth, now)?;
 		let task = self.task_mut(auth.task_id)?;
-		let before = task.committed_scratch(auth.run_id)?;
-		let copy = task
+		let mut ledger = task.scratch_ledger(auth.run_id)?;
+		let changed = change(&mut ledger);
+		task.keep(auth.run_id, LEDGER, &ledger)?;
+		Ok(changed)
+	}
+
+	fn scratch_run(&mut self, auth: RunAuthority) -> Result<&mut TaskRun> {
+		self.task_mut(auth.task_id)?
 			.runs
 			.get_mut(&auth.run_id)
-			.ok_or_else(|| missing("Run"))?
-			.checkpoint_scratch(&auth, id, step, sha256, now)?;
-		let fallback = scratch_fallback(&before, &copy.sha256).cloned();
-		let committed: Vec<_> = std::iter::once(CommittedCopy::of(&copy))
-			.chain(fallback)
-			.collect();
-		task.keep(auth.run_id, COMMITTED, &committed)?;
-		if let Some(context) = task
-			.contexts
-			.get_mut(&auth.run_id)
-			.and_then(serde_json::Value::as_object_mut)
+			.ok_or_else(|| missing("Run"))
+	}
+
+	/// Name an upload before it starts, so that a purge finds it even if it dies. `deleted` are
+	/// those that the caller has removed from storage.
+	pub fn stage_checkpoint(
+		&mut self,
+		auth: RunAuthority,
+		archive: StoredArchive,
+		deleted: &[StoredArchive],
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		self.change_ledger(auth, now, |ledger| ledger.stage(archive, deleted))
+	}
+
+	/// Commit a stored checkpoint, with the step that it goes through if that commits too.
+	pub fn commit_checkpoint(
+		&mut self,
+		auth: RunAuthority,
+		record: CheckpointRecord,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		if record.generation != auth.generation {
+			return Err(Error::Conflict("checkpoint of another lease".into()));
+		}
+		let id = record.id;
+		self.change_ledger(auth, now, |ledger| ledger.commit(record))?;
+		Ok(self.scratch_run(auth)?.checkpoint_scratch(&auth, id, now)?)
+	}
+
+	/// Note that the files could not be saved. `expired` once the environment goes without them.
+	pub fn checkpoint_failed(
+		&mut self,
+		auth: RunAuthority,
+		kind: SaveFailureKind,
+		purpose: CheckpointPurpose,
+		expired: bool,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		self.change_ledger(auth, now, |ledger| ledger.fail(kind, purpose, expired, now))
+	}
+
+	/// The save failure that the Agent has not been told of yet.
+	pub fn tell_checkpoint_failure(
+		&mut self,
+		auth: RunAuthority,
+		now: DateTime<Utc>,
+	) -> Result<Option<SaveFailureKind>> {
+		if self
+			.task(auth.task_id)?
+			.scratch_ledger(auth.run_id)?
+			.failure()
+			.is_none_or(|failure| failure.told)
 		{
-			context.remove(FAILED);
+			return Ok(None);
 		}
-		Ok(copy)
+		self.change_ledger(auth, now, CheckpointLedger::tell)
 	}
 
-	/// Go back to the most advanced intact one of `copies`, each with its digest measured now. Those
-	/// that were committed after it are of no use any more.
-	pub fn restore_scratch<'a>(
+	/// Go back to the checkpoint that storage found `intact`. `None` if nothing can be missing
+	/// because the Run never had any files.
+	pub fn recover_scratch(
 		&mut self,
 		auth: RunAuthority,
+		intact: Option<Uuid>,
 		last_step: u64,
-		copies: impl IntoIterator<Item = (&'a ScratchCheckpoint, &'a str)> + Clone,
 		now: DateTime<Utc>,
-	) -> Result<Option<Uuid>> {
-		self.admit(auth, now)?;
-		let task = self.task_mut(auth.task_id)?;
-		let mut committed = task.committed_scratch(auth.run_id)?;
-		let selected = task
-			.runs
-			.get_mut(&auth.run_id)
-			.ok_or_else(|| missing("Run"))?
-			.restore_scratch(&auth, last_step, copies.clone(), now)?;
-		let copy = copies
-			.into_iter()
-			.map(|(copy, _)| copy)
-			.find(|copy| Some(copy.id) == selected);
-		let place = committed.iter().position(|copy| Some(copy.id) == selected);
-		committed.drain(..place.unwrap_or(committed.len()));
-		match (copy, committed.first_mut()) {
-			(Some(copy), Some(first)) => *first = CommittedCopy::of(copy),
-			(Some(copy), None) => committed.push(CommittedCopy::of(copy)),
-			(None, _) => {}
+	) -> Result<Option<RecoveryReport>> {
+		let (report, restored) = self.change_ledger(auth, now, |ledger| {
+			let report = ledger.recover(intact, last_step, now);
+			(report, ledger.newest().map(|record| record.id))
+		})?;
+		if restored != intact {
+			return Err(Error::Conflict("checkpoint changed during recovery".into()));
 		}
-		if committed.is_empty() {
-			task.forget_scratch(auth.run_id);
-		} else {
-			task.keep(auth.run_id, COMMITTED, &committed)?;
-		}
-		Ok(selected)
+		let has_gap = report.as_ref().is_some_and(RecoveryReport::has_gap);
+		self.scratch_run(auth)?
+			.restore_scratch(&auth, restored, has_gap, now)?;
+		Ok(report)
 	}
 }

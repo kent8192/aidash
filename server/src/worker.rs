@@ -154,14 +154,21 @@ fn executor(
 	drain: watch::Receiver<bool>,
 ) -> Result<Arc<Worker<Store>>> {
 	let retry = match std::env::var("AIDASH_CHECKPOINT_RETRY_SECONDS") {
-		Ok(value) => Duration::from_secs(
-			value
-				.parse()
-				.map_err(|_| Error::Invalid("Invalid AIDASH_CHECKPOINT_RETRY_SECONDS".into()))?,
-		),
-		Err(std::env::VarError::NotPresent) => Duration::from_secs(300),
+		Ok(value) => value
+			.parse()
+			.ok()
+			.map(Duration::from_secs)
+			.filter(|retry| *retry <= aidash_domain::CheckpointPolicy::MAX_RETRY)
+			.ok_or_else(|| {
+				Error::Invalid(format!(
+					"AIDASH_CHECKPOINT_RETRY_SECONDS must be an integer from 0 to {}",
+					aidash_domain::CheckpointPolicy::MAX_RETRY.as_secs()
+				))
+			})?,
+		Err(std::env::VarError::NotPresent) => aidash_domain::CheckpointPolicy::default().retry,
 		Err(error) => return Err(Error::Invalid(error.to_string())),
 	};
+	scratch::checkpoint_quota()?;
 	let steps_per_slot = std::env::var("AIDASH_WORKER_STEPS_PER_SLOT")
 		.ok()
 		.and_then(|s| s.parse().ok())

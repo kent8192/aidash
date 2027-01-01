@@ -136,7 +136,10 @@ pub use peer_wait::{
 };
 pub use run_activity::{HarnessKind, RunActivity, RunActivityContent, RunActivityKind};
 pub use run_alert::{RunAlert, RunAlertKind, RunAlertTracker, RunCondition, RunWaitDetail};
-pub use scratch::{ScratchCheckpoint, ScratchSpace};
+pub use scratch::{
+	CheckpointLedger, CheckpointPolicy, CheckpointPurpose, CheckpointRecord, RecoveryReport,
+	SaveFailure, SaveFailureKind, ScratchSpace, StoredArchive,
+};
 pub use task::{RunAuthority, RunKind, RunPhase, Task, TaskRun, TaskStatus, WaitReason};
 pub use tenant::{
 	Tenant, TenantAccess, TenantInvitation, TenantKind, TenantMembership, TenantRole, TenantSlug,

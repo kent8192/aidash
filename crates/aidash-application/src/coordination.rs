@@ -46,7 +46,6 @@ pub use billing::{InferenceRoute, InferenceUsage, Spending};
 pub use contexts::{CONVERSATION, Contexts};
 pub use demand::worker_demand;
 pub use engine::RunDefinition;
-pub use scratch::{CommittedCopy, scratch_fallback};
 
 #[derive(Clone)]
 pub struct WorkspaceState {

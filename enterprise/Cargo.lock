@@ -318,6 +318,7 @@ dependencies = [
  "aidash-harness",
  "aidash-runner-protocol",
  "aidash-runtime",
+ "aidash-scratch-archive",
  "async-nats",
  "async-stream",
  "async-trait",
@@ -334,7 +335,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "ignore",
  "image",
  "jsonwebtoken 11.1.0",
  "libc",
@@ -352,6 +352,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rmcp 1.2.0",
  "rmcp 3.7.0",
+ "rustix",
  "secrecy",
  "serde",
  "serde_json",
@@ -441,6 +442,18 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "aidash-scratch-archive"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "ignore",
+ "rustix",
+ "sha2 0.10.9",
+ "tar",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

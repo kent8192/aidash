@@ -7,7 +7,7 @@ mod upgrade;
 use crate::{
 	agent::Progress,
 	execution::terminal::{self, OutcomeSink},
-	recovery::{Archive, ScratchStorage, Volume},
+	recovery::{SaveError, ScratchStorage},
 };
 use aidash_application::{
 	Error,
@@ -17,7 +17,8 @@ use aidash_application::{
 	test_support::{MemoryRepository, connect_model, in_tenant, participants},
 };
 use aidash_domain::{
-	NoteContent, RunKind, RunPhase, ScratchCheckpoint, ScratchSpace, TaskStatus,
+	CheckpointLedger, CheckpointPurpose, CheckpointRecord, NoteContent, RunKind, RunPhase,
+	SaveFailureKind, ScratchSpace, StoredArchive, TaskStatus,
 	budgets::{Charge, ReservationState},
 	identity::Principal,
 	ids::ConnectionId,
@@ -33,7 +34,7 @@ use aidash_domain::{
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::{
-	collections::VecDeque,
+	collections::{BTreeSet, VecDeque},
 	sync::{
 		Mutex,
 		atomic::{AtomicBool, AtomicU64, Ordering},
@@ -210,7 +211,9 @@ impl Runtime for Environment {
 
 #[derive(Default)]
 pub(crate) struct Storage {
-	lost: Mutex<Option<Vec<(ScratchCheckpoint, String)>>>,
+	/// Whether the next lease finds no volume, as on another Worker Pod.
+	is_gone: AtomicBool,
+	damaged: Mutex<BTreeSet<Uuid>>,
 	mounted: Mutex<Vec<Option<Uuid>>>,
 	purged: Mutex<Vec<ScratchSpace>>,
 	/// The step that each saved copy goes through.
@@ -220,6 +223,8 @@ pub(crate) struct Storage {
 	/// Whose person sends an Urgent Notice while the copy of this step is saved.
 	urgent_during: Mutex<Option<(u64, Arc<MemoryRepository>)>>,
 	is_broken: AtomicBool,
+	refused: Mutex<Option<SaveFailureKind>>,
+	fail_mount_once: AtomicBool,
 	hang_on_step: AtomicU64,
 	failed_copies: AtomicU64,
 }
@@ -231,20 +236,26 @@ impl Storage {
 }
 #[async_trait]
 impl ScratchStorage for Storage {
-	async fn inspect(&self, _: &mut OutsideTx, _: RunAuthority) -> Result<Volume> {
-		Ok(self
-			.lost
-			.lock()
-			.unwrap()
-			.take()
-			.map_or(Volume::Present, Volume::Lost))
+	async fn is_mounted(&self, _: &mut OutsideTx, _: RunAuthority) -> Result<bool> {
+		Ok(!self.is_gone.swap(false, Ordering::SeqCst))
+	}
+	async fn verify(
+		&self,
+		_: &mut OutsideTx,
+		_: RunAuthority,
+		record: &CheckpointRecord,
+	) -> Result<bool> {
+		Ok(!self.damaged.lock().unwrap().contains(&record.id))
 	}
 	async fn mount(
 		&self,
 		_: &mut OutsideTx,
 		_: RunAuthority,
-		copy: Option<&ScratchCheckpoint>,
+		copy: Option<&CheckpointRecord>,
 	) -> Result<()> {
+		if self.fail_mount_once.swap(false, Ordering::SeqCst) {
+			return Err(Error::Unavailable("mount interrupted".into()));
+		}
 		self.mounted.lock().unwrap().push(copy.map(|copy| copy.id));
 		Ok(())
 	}
@@ -253,13 +264,21 @@ impl ScratchStorage for Storage {
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
 		step: u64,
-	) -> Result<Archive> {
+		purpose: CheckpointPurpose,
+	) -> std::result::Result<CheckpointRecord, SaveError> {
 		if step != 0 && self.hang_on_step.load(Ordering::SeqCst) == step {
-			return std::future::pending().await;
+			// Exercise a real lent OutsideTx I/O operation so timeout must not poison the token.
+			return outside
+				.exclusive(async || std::future::pending().await)
+				.await;
+		}
+		if let Some(kind) = self.refused.lock().unwrap().clone() {
+			self.failed_copies.fetch_add(1, Ordering::SeqCst);
+			return Err(SaveError::Refused(kind));
 		}
 		if self.is_broken.load(Ordering::SeqCst) {
 			self.failed_copies.fetch_add(1, Ordering::SeqCst);
-			return Err(Error::Unavailable("no blob store".into()));
+			return Err(Error::Unavailable("no blob store".into()).into());
 		}
 		let id = Uuid::new_v4();
 		self.saved.lock().unwrap().insert(id, step);
@@ -276,9 +295,22 @@ impl ScratchStorage for Storage {
 			})
 			.await?;
 		}
-		Ok(Archive {
+		let sha256 = self.digest(step);
+		Ok(CheckpointRecord {
 			id,
-			sha256: self.digest(step),
+			purpose,
+			through_step: step,
+			generation: auth.generation,
+			bytes: 1,
+			archive: StoredArchive {
+				sha256: sha256.clone(),
+				size: 1,
+				generation: 2,
+			},
+			sha256,
+			saved_at: Utc::now(),
+			excluded: vec!["node_modules/".into()],
+			excluded_more: 0,
 		})
 	}
 	async fn purge(&self, _: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
@@ -386,6 +418,12 @@ impl Fixture {
 		)
 		.await
 		.expect("Worker should release its Slot")
+	}
+
+	fn ledger(&self) -> CheckpointLedger {
+		let state = self.repo.snapshot();
+		let task = &state.tasks[&self.space.task_id];
+		task.scratch_ledger(self.space.run_id).unwrap()
 	}
 
 	/// The step that the committed copy of the Scratch Space goes through, and the last one the Run
@@ -510,6 +548,7 @@ async fn a_judge_can_investigate_but_cannot_replace_and_delivery_retries_the_sam
 async fn resume_mounts_only_its_newest_intact_copy_and_reports_a_gap_outside_the_tool_receipt() {
 	OutsideTx::test_root(async |outside| {
 		let fx = Fixture::new(8);
+		fx.storage.unchanged_through.store(1, Ordering::SeqCst);
 		let model = &fx.runtime.model;
 		model.reply(
 			vec![call("human_request", json!({"question":"Which edition?"}))],
@@ -520,25 +559,14 @@ async fn resume_mounts_only_its_newest_intact_copy_and_reports_a_gap_outside_the
 			Some(RunPhase::WaitingForHuman)
 		);
 		assert!(fx.storage.purged.lock().unwrap().is_empty());
-		let snapshot = fx.repo.snapshot();
-		let run = &snapshot.tasks[&fx.space.task_id].runs[&fx.space.run_id];
-		let checkpoint = |through_step| ScratchCheckpoint {
-			id: Uuid::new_v4(),
-			space: fx.space,
-			execution_generation: run.execution_generation,
-			through_step,
-			sha256: "a".repeat(64),
-			saved_at: run.last_progress_at,
+		let ledger = fx.ledger();
+		let [damaged, own] = ledger.records() else {
+			panic!("two checkpoints with distinct contents")
 		};
-		let own = checkpoint(1);
-		let mut other = checkpoint(2);
-		other.space.run_id = Uuid::new_v4().into();
-		*fx.storage.lost.lock().unwrap() = Some(vec![
-			(checkpoint(0), "a".repeat(64)),
-			(own.clone(), "a".repeat(64)),
-			(other, "a".repeat(64)),
-			(checkpoint(2), "b".repeat(64)),
-		]);
+		assert_eq!((damaged.through_step, own.through_step), (2, 1));
+		assert_eq!(damaged.purpose, CheckpointPurpose::Release);
+		fx.storage.damaged.lock().unwrap().insert(damaged.id);
+		fx.storage.is_gone.store(true, Ordering::SeqCst);
 		fx.repo
 			.transact(outside, fx.space.workspace_id, |state, now| {
 				state.answer_run(
@@ -583,7 +611,11 @@ async fn resume_mounts_only_its_newest_intact_copy_and_reports_a_gap_outside_the
 			let NativeMessage::Data { envelope, .. } = m else {
 				return false;
 			};
-			envelope.source == Source::PodNotice && envelope.content["scratch_gap_detected"] == true
+			envelope.source == Source::PodNotice
+				&& envelope.content["scratch_gap_detected"] == true
+				&& envelope.content["scratch_recovery"]
+					.as_str()
+					.is_some_and(|words| words.contains("failed verification"))
 		}));
 		let resumed = prompts[1].input_body().to_string();
 		assert!(resumed.contains("second edition"));
@@ -1622,6 +1654,10 @@ async fn a_receipt_is_kept_and_the_run_waits_even_if_its_files_cannot_be_saved()
 		);
 		assert_eq!(fx.saved_and_last_step(), (0, 2));
 		assert!(fx.storage.failed_copies.load(Ordering::SeqCst) >= 2);
+		let ledger = fx.ledger();
+		let failure = ledger.failure().expect("unsaved files are recorded");
+		assert_eq!(failure.kind, SaveFailureKind::Storage);
+		assert!(failure.expired && failure.needs_attention());
 	})
 	.await
 }
@@ -1646,6 +1682,261 @@ async fn a_stalled_release_save_preserves_the_previous_step_and_releases_the_slo
 			.unwrap();
 		assert_eq!(phase, Some(RunPhase::WaitingForOperation));
 		assert_eq!(fx.saved_and_last_step(), (1, 2));
+		assert!(fx.ledger().failure().unwrap().expired);
+	})
+	.await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_save_refusal_stops_retrying_raises_an_alert_and_tells_the_agent_once() {
+	OutsideTx::test_root(async |outside| {
+		let mut fx = Fixture::new(10);
+		fx.worker = Arc::new(
+			Arc::try_unwrap(fx.worker)
+				.ok()
+				.unwrap()
+				.with_checkpoint_retry(Duration::from_secs(60)),
+		);
+		*fx.storage.refused.lock().unwrap() = Some(SaveFailureKind::InvalidRules { line: Some(2) });
+		let model = &fx.runtime.model;
+		model.reply(
+			vec![call("human_request", json!({"question":"Which edition?"}))],
+			"",
+		);
+		let started = Instant::now();
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForHuman)
+		);
+		// Non-transient refusal must not retry or wait out the retry window:
+		// one Step save after inference plus one Release save before waiting.
+		assert!(started.elapsed() < Duration::from_secs(1));
+		assert_eq!(fx.storage.failed_copies.load(Ordering::SeqCst), 2);
+		let ledger = fx.ledger();
+		let failure = ledger.failure().expect("refusal is recorded");
+		assert_eq!(failure.purpose, CheckpointPurpose::Release);
+		assert!(failure.expired && failure.needs_attention());
+		let snapshot = fx.repo.snapshot();
+		let owner = snapshot.tenant.owner_identity_id;
+		let alerts = snapshot.run_alerts(owner, Utc::now()).unwrap();
+		assert!(alerts.iter().any(|alert| {
+			alert.kind == aidash_domain::RunAlertKind::ScratchUnsaved
+				&& alert.subject.as_deref() == Some("invalid_rules")
+		}));
+
+		// Answer the question and let the Run take two more model calls while the refusal persists.
+		fx.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				state.answer_run(
+					fx.space.task_id,
+					fx.space.run_id,
+					owner,
+					json!("second edition"),
+					now,
+				)
+			})
+			.await
+			.unwrap();
+		model.reply(vec![call("participant_list", json!({}))], "");
+		model.reply(vec![call("retire", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+		let prompts = model.prompts.lock().unwrap();
+		assert_eq!(prompts.len(), 3);
+		let notices = |prompt: &ModelRequest| -> usize {
+			let ModelContext::Native(native) = &prompt.context else {
+				panic!("expected Native request")
+			};
+			native
+				.history
+				.iter()
+				.filter(|message| match message {
+					NativeMessage::Data { envelope, .. } => {
+						envelope.source == Source::PodNotice
+							&& envelope.content["scratch_save_failed"] == "invalid_rules"
+							&& envelope.content["message"]
+								.as_str()
+								.is_some_and(|words| words.contains("Line 2 of /.archiveignore"))
+					}
+					_ => false,
+				})
+				.count()
+		};
+		assert_eq!(notices(&prompts[0]), 0);
+		assert_eq!(notices(&prompts[1]), 1);
+		// The same failure is not appended a second time on the following model call.
+		assert_eq!(notices(&prompts[2]), 1);
+	})
+	.await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_remount_after_a_save_refusal_still_tells_the_agent_what_to_fix() {
+	OutsideTx::test_root(async |outside| {
+		let mut fx = Fixture::new(10);
+		fx.worker = Arc::new(
+			Arc::try_unwrap(fx.worker)
+				.ok()
+				.unwrap()
+				.with_checkpoint_retry(Duration::from_secs(60)),
+		);
+		*fx.storage.refused.lock().unwrap() = Some(SaveFailureKind::InvalidRules { line: Some(2) });
+		let model = &fx.runtime.model;
+		model.reply(
+			vec![call("human_request", json!({"question":"Which edition?"}))],
+			"",
+		);
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForHuman)
+		);
+		// Simulate lease handoff to a Worker whose mount fails after recovery commits, followed by
+		// a third Worker that mounts cleanly and runs the next model call.
+		let owner = fx.repo.snapshot().tenant.owner_identity_id;
+		fx.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				state.answer_run(
+					fx.space.task_id,
+					fx.space.run_id,
+					owner,
+					json!("second edition"),
+					now,
+				)
+			})
+			.await
+			.unwrap();
+		fx.storage.is_gone.store(true, Ordering::SeqCst);
+		fx.storage.fail_mount_once.store(true, Ordering::SeqCst);
+		*fx.storage.refused.lock().unwrap() = None;
+		assert!(fx.run(outside, fx.space).await.is_err());
+		// Expire the crashed Worker's lease so the next Worker recovers again.
+		fx.repo
+			.set_time(fx.repo.snapshot().workspace.created_at + chrono::Duration::minutes(2));
+		fx.storage.is_gone.store(true, Ordering::SeqCst);
+		model.reply(vec![call("retire", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+		let prompts = model.prompts.lock().unwrap();
+		let ModelContext::Native(native) = &prompts[1].context else {
+			panic!("expected Native request")
+		};
+		assert!(native.history.iter().any(|message| {
+			let NativeMessage::Data { envelope, .. } = message else {
+				return false;
+			};
+			envelope.source == Source::PodNotice
+				&& envelope.content["scratch_gap_detected"] == true
+				&& envelope.content["scratch_recovery"]
+					.as_str()
+					.is_some_and(|words| words.contains("Line 2 of /.archiveignore is invalid"))
+		}));
+	})
+	.await
+}
+
+/// Syncs `MemoryRepository`'s wall clock with Tokio's paused `Instant` so stall thresholds fire on
+/// the real elapsed duration.
+struct ClockedRepo {
+	inner: MemoryRepository,
+	base: DateTime<Utc>,
+	origin: Instant,
+}
+
+impl ClockedRepo {
+	fn sync(&self) {
+		let delta = chrono::Duration::from_std(self.origin.elapsed()).unwrap_or_default();
+		self.inner.set_time(self.base + delta);
+	}
+}
+
+#[async_trait]
+impl WorkspaceRepository for ClockedRepo {
+	async fn transact<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		self.sync();
+		self.inner.transact(outside, workspace, change).await
+	}
+	async fn read_workspace<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		self.sync();
+		self.inner.read_workspace(outside, workspace, inspect).await
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_checkpoint_retry_window_is_not_cut_by_stall_reclamation() {
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		let auth = leased[0];
+		// Record an old Step failure 35 minutes earlier so `first_at` predates MAX_RETRY.
+		state
+			.checkpoint_failed(
+				auth,
+				SaveFailureKind::Unstable,
+				CheckpointPurpose::Step,
+				false,
+				now - chrono::Duration::minutes(35),
+			)
+			.unwrap();
+		state.leave(auth, Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: auth.workspace_id,
+			task_id: auth.task_id,
+			run_id: auth.run_id,
+		};
+		let repo = Arc::new(ClockedRepo {
+			inner: MemoryRepository::new(state),
+			base: now,
+			origin: Instant::now(),
+		});
+		let runtime = Arc::new(Environment::default());
+		let storage = Arc::new(Storage::default());
+		*storage.refused.lock().unwrap() = Some(SaveFailureKind::Unstable);
+		let (_drain, rx) = watch::channel(false);
+		let worker = Arc::new(
+			Worker::new(
+				repo.clone(),
+				runtime.clone(),
+				storage.clone(),
+				Settings {
+					worker_id: "reader".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: 10.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap()
+			.with_checkpoint_retry(Duration::from_secs(1800)),
+		);
+		runtime.model.reply(vec![call("slow_tool", json!({}))], "");
+		let started = Instant::now();
+		let (_stop, stop_rx) = watch::channel(None);
+		let phase = worker.execute(outside, space, stop_rx).await.unwrap();
+		// Must survive past 1500s stall reclaim on the synced repository clock, stop before a
+		// zero-budget attempt, keep Unstable (not Storage), and never purge checkpoints.
+		assert!(started.elapsed() >= Duration::from_secs(1770));
+		assert!(started.elapsed() <= Duration::from_secs(1800));
+		assert_eq!(phase, Some(RunPhase::WaitingForOperation));
+		assert!(storage.purged.lock().unwrap().is_empty());
+		let ledger = repo.inner.snapshot().tasks[&space.task_id]
+			.scratch_ledger(space.run_id)
+			.unwrap();
+		let failure = ledger.failure().expect("expired failure recorded");
+		assert_eq!(failure.kind, SaveFailureKind::Unstable);
+		assert!(failure.expired && failure.needs_attention());
 	})
 	.await
 }

@@ -5,11 +5,10 @@ use crate::{
 	Binding, Invocation, ToolOutcome, activity, brief,
 	coordination::{self, Effect},
 	dispatch,
-	recovery::Archive,
 };
 use aidash_application::{Error, Result, coordination::WorkspaceState};
 use aidash_domain::{
-	AgentEngine, NoticePriority, RunAuthority, RunKind, TaskRun,
+	AgentEngine, CheckpointRecord, NoticePriority, RecoveryReport, RunAuthority, RunKind, TaskRun,
 	agent_result::AgentResult,
 	budgets::NewReservation,
 	identity::Principal,
@@ -142,7 +141,7 @@ pub(crate) enum Saving {
 	Unasked,
 	Failed,
 	/// The copy, and the step that it was saved for.
-	Saved(Archive, u64),
+	Saved(CheckpointRecord, u64),
 }
 
 /// Whether the Run may be let go of, or have to wait for its model, in the transaction or the Slot
@@ -174,21 +173,41 @@ impl Progress {
 		task.keep(auth.run_id, MORE, &self.more)
 	}
 
-	pub fn scratch_restored(&mut self, copy: Option<&aidash_domain::ScratchCheckpoint>, gap: bool) {
-		let mut report = json!({
-			"scratch_restored": copy.is_some(),
-			"checkpoint_time":copy.map(|c| c.saved_at),
-			"restored_through_step":copy.map_or(0, |c| c.through_step),
-			"last_step":self.steps,
-			"dependencies":"Check .archiveignore and installed tools. Rebuild excluded dependencies only as needed, respecting pinned versions."
-		});
-		if gap {
-			report["scratch_gap_detected"] = json!(true);
-			report["message"] = json!(
-				"Scratch files changed after this checkpoint may be missing. Recheck them before use."
-			);
+	pub fn scratch_recovered(&mut self, report: &RecoveryReport, role: RunKind) {
+		if let Some(existing) = &self.gap
+			&& !report.fallback_used
+			&& report.failure.is_none()
+			&& existing.get("scratch_recovery").is_some()
+		{
+			// A previous lease recovered and crashed before delivering its notice to the model;
+			// keep that notice so its fallback or save-failure advice is not overwritten.
+			return;
 		}
-		self.gap = Some(report);
+		let mut told = json!({ "scratch_recovery": report.summary(role) });
+		if report.has_gap()
+			|| self
+				.gap
+				.as_ref()
+				.is_some_and(|prior| prior["scratch_gap_detected"] == true)
+		{
+			told["scratch_gap_detected"] = json!(true);
+		}
+		if report.failure.is_none()
+			&& let Some(prior) = self
+				.gap
+				.as_ref()
+				.and_then(|prior| prior["scratch_recovery"].as_str())
+			&& prior.contains("Last save failed")
+		{
+			told["prior_scratch_recovery"] = json!(prior);
+		}
+		self.gap = Some(told);
+	}
+
+	pub fn has_pending_gap(&self) -> bool {
+		self.gap
+			.as_ref()
+			.is_some_and(|gap| gap["scratch_gap_detected"] == true)
 	}
 
 	fn notice(&mut self, source: Source, content: Value) {
@@ -382,7 +401,7 @@ impl Progress {
 					if let Saving::Saved(copy, step) = saving
 						&& *step == progress.next_step()?
 					{
-						state.commit_scratch(auth, copy.id, *step, &copy.sha256, now)?;
+						state.commit_checkpoint(auth, copy.clone(), now)?;
 					}
 					coordination::carry_out(state, auth, tool, &call.arguments, free_slots, now)?
 				}
@@ -626,11 +645,9 @@ impl Progress {
 		if let Some(gap) = progress.gap.take() {
 			progress.notice(Source::PodNotice, gap);
 		}
-		if let Some(at) = state
-			.task(auth.task_id)?
-			.scratch_save_failed_at(auth.run_id)?
-		{
-			progress.notice(Source::PodNotice,json!({"scratch_save_failed_at":at,"message":"Unsaved changes may be lost. Check the root .archiveignore syntax, remove unsupported files and reduce checkpoint size before waiting."}));
+		if let Some(failure) = state.tell_checkpoint_failure(auth, now)? {
+			let told = json!({"scratch_save_failed": failure.code(), "message": failure.advice()});
+			progress.notice(Source::PodNotice, told);
 		}
 		progress.history.append(&mut progress.responses);
 		if role != RunKind::Dreaming {

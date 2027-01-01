@@ -9,7 +9,7 @@ use crate::run_activity::{NewActivity, RunActivityKind};
 use crate::task::{RunKind, RunPhase};
 use crate::text::text_enum;
 use crate::{Error, HarnessKind};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,6 +37,8 @@ text_enum! {
 		RepeatedCall => "repeated_call",
 		/// [`STREAK`] calls in a row failed.
 		ConsecutiveToolFailures => "consecutive_tool_failures",
+		/// Changes to the files of the Run are in no checkpoint, and waiting does not cure it.
+		ScratchUnsaved => "scratch_unsaved",
 	}
 
 	/// What a Run waits for right now, where its phase does not tell.
@@ -139,7 +141,33 @@ impl RunTrouble {
 					subject.map_or_else(String::new, |tool| format!(" The last was {tool}."));
 				format!("{count} tool calls in a row failed.{last}")
 			}
+			RunAlertKind::ScratchUnsaved => match subject {
+				Some("invalid_rules") => {
+					"Changed files are not saved: /.archiveignore is invalid.".into()
+				}
+				Some("quota_exceeded" | "too_many_files") => {
+					"Changed files are not saved: they exceed the checkpoint limit.".into()
+				}
+				Some("unsupported_file") => {
+					"Changed files are not saved: one of them cannot be saved.".into()
+				}
+				_ => "Changed files could not be saved in time and may be lost.".into(),
+			},
 		}
+	}
+
+	/// Summary for [`RunAlertKind::ScratchUnsaved`] including when files were last saved.
+	pub fn unsaved_summary(&self, last_saved_at: Option<DateTime<Utc>>) -> String {
+		let mut words = self.summary();
+		match last_saved_at {
+			Some(at) => {
+				words.push_str(" Last saved at ");
+				words.push_str(&at.to_rfc3339_opts(SecondsFormat::Secs, true));
+				words.push('.');
+			}
+			None => words.push_str(" No checkpoint has been saved yet."),
+		}
+		words
 	}
 }
 

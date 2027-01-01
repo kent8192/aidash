@@ -43,7 +43,7 @@ impl WorkspaceState {
 				for trouble in self.troubles(state, run, &tracker, &calls, now) {
 					*census.alerts.entry(trouble.kind).or_default() += 1;
 				}
-				let is_stalled = stall(run, now).is_some();
+				let is_stalled = stall(state, run, now).is_some();
 				if let Some(condition) = RunCondition::of(run.phase, is_stalled) {
 					let harness = self.harness_kind(run).unwrap_or(HarnessKind::InternalModel);
 					*census.runs.entry((condition, harness)).or_default() += 1;
@@ -77,6 +77,15 @@ impl WorkspaceState {
 			for run in state.runs.values().filter(|run| !run.phase.has_ended()) {
 				let tracker = state.alert_tracker(run.id)?;
 				for trouble in self.troubles(state, run, &tracker, &calls, now) {
+					let summary = if trouble.kind == RunAlertKind::ScratchUnsaved {
+						let last_saved = state
+							.scratch_ledger(run.id)
+							.ok()
+							.and_then(|ledger| ledger.newest().map(|record| record.saved_at));
+						trouble.unsaved_summary(last_saved)
+					} else {
+						trouble.summary()
+					};
 					alerts.push(RunAlert {
 						id: trouble.kind.id(run.id),
 						kind: trouble.kind,
@@ -89,7 +98,7 @@ impl WorkspaceState {
 						engine_kind: self.harness_kind(run).unwrap_or(HarnessKind::InternalModel),
 						started_at: trouble.started_at,
 						detected_at: trouble.detected_at,
-						summary: trouble.summary(),
+						summary,
 						acknowledged: tracker.is_acknowledged(&trouble),
 						subject: trouble.subject,
 						streak_count: trouble.streak_count,
@@ -144,8 +153,9 @@ impl WorkspaceState {
 			.into_iter()
 			.chain(overdue_wait)
 			.chain(blocked)
-			.chain(stall(run, now))
+			.chain(stall(state, run, now))
 			.chain(tracker.streaks())
+			.chain(unsaved(state, run))
 			.collect()
 	}
 
@@ -315,8 +325,28 @@ impl WorkspaceState {
 	}
 }
 
+/// A save that failed for a reason that needs somebody, or for which the environment did not wait.
+fn unsaved(state: &TaskState, run: &TaskRun) -> Option<RunTrouble> {
+	// A ledger that cannot be read stops the Run itself, and must not hide the other alerts.
+	let ledger = state.scratch_ledger(run.id).ok()?;
+	let failure = ledger
+		.failure()
+		.filter(|failure| failure.needs_attention())?;
+	let at = failure.attention_at.unwrap_or(failure.last_at);
+	Some(RunTrouble {
+		kind: RunAlertKind::ScratchUnsaved,
+		started_at: at,
+		detected_at: at,
+		subject: Some(failure.kind.code().into()),
+		streak_count: None,
+	})
+}
+
 /// Seen here even if no Worker is left that would warn the Run.
-fn stall(run: &TaskRun, now: DateTime<Utc>) -> Option<RunTrouble> {
+fn stall(state: &TaskState, run: &TaskRun, now: DateTime<Utc>) -> Option<RunTrouble> {
+	if state.is_retrying_release_save(run.id, now) {
+		return None;
+	}
 	let due = run.last_progress_at + STALL_WARNING_AFTER;
 	let is_stalled =
 		run.phase == RunPhase::Running && (run.stall_warned_at.is_some() || now >= due);

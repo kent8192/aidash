@@ -1,6 +1,7 @@
 import type { RunAlert, RunAlertKind } from "../api/types";
+import { formatDateTime } from "../format";
 import { taskWords } from "../tasks/copy";
-import { localized, useCopy } from "../ui";
+import { localized, useCopy, useI18n } from "../ui";
 import type { Window } from "./model";
 
 /** What a Run Alert says is wrong; the Inbox uses the same words. */
@@ -12,6 +13,7 @@ export const alertKinds = localized<Record<RunAlertKind, string>>(
     run_stalled: "No recent progress",
     repeated_call: "Same call repeated",
     consecutive_tool_failures: "Tool keeps failing",
+    scratch_unsaved: "Files not saved",
   },
   {
     model_reply_overdue: "モデルの返答が遅延",
@@ -20,8 +22,43 @@ export const alertKinds = localized<Record<RunAlertKind, string>>(
     run_stalled: "進捗が停滞",
     repeated_call: "同じ呼び出しの繰り返し",
     consecutive_tool_failures: "ツールの連続失敗",
+    scratch_unsaved: "ファイルが未保存",
   },
 );
+
+/** Why changed files are in no checkpoint. */
+const unsavedReasons = {
+  en: {
+    invalid_rules:
+      "Changed files are not saved because /.archiveignore is invalid.",
+    quota_exceeded:
+      "Changed files are not saved because they exceed the checkpoint size limit.",
+    too_many_files:
+      "Changed files are not saved because there are too many of them for a checkpoint.",
+    unsupported_file:
+      "Changed files are not saved because one of them cannot be saved.",
+    unstable:
+      "Changed files are not saved because files kept changing during the save.",
+    storage:
+      "Changed files could not be saved to storage in time. They may be lost.",
+  },
+  ja: {
+    invalid_rules:
+      "/.archiveignore に誤りがあるため、変更したファイルを保存できません。",
+    quota_exceeded:
+      "チェックポイントの容量上限を超えたため、変更したファイルを保存できません。",
+    too_many_files:
+      "チェックポイントに保存できるファイル数を超えたため、変更を保存できません。",
+    unsupported_file:
+      "保存できないファイルが含まれるため、変更を保存できません。",
+    unstable:
+      "保存中にファイルが変更され続けたため、最新の変更を保存できませんでした。",
+    storage:
+      "時間内にストレージへ保存できませんでした。最新の変更が失われる可能性があります。",
+  },
+} satisfies Record<string, Partial<Record<string, string>>>;
+const reasonOf = (reasons: Partial<Record<string, string>>, reason: string) =>
+  reasons[reason];
 
 /** What happened, where the server has only an English sentence. */
 const alertSentences = localized<
@@ -38,6 +75,9 @@ const alertSentences = localized<
       `${tool || "A tool"} got the same call ${count} times in a row, with the same result.`,
     consecutive_tool_failures: (tool, count) =>
       `${count} tool calls in a row failed.${tool && ` The last one was ${tool}.`}`,
+    scratch_unsaved: (reason) =>
+      reasonOf(unsavedReasons.en, reason) ??
+      "Changed files could not be saved in time. They may be lost.",
   },
   {
     notice_delivery_blocked: () =>
@@ -50,18 +90,49 @@ const alertSentences = localized<
       `${tool || "ツール"} を同じ内容で ${count} 回続けて呼び出し、毎回同じ結果でした。`,
     consecutive_tool_failures: (tool, count) =>
       `ツールの呼び出しが ${count} 回続けて失敗しました。${tool && `最後は ${tool} です。`}`,
+    scratch_unsaved: (reason) =>
+      reasonOf(unsavedReasons.ja, reason) ??
+      "変更したファイルを時間内に保存できませんでした。失われる可能性があります。",
   },
 );
+const lastSavedCopy = localized<{
+  savedAt: (time: string) => string;
+  neverSaved: string;
+}>(
+  {
+    savedAt: (time) => ` Last saved: ${time}.`,
+    neverSaved: " No checkpoint has been saved yet.",
+  },
+  {
+    savedAt: (time) => ` 最終保存: ${time}。`,
+    neverSaved: " まだチェックポイントは保存されていません。",
+  },
+);
+
+const LAST_SAVED_AT = /Last saved at (\S+?)\.\s*$/;
+
 export const useAlertSentence = (): ((alert: RunAlert) => string) => {
+  const { locale } = useI18n();
   const sentences = useCopy(alertSentences);
+  const savedCopy = useCopy(lastSavedCopy);
   const waits: Partial<Record<string, string>> = useCopy(taskWords).wait;
-  return ({ kind, subject, streak_count }) =>
-    sentences[kind](
+  return ({ kind, subject, streak_count, summary }) => {
+    const base = sentences[kind](
       kind === "waiting_overdue"
         ? (waits[subject ?? ""] ?? "")
         : (subject ?? ""),
       streak_count ?? 0,
     );
+    if (kind !== "scratch_unsaved") return base;
+    const match = LAST_SAVED_AT.exec(summary);
+    if (match?.[1]) {
+      return `${base}${savedCopy.savedAt(formatDateTime(match[1], locale))}`;
+    }
+    if (summary.includes("No checkpoint has been saved yet.")) {
+      return `${base}${savedCopy.neverSaved}`;
+    }
+    return base;
+  };
 };
 
 export const monitoringCopy = localized<{

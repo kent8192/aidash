@@ -13,6 +13,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 aidash-runner-proof = { path = "crates/aidash-runner-proof" }
 aidash-runner-protocol = { path = "crates/aidash-runner-protocol" }
+aidash-scratch-archive = { path = "crates/aidash-scratch-archive" }
 aidash-domain = { path = "crates/aidash-domain" }
 aidash-application = { path = "crates/aidash-application" }
 aidash-capability = { path = "crates/aidash-capability" }

@@ -9,14 +9,14 @@ use crate::{
 	Runtime,
 	agent::{Action, Progress, Saving},
 	coordination,
-	recovery::{self, Archive, ScratchStorage},
+	recovery::{self, SaveError, ScratchStorage},
 };
 use aidash_application::{
 	Error, OutsideTx, Result, coordination::WorkspaceState, ports::WorkspaceRepository,
 	recovery::ProviderAdmissionWait, task_group::spawn_isolated_root,
 };
 use aidash_domain::{
-	RunAuthority, RunPhase, ScratchSpace,
+	CheckpointPurpose, CheckpointRecord, RunAuthority, RunPhase, SaveFailureKind, ScratchSpace,
 	notice::Interrupt,
 	task::{Leave, Stall},
 };
@@ -52,18 +52,6 @@ const LEASE_MARGIN: Duration = Duration::from_secs(2);
 /// succeed. What the Workspace itself refused stays refused.
 fn may_pass(error: &Error) -> bool {
 	matches!(error, Error::TemporaryDatabase(_) | Error::Port(_)) || error.is_external()
-}
-
-/// Commit a copy of the Scratch Space together with the step it was saved for.
-fn commit(
-	state: &mut WorkspaceState,
-	auth: RunAuthority,
-	copy: &Archive,
-	step: u64,
-	now: DateTime<Utc>,
-) -> Result<()> {
-	state.commit_scratch(auth, copy.id, step, &copy.sha256, now)?;
-	Ok(())
 }
 
 /// A completed step, after which the Run still has its lease.
@@ -575,7 +563,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 						auth.task_id,
 						move |state, now| {
 							if let Some(copy) = &copy {
-								commit(state, auth, copy, step, now)?;
+								state.commit_checkpoint(auth, copy.clone(), now)?;
 							}
 							Progress::tool(state, auth, id, outcome, now)
 						},
@@ -596,7 +584,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 								(Action::Progress(reached), Saving::Saved(copy, step))
 									if reached == step =>
 								{
-									commit(state, auth, copy, *step, now)?;
+									state.commit_checkpoint(auth, copy.clone(), now)?;
 									true
 								}
 								_ => false,
@@ -672,11 +660,14 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
 		step: u64,
-	) -> Option<Archive> {
-		match self.scratch.checkpoint(outside, auth, step).await {
+	) -> Option<CheckpointRecord> {
+		let purpose = CheckpointPurpose::Step;
+		match self.scratch.checkpoint(outside, auth, step, purpose).await {
 			Ok(copy) => Some(copy),
 			Err(error) => {
 				tracing::warn!(run_id = %auth.run_id, step, %error, "the Scratch Space was not saved");
+				self.unsaved(outside, auth, error.kind(), purpose, false)
+					.await;
 				None
 			}
 		}
@@ -689,49 +680,68 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
 		step: u64,
-	) -> Option<Archive> {
+	) -> Option<CheckpointRecord> {
+		let purpose = CheckpointPurpose::Release;
 		let began = Instant::now();
 		let mut delay = Duration::from_secs(1);
+		let mut known = None;
 		loop {
 			let budget = if self.checkpoint_retry.is_zero() {
 				Duration::from_secs(300)
 			} else {
-				self.checkpoint_retry.saturating_sub(began.elapsed())
+				self.checkpoint_retry
+					.saturating_sub(began.elapsed())
+					.min(Duration::from_secs(300))
 			};
-			let save = self.scratch.checkpoint(outside, auth, step);
-			let Ok(result) = tokio::time::timeout(budget, save).await else {
-				tracing::warn!(run_id=%auth.run_id,step,"Scratch release timed out with unsaved changes");
-				return None;
-			};
-			let error = match result {
-				Ok(copy) => return Some(copy),
-				Err(error) => error,
-			};
-			let transient = match &error {
-				Error::Port(source) => source.downcast_ref::<std::io::Error>().is_some_and(|e| {
-					matches!(
-						e.kind(),
-						std::io::ErrorKind::Interrupted
-							| std::io::ErrorKind::TimedOut
-							| std::io::ErrorKind::WouldBlock
-							| std::io::ErrorKind::ConnectionReset
-							| std::io::ErrorKind::ConnectionAborted
-							| std::io::ErrorKind::BrokenPipe
-					)
-				}),
-				Error::TemporaryDatabase(_) | Error::Upstream(_) | Error::Unavailable(_) => true,
-				_ => false,
+			let error = match outside
+				.deadline(budget)
+				.run(self.scratch.checkpoint(outside, auth, step, purpose))
+				.await
+			{
+				Ok(Ok(copy)) => return Some(copy),
+				Ok(Err(error)) => error,
+				Err(_) => SaveError::Refused(SaveFailureKind::Storage),
 			};
 			let remaining = self.checkpoint_retry.saturating_sub(began.elapsed());
-			if !transient || remaining.is_zero() {
-				tracing::warn!(run_id=%auth.run_id,step,%error,"Scratch release left unsaved changes");
+			let expired = !error.is_transient() || remaining <= delay;
+			let kind = error.kind();
+			// Monitoring shows what is unsaved while the save is still tried.
+			if expired || known.as_ref() != Some(&kind) {
+				tracing::warn!(run_id = %auth.run_id, step, %error, expired, "the Scratch Space was not saved");
+				self.unsaved(outside, auth, kind.clone(), purpose, expired)
+					.await;
+			}
+			if expired {
 				return None;
 			}
-			tokio::time::sleep(delay.min(remaining)).await;
-			if began.elapsed() >= self.checkpoint_retry {
-				return None;
-			}
+			known = Some(kind);
+			tokio::time::sleep(delay).await;
 			delay = (delay * 2).min(Duration::from_secs(30));
+		}
+	}
+
+	/// Record that changes are in no checkpoint. The work goes on without that record if need be.
+	async fn unsaved(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		kind: SaveFailureKind,
+		purpose: CheckpointPurpose,
+		expired: bool,
+	) {
+		let recorded = self
+			.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					state.checkpoint_failed(auth, kind.clone(), purpose, expired, now)
+				},
+			)
+			.await;
+		if let Err(error) = recorded {
+			tracing::warn!(run_id = %auth.run_id, %error, "could not record unsaved Scratch files");
 		}
 	}
 
@@ -745,7 +755,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				outside,
 				auth.workspace_id,
 				auth.task_id,
-				move |state, now| commit(state, auth, &copy, step, now),
+				move |state, now| state.commit_checkpoint(auth, copy.clone(), now),
 			)
 			.await?;
 		Ok(true)
@@ -770,7 +780,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				auth.task_id,
 				move |state, now| {
 					if let Some(copy) = &copy {
-						commit(state, auth, copy, last.step, now)?;
+						state.commit_checkpoint(auth, copy.clone(), now)?;
 					}
 					state.leave(auth, Leave::Yield, now)
 				},

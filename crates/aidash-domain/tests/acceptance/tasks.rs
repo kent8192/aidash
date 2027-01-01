@@ -2,7 +2,6 @@
 use crate::fixtures::*;
 use aidash_domain::Error;
 use aidash_domain::agent_engine::AgentEngine;
-use aidash_domain::digest::raw_hex_sha256;
 use aidash_domain::external_agent::Harness;
 use aidash_domain::message::BoardEntryKind;
 use aidash_domain::message::{Message, NewMessage, board};
@@ -214,57 +213,39 @@ fn a_lost_worker_is_replaced_under_a_newer_generation_and_files_after_the_copy_a
 	let (mut run, lost) = working(&task, 1, at(0));
 	assert!(run.acquire("worker-2", LEASE, at(1)).is_err());
 
-	let digest = raw_hex_sha256(b"saved");
-	let copy = run
-		.checkpoint_scratch(&lost, id(7), 4, &digest, at(1))
-		.unwrap();
+	run.checkpoint_scratch(&lost, id(7), at(1)).unwrap();
 	let taken = run.acquire("worker-2", LEASE, at(2)).unwrap();
 	assert!(run.admits(&lost, at(2)).is_err());
 	assert!(run.admits(&taken, at(2)).is_ok());
-	assert!(
-		run.checkpoint_scratch(&lost, id(8), 5, &digest, at(2))
-			.is_err()
-	);
-	assert!(run.restore_scratch(&lost, 4, [], at(2)).is_err());
-	assert_eq!(run.scratch_checkpoint_id, Some(copy.id));
-	let archive = [(&copy, digest.as_str())];
-	run.restore_scratch(&taken, 4, archive, at(2)).unwrap();
+	assert!(run.checkpoint_scratch(&lost, id(8), at(2)).is_err());
+	assert!(run.restore_scratch(&lost, None, true, at(2)).is_err());
+	assert_eq!(run.scratch_checkpoint_id, Some(id(7)));
+	run.restore_scratch(&taken, Some(id(7)), false, at(2))
+		.unwrap();
 	assert!(!run.scratch_gap_detected);
-	run.restore_scratch(&taken, 6, archive, at(3)).unwrap();
+	run.restore_scratch(&taken, Some(id(7)), true, at(3))
+		.unwrap();
 	assert!(run.scratch_gap_detected);
-	assert_eq!(run.scratch_checkpoint_id, Some(copy.id));
 	assert!(run.renew_lease(&taken, LEASE, at(4)).is_err(), "it ran out");
-	assert!(run.restore_scratch(&taken, 6, archive, at(4)).is_err());
+	assert!(run.restore_scratch(&taken, None, true, at(4)).is_err());
 }
 
 #[test]
 fn a_new_run_never_inherits_the_files_of_the_one_it_replaces() {
 	let task = task();
 	let (mut first, authority) = working(&task, 1, at(0));
-	let digest = raw_hex_sha256(b"private");
-	let copy = first
-		.checkpoint_scratch(&authority, id(7), 1, &digest, at(0))
-		.unwrap();
+	let space = first.scratch_space(&authority, at(0)).unwrap();
+	first.checkpoint_scratch(&authority, id(7), at(0)).unwrap();
 	assert_eq!(first.scratch_to_delete(), None);
 	retire(&mut first, &authority, at(1));
 	assert_eq!(first.scratch_checkpoint_id, None);
-	assert_eq!(first.scratch_to_delete(), Some(copy.space));
+	assert_eq!(first.scratch_to_delete(), Some(space));
 	assert!(first.scratch_space(&authority, at(1)).is_err());
 
 	let mut second = TaskRun::ready(id(2), &task, RunKind::Participant, first.agent(), at(1));
 	assert_eq!(second.scratch_checkpoint_id, None);
 	let replacement = second.acquire("worker-2", LEASE, at(1)).unwrap();
-	assert_ne!(
-		second.scratch_space(&replacement, at(1)).unwrap(),
-		copy.space
-	);
-	assert_eq!(
-		second
-			.restore_scratch(&replacement, 1, [(&copy, digest.as_str())], at(1))
-			.unwrap(),
-		None
-	);
-	assert!(second.scratch_gap_detected);
+	assert_ne!(second.scratch_space(&replacement, at(1)).unwrap(), space);
 }
 
 #[test]

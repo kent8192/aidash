@@ -848,7 +848,8 @@ export type RunAlertKind =
   | "waiting_overdue"
   | "run_stalled"
   | "repeated_call"
-  | "consecutive_tool_failures";
+  | "consecutive_tool_failures"
+  | "scratch_unsaved";
 /** A Run that looks stuck, worked out from what it did. */
 export type RunAlert = {
   /** Always the same for one Run and one kind, in the Inbox and here. */

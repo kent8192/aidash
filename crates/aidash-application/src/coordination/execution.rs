@@ -14,9 +14,9 @@ use aidash_domain::{
 use chrono::Duration;
 
 /// What is to be done about `run`. One whose lease ran out has nobody to warn, and whoever takes it
-/// over goes on.
-fn stall(run: &TaskRun, now: DateTime<Utc>) -> Stall {
-	if run.lease_has_expired(now) {
+/// over goes on. One actively retrying a bounded release save is waiting on storage, not stalled.
+fn stall(state: &TaskState, run: &TaskRun, now: DateTime<Utc>) -> Stall {
+	if run.lease_has_expired(now) || state.is_retrying_release_save(run.id, now) {
 		Stall::None
 	} else {
 		run.stall(now)
@@ -151,8 +151,11 @@ impl WorkspaceState {
 
 	/// Whether [`keep_up`](Self::keep_up) would change anything now.
 	pub fn upkeep_is_due(&self, now: DateTime<Utc>) -> Result<bool> {
-		let mut runs = self.tasks.values().flat_map(|task| task.runs.values());
-		Ok(runs.any(|run| stall(run, now) != Stall::None)
+		let mut runs = self
+			.tasks
+			.values()
+			.flat_map(|task| task.runs.values().map(move |run| (task, run)));
+		Ok(runs.any(|(task, run)| stall(task, run, now) != Stall::None)
 			|| !self.stale_dispatches(now)?.is_empty())
 	}
 
@@ -162,9 +165,9 @@ impl WorkspaceState {
 		let stalled: Vec<_> = self
 			.tasks
 			.values()
-			.flat_map(|task| task.runs.values())
-			.filter(|run| stall(run, now) != Stall::None)
-			.map(|run| (run.task_id, run.id))
+			.flat_map(|task| task.runs.values().map(move |run| (task, run)))
+			.filter(|(task, run)| stall(task, run, now) != Stall::None)
+			.map(|(_, run)| (run.task_id, run.id))
 			.collect();
 		for (task, run) in stalled {
 			self.detect_stall(task, run, now)?;
@@ -184,10 +187,10 @@ impl WorkspaceState {
 	/// The scheduler also runs this independently of Worker heartbeats.
 	pub fn detect_stall(&mut self, task: TaskId, id: RunId, now: DateTime<Utc>) -> Result<Stall> {
 		let state = self.task_mut(task)?;
-		let run = state.runs.get_mut(&id).ok_or_else(|| missing("Run"))?;
-		if stall(run, now) == Stall::None {
+		if stall(state, state.run(id)?, now) == Stall::None {
 			return Ok(Stall::None);
 		}
+		let run = state.runs.get_mut(&id).ok_or_else(|| missing("Run"))?;
 		let stall = run.act_on_stall(now);
 		match stall {
 			Stall::Warn => state.notify(

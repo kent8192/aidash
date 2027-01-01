@@ -1,0 +1,23 @@
+[package]
+name = "aidash-scratch-archive"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+license = "Apache-2.0"
+
+# Several workspaces build this crate by path, so it inherits nothing.
+[lints.clippy]
+# Domain names remain explicit when types are imported independently.
+module_name_repetitions = "allow"
+
+[dependencies]
+flate2 = "1"
+ignore = "0.4"
+rustix = { version = "1", features = ["fs"] }
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -2,8 +2,10 @@
 //! File tools only see the live volume, never a checkpoint or its parent.
 use crate::Store;
 use aidash_application::{Error, OutsideTx, Result};
-use aidash_domain::{RunAuthority, ScratchCheckpoint, ScratchSpace};
-use aidash_harness::recovery::{Archive, ScratchStorage, Volume};
+use aidash_domain::{
+	CheckpointPolicy, CheckpointPurpose, CheckpointRecord, RunAuthority, ScratchSpace,
+};
+use aidash_harness::recovery::{SaveError, ScratchStorage};
 use aidash_integrations::scratch::RunScratch;
 use async_trait::async_trait;
 use cap_std::{
@@ -27,11 +29,33 @@ pub(super) fn spool() -> io::Result<std::fs::File> {
 	tempfile::tempfile_in(dir)
 }
 
-fn storage(store: &Store) -> RunScratch<Store> {
+pub(super) fn checkpoint_quota() -> Result<u64> {
+	match std::env::var("AIDASH_CHECKPOINT_QUOTA_BYTES") {
+		Ok(value) => value
+			.parse::<u64>()
+			.ok()
+			.filter(|bytes| *bytes >= CheckpointPolicy::MIN_QUOTA_BYTES)
+			.ok_or_else(|| {
+				Error::Invalid(format!(
+					"AIDASH_CHECKPOINT_QUOTA_BYTES must be an integer of at least {}",
+					CheckpointPolicy::MIN_QUOTA_BYTES
+				))
+			}),
+		Err(std::env::VarError::NotPresent) => Ok(CheckpointPolicy::default().quota_bytes),
+		Err(error) => Err(Error::Invalid(error.to_string())),
+	}
+}
+
+fn storage(store: &Store) -> Result<RunScratch<Store>> {
+	let quota_bytes = checkpoint_quota()?;
 	#[cfg(test)]
 	if let Some(root) = &store.test_root {
-		return RunScratch::new(Arc::new(store.clone()), root.path().join("scratch"))
-			.with_blob_store(store.blobs.clone());
+		return Ok(RunScratch::new(
+			Arc::new(store.clone()),
+			root.path().join("scratch"),
+			store.blobs.clone(),
+			quota_bytes,
+		));
 	}
 	let root = std::env::var_os("AIDASH_SCRATCH_DIR")
 		.map(PathBuf::from)
@@ -41,47 +65,50 @@ fn storage(store: &Store) -> RunScratch<Store> {
 				.unwrap_or_else(std::env::temp_dir)
 				.join("aidash-workspace-scratch")
 		});
-	RunScratch::new(Arc::new(store.clone()), root).with_blob_store(store.blobs.clone())
+	Ok(RunScratch::new(
+		Arc::new(store.clone()),
+		root,
+		store.blobs.clone(),
+		quota_bytes,
+	))
 }
 
 #[async_trait]
 impl ScratchStorage for Store {
-	async fn inspect(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<Volume> {
-		storage(self).inspect(outside, auth).await
+	async fn is_mounted(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<bool> {
+		storage(self)?.is_mounted(outside, auth).await
+	}
+	async fn verify(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		record: &CheckpointRecord,
+	) -> Result<bool> {
+		storage(self)?.verify(outside, auth, record).await
 	}
 	async fn mount(
 		&self,
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
-		copy: Option<&ScratchCheckpoint>,
+		record: Option<&CheckpointRecord>,
 	) -> Result<()> {
-		storage(self).mount(outside, auth, copy).await
+		storage(self)?.mount(outside, auth, record).await
 	}
 	async fn checkpoint(
 		&self,
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
 		through_step: u64,
-	) -> Result<Archive> {
-		let saved = storage(self).checkpoint(outside, auth, through_step).await;
-		if saved.is_err()
-			&& let Err(error) = self
-				.transact_task(
-					outside,
-					auth.workspace_id,
-					auth.task_id,
-					move |state, now| state.scratch_save_failed(auth, now),
-				)
-				.await
-		{
-			tracing::warn!(%error, run_id = %auth.run_id, "could not record Scratch save failure");
-		}
-		saved
+		purpose: CheckpointPurpose,
+	) -> std::result::Result<CheckpointRecord, SaveError> {
+		storage(self)?
+			.checkpoint(outside, auth, through_step, purpose)
+			.await
 	}
 	async fn purge(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
 		crate::registry::retire_run_pods(self, outside, space).await;
 		crate::acp::purge(self, outside, space).await?;
-		storage(self).purge(outside, space).await
+		storage(self)?.purge(outside, space).await
 	}
 }
 
@@ -202,7 +229,7 @@ pub(crate) async fn volume(
 	store
 		.volume_checks
 		.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-	storage(store).volume(outside, auth).await
+	storage(store)?.volume(outside, auth).await
 }
 
 pub(crate) async fn read(

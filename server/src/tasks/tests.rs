@@ -1413,7 +1413,13 @@ async fn monitoring_counts_each_recipient_once_and_only_times_presentations() {
 		assert_eq!(empty["scratch"], json!([]));
 		store
 			.transact_task(outside, ws, task, |state, now| {
-				state.scratch_save_failed(blocked, now)
+				state.checkpoint_failed(
+					blocked,
+					aidash_domain::SaveFailureKind::Storage,
+					aidash_domain::CheckpointPurpose::Release,
+					true,
+					now,
+				)
 			})
 			.await
 			.unwrap();
@@ -1421,6 +1427,11 @@ async fn monitoring_counts_each_recipient_once_and_only_times_presentations() {
 		assert_eq!(failed["scratch"][0]["run"]["run_id"], json!(blocked.run_id));
 		assert!(failed["scratch"][0]["failed_at"].is_string());
 		assert!(failed["scratch"][0]["saved_at"].is_null());
+		assert!(failed["alerts"].as_array().unwrap().iter().any(|alert| {
+			alert["kind"] == "scratch_unsaved"
+				&& alert["run_id"] == json!(blocked.run_id)
+				&& alert["subject"] == "storage"
+		}));
 		assert_eq!(
 			empty["notice_delivery"],
 			json!({

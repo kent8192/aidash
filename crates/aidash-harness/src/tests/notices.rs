@@ -376,30 +376,9 @@ async fn a_copy_for_a_call_that_urgency_discards_never_replaces_the_one_of_the_l
 		assert_eq!(fx.saved_and_last_step(), (2, 2));
 
 		// Another Worker without the volume finds the committed copies in storage.
-		let state = fx.repo.snapshot();
-		let task = &state.tasks[&space.task_id];
-		let run = &task.runs[&space.run_id];
-		let copies: Vec<_> = task
-			.committed_scratch(space.run_id)
-			.unwrap()
-			.into_iter()
-			.map(|copy| {
-				let through_step = fx.storage.saved.lock().unwrap()[&copy.id];
-				let sha256 = fx.storage.digest(through_step);
-				let manifest = ScratchCheckpoint {
-					id: copy.id,
-					space,
-					execution_generation: run.execution_generation,
-					through_step,
-					sha256: sha256.clone(),
-					saved_at: start,
-				};
-				(manifest, sha256)
-			})
-			.collect();
-		let last = copies.iter().find(|(copy, _)| copy.through_step == 2);
-		let last = last.expect("the copy of the last step").0.id;
-		*fx.storage.lost.lock().unwrap() = Some(copies);
+		let last = fx.ledger().newest().expect("a committed copy").clone();
+		assert_eq!(last.through_step, 2);
+		fx.storage.is_gone.store(true, Ordering::SeqCst);
 		fx.repo.set_time(start + Span::minutes(2));
 		model.reply(vec![], "changed");
 		let (_stop, rx) = watch::channel(None);
@@ -410,11 +389,11 @@ async fn a_copy_for_a_call_that_urgency_discards_never_replaces_the_one_of_the_l
 			.unwrap()
 			.expect("the Run is due");
 		assert_eq!((auth.run_id, phase), (space.run_id, RunPhase::Retired));
-		assert_eq!(*fx.storage.mounted.lock().unwrap(), [Some(last)]);
+		assert_eq!(*fx.storage.mounted.lock().unwrap(), [Some(last.id)]);
 		let told = json!(prompt(model, 2)).to_string();
 		assert!(told.contains("the premise is wrong"), "{told}");
 		assert!(
-			told.contains("checkpoint_time") && told.contains(".archiveignore"),
+			told.contains("restored from the checkpoint") && told.contains("node_modules/"),
 			"{told}"
 		);
 		assert!(!told.contains("scratch_gap_detected"), "{told}");

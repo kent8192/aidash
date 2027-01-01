@@ -112,34 +112,37 @@ impl Now {
 				};
 				if !run.phase.has_ended() {
 					let image = task.kept::<String>(run.id, "execution_image")?;
+					let ledger = task.scratch_ledger(run.id)?;
 					let work = aidash_harness::acp::WorkCheckpoints::load(task, run.id)?;
-					let failed_at = task.scratch_save_failed_at(run.id)?.max(work.failed_at);
+					let failed_at = ledger
+						.failure()
+						.map(|failure| failure.last_at)
+						.max(work.failed_at);
+					let recovery_gap = run.scratch_gap_detected
+						|| ledger
+							.recovery()
+							.is_some_and(aidash_domain::RecoveryReport::has_gap)
+						|| work.recovery_gap;
 					if image.is_some()
 						|| run.scratch_checkpoint_id.is_some()
+						|| ledger.newest().is_some()
 						|| work.latest.is_some()
 						|| failed_at.is_some()
-						|| work.recovery_gap
-						|| run.scratch_gap_detected
+						|| recovery_gap
 					{
-						let space = aidash_domain::ScratchSpace {
-							workspace_id: run.workspace_id,
-							task_id: run.task_id,
-							run_id: run.id,
-						};
 						scratch.push(ScratchStatus {
 							image,
 							run: link.clone(),
-							saved_at: task
-								.committed_scratch(run.id)?
-								.first()
-								.and_then(|copy| copy.saved_at)
+							saved_at: ledger
+								.newest()
+								.map(|record| record.saved_at)
 								.or_else(|| work.latest.as_ref().map(|c| c.saved_at)),
-							archive_bytes: aidash_integrations::scratch::checkpoint_bytes(
-								state, space,
-							)?
-							.or_else(|| work.latest.map(|c| c.size)),
+							archive_bytes: ledger
+								.newest()
+								.map(|record| record.archive.size)
+								.or_else(|| work.latest.map(|c| c.size)),
 							failed_at,
-							recovery_gap: run.scratch_gap_detected || work.recovery_gap,
+							recovery_gap,
 						});
 					}
 				}
