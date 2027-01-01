@@ -270,6 +270,54 @@ pub fn rebind(old: &str, new: &str) -> Result<()> {
 mod suspension_tests {
 	use super::*;
 
+	// Run this test alone as PID 1 in a disposable container with its own /proc.
+	#[test]
+	#[ignore = "requires a private Linux PID namespace and disposable /dev/shm"]
+	fn terminate_all_kills_a_double_forked_session() -> Result<()> {
+		assert_eq!(std::process::id(), 1);
+		assert!(targets()?.is_empty());
+		fs::create_dir_all(Path::new(BINDING).parent().unwrap())?;
+		fs::write(READY, uid()?)?;
+		fs::write(BINDING, b"{}")?;
+
+		let (mut reader, writer) = io::pipe()?;
+		let fd = writer.as_raw_fd();
+		// After fork in the test harness only use async-signal-safe operations.
+		let child = unsafe { libc::fork() };
+		check(child)?;
+		if child == 0 {
+			unsafe {
+				if libc::setsid() < 0 || libc::fork() != 0 {
+					libc::_exit(0);
+				}
+				libc::signal(libc::SIGTERM, libc::SIG_IGN);
+				let pid = libc::getpid();
+				libc::write(fd, (&raw const pid).cast(), size_of::<i32>());
+				loop {
+					libc::pause();
+				}
+			}
+		}
+		drop(writer);
+		let mut bytes = [0; size_of::<i32>()];
+		reader.read_exact(&mut bytes)?;
+		let orphan = i32::from_ne_bytes(bytes);
+		let mut status = 0;
+		check(unsafe { libc::waitpid(child, &mut status, 0) })?;
+		assert_eq!(unsafe { libc::getsid(orphan) }, child);
+		check(unsafe { libc::kill(orphan, libc::SIGTERM) })?;
+		assert_eq!(targets()?, [orphan]);
+		terminate_all()?;
+		assert!(targets()?.is_empty());
+		assert_eq!(
+			unsafe { libc::waitpid(orphan, &mut status, libc::WNOHANG) },
+			orphan
+		);
+		assert!(libc::WIFSIGNALED(status));
+		assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+		Ok(())
+	}
+
 	#[test]
 	fn detached_process_is_killed_and_two_empty_scans_are_required() -> Result<()> {
 		let mut child = Command::new("sh")
