@@ -16,8 +16,9 @@ use std::{
 	time::{Duration, UNIX_EPOCH},
 };
 
+use super::scratch_ignore::ScratchIgnore;
 use aidash_acp::beneath::{DIRECTORY, open_file};
-use aidash_runner_protocol::{job::WORK_BYTES, scratch_ignore::ScratchIgnore};
+use aidash_runner_protocol::job::WORK_BYTES;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use rustix::{
 	fs::{AtFlags, Dir, FileType, Mode, OFlags, RawMode, chmodat, openat, readlinkat, statat},

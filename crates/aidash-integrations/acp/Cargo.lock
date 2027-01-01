@@ -88,6 +88,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ignore",
  "jsonschema",
  "reqwest",
  "rustix",
@@ -106,7 +107,6 @@ dependencies = [
 name = "aidash-runner-protocol"
 version = "0.1.0"
 dependencies = [
- "ignore",
  "serde",
  "serde_json",
  "uuid",

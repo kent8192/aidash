@@ -1,7 +1,7 @@
 //! Read only beneath the source directory capability. The destination, if
 //! present, is always fresh and inaccessible to the guest while copying.
+use crate::scratch_ignore::ScratchIgnore;
 use aidash_domain::agent_plugin::stdio_session::{DATA_DIR, PLUGINS_DIR};
-use aidash_runner_protocol::scratch_ignore::ScratchIgnore;
 use cap_std::{ambient_authority, fs::Dir};
 use sha2::{Digest, Sha256};
 use std::{

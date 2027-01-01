@@ -110,6 +110,9 @@ pub mod agent_plugin_import;
 pub mod runner;
 #[cfg(feature = "cloud-adapters")]
 pub mod scratch;
+#[cfg(feature = "cloud-adapters")]
+#[path = "../acp/src/bin/helpers/scratch_ignore.rs"]
+mod scratch_ignore;
 
 #[cfg(feature = "cloud-adapters")]
 pub mod outbound;
