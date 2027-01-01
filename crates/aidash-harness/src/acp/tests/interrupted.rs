@@ -400,9 +400,9 @@ async fn what_a_tool_did_is_recorded_though_its_turn_ended_first() {
 	.await;
 }
 
-/// The state of a turn does not grow with every call, and the last one can still be repeated.
+/// A harness can ask again for any call that changed something, so a turn forgets none of them.
 #[tokio::test]
-async fn a_turn_remembers_its_last_32_answers() {
+async fn a_turn_remembers_every_call_that_changed_something() {
 	let mut script: Vec<_> = (0..33)
 		.map(|page| {
 			Do(
@@ -414,7 +414,7 @@ async fn a_turn_remembers_its_last_32_answers() {
 	script.push(Again);
 	script.push(meanwhile(|state, auth, _| {
 		let exchange = Exchange::load(state, auth)?;
-		assert_eq!(exchange.open.unwrap().receipts.len(), 32);
+		assert_eq!(exchange.open.unwrap().receipts.len(), 33);
 		Ok(())
 	}));
 	script.push(says(""));

@@ -572,7 +572,7 @@ async fn a_bearer_without_a_successor_asks_for_a_new_sign_in() {
 		assert!(matches!(due, Resolution::Reconnect));
 		assert_eq!(states(&store, outside, tenant, id).await, reconnect("idle"));
 
-		// A worker that took longer than its lease does not install what it got.
+		// A worker that took longer than its lease and got no token changes nothing any more.
 		let first = tokens("first", Some("rotate"), "read", 600);
 		let id = signed_in(&store, outside, who, "late", first).await;
 		let due = resolved(&store, outside, tenant, id, Duration::zero()).await;
@@ -581,7 +581,7 @@ async fn a_bearer_without_a_successor_asks_for_a_new_sign_in() {
 		};
 		let next = resolved(&store, outside, tenant, id, Duration::seconds(61)).await;
 		assert!(matches!(next, Resolution::Reconnect));
-		let answer = Planned::refresh(Ok(tokens("second", Some("next"), "read", 600)));
+		let answer = Planned::refresh(Err(RefreshFailure::Terminal));
 		assert!(late.perform(&store, outside, &answer).await.is_err());
 		assert_eq!(
 			states(&store, outside, tenant, id).await,

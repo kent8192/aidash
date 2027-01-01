@@ -179,11 +179,14 @@ async fn migrations_refuse_sources_and_histories_that_do_not_fit() {
 	assert!(matches!(status, LedgerStatus::Pending(1)));
 }
 
+/// Stands for the newest migration of an app, which every release can change.
+const NEWEST: &str = "newest";
+
 /// Only a rollback that would leave the schema behind is refused.
 #[rstest]
 #[case::everything(&[], true)]
 #[case::one_app(&["execution"], true)]
-#[case::the_last_one(&["execution", "0008_monitoring_and_activity_details"], true)]
+#[case::the_last_one(&["execution", NEWEST], true)]
 #[case::not_applied(&["execution", "0099_later"], true)]
 #[case::an_earlier_one(&["execution", "0001_tasks"], false)]
 #[case::all_of_an_app(&["execution", "zero"], false)]
@@ -207,7 +210,13 @@ async fn a_faked_rollback_of_the_baseline_is_refused(
 		)
 		.collect();
 	applied.sort_by(|a, b| a.name.cmp(&b.name));
-	let context = CommandContext::new(args.iter().map(|arg| (*arg).to_owned()).collect());
+	let of_app = applied.iter().filter(|row| row.app == "execution");
+	let newest = &of_app.last().unwrap().name;
+	let args = args.iter().map(|arg| match *arg {
+		NEWEST => newest.clone(),
+		arg => arg.to_owned(),
+	});
+	let context = CommandContext::new(args.collect());
 	let checked = refuse_fake_baseline_rollback(&context, &applied, &migrations);
 	assert_eq!(checked.is_ok(), is_allowed);
 }
