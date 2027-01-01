@@ -60,6 +60,8 @@ builtin_tools! {
 		MessagePost = "message_post",
 		MessageRead = "message_read",
 		MessageSearch = "message_search",
+		ParticipantList = "participant_list",
+		PeerWait = "peer_wait",
 		TaskWait = "task_wait",
 		WorkClaim = "work_claim",
 		WorkClaimRenew = "work_claim_renew",
@@ -155,6 +157,7 @@ impl BuiltinTool {
 			| Self::MessageRead
 			| Self::MessageSearch
 			| Self::TaskWait
+			| Self::ParticipantList
 			| Self::AgentDiscover
 			| Self::MemoryLookup
 			| Self::DutyList
@@ -170,6 +173,7 @@ impl BuiltinTool {
 			| Self::ResearchFetch => ToolEffect::ReadOnly,
 			Self::CapabilityLoad
 			| Self::MessagePost
+			| Self::PeerWait
 			| Self::WorkClaim
 			| Self::WorkClaimRenew
 			| Self::WorkClaimRelease
@@ -273,6 +277,8 @@ impl BuiltinTool {
 				| Self::OutboundGet
 				| Self::ResearchFetch => true,
 				Self::MessagePost
+				| Self::ParticipantList
+				| Self::PeerWait
 				| Self::TaskWait
 				| Self::WorkClaim
 				| Self::WorkClaimRenew

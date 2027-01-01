@@ -4,9 +4,12 @@ use crate::{
 	testing::{hire_with, in_tenant, tenant_of, workspace},
 };
 use aidash_domain::registry::bindings::QualifiedRef;
-use app::script_tools::{
-	ScriptAdmission, ScriptCall, ScriptCaller, ScriptOutcome, ScriptReceipt, ScriptRepository,
-	ScriptStatus, ScriptVersion,
+use app::{
+	ports::WorkspaceRepository,
+	script_tools::{
+		ScriptAdmission, ScriptCall, ScriptCaller, ScriptOutcome, ScriptReceipt, ScriptRepository,
+		ScriptStatus, ScriptVersion,
+	},
 };
 use serde_json::json;
 use std::time::Duration;

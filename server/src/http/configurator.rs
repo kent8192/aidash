@@ -12,14 +12,21 @@ use aidash_application::{
 		ConfiguratorProgressSink, EngineCall, ModelChoice, NewPrompt, NewSession, TurnPayer,
 		admit_call,
 	},
-	ports::ModelProvider,
+	model_calls::PlanRetry,
+	ports::{InferenceProgressSink, ModelProvider},
 	provider_access::{
 		Access, Context, CredentialAccess, Inference, KeylessAccess, ProviderAccess, Source,
 	},
 	registry::Subscription,
 };
 use aidash_capability::workspace_secret::SecretSubject;
-use aidash_domain::{ForbiddenReason, TenantId, ids::ConnectionId, model::ModelConfig};
+use aidash_domain::{
+	ForbiddenReason, TenantId,
+	ids::ConnectionId,
+	model::ModelConfig,
+	projection::CacheScope,
+	provider::{ModelRequest, ModelResponse},
+};
 use aidash_integrations::plugin_trial::IsolatedPluginTrialHost;
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt, stream};
@@ -165,6 +172,44 @@ impl ProviderAccess for TurnAccess {
 	}
 }
 
+/// Names the session in each of its calls, so that the provider finds what it has cached for it.
+struct InSession {
+	provider: Arc<dyn ModelProvider>,
+	scope: CacheScope,
+	session: Uuid,
+}
+
+#[async_trait]
+impl ModelProvider for InSession {
+	async fn infer(
+		&self,
+		outside: &mut OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+	) -> app::Result<ModelResponse> {
+		self.infer_attempt(outside, request, progress, &mut PlanRetry::default())
+			.await
+	}
+
+	async fn admit(&self, outside: &mut OutsideTx, retry: &mut PlanRetry) -> app::Result<()> {
+		self.provider.admit(outside, retry).await
+	}
+
+	async fn infer_attempt(
+		&self,
+		outside: &mut OutsideTx,
+		mut request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut PlanRetry,
+	) -> app::Result<ModelResponse> {
+		request.cache_scope = Some(self.scope.clone());
+		request.routing_run = Some(self.session);
+		self.provider
+			.infer_attempt(outside, request, progress, retry)
+			.await
+	}
+}
+
 struct Models {
 	store: Store,
 }
@@ -200,29 +245,51 @@ impl ConfiguratorModels for Models {
 				call: Some(call.attempt.get()),
 			}),
 		};
-		if let TurnPayer::Subscription(subscription) = &call.payer {
+		let cache_salt = self.store.cache_salt.clone();
+		let scope = cache_salt.as_ref().map(|keys| CacheScope {
+			// The session is in no Workspace.
+			workspace_id: call.tenant_id.get().into(),
+			key_version: keys.current(),
+		});
+		let session = call.turn.session;
+		let provider = if let TurnPayer::Subscription(subscription) = &call.payer {
 			if *subscription != Subscription::ChatgptPlan {
 				return Err(refused());
 			}
 			let access =
 				identity::configurator_plan(&self.store, outside, call.tenant_id, call.person)
 					.await?;
-			let scope = access.scope;
-			return aidash_integrations::inference::plan_provider(
+			let plan = access.scope;
+			aidash_integrations::inference::plan_provider(
 				clients,
 				definition,
 				Arc::new(access),
-				scope,
+				plan,
 				context,
+				cache_salt,
 				None,
-				None,
-			);
-		}
-		let access = TurnAccess {
-			store: self.store.clone(),
-			call,
+			)?
+		} else {
+			let access = TurnAccess {
+				store: self.store.clone(),
+				call,
+			};
+			aidash_integrations::inference::salted_provider(
+				clients,
+				definition,
+				Arc::new(access),
+				context,
+				cache_salt,
+			)?
 		};
-		aidash_integrations::inference::provider(clients, definition, Arc::new(access), context)
+		Ok(match scope {
+			Some(scope) => Arc::new(InSession {
+				provider,
+				scope,
+				session,
+			}),
+			None => provider,
+		})
 	}
 }
 

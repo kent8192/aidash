@@ -218,6 +218,7 @@ impl Repository for Repo {
 		if self.overtake_claim.swap(false, Ordering::SeqCst) {
 			let row = data.rows.get_mut(&connection_id).unwrap();
 			row.revision += 1;
+			row.state = ConnectionState::Active;
 			row.access_expires_at = Some(Utc::now() + Duration::hours(1));
 		}
 		let row = data
@@ -657,7 +658,14 @@ impl KeyMaterialReader for Secrets {
 	}
 }
 #[derive(Default)]
+struct Gate {
+	arrived: tokio::sync::Notify,
+	answer: tokio::sync::Notify,
+}
+#[derive(Default)]
 struct OAuth {
+	/// The next refresh reports its arrival here and waits to be answered.
+	gate: StdMutex<Option<Arc<Gate>>>,
 	short_refresh: AtomicBool,
 	registered: AtomicUsize,
 	exchanged: AtomicUsize,
@@ -741,6 +749,11 @@ impl OAuthTokens for OAuth {
 		self.refreshed.fetch_add(1, Ordering::SeqCst);
 		// Give the concurrent caller a turn while the provider request is in flight.
 		tokio::task::yield_now().await;
+		let gate = self.gate.lock().unwrap().take();
+		if let Some(gate) = gate {
+			gate.arrived.notify_one();
+			gate.answer.notified().await;
+		}
 		match self.mode.load(Ordering::SeqCst) {
 			1 => Err(RefreshFailure::Ambiguous(unavailable())),
 			2 => Err(RefreshFailure::Unavailable(unavailable())),
@@ -789,6 +802,12 @@ impl ConnectionPolicy for Policy {
 	) -> Result<Option<Vec<String>>> {
 		Ok(Some(vec!["read".into()]))
 	}
+}
+fn assert_required(result: Result<String>) {
+	assert!(
+		matches!(&result, Err(Error::Invalid(code)) if code == domain::CONNECTION_REQUIRED),
+		"{result:?}"
+	);
 }
 struct Fixture {
 	service: Arc<Service>,
@@ -853,6 +872,93 @@ impl Fixture {
 		})
 		.await
 		.unwrap()
+	}
+	async fn list(&self) -> Vec<Metadata> {
+		crate::OutsideTx::test_root(async |outside| self.service.list(outside, &self.owner).await)
+			.await
+			.unwrap()
+	}
+	async fn bearer(&self) -> Result<String> {
+		crate::OutsideTx::test_root(async |outside| {
+			self.service
+				.bearer(outside, &self.owner, "https://mcp.example/mcp")
+				.await
+		})
+		.await
+		.map(|bearer| bearer.access_token.expose_secret().to_owned())
+	}
+	async fn row(&self, id: ConnectionId) -> OAuthConnection {
+		self.repo.rows.lock().await.rows[&id].clone()
+	}
+	/// A connection given up while its refresh was still unanswered: by a call
+	/// that found the refresh's lease expired, or by a disconnection. `land`
+	/// then lets the answer arrive, so that the refresh stores its pair.
+	async fn given_up(disconnecting: bool, land: bool) -> (Self, ConnectionId) {
+		let f = Self::new();
+		let id = f.connect().await;
+		let gate = Arc::new(Gate::default());
+		*f.oauth.gate.lock().unwrap() = Some(gate.clone());
+		// Another caller runs on a task of its own, with its own root.
+		let refresh = tokio::spawn({
+			let (service, owner) = (f.service.clone(), f.owner);
+			async move {
+				crate::OutsideTx::test_root(async |outside| {
+					service
+						.bearer(outside, &owner, "https://mcp.example/mcp")
+						.await
+				})
+				.await
+				.map(drop)
+			}
+		});
+		gate.arrived.notified().await;
+		let before = f.row(id).await;
+		if disconnecting {
+			f.repo
+				.mark_disconnected_and_cancel(&f.owner, id)
+				.await
+				.unwrap();
+		} else {
+			{
+				let mut data = f.repo.rows.lock().await;
+				let claim = data.claims.get_mut(&id).unwrap();
+				assert_eq!(claim.state, "dispatched");
+				claim.state = "uncertain";
+				claim.generation += 1;
+				claim.owner_token = None;
+			}
+			assert_required(f.bearer().await);
+		}
+		let row = f.row(id).await;
+		assert_eq!(row.state, ConnectionState::NeedsReconnection);
+		assert_eq!(row.revision, before.revision + 1);
+		assert_eq!(row.pinned_version, before.pinned_version);
+		if land {
+			gate.answer.notify_one();
+			assert!(refresh.await.unwrap().is_err());
+			assert_eq!(f.row(id).await.revision, row.revision);
+		}
+		(f, id)
+	}
+	/// Neither listing the connection nor calling with it changes anything.
+	async fn assert_stays_given_up(&self, id: ConnectionId) {
+		let before = self.row(id).await;
+		let claim = self.repo.rows.lock().await.claims[&id].clone();
+		let stored = self.secrets.0.lock().unwrap().clone();
+		for _ in 0..2 {
+			assert_eq!(
+				self.list().await[0].state,
+				ConnectionState::NeedsReconnection
+			);
+			assert_required(self.bearer().await);
+		}
+		let after = self.row(id).await;
+		assert_eq!(after.revision, before.revision);
+		assert_eq!(after.pinned_version, before.pinned_version);
+		let now = self.repo.rows.lock().await.claims[&id].clone();
+		assert_eq!((now.state, now.generation), (claim.state, claim.generation));
+		assert_eq!(*self.secrets.0.lock().unwrap(), stored);
+		assert_eq!(self.oauth.refreshed.load(Ordering::SeqCst), 1);
 	}
 	async fn connect(&self) -> ConnectionId {
 		let b = self.begin().await;
@@ -1027,7 +1133,7 @@ async fn oauth_connections_owner_refresh_and_disconnect_lifecycle() {
 		.unwrap()
 		.revoked
 	);
-	assert!(f.service.list(&f.owner).await.unwrap().is_empty());
+	assert!(f.list().await.is_empty());
 	assert!(
 		crate::OutsideTx::test_root(async |outside| f
 			.secrets
@@ -1139,10 +1245,7 @@ async fn oauth_connections_ambiguous_rotation_requires_reconnect_and_never_repla
 		matches!(crate::OutsideTx::test_root(async |outside|f.service.bearer(outside,&f.owner,"https://mcp.example/mcp").await).await,Err(Error::Invalid(s)) if s==domain::CONNECTION_REQUIRED)
 	);
 	assert_eq!(f.oauth.refreshed.load(Ordering::SeqCst), 1);
-	assert_eq!(
-		f.service.list(&f.owner).await.unwrap()[0].state,
-		ConnectionState::NeedsReconnection
-	);
+	assert_eq!(f.list().await[0].state, ConnectionState::NeedsReconnection);
 }
 #[tokio::test]
 async fn oauth_connections_unavailable_refresh_keeps_grant_for_retry() {
@@ -1434,10 +1537,7 @@ async fn oauth_connections_rejects_and_revokes_unusable_grants() {
 			.is_err()
 		);
 		assert_eq!(f.oauth.revoked.load(Ordering::SeqCst), 1);
-		assert_eq!(
-			f.service.list(&f.owner).await.unwrap()[0].state,
-			ConnectionState::Pending
-		);
+		assert_eq!(f.list().await[0].state, ConnectionState::Pending);
 	}
 }
 
@@ -1587,7 +1687,7 @@ async fn oauth_connections_a_new_grant_never_joins_a_connection_being_disconnect
 		.finish_disconnection(&f.owner, &closed)
 		.await
 		.unwrap();
-	let listed = f.service.list(&f.owner).await.unwrap();
+	let listed = f.list().await;
 	assert_eq!(listed.len(), 1);
 	assert_eq!(listed[0].id, new);
 	assert_eq!(listed[0].state, ConnectionState::Active);
@@ -1747,7 +1847,7 @@ async fn brokered_complete_route_invalidate_and_refresh_use_no_local_reader_or_t
 	})
 	.await
 	.unwrap();
-	assert!(f.service.list(&f.owner).await.unwrap().is_empty());
+	assert!(f.list().await.is_empty());
 	assert_eq!(
 		f.repo.rows.lock().await.rows[&row.id].state,
 		ConnectionState::Revoked
@@ -2084,4 +2184,103 @@ async fn an_oauth_callback_cannot_follow_another_person_or_a_tenant_change() {
 	})
 	.await;
 	assert_eq!(f.oauth.exchanged.load(Ordering::SeqCst), 0);
+}
+
+/// The pair the server issued is the only usable copy of the grant, so one
+/// stored after its refresh was given up still renews the connection.
+#[rstest::rstest]
+#[tokio::test]
+async fn oauth_connections_recover_a_pair_stored_after_its_refresh_was_given_up(
+	#[values(false, true)] with_list: bool,
+	#[values(false, true)] interrupted: bool,
+) {
+	let (f, id) = Fixture::given_up(false, true).await;
+	let given_up = f.row(id).await;
+	if interrupted {
+		f.repo.fail_commit.store(true, Ordering::SeqCst);
+		if with_list {
+			// A recovery that fails does not hide the connection.
+			assert_eq!(f.list().await[0].state, ConnectionState::NeedsReconnection);
+		} else {
+			assert!(matches!(f.bearer().await, Err(Error::Upstream(_))));
+		}
+	}
+	if with_list {
+		assert_eq!(f.list().await[0].state, ConnectionState::Active);
+	}
+	assert_eq!(f.bearer().await.unwrap(), "access-2");
+	let row = f.row(id).await;
+	assert_eq!(row.state, ConnectionState::Active);
+	assert_eq!(row.revision, given_up.revision + 1);
+	assert_ne!(row.pinned_version, given_up.pinned_version);
+	assert!(fresh(&row));
+	assert_eq!(f.repo.rows.lock().await.claims[&id].state, "idle");
+	assert_eq!(f.list().await[0].state, ConnectionState::Active);
+	assert_eq!(f.row(id).await.revision, row.revision);
+	assert_eq!(f.oauth.refreshed.load(Ordering::SeqCst), 1);
+}
+
+/// Only one pair of exactly the refresh that was given up proves its outcome,
+/// and none brings back a connection that is being disconnected.
+#[rstest::rstest]
+#[case::nothing_stored("nothing")]
+#[case::two_pairs("two pairs")]
+#[case::another_revision("another revision")]
+#[case::unreadable("unreadable")]
+#[case::disconnecting("disconnecting")]
+#[tokio::test]
+async fn oauth_connections_without_the_pair_of_their_refresh_stay_given_up(#[case] stored: &str) {
+	let (f, id) = Fixture::given_up(stored == "disconnecting", stored != "nothing").await;
+	let row = f.row(id).await;
+	{
+		let mut resources = f.secrets.0.lock().unwrap();
+		let versions = &mut resources.get_mut(&row.secret_resource).unwrap().1;
+		let added = format!("{}/versions/99", row.secret_resource);
+		match stored {
+			"two pairs" => {
+				let pair = versions
+					.values()
+					.find(|value| value.contains("access-2"))
+					.unwrap()
+					.clone();
+				versions.insert(added, pair);
+			}
+			"unreadable" => {
+				versions.insert(added, "not a journal entry".into());
+			}
+			_ => {}
+		}
+	}
+	if stored == "another revision" {
+		f.repo.rows.lock().await.rows.get_mut(&id).unwrap().revision += 1;
+	}
+	f.assert_stays_given_up(id).await;
+}
+
+/// The server's refusal, or an answer that was lost, leaves nothing to recover.
+#[rstest::rstest]
+#[case::unanswered(1)]
+#[case::refused(3)]
+#[tokio::test]
+async fn oauth_connections_record_a_failed_refresh_once(#[case] mode: usize) {
+	let f = Fixture::new();
+	let id = f.connect().await;
+	f.oauth.mode.store(mode, Ordering::SeqCst);
+	assert!(f.bearer().await.is_err());
+	assert_required(f.bearer().await);
+	f.assert_stays_given_up(id).await;
+}
+
+/// A connection that changed while a late pair was being recovered keeps the
+/// change: this call serves what is stored now.
+#[tokio::test]
+async fn oauth_connections_recovering_a_late_pair_never_overwrites_a_change() {
+	let (f, id) = Fixture::given_up(false, true).await;
+	let given_up = f.row(id).await;
+	f.repo.overtake_claim.store(true, Ordering::SeqCst);
+	assert_eq!(f.bearer().await.unwrap(), "access-1");
+	let row = f.row(id).await;
+	assert_eq!(row.pinned_version, given_up.pinned_version);
+	assert_eq!(row.revision, given_up.revision + 1);
+	assert_eq!(f.oauth.refreshed.load(Ordering::SeqCst), 1);
 }

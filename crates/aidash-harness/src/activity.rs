@@ -52,6 +52,8 @@ pub(crate) fn concerns_the_others(name: &str) -> bool {
 		Some(
 			Tool::MessagePost
 				| Tool::MessageRead
+				| Tool::ParticipantList
+				| Tool::PeerWait
 				| Tool::MessageSearch
 				| Tool::TaskWait
 				| Tool::WorkClaim
@@ -142,6 +144,22 @@ fn seen(call: &Answered<'_>) -> (Summary, NewContent) {
 	}
 	summary.copy("agent_id", &arguments["agent"]["agent_id"]);
 	summary.copy("target_run_id", &data["run_id"]);
+	if tool == Some(BuiltinTool::MessagePost) {
+		summary.copy("message_id", &data["id"]);
+		summary.copy("priority", &data["priority"]);
+		if let Some(ids) = data["recipient_run_ids"].as_array() {
+			summary.set("recipient_run_ids", json!(ids));
+			if let [id] = ids.as_slice() {
+				summary.copy("target_run_id", id);
+			}
+		}
+	}
+	if tool == Some(BuiltinTool::PeerWait) {
+		summary.copy("deadline_at", &data["deadline_at"]);
+		if let Some(conditions) = data["any_of"].as_array() {
+			summary.set("any_of", json!(conditions));
+		}
+	}
 	summary.line("path", argument("path"));
 	if call.name == "shell" {
 		summary.line("description", argument("description"));
@@ -411,7 +429,21 @@ pub(crate) fn notices(
 ) -> Result<()> {
 	for notice in told {
 		let kind = serde_json::to_value(&notice.kind)?;
-		let mut payload = Map::from_iter([("notice_id".to_owned(), json!(notice.id))]);
+		let latency = (now - notice.created_at).num_milliseconds().max(0);
+		let mut payload = Map::from_iter([
+			("notice_id".to_owned(), json!(notice.id)),
+			("priority".into(), json!(notice.priority)),
+			("delivery_state".into(), json!(notice.delivery_state)),
+			("interrupted".into(), json!(notice.interrupted_at.is_some())),
+			("created_at".into(), json!(notice.created_at)),
+			("presented_at".into(), json!(notice.presented_at)),
+			("interrupted_at".into(), json!(notice.interrupted_at)),
+			("latency_ms".into(), json!(latency)),
+			("task_seq".into(), json!(notice.task_seq)),
+		]);
+		if let Some(reason) = &notice.reason {
+			payload.insert("reason".into(), json!(reason));
+		}
 		if let Some(message) = kind.get("message_id") {
 			payload.insert("message_id".into(), message.clone());
 		}
@@ -430,6 +462,20 @@ pub(crate) fn notices(
 		)?;
 	}
 	Ok(())
+}
+
+pub(crate) fn interrupt(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	mut notice: Notice,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	if !state.note_urgent_interruption(auth, notice.id, now)? {
+		return Ok(false);
+	}
+	notice.interrupted_at = Some(now);
+	notices(state, auth, &[notice], now)?;
+	Ok(true)
 }
 
 #[cfg(test)]

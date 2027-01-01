@@ -7,7 +7,6 @@ import { api, PAGE_SIZE } from "./client";
 import { statusOf } from "./errors";
 import type { Session } from "./types";
 
-/** How often open screens ask again; only Graph View follows the stream. */
 const LIVE_MS = 3_000;
 const LIST_MS = 10_000;
 const SLOW_MS = 60_000;

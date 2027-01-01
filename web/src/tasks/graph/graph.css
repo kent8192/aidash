@@ -203,6 +203,16 @@
     stroke: var(--foreground);
     stroke-width: 1.5;
   }
+  .interruption {
+    display: none;
+    fill: var(--warning);
+    paint-order: stroke;
+    stroke: var(--background);
+    stroke-width: 2;
+  }
+  &.interrupted .interruption {
+    display: inline;
+  }
   .badge {
     display: none;
     pointer-events: none;

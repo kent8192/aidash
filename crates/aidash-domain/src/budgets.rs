@@ -246,9 +246,13 @@ impl Reservation {
 	}
 
 	/// Say that it cost nothing. Only for a call that is known not to have left: a timeout, a lost
-	/// Run or an expired claim is no such knowledge.
+	/// Run or an expired claim is no such knowledge. The proof can come after the attempt was
+	/// [given up](Self::mark_unknown).
 	pub fn release_unsent(&mut self, now: DateTime<Utc>) -> bool {
-		if self.state != ReservationState::Dispatched {
+		if !matches!(
+			self.state,
+			ReservationState::Dispatched | ReservationState::Unknown
+		) {
 			return false;
 		}
 		self.state = ReservationState::Rejected;

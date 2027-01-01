@@ -128,7 +128,10 @@ impl Workload {
 	}
 
 	pub fn may_connect_nats(self) -> bool {
-		matches!(self, Self::Server | Self::Worker | Self::Migration)
+		matches!(
+			self,
+			Self::Server | Self::Worker | Self::EgressGateway | Self::Migration
+		)
 	}
 
 	pub fn may_use_root(self) -> bool {
@@ -298,5 +301,27 @@ mod tests {
 		);
 		assert!(resolve_aidash_database_role("custom-sa@project.iam", None).is_err());
 		assert!(resolve_aidash_database_role("aidash_server", Some("postgres")).is_err());
+	}
+
+	#[test]
+	fn nats_access_matches_broker_enrolment_roles() {
+		for allowed in [
+			Workload::Server,
+			Workload::Worker,
+			Workload::EgressGateway,
+			Workload::Migration,
+		] {
+			assert!(allowed.may_connect_nats(), "{allowed:?}");
+		}
+		for denied in [
+			Workload::Runner,
+			Workload::PreviewGateway,
+			Workload::MemoryRecovery,
+			Workload::Activity,
+			Workload::Postgres,
+			Workload::Nats,
+		] {
+			assert!(!denied.may_connect_nats(), "{denied:?}");
+		}
 	}
 }

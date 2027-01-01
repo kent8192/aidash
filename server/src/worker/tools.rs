@@ -66,12 +66,22 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		spec(
 			"message_post",
 			"Share progress or a question with equal peers.",
-			"body board_kind? reply_to_id? artifact_refs?:array",
+			"body board_kind? reply_to_id? artifact_refs?:array recipient_run_ids?:strings priority? reason?",
 		),
 		spec(
 			"message_read",
 			"Read Task messages, or view=board to see current Claims.",
-			"view?",
+			"view? message_ids?:strings notice_ids?:strings unread_notices?:boolean after_task_seq?:integer limit?:integer",
+		),
+		spec(
+			"participant_list",
+			"List current Participants, their Run IDs, work and waits.",
+			"",
+		),
+		spec(
+			"peer_wait",
+			"Release this Slot until a peer condition matches or the timeout expires.",
+			"any_of:array timeout_seconds?:integer",
 		),
 		spec(
 			"message_search",
@@ -343,7 +353,7 @@ async fn shared_bytes(
 		investigate(investigating, &reference)?;
 		let bytes = crate::tasks::read(store, outside, auth, reference).await?;
 		let name = store
-			.read_workspace(outside, ws, move |state, _| {
+			.read_task(outside, ws, auth.task_id, move |state, _| {
 				let artifacts = &state.task(auth.task_id)?.artifacts;
 				let found = artifacts.iter().find(|a| a.reference() == reference);
 				Ok(found.map(|a| a.name.clone()).unwrap_or_default())
@@ -443,7 +453,7 @@ async fn call(
 	let mut args = invocation.call.arguments;
 	let tool = invocation.call.name.as_str();
 	let is_offered = store
-		.read_workspace(outside, ws, move |state, now| {
+		.read_task(outside, ws, auth.task_id, move |state, now| {
 			let run = state.admit(auth, now)?;
 			let allowed_for_role = match (run.role_kind, judge) {
 				(RunKind::GoalJudge, true) => BuiltinTool::parse(tool)
@@ -464,7 +474,7 @@ async fn call(
 	let data = match tool {
 		"message_read" => {
 			store
-				.read_workspace(outside, ws, |state, now| {
+				.read_task(outside, ws, auth.task_id, |state, now| {
 					if !judge {
 						state.participant(auth, now)?;
 					}
@@ -494,7 +504,7 @@ async fn call(
 				.unwrap_or(50)
 				.clamp(1, 200) as usize;
 			store
-				.read_workspace(outside, ws, move |state, now| {
+				.read_task(outside, ws, auth.task_id, move |state, now| {
 					if !judge {
 						state.participant(auth, now)?;
 					}
@@ -520,10 +530,14 @@ async fn call(
 			let reason: String = field(&args, "reason")?;
 			let body = format!("Goal revision proposal:\n{proposed_text}\n\nReason: {reason}");
 			store
-				.transact(outside, ws, move |state, now| {
+				.transact_task(outside, ws, auth.task_id, move |state, now| {
 					let posted = state.post_run(
 						auth,
 						NewMessage {
+							recipient_run_ids: vec![],
+							priority: Default::default(),
+							reason: None,
+							task_seq: 0,
 							id: uuid::Uuid::new_v4().into(),
 							reply_to: None,
 							board_kind: Some(BoardEntryKind::Question),
@@ -545,10 +559,14 @@ async fn call(
 				"Connection request `{name}` for destinations {destinations:?} operations {operations:?}: {reason}"
 			);
 			store
-				.transact(outside, ws, move |state, now| {
+				.transact_task(outside, ws, auth.task_id, move |state, now| {
 					let posted = state.post_run(
 						auth,
 						NewMessage {
+							recipient_run_ids: vec![],
+							priority: Default::default(),
+							reason: None,
+							task_seq: 0,
 							id: uuid::Uuid::new_v4().into(),
 							reply_to: None,
 							board_kind: Some(BoardEntryKind::Question),
@@ -700,7 +718,7 @@ async fn call(
 				.get("timeout_seconds")
 				.and_then(Value::as_u64)
 				.and_then(|v| u32::try_from(v).ok());
-			pod_tools::execute_command(
+			let ended = pod_tools::execute_command(
 				store,
 				outside,
 				pod_tools::PodExecution {
@@ -711,9 +729,11 @@ async fn call(
 					cwd,
 					timeout_seconds,
 					recovering,
+					started_in: invocation.started_in,
 				},
 			)
-			.await?
+			.await?;
+			return Ok(ToolOutcome::Returned(ended));
 		}
 		"code_interpreter" => {
 			let code: String = field(&args, "code")?;
@@ -722,7 +742,7 @@ async fn call(
 				.get("timeout_seconds")
 				.and_then(Value::as_u64)
 				.and_then(|v| u32::try_from(v).ok());
-			pod_tools::execute_python(
+			let ended = pod_tools::execute_python(
 				store,
 				outside,
 				pod_tools::PodExecution {
@@ -733,9 +753,11 @@ async fn call(
 					cwd,
 					timeout_seconds,
 					recovering,
+					started_in: invocation.started_in,
 				},
 			)
-			.await?
+			.await?;
+			return Ok(ToolOutcome::Returned(ended));
 		}
 		"file_save" | "artifact_publish" => {
 			let object = args
@@ -744,12 +766,22 @@ async fn call(
 			let path = object
 				.remove("path")
 				.and_then(|v| v.as_str().map(str::to_owned));
-			let bytes = match (object.remove("content"), object.remove("content_base64")) {
+			let inline = (object.remove("content"), object.remove("content_base64"));
+			if tool == "artifact_publish" {
+				args["invocation_id"] = json!(invocation.id);
+			}
+			let bytes = match inline {
 				(Some(Value::String(text)), None) => text.into_bytes(),
 				(None, Some(Value::String(encoded))) => STANDARD
 					.decode(encoded)
 					.map_err(|_| Error::Invalid("Invalid base64".into()))?,
 				(None, None) if tool == "artifact_publish" => {
+					if recovering
+						&& let Some(published) =
+							store.published_before(outside, auth, args.clone()).await?
+					{
+						return Ok(done(crate::tasks::public(&published)));
+					}
 					let source = path
 						.as_deref()
 						.ok_or_else(|| Error::Invalid("Missing private path".into()))?;
@@ -763,7 +795,6 @@ async fn call(
 				scratch::save(store, outside, auth, &path, bytes).await?;
 				json!({"path":path,"bytes":size})
 			} else {
-				args["invocation_id"] = json!(invocation.id);
 				crate::tasks::public(
 					&crate::tasks::publish(store, outside, auth, args, bytes).await?,
 				)
@@ -774,7 +805,7 @@ async fn call(
 			let path: String = field(&args, "path")?;
 			let directory: String = field(&args, "directory")?;
 			store
-				.read_workspace(outside, ws, |state, now| {
+				.read_task(outside, ws, auth.task_id, |state, now| {
 					let run = state.reader(auth, now)?;
 					let uses = state.definition(run)?.agent.uses;
 					if !uses.plugins.contains(&id.to_string()) {
@@ -1125,6 +1156,7 @@ mod tests {
 						arguments: arguments.clone(),
 					},
 					investigating: None,
+					started_in: Some(auth.generation),
 				};
 				let limit = std::time::Duration::from_secs(20);
 				let outcome =
@@ -1141,6 +1173,72 @@ mod tests {
 		})
 		.await;
 		rival.rollback().await.unwrap();
+	}
+
+	/// Regression: the version was saved, the Worker lost its lease, and the recovered call was
+	/// refused because its private file could not be read any more.
+	#[tokio::test]
+	async fn a_recovered_publication_does_not_read_its_private_file_again() {
+		use crate::{
+			database::test_root,
+			testing::{hire, workspace},
+		};
+		use aidash_domain::{
+			provider::ToolCall,
+			task::{GoalText, NewTask, TaskLimits},
+		};
+		use uuid::Uuid;
+
+		let (_database, store, ws, person) = workspace().await;
+		test_root(async |outside| {
+			let agent = hire(&store, outside, ws, "reader", "Read the report.").await;
+			let auth = store
+				.transact(outside, ws, |state, now| {
+					let new = NewTask {
+						id: Uuid::new_v4().into(),
+						workspace_id: ws,
+						requester: person,
+						title: "Route the skills".into(),
+						goal: GoalText::parse("Route the skills.")?,
+						limits: TaskLimits {
+							initial_participants: 1,
+							..Default::default()
+						},
+						duty_event_id: None,
+					};
+					let task = state.start_task(new, &[agent], now)?;
+					let run = *state.task(task)?.runs.keys().next().unwrap();
+					state.acquire(task, run, "worker", chrono::Duration::minutes(5), now)
+				})
+				.await
+				.unwrap();
+			let id = Uuid::new_v4();
+			let mut data = json!({"name": "routed-skills.json", "media_type": "application/json"});
+			let mut arguments = data.clone();
+			arguments["path"] = json!("gone.json");
+			data["invocation_id"] = json!(id);
+			let version = crate::tasks::publish(&store, outside, auth, data, b"[]".to_vec())
+				.await
+				.unwrap();
+
+			let invocation = Invocation {
+				id,
+				authority: auth,
+				call: ToolCall {
+					id: "call".into(),
+					name: "artifact_publish".into(),
+					arguments,
+				},
+				investigating: None,
+				started_in: Some(auth.generation),
+			};
+			let outcome = execute(&store, outside, invocation, true).await.unwrap();
+			let ToolOutcome::Returned(AgentResult::Done { data }) = outcome else {
+				panic!("the publication is done");
+			};
+			assert_eq!(data, crate::tasks::public(&version));
+		})
+		.await;
 	}
 
 	/// Regression: a Goal judge has these tools, and each of them refused it as no participant.
@@ -1270,6 +1368,7 @@ mod tests {
 						arguments,
 					},
 					investigating,
+					started_in: Some(authority.generation),
 				};
 				let limit = std::time::Duration::from_secs(20);
 				let outcome =

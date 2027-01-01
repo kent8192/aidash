@@ -656,6 +656,28 @@ impl ExternalOperation {
 		}
 	}
 
+	/// End a reservation that has not left yet when its Run must reconsider (ADR 0294).
+	pub fn cancel_before_send(&mut self, now: DateTime<Utc>) -> bool {
+		if self.state != OperationState::Reserved {
+			return false;
+		}
+		self.receipts.push(Receipt {
+			source: ReceiptSource::ServiceRecord,
+			reference: format!(
+				"cancelled_before_send:{}:{}",
+				self.id,
+				now.timestamp_micros()
+			),
+			outcome: ReceiptOutcome::NotSent,
+			supplied_by: None,
+			recorded_at: now,
+		});
+		self.consent = None;
+		self.settled_at = Some(now);
+		self.set(OperationState::DefinitelyNotSent, now);
+		true
+	}
+
 	/// Make ready to send again, after a receipt has shown that nothing was sent. A consent to this
 	/// call still stands, because the call has not happened; whether it holds is checked again when
 	/// the call leaves, like everything else. What a person stopped stays unsent.

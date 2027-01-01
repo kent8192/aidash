@@ -46,6 +46,7 @@ impl OAuthDiscovery for Mock {
 	}
 }
 
+#[derive(Clone)]
 struct Authorized(String);
 #[async_trait]
 impl OAuthTokens for Authorized {
@@ -82,10 +83,15 @@ impl OAuthTokens for Authorized {
 		resource: &str,
 	) -> std::result::Result<Tokens, RefreshFailure> {
 		assert_eq!(resource, format!("https://{HOST}"));
-		assert_eq!(refresh_token.expose_secret(), "rotate");
+		let (access_token, next) = match refresh_token.expose_secret() {
+			"rotate" => ("second", "next"),
+			"next" => ("late", "last"),
+			"last" => ("too late", "unused"),
+			other => panic!("{other} was not issued"),
+		};
 		Ok(Tokens {
-			access_token: "second".into(),
-			refresh_token: Some("next".into()),
+			access_token: access_token.into(),
+			refresh_token: Some(next.into()),
 			scope: None,
 			expires_in: Some(600),
 		})
@@ -110,6 +116,29 @@ fn request(browser: &'static str) -> Request {
 		query: Default::default(),
 		body: Default::default(),
 	}
+}
+
+/// The rotation that the first call after the bearer's expiry reserves.
+async fn expired(
+	store: &Store,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	id: ConnectionId,
+) -> Box<Rotation> {
+	let rotation = store
+		.in_tenant(outside, tenant, async |tx| {
+			let now = crate::store::clock(tx).await?;
+			let mut row = find_connection(tx, tenant, id).await?;
+			row.access_expires_at = Some(now);
+			row.put(tx).await?;
+			reserve(store, tx, row, now).await
+		})
+		.await
+		.unwrap();
+	let Resolution::Refresh(rotation) = rotation else {
+		panic!("expired bearer did not reserve a refresh")
+	};
+	rotation
 }
 
 /// People sign in here, so a browser can come back.
@@ -194,19 +223,7 @@ async fn mcp_grants_bind_one_owner_browser_and_fence_a_single_rotation() {
 				.await
 				.is_err()
 		);
-		let rotation = store
-			.in_tenant(outside, tenant, async |tx| {
-				let now = crate::store::clock(tx).await?;
-				let mut row = find_connection(tx, tenant, id).await?;
-				row.access_expires_at = Some(now);
-				row.put(tx).await?;
-				reserve(&store, tx, row, now).await
-			})
-			.await
-			.unwrap();
-		let Resolution::Refresh(rotation) = rotation else {
-			panic!("expired bearer did not reserve a refresh")
-		};
+		let rotation = expired(&store, outside, tenant, id).await;
 		assert!(credential(&store, outside, tenant, id, HOST).await.is_err());
 		assert_eq!(
 			rotation
@@ -224,9 +241,34 @@ async fn mcp_grants_bind_one_owner_browser_and_fence_a_single_rotation() {
 				.expose_secret(),
 			"second"
 		);
+		// The answer comes after another call has given the rotation up. It has the only token that
+		// the provider still takes.
+		let rotation = expired(&store, outside, tenant, id).await;
+		store
+			.in_tenant(outside, tenant, async |tx| {
+				let now = crate::store::clock(tx).await?;
+				let mut row = find_connection(tx, tenant, id).await?;
+				row.refresh_lease_until = Some(now);
+				row.put(tx).await
+			})
+			.await
+			.unwrap();
+		assert!(credential(&store, outside, tenant, id, HOST).await.is_err());
+		rotation.perform(&store, outside, &provider).await.unwrap();
+		assert_eq!(
+			credential(&store, outside, tenant, id, HOST)
+				.await
+				.unwrap()
+				.1
+				.expose_secret(),
+			"late"
+		);
+		let rotation = expired(&store, outside, tenant, id).await;
 		disconnect(&store, outside, tenant, person, id)
 			.await
 			.unwrap();
+		let late = rotation.perform(&store, outside, &provider).await;
+		assert!(late.is_err(), "a late answer revived a disconnected grant");
 		assert!(credential(&store, outside, tenant, id, HOST).await.is_err());
 	})
 	.await;
@@ -311,22 +353,23 @@ async fn a_server_that_cannot_prove_the_sign_in_gets_no_connection() {
 }
 
 /// Answers one exchange or one refresh as planned.
+#[derive(Clone)]
 struct Planned {
-	exchange: std::sync::Mutex<Option<Tokens>>,
-	refresh: std::sync::Mutex<Option<std::result::Result<Tokens, RefreshFailure>>>,
+	exchange: Arc<std::sync::Mutex<Option<Tokens>>>,
+	refresh: Arc<std::sync::Mutex<Option<std::result::Result<Tokens, RefreshFailure>>>>,
 }
 
 impl Planned {
 	fn exchange(tokens: Tokens) -> Self {
 		Self {
-			exchange: std::sync::Mutex::new(Some(tokens)),
-			refresh: std::sync::Mutex::new(None),
+			exchange: Arc::new(std::sync::Mutex::new(Some(tokens))),
+			refresh: Arc::new(std::sync::Mutex::new(None)),
 		}
 	}
 	fn refresh(answer: std::result::Result<Tokens, RefreshFailure>) -> Self {
 		Self {
-			exchange: std::sync::Mutex::new(None),
-			refresh: std::sync::Mutex::new(Some(answer)),
+			exchange: Arc::new(std::sync::Mutex::new(None)),
+			refresh: Arc::new(std::sync::Mutex::new(Some(answer))),
 		}
 	}
 }

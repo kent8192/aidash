@@ -377,3 +377,226 @@ async fn worker_demand_and_actionable_do_not_block_on_a_locked_tenant() {
 	.await;
 	rival.rollback().await.unwrap();
 }
+
+/// Regression (#2099): every idle Slot of every Pod locked the Tenant twice a second for as long as
+/// a Run was at work, and the Workers of these Runs could not renew their leases in time.
+#[tokio::test]
+async fn runs_at_work_bring_maintenance_and_no_slot() {
+	use super::Cursor;
+	let (_database, store, ws, person) = workspace().await;
+	test_root(async |outside| {
+		let agent = hire(&store, outside, ws, "reporter", "Summarize the report.").await;
+		let task = begin(&store, outside, ws, person, &agent, 3).await;
+		let acquirable = async |outside: &mut OutsideTx| {
+			let hint = Some((ws, task));
+			let [all, one] = [None, hint].map(|hint| (Cursor::default(), hint));
+			let mut found = Vec::new();
+			for (cursor, hint) in [all, one] {
+				let page = store.work_candidates(outside, cursor, hint).await.unwrap();
+				let runs = page
+					.candidates
+					.iter()
+					.map(|row| row.units.acquirable_runs());
+				found.push(runs.sum::<u64>());
+			}
+			assert_eq!(found[0], found[1]);
+			found[0]
+		};
+		assert_eq!(acquirable(outside).await, 3);
+		for left in [2, 1, 0] {
+			store
+				.transact(outside, ws, |state, now| {
+					state.acquire_next("worker", Duration::minutes(5), now)
+				})
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(acquirable(outside).await, left);
+			assert_eq!(store.actionable(outside).await.unwrap(), [ws]);
+		}
+		store
+			.transact(outside, ws, |state, now| {
+				let run = state.task_mut(task)?.runs.values_mut().next().unwrap();
+				run.lease_expires_at = Some(now);
+				Ok(())
+			})
+			.await
+			.unwrap();
+		assert_eq!(acquirable(outside).await, 1);
+	})
+	.await;
+}
+
+/// Regression (#2099): each Worker Pod took the lock of the Tenant twice a second to find out that
+/// there is nothing to look after.
+#[tokio::test]
+async fn maintenance_with_nothing_to_do_does_not_wait_for_a_locked_tenant() {
+	use aidash_runtime::maintenance::Maintenance;
+	let (_database, store, ws, person) = workspace().await;
+	test_root(async |outside| {
+		let agent = hire(&store, outside, ws, "reporter", "Summarize the report.").await;
+		begin(&store, outside, ws, person, &agent, 1).await;
+		store
+			.transact(outside, ws, |state, now| {
+				state.acquire_next("worker", Duration::minutes(5), now)
+			})
+			.await
+			.unwrap()
+			.unwrap();
+	})
+	.await;
+	let rival = rival(&store, ws).await;
+	test_root(async |outside| {
+		let limit = std::time::Duration::from_secs(5);
+		tokio::time::timeout(limit, crate::resources::advance(&store, outside, ws))
+			.await
+			.expect("the Duties waited for the lock")
+			.unwrap();
+		tokio::time::timeout(limit, store.maintain(outside, ws))
+			.await
+			.expect("maintenance waited for the lock")
+			.unwrap();
+	})
+	.await;
+	rival.rollback().await.unwrap();
+}
+
+/// What a Run said to its model is nearly all there is of a Workspace. Whoever only looks goes
+/// without it, and misses nothing else.
+#[tokio::test]
+async fn a_look_leaves_the_conversations_in_the_database() {
+	use aidash_application::coordination::CONVERSATION;
+	let (_database, store, ws, person) = workspace().await;
+	test_root(async |outside| {
+		let agent = hire(&store, outside, ws, "reporter", "Summarize the report.").await;
+		let task = begin(&store, outside, ws, person, &agent, 2).await;
+		let history = json!({"steps": 7, "history": ["x".repeat(300_000)]});
+		let said = history.clone();
+		let run = store
+			.transact(outside, ws, move |state, now| {
+				let auth = state
+					.acquire_next("worker", Duration::minutes(5), now)?
+					.unwrap();
+				let state = state.task_mut(task)?;
+				state.keep(auth.run_id, CONVERSATION, &said)?;
+				state.keep(auth.run_id, "live_preview", &json!({"id": 1}))?;
+				state.wait_inputs.insert(auth.run_id, json!(null));
+				state.duty_input = Some(json!({"files": []}));
+				Ok(auth.run_id)
+			})
+			.await
+			.unwrap();
+
+		let seen = store
+			.read_workspace(outside, ws, move |state, now| {
+				let census = state.run_census(now)?;
+				let state = state.task(task)?;
+				assert!(state.kept::<Value>(run, CONVERSATION).is_err());
+				assert!(!state.contexts[&run].to_string().contains("xxx"));
+				assert!(state.kept::<Value>(run, "engine")?.is_some());
+				Ok((
+					state.kept::<Value>(run, "engine")?,
+					state.kept::<Value>(run, "live_preview")?,
+					state.wait_inputs.clone(),
+					state.duty_input.clone(),
+					state.agents.clone(),
+					state.runs.clone(),
+					census,
+				))
+			})
+			.await
+			.unwrap();
+		let whole = store
+			.transact(outside, ws, move |state, now| {
+				let census = state.run_census(now)?;
+				let state = state.task(task)?;
+				assert_eq!(state.kept::<Value>(run, CONVERSATION)?, Some(history));
+				Ok((
+					state.kept::<Value>(run, "engine")?,
+					state.kept::<Value>(run, "live_preview")?,
+					state.wait_inputs.clone(),
+					state.duty_input.clone(),
+					state.agents.clone(),
+					state.runs.clone(),
+					census,
+				))
+			})
+			.await
+			.unwrap();
+		assert_eq!(seen, whole);
+		assert_eq!(store.census(outside).await.unwrap().0, whole.6);
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn scoped_waits_share_one_deadline_and_are_counted_once_when_due() {
+	use super::{CandidateTarget, Cursor};
+	use aidash_domain::{PeerWait, PeerWaitCondition, PeerWaitOutcome};
+	let (_db, store, ws, person) = workspace().await;
+	test_root(async |outside| {
+		let agent = hire(&store, outside, ws, "reader", "Read reports.").await;
+		let task = begin(&store, outside, ws, person, &agent, 4).await;
+		let sibling = begin(&store, outside, ws, person, &agent, 1).await;
+		let (first, next) =
+			WorkspaceRepository::transact_task(&store, outside, ws, task, |state, now| {
+				assert!(state.task(sibling).is_err());
+				let ids: Vec<_> = state.task(task)?.runs.keys().copied().collect();
+				let lease = Duration::minutes(5);
+				let peer = state.acquire(task, ids[0], "a", lease, now)?;
+				let retry = state.acquire(task, ids[1], "b", lease, now)?;
+				let later = state.acquire(task, ids[2], "c", lease, now)?;
+				state.acquire(task, ids[3], "d", lease, now)?;
+				let wait = PeerWait {
+					any_of: vec![PeerWaitCondition::Elapsed { seconds: 2 }],
+					timeout_seconds: Some(120),
+				};
+				assert!(matches!(
+					state.peer_wait(peer, wait, now)?,
+					PeerWaitOutcome::Waiting(_)
+				));
+				state.wait_model_retry(retry, Duration::seconds(2), now)?;
+				state.wait_model_retry(later, Duration::seconds(60), now)?;
+				let first = state.earliest_deadline().unwrap();
+				assert_eq!(first, now + Duration::seconds(2));
+				Ok((first, state.earliest_deadline_after(first).unwrap()))
+			})
+			.await
+			.unwrap();
+		assert_eq!(store.earliest_deadline(outside).await.unwrap(), Some(first));
+		let demand = store.worker_demand(outside).await.unwrap();
+		assert_eq!(
+			(demand.active_runs, demand.ready_runs, demand.released_waits),
+			(1, 1, 0)
+		);
+		let wait = (first - chrono::Utc::now()).to_std().unwrap_or_default();
+		tokio::time::sleep(wait + std::time::Duration::from_millis(50)).await;
+		assert_eq!(store.earliest_deadline(outside).await.unwrap(), Some(next));
+		let demand = store.worker_demand(outside).await.unwrap();
+		assert_eq!(
+			(demand.active_runs, demand.ready_runs, demand.released_waits),
+			(1, 1, 2)
+		);
+		let page = store
+			.work_candidates(outside, Cursor::default(), Some((ws, task)))
+			.await
+			.unwrap();
+		assert_eq!(page.candidates.len(), 1);
+		let row = page.candidates[0];
+		assert_eq!(row.target, CandidateTarget::Task(task));
+		assert_eq!(row.units.released_waits, 2);
+		assert_eq!(row.oldest_wait, first);
+		let cursor = Cursor {
+			tasks: Some(task.get().min(sibling.get())),
+			..Cursor::default()
+		};
+		let rest = store.work_candidates(outside, cursor, None).await.unwrap();
+		assert_eq!(rest.candidates.len(), 1);
+		assert_eq!(
+			rest.candidates[0].target,
+			CandidateTarget::Task(task.max(sibling))
+		);
+		assert_eq!(rest.next, Cursor::default());
+	})
+	.await;
+}

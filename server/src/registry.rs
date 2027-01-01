@@ -3,14 +3,12 @@ use crate::{
 	Error, Result, Store,
 	database::provider_io::try_isolated_root,
 	http::{Actor as Caller, Reply, Request},
-	models::TaskRuns,
 	store::tenants,
 };
 use aidash_application::{
 	self as app, OutsideTx,
 	coordination::{Current, WorkspaceState},
 	plugins::Caller as By,
-	ports::WorkspaceRepository,
 };
 use aidash_domain::{
 	ForbiddenReason, RunAuthority, TaskRun, TenantAccess, TenantId, WorkspaceId,
@@ -111,7 +109,7 @@ async fn current(
 		// Use the same access, Task and lease checks as a directly executing Run. A live lease
 		// alone is insufficient.
 		Principal::Run(authority) => {
-			let (state, _) = crate::store::load_unlocked(tx, ws).await?;
+			let (state, _) = crate::store::load_to_read(tx, ws).await?;
 			Current::Run(Box::new(admit(&state, authority, now)?.clone()), authority)
 		}
 	})
@@ -143,18 +141,18 @@ impl From<By> for Reader {
 
 impl Reader {
 	/// Run `work`, which writes nothing, in the scope that this reader has, with the Tenant whose
-	/// Registry it is. It takes no lock, and may run more than once.
+	/// Registry it is. It takes no lock, and sees one snapshot.
 	async fn read<T>(
 		self,
 		store: &Store,
 		outside: &mut OutsideTx,
-		work: impl for<'t> AsyncFnOnce(&'t mut Tx, TenantId) -> Result<T> + Clone,
+		work: impl for<'t> AsyncFnOnce(&'t mut Tx, TenantId) -> Result<T>,
 	) -> app::Result<T> {
 		match self {
 			Self::Tenant(access) => {
 				let tenant = access.tenant_id();
 				store
-					.tenant_tx(outside, tenant, async move |tx| {
+					.look_at_tenant(outside, tenant, async move |tx| {
 						tenants::tenant_access(tx, tenant, access.identity_id()).await?;
 						work(tx, tenant).await
 					})
@@ -233,22 +231,17 @@ pub(crate) async fn handle(
 	req: &Request,
 ) -> Result<Reply> {
 	let is_read = req.method == "GET";
-	let admit = |state: &WorkspaceState, now| {
-		state.access(caller.person)?;
-		match caller.run {
-			Some(run) if is_read => state.reader(run, now).map(drop),
-			Some(run) => state.participant(run, now).map(drop),
-			None => Ok(()),
-		}
-	};
-	if is_read {
-		store.read_workspace(outside, ws, admit).await?;
-	} else {
-		store
-			.transact(outside, ws, |state, now| admit(state, now))
-			.await?;
-	}
 	// Each route reads again what they may do, in the transaction that does it.
+	store
+		.read_workspace(outside, ws, |state, now| {
+			state.access(caller.person)?;
+			match caller.run {
+				Some(run) if is_read => state.reader(run, now).map(drop),
+				Some(run) => state.participant(run, now).map(drop),
+				None => Ok(()),
+			}
+		})
+		.await?;
 	let by = caller
 		.run
 		.map_or(Principal::Person(caller.person), Principal::Run);

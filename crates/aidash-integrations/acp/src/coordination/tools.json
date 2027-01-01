@@ -1,13 +1,41 @@
 [
   {
     "name": "message_read",
-    "description": "Read the Task's messages, or the current Work Claims and Board entries with view set to board.",
+    "description": "Read the Task's messages, unread Notices, or the current Work Claims and Board entries with view set to board.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "view": {
           "type": "string",
           "enum": ["messages", "board"]
+        },
+        "message_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Specific Message IDs to fetch in full."
+        },
+        "notice_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Specific Notice IDs to inspect."
+        },
+        "unread_notices": {
+          "type": "boolean",
+          "description": "Read unread Notices when the turn Notice budget left indicators."
+        },
+        "after_task_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Return items with task_seq strictly greater than this cursor."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
         }
       },
       "required": [],
@@ -57,13 +85,28 @@
   },
   {
     "name": "message_post",
-    "description": "Share an announcement, a finding, progress, a handover or a question with equal peers.",
+    "description": "Share an announcement, a finding, progress, a handover or a question with equal peers. Address specific peers with recipient_run_ids from participant_list.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "body": {
           "type": "string",
-          "description": "At most 32000 characters."
+          "description": "At most 32000 characters. Plain @UUID text in body never addresses a Run."
+        },
+        "recipient_run_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Explicit recipient Run IDs of active Participants on this Task."
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["normal", "high", "urgent"]
+        },
+        "reason": {
+          "type": "string",
+          "description": "Required non-empty justification when priority is urgent."
         },
         "board_kind": {
           "type": "string",
@@ -98,6 +141,108 @@
         }
       },
       "required": ["body"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "participant_list",
+    "description": "List the Task's Participants with their Run IDs, Agent identities, specialties, execution state, Work Claims, published Artifacts and waiting reasons.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "peer_wait",
+    "description": "Release your Worker Slot and any held Work Claims until any condition in any_of matches, an Urgent Notice arrives, or timeout_seconds elapses.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "any_of": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "reply" },
+                  "message_id": { "type": "string", "format": "uuid" }
+                },
+                "required": ["kind", "message_id"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "artifact" },
+                  "artifact_id": { "type": "string", "format": "uuid" },
+                  "minimum_version": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["kind", "artifact_id", "minimum_version"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "message_from" },
+                  "run_id": { "type": "string", "format": "uuid" }
+                },
+                "required": ["kind", "run_id"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "mention" }
+                },
+                "required": ["kind"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "claim_released" },
+                  "claim_id": { "type": "string", "format": "uuid" },
+                  "claim_generation": {
+                    "type": ["integer", "null"],
+                    "minimum": 0
+                  }
+                },
+                "required": ["kind", "claim_id"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "elapsed" },
+                  "seconds": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["kind", "seconds"],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1800,
+          "description": "Maximum wait duration in seconds (default 300)."
+        }
+      },
+      "required": ["any_of"],
       "additionalProperties": false
     },
     "annotations": {

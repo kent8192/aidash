@@ -10,11 +10,24 @@ use aidash_test_infra::{
 	isolated::isolated_process,
 	postgres::{PostgresDurability, database_admin_url, pki, start_with_durability},
 };
+use reinhardt::query::{
+	Expr, IntoIden as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+};
 use rstest::rstest;
 use sqlx::{Connection as _, PgConnection};
 
+/// Asks PostgreSQL for the answer of one of its functions.
+fn answer(function: &'static str, arguments: Vec<SimpleExpr>) -> String {
+	Query::select()
+		.expr(SimpleExpr::FunctionCall(function.into_iden(), arguments))
+		.to_string(PostgresQueryBuilder)
+}
+
 async fn login(pool: &Pool) -> String {
-	query_scalar("SELECT session_user::text")
+	let login = Query::select()
+		.expr(Expr::cust("session_user::text"))
+		.to_string(PostgresQueryBuilder);
+	query_scalar(&login)
 		.scalar_one(pool.in_scope(&DatabaseScope::Global))
 		.await
 		.unwrap()
@@ -76,7 +89,11 @@ async fn a_url_that_names_its_connections_keeps_the_name(#[future] database: Dat
 
 	// Assert: a transaction adds what it is for behind the name.
 	let pool = Pool::from(connection.into_postgres().unwrap());
-	let name: String = query_scalar("SELECT current_setting('application_name')")
+	let setting = answer(
+		"current_setting",
+		vec![Expr::value("application_name").into()],
+	);
+	let name: String = query_scalar(&setting)
 		.scalar_one(pool.in_scope(&DatabaseScope::Global))
 		.await
 		.unwrap();
@@ -103,19 +120,22 @@ async fn a_connection_that_died_while_idle_is_not_handed_out(#[future] database:
 	let db = database.await;
 	let mut admin = PgConnection::connect(&db.admin_url).await.unwrap();
 	let mut terminate = async |backend: i32| {
-		let ended: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
-			.bind(backend)
+		let terminate = answer(
+			"pg_terminate_backend",
+			vec![Expr::value(backend).into(), Expr::value(5000_i64).into()],
+		);
+		let ended: bool = sqlx::query_scalar(&terminate)
 			.fetch_one(&mut admin)
 			.await
 			.unwrap();
 		assert!(ended);
 	};
-	const BACKEND: &str = "SELECT pg_backend_pid()";
+	let own_backend = answer("pg_backend_pid", vec![]);
 
 	// Act + Assert: the check before a borrow keeps a live connection and drops a dead one.
 	let mut idle = PgConnection::connect(&db.url).await.unwrap();
 	assert!(run_before_acquire(&mut idle, Duration::ZERO).await.unwrap());
-	let backend: i32 = sqlx::query_scalar(BACKEND)
+	let backend: i32 = sqlx::query_scalar(&own_backend)
 		.fetch_one(&mut idle)
 		.await
 		.unwrap();
@@ -125,7 +145,7 @@ async fn a_connection_that_died_while_idle_is_not_handed_out(#[future] database:
 	// So the next borrower of a pool with a single connection never sees the failure.
 	let pool = pool_of(&db, "aidash_server", 1).await;
 	let ask = async || {
-		query_scalar::<i32>(BACKEND)
+		query_scalar::<i32>(&own_backend)
 			.scalar_one(pool.in_scope(&DatabaseScope::Global))
 			.await
 			.unwrap()

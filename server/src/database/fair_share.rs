@@ -49,17 +49,54 @@ struct State {
 	next_ticket: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Owner {
+	pub tenant: Uuid,
+	pub workspace: Option<Uuid>,
+}
+
 struct Operation {
 	pool: Arc<FairShare>,
-	workspace: Option<Uuid>,
+	owner: Option<Owner>,
 	admitted: OnceCell<()>,
-	// Updated under the pool state lock so Workspace counts and usage move together.
 	borrows: AtomicUsize,
 }
 
 struct Lane {
+	tenant: Option<Uuid>,
+	workspaces: VecDeque<Queue>,
+	last: Option<Option<Uuid>>,
+}
+
+struct Queue {
 	workspace: Option<Uuid>,
 	tickets: VecDeque<u64>,
+}
+
+impl Lane {
+	fn push(&mut self, workspace: Option<Uuid>, ticket: u64) {
+		if let Some(queue) = self
+			.workspaces
+			.iter_mut()
+			.find(|q| q.workspace == workspace)
+		{
+			queue.tickets.push_back(ticket);
+		} else {
+			let index = self.workspaces.len()
+				- usize::from(
+					self.workspaces
+						.back()
+						.is_some_and(|q| self.last == Some(q.workspace)),
+				);
+			self.workspaces.insert(
+				index,
+				Queue {
+					workspace,
+					tickets: VecDeque::from([ticket]),
+				},
+			);
+		}
+	}
 }
 
 impl State {
@@ -67,11 +104,11 @@ impl State {
 		(size / self.holders.len().max(1)).max(1)
 	}
 
-	fn over_share(&self, workspace: Option<Uuid>, size: usize) -> bool {
+	fn over_share(&self, tenant: Option<Uuid>, size: usize) -> bool {
 		self.pressured
-			&& workspace.is_some_and(|workspace| {
+			&& tenant.is_some_and(|tenant| {
 				// Include the incoming operation when checking whether it would exceed its share.
-				self.holders.get(&workspace).copied().unwrap_or(0) >= self.share(size)
+				self.holders.get(&tenant).copied().unwrap_or(0) >= self.share(size)
 			})
 	}
 
@@ -90,31 +127,75 @@ impl State {
 		}
 		self.lanes
 			.iter()
-			.find(|lane| !self.over_share(lane.workspace, size))
-			.and_then(|lane| lane.tickets.front().copied())
+			.find(|lane| !self.over_share(lane.tenant, size))
+			.and_then(|lane| lane.workspaces.front()?.tickets.front().copied())
 	}
 
-	fn borrowed(&mut self, workspace: Option<Uuid>, operation: Option<&Operation>, size: usize) {
+	fn borrowed(&mut self, owner: Option<Owner>, operation: Option<&Operation>, size: usize) {
 		self.used += 1;
 		if operation.is_none_or(|op| op.borrows.fetch_add(1, Ordering::Relaxed) == 0)
-			&& let Some(workspace) = workspace
+			&& let Some(owner) = owner
 		{
-			*self.holders.entry(workspace).or_default() += 1;
+			*self.holders.entry(owner.tenant).or_default() += 1;
 		}
 		self.update_pressure(size);
 	}
 
-	fn remove(&mut self, ticket: u64, workspace: Option<Uuid>) {
-		if let Some(index) = self
+	fn enqueue(&mut self, owner: Option<Owner>, ticket: u64) {
+		let tenant = owner.map(|o| o.tenant);
+		let workspace = owner.and_then(|o| o.workspace);
+		if let Some(lane) = self.lanes.iter_mut().find(|l| l.tenant == tenant) {
+			lane.push(workspace, ticket);
+			return;
+		}
+		let mut lane = Lane {
+			tenant,
+			workspaces: VecDeque::new(),
+			last: None,
+		};
+		lane.push(workspace, ticket);
+		let index = self.lanes.len()
+			- usize::from(
+				self.lanes
+					.back()
+					.is_some_and(|l| self.last == Some(l.tenant)),
+			);
+		self.lanes.insert(index, lane);
+	}
+
+	fn admit(&mut self, owner: Option<Owner>) {
+		let tenant = owner.map(|o| o.tenant);
+		let index = self
 			.lanes
 			.iter()
-			.position(|lane| lane.workspace == workspace)
+			.position(|l| l.tenant == tenant)
+			.expect("queued Tenant");
+		let mut lane = self.lanes.remove(index).expect("admitted Tenant");
+		let mut queue = lane.workspaces.pop_front().expect("admitted Workspace");
+		queue.tickets.pop_front();
+		lane.last = Some(queue.workspace);
+		if !queue.tickets.is_empty() {
+			lane.workspaces.push_back(queue);
+		}
+		if !lane.workspaces.is_empty() {
+			self.lanes.push_back(lane);
+		}
+		self.last = Some(tenant);
+	}
+
+	fn remove(&mut self, ticket: u64, owner: Option<Owner>) {
+		if let Some(lane) = self
+			.lanes
+			.iter_mut()
+			.find(|l| l.tenant == owner.map(|o| o.tenant))
 		{
-			let tickets = &mut self.lanes[index].tickets;
-			tickets.retain(|queued| *queued != ticket);
-			if tickets.is_empty() {
-				self.lanes.remove(index);
-			}
+			lane.workspaces.retain_mut(|q| {
+				if q.workspace == owner.and_then(|o| o.workspace) {
+					q.tickets.retain(|t| *t != ticket);
+				}
+				!q.tickets.is_empty()
+			});
+			self.lanes.retain(|l| !l.workspaces.is_empty());
 		}
 	}
 }
@@ -146,17 +227,17 @@ impl FairShare {
 
 	pub(super) async fn operation<T>(
 		self: &Arc<Self>,
-		workspace: Option<Uuid>,
+		owner: Option<Owner>,
 		work: impl Future<Output = T>,
 	) -> T {
-		if self.current_operation(workspace).is_some() {
+		if self.current_operation(owner).is_some() {
 			return work.await;
 		}
 		OPERATION
 			.scope(
 				Arc::new(Operation {
 					pool: self.clone(),
-					workspace,
+					owner,
 					admitted: OnceCell::new(),
 					borrows: AtomicUsize::new(0),
 				}),
@@ -165,10 +246,10 @@ impl FairShare {
 			.await
 	}
 
-	fn current_operation(self: &Arc<Self>, workspace: Option<Uuid>) -> Option<Arc<Operation>> {
+	fn current_operation(self: &Arc<Self>, owner: Option<Owner>) -> Option<Arc<Operation>> {
 		OPERATION
 			.try_with(|op| {
-				(Arc::ptr_eq(self, &op.pool) && (workspace.is_none() || op.workspace == workspace))
+				(Arc::ptr_eq(self, &op.pool) && (owner.is_none() || op.owner == owner))
 					.then(|| op.clone())
 			})
 			.ok()
@@ -182,7 +263,7 @@ impl FairShare {
 		let mut first = None;
 		op.admitted
 			.get_or_try_init(|| async {
-				first = Some(self.acquire(op.workspace, Some(op.clone())).await?);
+				first = Some(self.acquire(op.owner, Some(op.clone())).await?);
 				Ok::<_, Error>(())
 			})
 			.await?;
@@ -190,24 +271,23 @@ impl FairShare {
 			return Ok(permit);
 		}
 		if op.borrows.load(Ordering::Relaxed) == 0 {
-			return self.acquire(op.workspace, Some(op)).await;
+			return self.acquire(op.owner, Some(op)).await;
 		}
 		self.continuation()
 	}
 
 	/// A child of a live owner cannot wait for its parent's connection.
-	/// It consumes a real slot even when it shares the parent's Workspace share.
 	pub(super) fn continuation(self: &Arc<Self>) -> Result<Permit, Error> {
 		let operation = self.current_operation(None);
-		let workspace = operation.as_ref().and_then(|op| op.workspace);
+		let owner = operation.as_ref().and_then(|op| op.owner);
 		let mut state = self.state.lock().expect("database admission state");
 		if state.used >= self.size {
 			return Err(pool_busy("work", self.size));
 		}
-		state.borrowed(workspace, operation.as_deref(), self.size);
+		state.borrowed(owner, operation.as_deref(), self.size);
 		Ok(Permit {
 			pool: self.clone(),
-			workspace,
+			owner,
 			operation,
 		})
 	}
@@ -224,22 +304,12 @@ impl FairShare {
 			{
 				let mut state = self.state.lock().expect("database admission state");
 				if state.next(self.size) == Some(waiter.ticket) {
-					let index = state
-						.lanes
-						.iter()
-						.position(|lane| lane.workspace == waiter.workspace)
-						.expect("admitted lane is queued");
-					let mut lane = state.lanes.remove(index).expect("admitted lane");
-					lane.tickets.pop_front();
-					if !lane.tickets.is_empty() {
-						state.lanes.push_back(lane);
-					}
-					state.last = Some(waiter.workspace);
-					state.borrowed(waiter.workspace, operation.as_deref(), self.size);
+					state.admit(waiter.owner);
+					state.borrowed(waiter.owner, operation.as_deref(), self.size);
 					self.changed.notify_waiters();
 					return Permit {
 						pool: self.clone(),
-						workspace: waiter.workspace,
+						owner: waiter.owner,
 						operation,
 					};
 				}
@@ -250,50 +320,31 @@ impl FairShare {
 
 	async fn acquire(
 		self: &Arc<Self>,
-		workspace: Option<Uuid>,
+		owner: Option<Owner>,
 		operation: Option<Arc<Operation>>,
 	) -> Result<Permit, Error> {
 		let ticket = {
 			let mut state = self.state.lock().expect("database admission state");
 			let ticket = state.next_ticket;
 			state.next_ticket += 1;
-			if let Some(lane) = state
-				.lanes
-				.iter_mut()
-				.find(|lane| lane.workspace == workspace)
-			{
-				lane.tickets.push_back(ticket);
-			} else {
-				let lane = Lane {
-					workspace,
-					tickets: VecDeque::from([ticket]),
-				};
-				// Let newly waiting Workspaces go before the lane that just
-				// received a slot, even if it queued again while full.
-				let before_last = state
-					.lanes
-					.back()
-					.is_some_and(|back| state.last == Some(back.workspace));
-				let index = state.lanes.len() - usize::from(before_last);
-				state.lanes.insert(index, lane);
-			}
+			state.enqueue(owner, ticket);
 			ticket
 		};
 		let waiter = Waiter {
 			pool: self,
-			workspace,
+			owner,
 			ticket,
 		};
 		match tokio::time::timeout(ACQUIRE_TIMEOUT, self.wait(&waiter, operation)).await {
 			Ok(permit) => Ok(permit),
 			Err(_) => {
 				let state = self.state.lock().expect("database admission state");
-				if state.over_share(waiter.workspace, self.size) {
+				if state.over_share(waiter.owner.map(|o| o.tenant), self.size) {
 					let share = state.share(self.size);
 					Err(DatabaseError::new(
 						DatabaseErrorKind::Timeout,
 						format!(
-							"Database fair share wait expired. The Work pool has {} connections and this Workspace's share is {share} operations.",
+							"Database fair share wait expired. The Work pool has {} connections and this Tenant's share is {share} operations.",
 							self.size
 						),
 					)
@@ -309,7 +360,7 @@ impl FairShare {
 
 struct Waiter<'a> {
 	pool: &'a FairShare,
-	workspace: Option<Uuid>,
+	owner: Option<Owner>,
 	ticket: u64,
 }
 
@@ -319,14 +370,14 @@ impl Drop for Waiter<'_> {
 			.state
 			.lock()
 			.expect("database admission state")
-			.remove(self.ticket, self.workspace);
+			.remove(self.ticket, self.owner);
 		self.pool.changed.notify_waiters();
 	}
 }
 
 pub(super) struct Permit {
 	pool: Arc<FairShare>,
-	workspace: Option<Uuid>,
+	owner: Option<Owner>,
 	operation: Option<Arc<Operation>>,
 }
 
@@ -338,15 +389,15 @@ impl Drop for Permit {
 			.operation
 			.as_ref()
 			.is_none_or(|op| op.borrows.fetch_sub(1, Ordering::Relaxed) == 1)
-			&& let Some(workspace) = self.workspace
+			&& let Some(owner) = self.owner
 		{
 			let count = state
 				.holders
-				.get_mut(&workspace)
-				.expect("admitted Workspace");
+				.get_mut(&owner.tenant)
+				.expect("admitted Tenant");
 			*count -= 1;
 			if *count == 0 {
-				state.holders.remove(&workspace);
+				state.holders.remove(&owner.tenant);
 			}
 		}
 		state.update_pressure(self.pool.size);

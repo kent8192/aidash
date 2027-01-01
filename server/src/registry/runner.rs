@@ -15,6 +15,10 @@ use app::{
 	},
 };
 use async_trait::async_trait;
+use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -355,6 +359,25 @@ fn scope(request: &ScriptRun<'_>) -> SessionScope {
 	}
 }
 
+/// When the lease of a Run ends, if somebody holds it.
+async fn lease_end(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	run: aidash_domain::ids::RunId,
+) -> Result<Option<DateTime<Utc>>> {
+	let column = |name| Expr::col(Alias::new(name));
+	// orm-query-exception: single-column projection avoids loading multi-megabyte context_state JSONB across all Runs
+	let (sql, args) = Query::select()
+		.column(Alias::new("lease_expires_at"))
+		.from(Alias::new("task_runs"))
+		.and_where(column("workspace_id").eq(Expr::value(ws.get())))
+		.and_where(column("id").eq(Expr::value(run.get())))
+		.and_where(column("lease_expires_at").is_not_null())
+		.build(PostgresQueryBuilder);
+	let row = TransactionExecutor::fetch_optional(tx, &sql, convert_values(args)).await?;
+	Ok(row.map(|row| row.get("lease_expires_at")).transpose()?)
+}
+
 impl Commands {
 	async fn recheck(
 		&self,
@@ -388,12 +411,8 @@ impl Commands {
 						return Err(denied());
 					}
 					if let ScriptCaller::Run(auth) = request.call.caller {
-						lease.expires_at = TaskRuns::rows(tx, ws.get())
-							.await?
-							.into_iter()
-							.find(|r| r.id == auth.run_id.get())
-							.and_then(|r| r.lease_expires_at)
-							.ok_or_else(denied)?;
+						lease.expires_at =
+							lease_end(tx, ws, auth.run_id).await?.ok_or_else(denied)?;
 					}
 				}
 				Ok(lease)
@@ -505,6 +524,7 @@ mod tests {
 		task::{GoalText, NewTask, TaskLimits},
 	};
 	use aidash_integrations::runner::fixture::Fixture;
+	use app::ports::WorkspaceRepository;
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 	use rstest::rstest;
 	use serde_json::json;

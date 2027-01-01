@@ -82,6 +82,12 @@ fn runner_at(front: &Fixture) -> Runner {
 	})
 }
 
+/// What `pod` answers about its files, whichever generation asks.
+fn on_files(pod: &Pod, route: &str, ask: &Value) -> Value {
+	assert!(route.starts_with("files/"), "unexpected {route}");
+	pod.answer(route, 0, ask).unwrap()
+}
+
 fn receipt() -> Value {
 	json!({"protocol": "aidash-runner/3", "pod": "pod", "claim": "scratch"})
 }
@@ -135,7 +141,7 @@ impl Sandbox {
 			"commands/submit" => {
 				let plan = self.next.lock().unwrap().take();
 				let (change, result) = plan.expect("a planned command");
-				change(&mut self.files.0.lock().unwrap());
+				change(&mut self.files.files.lock().unwrap());
 				self.started.lock().unwrap().push(ask.clone());
 				self.end(operation, result);
 				json!({"operation_id": operation, "status": "running"})
@@ -143,16 +149,13 @@ impl Sandbox {
 			"commands/result" => match self.ended.lock().unwrap().get(operation) {
 				Some(result) => result.clone(),
 				None => {
-					let refusal = json!({"code": "operation_not_found", "message": "unknown"});
+					let refusal = json!({"code": "command_not_found", "message": "unknown"});
 					return MockResponse::json(refusal).with_status(409);
 				}
 			},
 			"mcp/start" => json!({"operation_id": operation}),
 			"mcp/call" => json!({"message": self.serve(&ask["message"])}),
-			_ => {
-				let action = route.strip_prefix("files/").expect("a known route");
-				self.files.answer(action, ask)
-			}
+			_ => on_files(&self.files, route, ask),
 		})
 	}
 
@@ -207,6 +210,7 @@ impl Caller<'_> {
 				arguments,
 			},
 			investigating: self.judged.clone(),
+			started_in: Some(self.auth.generation),
 		};
 		match tools::execute(self.store, outside, invocation, is_repeated).await? {
 			ToolOutcome::Returned(result) => Ok(result),
@@ -227,7 +231,8 @@ async fn private_files(
 	outside: &mut OutsideTx,
 	auth: RunAuthority,
 ) -> Vec<(String, String)> {
-	local_files(store, outside, auth)
+	host_of(store, auth)
+		.files(outside)
 		.await
 		.unwrap()
 		.into_iter()
@@ -388,7 +393,8 @@ async fn a_worker_that_takes_over_finds_the_command_or_starts_it_once() {
 
 		// The command ended while nobody watched. It had removed one file and made another.
 		let id = Uuid::new_v4();
-		*pod.files.0.lock().unwrap() = [("kept.txt", "kept"), ("new.txt", "new")]
+		host_of(&store, auth).sending(outside, id).await.unwrap();
+		*pod.files.files.lock().unwrap() = [("kept.txt", "kept"), ("new.txt", "new")]
 			.map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()))
 			.into();
 		pod.end(
@@ -405,6 +411,7 @@ async fn a_worker_that_takes_over_finds_the_command_or_starts_it_once() {
 
 		// The Runner never got this one.
 		let id = Uuid::new_v4();
+		host_of(&store, auth).sending(outside, id).await.unwrap();
 		pod.plan(
 			|files| {
 				files.insert("late.txt".into(), b"late".to_vec());
@@ -430,7 +437,7 @@ async fn a_worker_that_takes_over_finds_the_command_or_starts_it_once() {
 			auth: judge,
 			judged: Some(judged),
 		};
-		pod.files.0.lock().unwrap().clear();
+		pod.files.files.lock().unwrap().clear();
 		pod.plan(|_| {}, json!({"status": "completed", "exit_code": 0}));
 		data(
 			examiner
@@ -530,7 +537,7 @@ async fn a_plugin_server_works_in_the_pod_until_the_plugin_is_turned_off() {
 		assert_eq!(tool.description, "Plugin probe MCP tool look up");
 		assert_eq!(tool.parameters, json!({"type": "object"}));
 		let has_code = |files: &Files| files.keys().any(|path| path.ends_with("/server.py"));
-		assert!(has_code(&pod.files.0.lock().unwrap()));
+		assert!(has_code(&pod.files.files.lock().unwrap()));
 
 		let word = json!({"word": "tides"});
 		let told = run
@@ -658,7 +665,11 @@ async fn a_plugin_server_gets_the_pod_of_its_own_run_and_package_only() {
 		assert_eq!(*ensured.lock().unwrap(), 1);
 
 		// Nor does a participant get the lease of a judge.
-		let lease = live_lease(&store, outside, auth, true).await.map(drop);
+		let judge = RunHost {
+			judge: true,
+			..host_of(&store, auth)
+		};
+		let lease = judge.lease(outside, auth.generation).await.map(drop);
 		assert!(matches!(
 			lease,
 			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
@@ -678,9 +689,9 @@ struct Parts {
 impl Parts {
 	fn answer(&self, route: &str, ask: &Value) -> Value {
 		if route == "files/manifest" {
-			return self.files.answer("manifest", ask);
+			return on_files(&self.files, route, ask);
 		}
-		let mut files = self.files.0.lock().unwrap();
+		let mut files = self.files.files.lock().unwrap();
 		let path = ask["path"].as_str().unwrap();
 		let start = ask["offset"].as_u64().unwrap() as usize;
 		if route == "files/write" {
@@ -711,6 +722,7 @@ async fn a_sync_moves_large_files_in_parts_and_leaves_out_what_the_pod_has() {
 	let runner = runner_at(&front);
 	test_root(async |outside| {
 		let auth = run_at_work(&store, outside, ws, person).await;
+		let host = host_of(&store, auth);
 		let mut large: Vec<u8> = (0..2 * CHUNK_BYTES + 5).map(|at| at as u8).collect();
 		for (path, bytes) in [
 			("large.bin", large.clone()),
@@ -721,21 +733,19 @@ async fn a_sync_moves_large_files_in_parts_and_leaves_out_what_the_pod_has() {
 				.unwrap();
 		}
 		let small = ("small.txt".to_owned(), b"same".to_vec());
-		*pod.files.0.lock().unwrap() = [small].into();
-		let known = sync_to_pod(&store, outside, &runner, auth, false)
-			.await
-			.unwrap();
+		*pod.files.files.lock().unwrap() = [small].into();
+		let known = sync_to_pod(&host, outside, &runner).await.unwrap();
 		let parts = [0, CHUNK_BYTES, 2 * CHUNK_BYTES].map(|at| ("large.bin".to_owned(), at));
 		assert_eq!(*pod.written.lock().unwrap(), parts);
-		assert!(pod.files.0.lock().unwrap()["large.bin"] == large);
+		assert!(pod.files.files.lock().unwrap()["large.bin"] == large);
 
 		large.reverse();
 		pod.files
-			.0
+			.files
 			.lock()
 			.unwrap()
 			.insert("large.bin".into(), large.clone());
-		sync_from_pod(&store, outside, &runner, auth, false, &known)
+		sync_from_pod(&host, outside, &runner, auth.generation, &known)
 			.await
 			.unwrap();
 		let back = scratch::read(&store, outside, auth, "large.bin")
@@ -779,16 +789,15 @@ async fn a_sync_with_a_pod_that_loses_data_fails_and_changes_no_private_file(
 		scratch::save(&store, outside, auth, "mine.txt", b"mine".to_vec())
 			.await
 			.unwrap();
+		let host = host_of(&store, auth);
 		let failure = if broken == "files/read" {
 			let nothing = Inventory::new();
-			sync_from_pod(&store, outside, &runner, auth, false, &nothing).await
+			sync_from_pod(&host, outside, &runner, auth.generation, &nothing).await
 		} else {
-			sync_to_pod(&store, outside, &runner, auth, false)
-				.await
-				.map(drop)
+			sync_to_pod(&host, outside, &runner).await.map(drop)
 		};
 		assert!(
-			matches!(&failure, Err(Error::Conflict(words)) if words.contains(why)),
+			matches!(&failure, Err(SyncError::Other(Error::Conflict(words))) if words.contains(why)),
 			"{failure:?}"
 		);
 		assert_eq!(

@@ -1,5 +1,3 @@
-//! The texts of a step are kept for some time after its Task has ended (ADR 0291). The step itself
-//! stays with the Task.
 use super::*;
 use crate::database::scope::SystemScan;
 use aidash_domain::run_activity::RunActivityDetail;
@@ -14,6 +12,10 @@ fn ended_long_ago(now: DateTime<Utc>) -> Expr {
 	)
 }
 
+fn has_diagnostics() -> Expr {
+	Expr::cust("(run_notices.payload <> '{}'::jsonb OR run_notices.reason IS NOT NULL)")
+}
+
 impl Store {
 	/// The Workspaces that still have texts whose time is over. Nothing else may be left to do in
 	/// them.
@@ -26,6 +28,14 @@ impl Store {
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
 				let now = clock(tx).await?;
+				// orm-query-exception: correlated EXISTS for diagnostics, without loading payloads.
+				let notices = Query::select()
+					.expr(Expr::cust("1"))
+					.from(Alias::new("run_notices"))
+					.and_where(Expr::cust("run_notices.workspace_id = tasks.workspace_id"))
+					.and_where(Expr::cust("run_notices.task_id = tasks.id"))
+					.and_where(has_diagnostics())
+					.to_owned();
 				let texts = Query::select()
 					.expr(Expr::cust("1"))
 					.from(Alias::new("run_activity_contents"))
@@ -40,7 +50,7 @@ impl Store {
 					.column(Alias::new("workspace_id"))
 					.from(Alias::new("tasks"))
 					.and_where(ended_long_ago(now))
-					.and_where(Expr::exists(texts))
+					.and_where(Expr::exists(texts).or(Expr::exists(notices)))
 					.build(PostgresQueryBuilder);
 				TransactionExecutor::fetch_all(tx, &sql, convert_values(args))
 					.await?
@@ -59,7 +69,7 @@ impl Store {
 	) -> app::Result<()> {
 		self.workspace_tx(outside, workspace, async |tx| {
 			let now = clock(tx).await?;
-			// orm-query-exception: a subquery of the DELETE below.
+			// orm-query-exception: a subquery shared by the two set-based purges below.
 			let tasks = Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("tasks"))
@@ -70,7 +80,17 @@ impl Store {
 			let (sql, args) = Query::delete()
 				.from_table(Alias::new("run_activity_contents"))
 				.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(workspace.get())))
+				.and_where(Expr::col(Alias::new("task_id")).in_subquery(tasks.clone()))
+				.build(PostgresQueryBuilder);
+			TransactionExecutor::execute(tx, &sql, convert_values(args)).await?;
+			// orm-query-exception: scrub only expired Tasks through the correlated Task selection.
+			let (sql, args) = Query::update()
+				.table(Alias::new("run_notices"))
+				.value_expr(Alias::new("payload"), Expr::cust("'{}'::jsonb"))
+				.value_expr(Alias::new("reason"), Expr::cust("NULL"))
+				.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(workspace.get())))
 				.and_where(Expr::col(Alias::new("task_id")).in_subquery(tasks))
+				.and_where(has_diagnostics())
 				.build(PostgresQueryBuilder);
 			TransactionExecutor::execute(tx, &sql, convert_values(args)).await?;
 			Ok(())

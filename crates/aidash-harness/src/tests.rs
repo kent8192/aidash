@@ -1,4 +1,9 @@
+mod long_runs;
+
 use super::*;
+
+mod notices;
+mod upgrade;
 use crate::{
 	agent::Progress,
 	execution::terminal::{self, OutcomeSink},
@@ -23,6 +28,7 @@ use aidash_domain::{
 		usage::{ProviderCost, ReportedUsage},
 	},
 	task::Leave,
+	tool::{ArgumentRefusal, BuiltinTool},
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -30,11 +36,11 @@ use std::{
 	collections::VecDeque,
 	sync::{
 		Mutex,
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 mod worker;
 
@@ -44,6 +50,7 @@ struct Transport {
 	replies: Mutex<VecDeque<Result<ModelResponse>>>,
 	refresh: AtomicBool,
 	started: tokio::sync::Notify,
+	resume: tokio::sync::Notify,
 }
 impl Transport {
 	fn reply(&self, calls: Vec<ToolCall>, text: &str) {
@@ -75,7 +82,14 @@ impl ModelProvider for Transport {
 		let next = self.replies.lock().unwrap().pop_front();
 		match next {
 			Some(result) => result,
-			None => std::future::pending().await,
+			None => {
+				self.resume.notified().await;
+				self.replies
+					.lock()
+					.unwrap()
+					.pop_front()
+					.expect("a delayed model reply")
+			}
 		}
 	}
 	async fn infer_attempt(
@@ -99,8 +113,13 @@ struct Environment {
 	model: Arc<Transport>,
 	/// What pays for the model calls. Without it they need no key.
 	connection: Option<ConnectionId>,
+	cache_keys: Mutex<Option<CacheKeys>>,
+	/// What every tool returns, in place of a few pages.
+	read: Mutex<Option<Value>>,
 	invoked: Mutex<Vec<Invocation>>,
 	reconciled: Mutex<Vec<Invocation>>,
+	/// The next Worker that asks what became of a call ends before it learns it.
+	is_cut_off: AtomicBool,
 }
 #[async_trait]
 impl Runtime for Environment {
@@ -110,6 +129,10 @@ impl Runtime for Environment {
 
 	async fn bind(&self, _: &mut OutsideTx, _: &TaskRun, _: AttemptId) -> Result<Binding> {
 		let tools = [
+			"message_post",
+			"message_read",
+			"participant_list",
+			"peer_wait",
 			"candidate_submit",
 			"help_request",
 			"specialist_create",
@@ -119,6 +142,11 @@ impl Runtime for Environment {
 			"human_request",
 			"memory_lookup",
 			"notify",
+			"slow_tool",
+			"goal_propose",
+			"connection_request",
+			"duty_create",
+			"duty_update",
 		]
 		.into_iter()
 		.map(|name| ToolSpec {
@@ -135,6 +163,9 @@ impl Runtime for Environment {
 			instructions: "Inspect missing pages.".into(),
 			input_format: InputFormat::Chat,
 			max_output_tokens: None,
+			context_window: 1_000_000,
+			cache_keys: self.cache_keys.lock().unwrap().clone(),
+			cache_breakpoints: false,
 			tools,
 			provider: self.model.clone(),
 			progress: Arc::new(NoProgress),
@@ -142,20 +173,35 @@ impl Runtime for Environment {
 	}
 	async fn invoke(&self, _: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {
 		let lost = invocation.call.name == "notify";
+		let waits = invocation.call.name == "slow_tool";
 		self.invoked.lock().unwrap().push(invocation);
+		if waits {
+			return Ok(ToolOutcome::WaitingForEvent("receipt".into()));
+		}
 		if lost {
 			return Err(Error::Unavailable("transport failed".into()));
 		}
 		Ok(ToolOutcome::Read {
 			result: AgentResult::Done {
-				data: json!({"pages":[1,2,4]}),
+				data: self
+					.read
+					.lock()
+					.unwrap()
+					.clone()
+					.unwrap_or_else(|| json!({"pages":[1,2,4]})),
 			},
 			source_bytes: 42,
 		})
 	}
 	async fn reconcile(&self, _: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {
 		self.reconciled.lock().unwrap().push(invocation);
-		Ok(ToolOutcome::WaitingForEvent("receipt".into()))
+		if self.is_cut_off.swap(false, Ordering::SeqCst) {
+			return Err(Error::Unavailable("transport failed".into()));
+		}
+		Ok(match self.read.lock().unwrap().clone() {
+			Some(data) => ToolOutcome::Returned(AgentResult::Done { data }),
+			None => ToolOutcome::WaitingForEvent("receipt".into()),
+		})
 	}
 	async fn take_turn(&self, _: &mut OutsideTx, _: acp::Turn) -> Result<()> {
 		unreachable!("no External Agent works here")
@@ -167,6 +213,19 @@ pub(crate) struct Storage {
 	lost: Mutex<Option<Vec<(ScratchCheckpoint, String)>>>,
 	mounted: Mutex<Vec<Option<Uuid>>>,
 	purged: Mutex<Vec<ScratchSpace>>,
+	/// The step that each saved copy goes through.
+	saved: Mutex<std::collections::HashMap<Uuid, u64>>,
+	/// The last step before the files changed.
+	unchanged_through: AtomicU64,
+	/// Whose person sends an Urgent Notice while the copy of this step is saved.
+	urgent_during: Mutex<Option<(u64, Arc<MemoryRepository>)>>,
+	is_broken: AtomicBool,
+}
+impl Storage {
+	fn digest(&self, step: u64) -> String {
+		let is_old = step <= self.unchanged_through.load(Ordering::SeqCst);
+		if is_old { "e" } else { "f" }.repeat(64)
+	}
 }
 #[async_trait]
 impl ScratchStorage for Storage {
@@ -187,10 +246,33 @@ impl ScratchStorage for Storage {
 		self.mounted.lock().unwrap().push(copy.map(|copy| copy.id));
 		Ok(())
 	}
-	async fn checkpoint(&self, _: &mut OutsideTx, _: RunAuthority, _: u64) -> Result<Archive> {
+	async fn checkpoint(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		step: u64,
+	) -> Result<Archive> {
+		if self.is_broken.load(Ordering::SeqCst) {
+			return Err(Error::Unavailable("no blob store".into()));
+		}
+		let id = Uuid::new_v4();
+		self.saved.lock().unwrap().insert(id, step);
+		let urgent = self
+			.urgent_during
+			.lock()
+			.unwrap()
+			.take_if(|(during, _)| *during == step);
+		if let Some((_, repo)) = urgent {
+			repo.transact(outside, auth.workspace_id, |state, now| {
+				let owner = state.tenant.owner_identity_id;
+				let notice = notices::urgent(auth.run_id, "the premise is wrong");
+				state.post_person(owner, auth.task_id, notice, now)
+			})
+			.await?;
+		}
 		Ok(Archive {
-			id: Uuid::new_v4(),
-			sha256: "f".repeat(64),
+			id,
+			sha256: self.digest(step),
 		})
 	}
 	async fn purge(&self, _: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
@@ -290,12 +372,30 @@ impl Fixture {
 
 	async fn run(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<Option<RunPhase>> {
 		let (_stop, rx) = watch::channel(None);
+		// Only a Worker that hangs takes this long. Hundreds of turns need more than 5 s on a
+		// busy host with coverage.
 		tokio::time::timeout(
-			Duration::from_secs(5),
+			Duration::from_secs(60),
 			self.worker.execute(outside, space, rx),
 		)
 		.await
 		.expect("Worker should release its Slot")
+	}
+
+	/// The step that the committed copy of the Scratch Space goes through, and the last one the Run
+	/// took. A Worker Pod that never held the files detects a gap when they differ.
+	fn saved_and_last_step(&self) -> (u64, u64) {
+		let state = self.repo.snapshot();
+		let task = &state.tasks[&self.space.task_id];
+		let copy = task.runs[&self.space.run_id].scratch_checkpoint_id;
+		let saved = copy.map_or(0, |id| self.storage.saved.lock().unwrap()[&id]);
+		let kept: Option<Progress> = task
+			.kept(
+				self.space.run_id,
+				aidash_application::coordination::CONVERSATION,
+			)
+			.unwrap();
+		(saved, kept.unwrap_or_default().steps)
 	}
 }
 fn call(name: &str, args: Value) -> ToolCall {
@@ -520,6 +620,111 @@ async fn loss_between_invoke_and_receipt_reconciles_the_original_call_without_se
 	.await
 }
 
+/// Leave the open call as a Worker of a former version did, which wrote nothing beside it.
+async fn as_opened_by_a_former_version(
+	fx: &Fixture,
+	outside: &mut OutsideTx,
+	change: impl FnOnce(&mut Value) + Send,
+) {
+	let ScratchSpace {
+		workspace_id,
+		task_id,
+		run_id,
+	} = fx.space;
+	let first = fx.runtime.invoked.lock().unwrap()[0].clone();
+	fx.repo
+		.transact(outside, workspace_id, |state, _| {
+			let kept = aidash_application::coordination::CONVERSATION;
+			let task = state.task_mut(task_id)?;
+			let mut progress: Value = task.kept(run_id, kept)?.unwrap();
+			let context = task.contexts.get_mut(&run_id).unwrap();
+			let more = context.as_object_mut().unwrap().remove("harness_more");
+			let tracked = json!([first.id, first.authority.generation]);
+			assert_eq!(more.unwrap()["tracked"], tracked);
+			change(&mut progress);
+			task.keep(run_id, kept, &progress)
+		})
+		.await
+		.unwrap();
+}
+
+/// Regression: a call that a former version had opened looked like one of this version. So a missing
+/// note of its command read as if the command had never been sent, and it ran a second time.
+#[rstest::rstest]
+#[case::by_this_version(false)]
+#[case::by_a_former_version(true)]
+#[tokio::test]
+async fn a_recovered_call_tells_which_version_opened_it(#[case] is_former: bool) {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(5);
+		fx.runtime
+			.model
+			.reply(vec![call("notify", json!({"item":"receipt"}))], "");
+		assert!(fx.run(outside, fx.space).await.is_err());
+		if is_former {
+			as_opened_by_a_former_version(&fx, outside, |_| ()).await;
+		}
+		fx.repo.set_time(Utc::now() + chrono::Duration::minutes(1));
+		fx.run(outside, fx.space).await.unwrap();
+
+		let first = &fx.runtime.invoked.lock().unwrap()[0];
+		let recovered = fx.runtime.reconciled.lock().unwrap();
+		assert_eq!(recovered.len(), 1);
+		assert_eq!(recovered[0].id, first.id);
+		assert_eq!(first.started_in, Some(first.authority.generation));
+		let expected = (!is_former).then_some(first.authority.generation);
+		assert_eq!(recovered[0].started_in, expected);
+	})
+	.await
+}
+
+/// Regression: a former version changed the shared state in a transaction of its own. If its Worker
+/// ended before the receipt, the next one made the same change again.
+#[rstest::rstest]
+#[case("goal_propose", json!({"proposed_text":"Read both editions","reason":"They differ"}))]
+#[case("connection_request", json!({
+	"name":"mail", "destinations":["example.org"], "operations":["read"], "reason":"Replies"
+}))]
+#[case("duty_create", json!({"definition":duty("Inbox")}))]
+#[case("duty_update", json!({"duty_id":Uuid::nil(), "definition":duty("Inbox")}))]
+#[tokio::test]
+async fn a_change_that_a_former_version_left_open_is_not_made_again(
+	#[case] tool: &str,
+	#[case] arguments: Value,
+) {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(5);
+		let model = &fx.runtime.model;
+		model.reply(vec![call("notify", json!({}))], "");
+		assert!(fx.run(outside, fx.space).await.is_err());
+		as_opened_by_a_former_version(&fx, outside, |progress| {
+			progress["calls"][0]["name"] = json!(tool);
+			progress["calls"][0]["arguments"] = arguments;
+		})
+		.await;
+		fx.repo.set_time(Utc::now() + chrono::Duration::minutes(1));
+		model.reply(vec![call("retire", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+
+		assert!(fx.runtime.reconciled.lock().unwrap().is_empty());
+		let state = fx.repo.snapshot();
+		let task = &state.tasks[&fx.space.task_id];
+		assert!(state.duties.duties.is_empty());
+		assert!(task.messages.is_empty());
+		let told: Vec<_> = task
+			.activities
+			.iter()
+			.filter(|row| row.label == tool)
+			.map(|row| row.status.as_deref())
+			.collect();
+		assert_eq!(told, [Some("uncertain")]);
+	})
+	.await
+}
+
 #[tokio::test]
 async fn an_interrupt_cuts_an_inflight_dispatch_and_keeps_its_original_reservation() {
 	OutsideTx::test_root(async |outside| {
@@ -574,10 +779,20 @@ async fn a_quantum_checkpoints_the_reply_and_drain_blocks_new_leases() {
 			fx.repo.snapshot().tasks[&fx.space.task_id].runs[&fx.space.run_id]
 		);
 		fx.drain.send_replace(false);
-		assert_eq!(
-			fx.run(outside, fx.space).await.unwrap(),
-			Some(RunPhase::Retired)
-		);
+		let (auth, phase) = fx
+			.worker
+			.execute_task_next_with_news(
+				outside,
+				fx.space.workspace_id,
+				fx.space.task_id,
+				watch::channel(None).1,
+				watch::channel(0).1,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(auth.run_id, fx.space.run_id);
+		assert_eq!(phase, RunPhase::Retired);
 		assert_eq!(fx.runtime.model.prompts.lock().unwrap().len(), 1);
 	})
 	.await
@@ -611,7 +826,7 @@ async fn a_dropped_model_stream_is_asked_again_and_its_reservation_settles_late(
 			.replies
 			.lock()
 			.unwrap()
-			.push_back(Err(Error::Unavailable("connection dropped".into())));
+			.push_back(Err(Error::InferenceStalled));
 		let begun = fx.repo.snapshot().workspace.created_at;
 		assert_eq!(
 			fx.run(outside, fx.space).await.unwrap(),
@@ -744,6 +959,17 @@ async fn a_takeover_asks_again_after_a_model_call_that_died_with_its_worker() {
 				.values()
 				.any(|r| r.execution_generation > dead.generation)
 		);
+		let ends: Vec<_> = state.tasks[&fx.space.task_id]
+			.activities
+			.iter()
+			.filter(|row| {
+				row.activity_kind == aidash_domain::run_activity::RunActivityKind::DispatchFinished
+			})
+			.map(|row| (row.payload["attempt_id"].clone(), row.status.as_deref()))
+			.collect();
+		assert_eq!(ends.len(), 2, "each call ends once");
+		assert_eq!(ends[0], (json!(lost), Some("unknown")));
+		assert_eq!(ends[1].1, Some("completed"));
 		{
 			let prompts = model.prompts.lock().unwrap();
 			assert_eq!(prompts.len(), 1);
@@ -768,9 +994,9 @@ async fn settles_late(fx: &Fixture, outside: &mut OutsideTx, lost: AttemptId) {
 	);
 	fx.repo
 		.transact(outside, fx.space.workspace_id, move |state, now| {
-			assert!(!state.release_unsent(lost, now)?);
 			assert!(state.settle(lost, Some(4), now)?);
 			assert!(!state.settle(lost, Some(4), now)?);
+			assert!(!state.release_unsent(lost, now)?);
 			Ok(())
 		})
 		.await
@@ -1069,6 +1295,10 @@ async fn aidashs_own_loop_records_the_same_kinds_of_steps_as_an_external_agent()
 			.transact(outside, fx.space.workspace_id, move |state, now| {
 				let owner = state.tenant.owner_identity_id;
 				let question = aidash_domain::message::NewMessage {
+					recipient_run_ids: vec![fx.space.run_id],
+					priority: Default::default(),
+					reason: None,
+					task_seq: 0,
 					id: Uuid::new_v4().into(),
 					reply_to: None,
 					board_kind: Some(aidash_domain::message::BoardEntryKind::Question),
@@ -1230,4 +1460,432 @@ fn agent_discover_tells_peers_what_each_agent_is_and_runs_on() {
 		found,
 		json!({"agents": expected, "specialists": specialists})
 	);
+}
+
+/// Regression: only the end of a quantum saved the Scratch Space, so the files of a Run that waited
+/// were gone when another Worker Pod went on with it.
+#[tokio::test]
+async fn a_run_that_waits_for_its_model_leaves_a_copy_of_every_step() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		let model = &fx.runtime.model;
+		model.reply(vec![call("file_read", json!({"path":"source"}))], "");
+		let dropped = Err(Error::InferenceStalled);
+		model.replies.lock().unwrap().push_back(dropped);
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		assert_eq!(fx.saved_and_last_step(), (2, 2));
+	})
+	.await
+}
+
+#[tokio::test]
+async fn a_run_whose_model_is_turned_off_leaves_a_copy_of_every_step() {
+	use aidash_application::tenants::change_tenant;
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(1);
+		let model = &fx.runtime.model;
+		model.reply(vec![call("file_read", json!({"path":"source"}))], "");
+		for _ in 0..2 {
+			assert_eq!(
+				fx.run(outside, fx.space).await.unwrap(),
+				Some(RunPhase::Ready)
+			);
+		}
+		let tenant = fx.repo.snapshot().tenant.id;
+		change_tenant(outside, &*fx.repo, tenant, |state, _| {
+			for model in state.registry.models.values_mut() {
+				model.enabled = false;
+			}
+			Ok(())
+		})
+		.await
+		.unwrap();
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		assert_eq!(fx.saved_and_last_step(), (2, 2));
+	})
+	.await
+}
+
+#[rstest::rstest]
+#[case::for_a_person("human_request", json!({"question":"Which edition?"}), RunPhase::WaitingForHuman)]
+#[case::for_a_tool("slow_tool", json!({}), RunPhase::WaitingForOperation)]
+#[case::for_a_peer("peer_wait", json!({"any_of":[{"kind":"elapsed","seconds":60}]}), RunPhase::WaitingForOperation)]
+#[tokio::test]
+async fn a_tool_that_makes_the_run_wait_saves_the_step_it_ends(
+	#[case] tool: &str,
+	#[case] arguments: Value,
+	#[case] waits: RunPhase,
+) {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		let calls = vec![
+			call("file_read", json!({"path":"source"})),
+			call(tool, arguments),
+		];
+		fx.runtime.model.reply(calls, "");
+		assert_eq!(fx.run(outside, fx.space).await.unwrap(), Some(waits));
+		assert_eq!(fx.saved_and_last_step(), (3, 3));
+	})
+	.await
+}
+
+/// A submission that a person has to judge ends the lease in the middle of the quantum.
+#[tokio::test]
+async fn a_submission_that_pauses_the_task_saves_the_step_it_ends() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		let id = fx.space.task_id;
+		fx.repo
+			.transact(outside, fx.space.workspace_id, move |state, _| {
+				let task = &mut state.task_mut(id)?.task;
+				task.max_judgment_attempts = 0;
+				Ok(())
+			})
+			.await
+			.unwrap();
+		let submit = json!({"goal_revision":1,"answer_text":"Page 3 is missing."});
+		fx.runtime
+			.model
+			.reply(vec![call("candidate_submit", submit)], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Ready)
+		);
+		let state = fx.repo.snapshot();
+		assert_eq!(state.tasks[&id].task.status, TaskStatus::WaitingForHuman);
+		assert_eq!(fx.saved_and_last_step(), (2, 2));
+	})
+	.await
+}
+
+/// Nobody gets to save anything once the Worker Pod is killed.
+#[tokio::test]
+async fn a_worker_that_dies_during_a_tool_leaves_a_copy_of_every_finished_step() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		let calls = vec![
+			call("file_read", json!({"path":"source"})),
+			call("notify", json!({"item":"receipt"})),
+		];
+		fx.runtime.model.reply(calls, "");
+		assert!(fx.run(outside, fx.space).await.is_err());
+		assert_eq!(fx.saved_and_last_step(), (2, 2));
+	})
+	.await
+}
+
+/// What a tool did is known only from its receipt, so a blob store that is down cannot hold it up.
+#[tokio::test]
+async fn a_receipt_is_kept_and_the_run_waits_even_if_its_files_cannot_be_saved() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		fx.storage.is_broken.store(true, Ordering::SeqCst);
+		fx.runtime
+			.model
+			.reply(vec![call("slow_tool", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		assert_eq!(fx.saved_and_last_step(), (0, 2));
+	})
+	.await
+}
+
+/// Regression: each Run that ended retired the Pods of all that had ended before it.
+#[tokio::test]
+async fn a_run_that_ends_gives_up_its_own_scratch_space_alone() {
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(3, now);
+		state.leave(leased[1], Leave::Retire, now).unwrap();
+		state.leave(leased[2], Leave::Retire, now).unwrap();
+		let fx = Fixture::of(state, leased[0], None, 4, now);
+		fx.runtime.model.reply(vec![call("retire", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+		assert_eq!(*fx.storage.purged.lock().unwrap(), [fx.space]);
+	})
+	.await
+}
+
+/// A repository whose transactions fail as long as somebody wants them to.
+struct Flaky {
+	inner: MemoryRepository,
+	failure: Mutex<Option<fn() -> Error>>,
+	failed: std::sync::atomic::AtomicUsize,
+}
+#[async_trait]
+impl WorkspaceRepository for Flaky {
+	async fn transact<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		let failure = *self.failure.lock().unwrap();
+		if let Some(error) = failure {
+			self.failed.fetch_add(1, Ordering::SeqCst);
+			return Err(error());
+		}
+		self.inner.transact(outside, workspace, change).await
+	}
+	async fn read_workspace<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		self.inner.read_workspace(outside, workspace, inspect).await
+	}
+}
+
+/// How a Run with a lease of 30 seconds ends whose model takes 40, and how many renewals failed.
+/// They fail with `failure` from the start until `outage` is over.
+async fn renewals(outage: Duration, failure: fn() -> Error) -> (Result<Option<RunPhase>>, usize) {
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (state, leased) = participants(1, now);
+		let fx = Fixture::of(state, leased[0], None, 4, now);
+		let repo = Arc::new(Flaky {
+			inner: MemoryRepository::new(fx.repo.snapshot()),
+			failure: Mutex::new(None),
+			failed: Default::default(),
+		});
+		let settings = Settings {
+			worker_id: "reader".into(),
+			lease: Duration::from_secs(30),
+			steps_per_slot: 1.try_into().unwrap(),
+		};
+		let slow = Arc::new(Slow(fx.runtime.clone()));
+		let worker = Worker::new(
+			repo.clone(),
+			slow,
+			fx.storage.clone(),
+			settings,
+			fx.drain.subscribe(),
+		);
+		let worker = Arc::new(worker.unwrap());
+		fx.runtime.model.reply(vec![call("retire", json!({}))], "");
+		let (_stop, rx) = watch::channel(None);
+		let trouble = async {
+			fx.runtime.model.started.notified().await;
+			*repo.failure.lock().unwrap() = Some(failure);
+			tokio::time::sleep(outage).await;
+			*repo.failure.lock().unwrap() = None;
+		};
+		let (phase, ()) = tokio::join!(worker.execute(outside, fx.space, rx), trouble);
+		(phase, repo.failed.load(Ordering::SeqCst))
+	})
+	.await
+}
+
+/// The same environment, whose model answers after 40 seconds.
+struct Slow(Arc<Environment>);
+struct SlowModel(Arc<Transport>);
+#[async_trait]
+impl ModelProvider for SlowModel {
+	async fn infer(
+		&self,
+		outside: &mut OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+	) -> Result<ModelResponse> {
+		let answer = self.0.infer(outside, request, progress).await;
+		tokio::time::sleep(Duration::from_secs(40)).await;
+		answer
+	}
+}
+#[async_trait]
+impl Runtime for Slow {
+	fn free_slots(&self) -> u64 {
+		self.0.free_slots()
+	}
+	async fn bind(
+		&self,
+		outside: &mut OutsideTx,
+		run: &TaskRun,
+		attempt: AttemptId,
+	) -> Result<Binding> {
+		let binding = self.0.bind(outside, run, attempt).await?;
+		Ok(Binding {
+			provider: Arc::new(SlowModel(self.0.model.clone())),
+			..binding
+		})
+	}
+	async fn invoke(&self, outside: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {
+		self.0.invoke(outside, invocation).await
+	}
+	async fn reconcile(
+		&self,
+		outside: &mut OutsideTx,
+		invocation: Invocation,
+	) -> Result<ToolOutcome> {
+		self.0.reconcile(outside, invocation).await
+	}
+	async fn take_turn(&self, outside: &mut OutsideTx, turn: acp::Turn) -> Result<()> {
+		self.0.take_turn(outside, turn).await
+	}
+}
+
+fn pool_timed_out() -> Error {
+	Error::TemporaryDatabase("pool timed out".into())
+}
+
+/// Regression: one failed renewal threw the running step away with 20 seconds of the lease left.
+#[tokio::test(start_paused = true)]
+async fn a_short_database_outage_does_not_cut_a_step_whose_lease_still_runs() {
+	let outage = Duration::from_millis(12_500);
+	let (phase, failed) = renewals(outage, pool_timed_out).await;
+	assert_eq!(phase.unwrap(), Some(RunPhase::Ready));
+	assert_eq!(failed, 10, "from the 3rd second on, each second");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_is_cut_before_a_lease_that_nobody_can_renew_runs_out() {
+	let begun = Instant::now();
+	let outage = Duration::from_secs(60);
+	let (phase, failed) = renewals(outage, pool_timed_out).await;
+	assert!(matches!(phase, Err(Error::TemporaryDatabase(_))));
+	assert_eq!(failed, 26, "from the 3rd second to the 28th");
+	// The outage itself is waited for as well.
+	assert_eq!(begun.elapsed(), outage);
+}
+
+/// Asking again cannot bring back an authority that is gone.
+#[tokio::test(start_paused = true)]
+async fn a_refused_renewal_cuts_the_step_at_once() {
+	let lost = || Error::Conflict("the lease belongs to another Worker".into());
+	let (phase, failed) = renewals(Duration::from_secs(60), lost).await;
+	assert!(matches!(phase, Err(Error::Conflict(_))));
+	assert_eq!(failed, 1);
+}
+
+fn duty(title: &str) -> Value {
+	json!({
+		"title": title, "goal": "Review new messages",
+		"trigger": {"trigger_kind": "webhook", "trigger_config": {}}
+	})
+}
+
+/// Regression: these ran in a transaction of their own, so a Worker that died before the receipt was
+/// saved posted the same Message again or created a second Duty.
+#[tokio::test]
+async fn what_changes_the_shared_state_commits_with_its_receipt() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		fx.runtime.model.reply(
+			vec![
+				call(
+					"goal_propose",
+					json!({"proposed_text":"Read both editions","reason":"They differ"}),
+				),
+				call(
+					"connection_request",
+					json!({
+						"name":"mail", "destinations":["example.org"], "operations":["read"],
+						"reason":"To look for replies"
+					}),
+				),
+				call("duty_create", json!({"definition":duty("Inbox")})),
+				call("duty_update", json!({"duty_id":"unknown"})),
+				call("retire", json!({})),
+			],
+			"",
+		);
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+		assert!(fx.runtime.invoked.lock().unwrap().is_empty());
+		let state = fx.repo.snapshot();
+		assert_eq!(state.duties.duties.len(), 1);
+		let task = &state.tasks[&fx.space.task_id];
+		let posted: Vec<_> = task.messages.iter().map(|m| m.body.as_str()).collect();
+		assert_eq!(
+			posted,
+			[
+				"Goal revision proposal:\nRead both editions\n\nReason: They differ",
+				"Connection request `mail` for destinations [\"example.org\"] operations [\"read\"]: To look for replies",
+			]
+		);
+		let statuses: Vec<_> = task
+			.activities
+			.iter()
+			.filter(|row| {
+				row.label.starts_with("duty_") || row.label.ends_with("propose") || row.label.ends_with("_request")
+			})
+			.map(|row| (row.label.as_str(), row.status.as_deref()))
+			.collect();
+		assert_eq!(statuses.len(), 4);
+		assert_eq!(statuses[3], ("duty_update", Some("rejected")));
+	})
+	.await
+}
+
+#[test]
+fn a_tool_of_the_shared_state_answers_with_what_it_made_or_the_words_of_its_refusal() {
+	let now = Utc::now();
+	let (mut state, leases) = participants(1, now);
+	let auth = leases[0];
+	let ask = |state: &mut WorkspaceState, tool, arguments: Value| match coordination::carry_out(
+		state, auth, tool, &arguments, 1, now,
+	) {
+		Ok(Some(coordination::Effect::Done(data))) => data,
+		Ok(_) => panic!("{tool:?} was left to the Runtime"),
+		Err(error) => coordination::refused(error).unwrap(),
+	};
+	let proposal = json!({"proposed_text":"Read both editions","reason":"They differ"});
+	let posted = ask(&mut state, BuiltinTool::GoalPropose, proposal);
+	assert_eq!(posted, json!(state.tasks[&auth.task_id].messages[0]));
+	assert_eq!(posted["board_kind"], "question");
+
+	let made = ask(
+		&mut state,
+		BuiltinTool::DutyCreate,
+		json!({"definition":duty("Inbox")}),
+	);
+	let id = *state.duties.duties.keys().next().unwrap();
+	assert_eq!(made, json!(state.duties.duties[&id]));
+	let change = json!({"duty_id":id,"definition":duty("Replies")});
+	let revised = ask(&mut state, BuiltinTool::DutyUpdate, change.clone());
+	assert_eq!(revised, json!(state.duties.duties[&id]));
+	assert_eq!(revised["definition"]["title"], "Replies");
+
+	let owner = state.tenant.owner_identity_id;
+	let reviewed = state.duties.duties[&id].definition.clone();
+	state.enable_duty(owner, id, &reviewed, now).unwrap();
+	for (tool, arguments, words) in [
+		(
+			BuiltinTool::DutyUpdate,
+			change,
+			"only a draft Duty can be edited by an Agent",
+		),
+		(BuiltinTool::DutyUpdate, json!({}), "Invalid duty_id"),
+		(BuiltinTool::DutyCreate, json!({}), "Invalid definition"),
+		(
+			BuiltinTool::GoalPropose,
+			json!({"proposed_text":7}),
+			"Invalid proposed_text",
+		),
+		(
+			BuiltinTool::ConnectionRequest,
+			json!({"name":"mail","destinations":"all"}),
+			"Invalid destinations",
+		),
+	] {
+		let expected = AgentResult::rejected(&ArgumentRefusal::NotDecoded {
+			words: words.into(),
+		});
+		assert_eq!(ask(&mut state, tool, arguments), json!(expected));
+	}
+	assert_eq!(state.tasks[&auth.task_id].messages.len(), 1);
 }

@@ -40,6 +40,30 @@ pub(crate) async fn retire_plan(
 	Ok(())
 }
 
+/// The connection that a call may use now. The pair of a refresh that was given up can be stored
+/// later, and only a recovery finds it, so nobody is asked to reconnect before one was tried.
+async fn usable_row(
+	store: &Store,
+	outside: &mut OutsideTx,
+	scope: &Scope,
+) -> app::Result<domain::PlanConnection> {
+	let absent = || app::Error::Plan(domain::Failure::NotConnected);
+	let snapshot = store.read_snapshot(outside, scope).await?;
+	let mut row = snapshot.row.ok_or_else(absent)?;
+	if row.require_usable(*scope, Utc::now()) == Err(domain::Failure::NeedsReconnection) {
+		match Box::pin(service(store)?.status(outside, scope)).await {
+			// A version that cannot be read proves nothing.
+			Ok(_) | Err(app::Error::Invalid(_)) => {}
+			Err(error) => return Err(error),
+		}
+		let snapshot = store.read_snapshot(outside, scope).await?;
+		row = snapshot.row.ok_or_else(absent)?;
+	}
+	row.require_usable(*scope, Utc::now())
+		.map_err(app::Error::Plan)?;
+	Ok(row)
+}
+
 /// Bind the Run to one durable registration. Reconnection preserves its id and
 /// verified account. A disconnect followed by a new grant cannot redirect the
 /// same Run, including after a worker restart.
@@ -48,7 +72,9 @@ pub(crate) async fn plan_access(
 	outside: &mut OutsideTx,
 	authority: aidash_domain::RunAuthority,
 ) -> app::Result<app::provider_access::PlanAccess> {
-	use app::{ports::WorkspaceRepository, provider_access::PlanAccess};
+	use app::{
+		coordination::WorkspaceState, ports::WorkspaceRepository, provider_access::PlanAccess,
+	};
 	let ws = authority.workspace_id;
 	let tenant = store
 		.workspace_tx(outside, ws, async |tx| {
@@ -58,39 +84,56 @@ pub(crate) async fn plan_access(
 		.await?;
 	let scope = Scope::of(&tenant, tenant.owner_identity_id)?;
 	let absent = || app::Error::Plan(domain::Failure::NotConnected);
-	let row = store
-		.read_snapshot(outside, &scope)
-		.await?
-		.row
-		.ok_or_else(absent)?;
-	let pin = row.pin();
-	row.require_usable(scope, Utc::now())
-		.map_err(app::Error::Plan)?;
-	store
-		.transact(outside, ws, |state, now| {
-			state.admit(authority, now)?;
-			let requester = state.task(authority.task_id)?.task.requester_identity_id;
-			if Scope::of(&state.tenant, requester)? != scope {
-				return Err(absent());
-			}
-			let context = state
-				.task_mut(authority.task_id)?
+	let pin = usable_row(store, outside, &scope).await?.pin();
+	let id = json!(pin.connection);
+	let admit = |state: &WorkspaceState, now| {
+		state.admit(authority, now)?;
+		let requester = state.task(authority.task_id)?.task.requester_identity_id;
+		if Scope::of(&state.tenant, requester)? != scope {
+			return Err(absent());
+		}
+		Ok(())
+	};
+	// Only the first turn writes the pin. Every later one finds it, and does not stop the Tenant.
+	let is_pinned = store
+		.read_workspace(outside, ws, |state, now| {
+			admit(state, now)?;
+			let Some(context) = state
+				.task(authority.task_id)?
 				.contexts
-				.entry(authority.run_id)
-				.or_insert_with(|| json!({}));
-			let id = json!(pin.connection);
-			if context
-				.as_object_mut()
-				.ok_or_else(absent)?
-				.entry("personal_plan")
-				.or_insert_with(|| id.clone())
-				!= &id
-			{
-				return Err(absent());
+				.get(&authority.run_id)
+			else {
+				return Ok(false);
+			};
+			match context.as_object().ok_or_else(absent)?.get("personal_plan") {
+				None => Ok(false),
+				Some(pinned) if *pinned == id => Ok(true),
+				Some(_) => Err(absent()),
 			}
-			Ok(())
 		})
 		.await?;
+	if !is_pinned {
+		store
+			.transact(outside, ws, |state, now| {
+				admit(state, now)?;
+				let context = state
+					.task_mut(authority.task_id)?
+					.contexts
+					.entry(authority.run_id)
+					.or_insert_with(|| json!({}));
+				if context
+					.as_object_mut()
+					.ok_or_else(absent)?
+					.entry("personal_plan")
+					.or_insert_with(|| id.clone())
+					!= &id
+				{
+					return Err(absent());
+				}
+				Ok(())
+			})
+			.await?;
+	}
 	Ok(PlanAccess {
 		service: Arc::new(service(store)?),
 		scope,
@@ -107,22 +150,15 @@ pub(crate) async fn configurator_plan(
 	person: IdentityId,
 ) -> app::Result<app::provider_access::PlanAccess> {
 	let tenant = store
-		.in_tenant(outside, tenant, async |tx| {
+		.tenant_tx(outside, tenant, async |tx| {
 			connections::access(tx, tenant, person, true).await
 		})
 		.await?;
 	let scope = Scope::of(&tenant, person)?;
-	let absent = || app::Error::Plan(domain::Failure::NotConnected);
-	let row = store
-		.read_snapshot(outside, &scope)
-		.await?
-		.row
-		.ok_or_else(absent)?;
-	row.require_usable(scope, Utc::now())
-		.map_err(app::Error::Plan)?;
+	let pin = usable_row(store, outside, &scope).await?.pin();
 	Ok(app::provider_access::PlanAccess {
 		service: Arc::new(service(store)?),
-		pin: row.pin(),
+		pin,
 		scope,
 		authority: None,
 	})

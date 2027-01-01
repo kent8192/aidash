@@ -185,6 +185,7 @@ impl WorkspaceState {
 impl TaskState {
 	/// What the host keeps for a Run under `key`. It reaches no other Run's input.
 	pub fn kept<T: serde::de::DeserializeOwned>(&self, run: RunId, key: &str) -> Result<Option<T>> {
+		self.contexts.require(key)?;
 		self.contexts
 			.get(&run)
 			.and_then(|context| context.get(key))
@@ -194,6 +195,7 @@ impl TaskState {
 	}
 
 	pub fn keep<T: serde::Serialize>(&mut self, run: RunId, key: &str, value: &T) -> Result<()> {
+		self.contexts.require(key)?;
 		self.contexts
 			.entry(run)
 			.or_insert_with(|| serde_json::json!({}))

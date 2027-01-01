@@ -32,10 +32,6 @@ fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
 	}
 }
 
-/// Only the code that opens transactions writes the scope settings, so no
-/// statement can widen or switch a transaction's scope after it began. The
-/// functions behind the lookups are the exception: they read across Tenants for one
-/// query, and put the caller's scope back.
 #[test]
 fn only_the_transaction_opener_writes_the_scope_settings() {
 	let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -72,6 +68,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 		writers,
 		[
 			"migrations/execution/sql/forward/0004_tenant_month_spend.sql",
+			"migrations/execution/sql/forward/0009_core_nats_notices_and_peer_wait.sql",
 			"migrations/workspaces/sql/forward/0003_workspace_lookups.sql",
 			"src/database/scope.rs",
 		]

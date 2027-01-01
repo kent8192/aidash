@@ -49,8 +49,9 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		CapabilitySearch | CapabilityDescribe | CapabilityLoad => "core.exposure@1",
 		SkillAssetRead => "core.skills@1",
 		MessagePost | MessageRead | MessageSearch => "core.messages@1",
-		TaskWait | WorkClaim | WorkClaimRenew | WorkClaimRelease | HelpRequest | AgentDiscover
-		| SpecialistCreate | Retire | ArtifactPublish | CandidateSubmit | GoalPropose => "core.tasks@1",
+		PeerWait | ParticipantList | TaskWait | WorkClaim | WorkClaimRenew | WorkClaimRelease
+		| HelpRequest | AgentDiscover | SpecialistCreate | Retire | ArtifactPublish
+		| CandidateSubmit | GoalPropose => "core.tasks@1",
 		HumanRequest | ConnectionRequest => "core.human@1",
 		MemoryLookup => "core.memory@1",
 		PluginCheck => "core.plugins@1",

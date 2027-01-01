@@ -1,19 +1,18 @@
 //! What the Runs of a Task did, step by step (ADR 0291). The Graph View draws it, live from the
 //! event stream and later from the whole timeline.
 use super::*;
-use crate::models::{RunActivities, TaskRuns, Tasks};
+use crate::models::{RunActivities, Tasks};
+use aidash_application::coordination::TaskState;
 use aidash_domain::{
-	RunActivityContent,
-	ids::ActivityId,
+	Notice, NoticeDeliveryState, RunActivityContent, RunInbox, RunKind,
+	ids::{ActivityId, NoticeId},
+	notice::{NoticeException, NoticeKind},
 	run_activity::{RunActivityDetail, SharedSource},
 };
-use reinhardt::db::orm::Model;
-use std::collections::BTreeMap;
+use reinhardt::db::orm::{AtomicTransaction as Tx, Model};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// How far the clocks of two Workers may be apart. A step carries the time of whoever saw it.
-const CLOCK_SKEW: std::time::Duration = std::time::Duration::from_secs(10);
-
-fn step(row: &RunActivities) -> Value {
+pub(crate) fn step(row: &RunActivities) -> Value {
 	json!({
 		"id": row.id,
 		"run_id": row.run_id,
@@ -32,57 +31,115 @@ fn step(row: &RunActivities) -> Value {
 	})
 }
 
-/// The smallest id that a step recorded a little before `id` can have. Ids are ordered by time.
-fn shortly_before(id: Uuid) -> Uuid {
-	let Some((seconds, nanos)) = id.get_timestamp().map(|at| at.to_unix()) else {
-		return Uuid::nil();
-	};
-	let at = std::time::Duration::new(seconds, nanos).saturating_sub(CLOCK_SKEW);
-	uuid::Builder::from_unix_timestamp_millis(
-		u64::try_from(at.as_millis()).unwrap_or_default(),
-		&[0; 10],
-	)
-	.into_uuid()
+#[derive(Serialize)]
+pub(crate) struct TaskNoticeItem {
+	pub(crate) id: NoticeId,
+	pub(crate) run_id: RunId,
+	message_id: Option<MessageId>,
+	kind: &'static str,
+	priority: NoticePriority,
+	reason: Option<String>,
+	delivery_state: NoticeDeliveryState,
+	created_at: DateTime<Utc>,
+	presented_at: Option<DateTime<Utc>>,
+	interrupted_at: Option<DateTime<Utc>>,
 }
 
-/// Steps of a Task in the order they were recorded, and when one of its Runs changed last. With
-/// `after`, only those since shortly before that step. The caller has checked who is asking.
-pub(crate) async fn steps(
-	store: &Store,
-	outside: &mut OutsideTx,
-	ws: WorkspaceId,
-	task: TaskId,
-	after: Option<Uuid>,
-) -> crate::Result<(Vec<(Uuid, Value)>, Option<DateTime<Utc>>)> {
-	store
-		.workspace_tx(outside, ws, async |tx| {
-			let mut query = RunActivities::objects()
-				.filter(RunActivities::field_workspace_id().eq(ws.get()))
-				.filter(RunActivities::field_task_id().eq(task.get()));
-			if let Some(id) = after {
-				query = query.filter(RunActivities::field_id().gte(shortly_before(id)));
+impl TaskNoticeItem {
+	fn of(inbox: &RunInbox, notice: &Notice) -> Self {
+		let kind = match notice.kind {
+			NoticeKind::Interrupt { .. } => "interrupt",
+			NoticeKind::Mention { .. } => "mention",
+			NoticeKind::Question { .. } => "question",
+			NoticeKind::Broadcast { .. } => "broadcast",
+			NoticeKind::StallWarning { .. } => "stall_warning",
+			NoticeKind::GoalRevised { .. } => "goal_revised",
+		};
+		Self {
+			id: notice.id,
+			run_id: inbox.run_id,
+			message_id: notice.kind.message_id(),
+			kind,
+			priority: notice.priority,
+			reason: notice.reason.clone(),
+			delivery_state: notice.delivery_state,
+			created_at: notice.created_at,
+			presented_at: notice.presented_at,
+			interrupted_at: notice
+				.interrupted_at
+				.or_else(|| inbox.interruptions.get(&notice.id).copied()),
+		}
+	}
+}
+
+pub(crate) fn notices(task: &TaskState) -> Vec<TaskNoticeItem> {
+	let mut items = Vec::new();
+	for inbox in task.inboxes.values() {
+		let individual = inbox.unread.iter().chain(&inbox.presented);
+		items.extend(individual.clone().map(|n| TaskNoticeItem::of(inbox, n)));
+		let Some(run) = task
+			.runs
+			.get(&inbox.run_id)
+			.filter(|r| r.role_kind == RunKind::Participant)
+		else {
+			continue;
+		};
+		let joined = RunInbox::new(inbox.workspace_id, inbox.task_id, run.id)
+			.joined_at(inbox.joined_at_task_seq);
+		let addressed: BTreeSet<_> = individual.filter_map(|n| n.kind.message_id()).collect();
+		for notice in joined.pending(&task.messages) {
+			if run.phase.has_ended()
+				&& task
+					.run_phase_changed_at
+					.get(&run.id)
+					.is_some_and(|left| notice.created_at > *left)
+			{
+				continue;
 			}
-			let rows = query.order_by(&["id"]).all_with_executor(tx).await?;
-			let changed = TaskRuns::objects()
-				.filter(TaskRuns::field_workspace_id().eq(ws.get()))
-				.filter(TaskRuns::field_task_id().eq(task.get()))
-				.order_by(&["-updated_at"])
-				.limit(1)
-				.all_with_executor(tx)
-				.await?
-				.pop()
-				.map(|row| row.updated_at);
-			Ok((
-				rows.iter().map(|row| (row.id, step(row))).collect(),
-				changed,
-			))
-		})
-		.await
+			if notice
+				.kind
+				.message_id()
+				.is_some_and(|id| addressed.contains(&id))
+			{
+				continue;
+			}
+			let mut item = TaskNoticeItem::of(inbox, &notice);
+			match inbox.exceptions.get(&notice.task_seq) {
+				Some(NoticeException::EarlyPresented { presented_at }) => {
+					item.presented_at = Some(*presented_at);
+					item.delivery_state = NoticeDeliveryState::Presented;
+				}
+				Some(NoticeException::Downgraded { presented_at }) => {
+					item.priority = NoticePriority::High;
+					item.presented_at = *presented_at;
+					item.delivery_state = NoticeDeliveryState::Downgraded;
+				}
+				None if notice.task_seq <= inbox.contiguous_task_seq => {
+					item.delivery_state = NoticeDeliveryState::Presented;
+				}
+				None => {}
+			}
+			items.push(item);
+		}
+	}
+	items.sort_unstable_by_key(|n| (n.created_at, n.id, n.run_id));
+	items
+}
+
+/// The steps of a Task by when they happened, which is not when they were recorded.
+async fn recorded(tx: &mut Tx, ws: WorkspaceId, task: TaskId) -> crate::Result<Vec<Value>> {
+	let rows = RunActivities::objects()
+		.filter(RunActivities::field_workspace_id().eq(ws.get()))
+		.filter(RunActivities::field_task_id().eq(task.get()))
+		.order_by(&["started_at", "id"])
+		.all_with_executor(tx)
+		.await?;
+	Ok(rows.iter().map(step).collect())
 }
 
 /// A Task with its Goals and its Runs, each with the engine that executes it and with what it waits
-/// for if its phase does not tell. [`date`] adds what only the rows know.
-pub(super) fn detail(state: &WorkspaceState, id: TaskId, now: DateTime<Utc>) -> Result<Value> {
+/// for if its phase does not tell. [`Past::date`] adds what only the rows know.
+fn detail(state: &WorkspaceState, id: TaskId, now: DateTime<Utc>) -> Result<Value> {
 	let task = state.task(id)?;
 	let waits = state.wait_details(id, now)?;
 	let mut view = serde_json::to_value(&task.task)?;
@@ -91,6 +148,10 @@ pub(super) fn detail(state: &WorkspaceState, id: TaskId, now: DateTime<Utc>) -> 
 		.values()
 		.map(|run| {
 			let mut row = serde_json::to_value(run)?;
+			if let Value::Object(fields) = &mut row {
+				fields.remove("peer_wait_history");
+				fields.remove("stall_paused_at");
+			}
 			// Nothing tells any more what executed a Run whose Agent left the Registry before it
 			// ever started.
 			row["engine_kind"] = json!(
@@ -103,6 +164,7 @@ pub(super) fn detail(state: &WorkspaceState, id: TaskId, now: DateTime<Utc>) -> 
 		})
 		.collect::<Result<Value>>()?;
 	view["goals"] = json!(task.goals);
+	view["notices"] = json!(notices(task));
 	Ok(view)
 }
 
@@ -113,36 +175,22 @@ struct Past {
 }
 
 impl Past {
-	async fn read(
-		store: &Store,
-		outside: &mut OutsideTx,
-		ws: WorkspaceId,
-		task: TaskId,
-	) -> crate::Result<Self> {
-		let rows = store
-			.workspace_tx(outside, ws, async |tx| {
-				Ok(TaskRuns::objects()
-					.filter(TaskRuns::field_workspace_id().eq(ws.get()))
-					.filter(TaskRuns::field_task_id().eq(task.get()))
-					.all_with_executor(tx)
-					.await?)
-			})
-			.await?;
+	async fn read(tx: &mut Tx, ws: WorkspaceId, task: TaskId) -> crate::Result<Self> {
+		let rows = crate::tasks_db::past(tx, ws.get(), task.get()).await?;
 		let mut past = Self {
 			times: BTreeMap::new(),
 			claims: Vec::new(),
 		};
 		for row in rows {
-			past.times
-				.insert(row.id, (row.created_at, row.phase_changed_at));
-			past.claims.extend(crate::tasks_db::past_claims(&row)?);
+			past.times.insert(row.run, row.times);
+			past.claims.extend(row.claims);
 		}
 		past.claims
 			.sort_unstable_by_key(|claim| (claim.initial_granted_at, claim.id));
 		Ok(past)
 	}
 
-	/// A Run that began after the Task was read is not in `task`, so each one there has a row.
+	/// Tell in a [`detail`] when each Run began and changed last.
 	fn date(&self, task: &mut Value) -> crate::Result<()> {
 		for run in task["runs"].as_array_mut().into_iter().flatten() {
 			let id: Uuid = serde_json::from_value(run["id"].clone())?;
@@ -155,17 +203,6 @@ impl Past {
 	}
 }
 
-/// Tell in a [`detail`] when each Run began and changed last.
-pub(super) async fn date(
-	store: &Store,
-	outside: &mut OutsideTx,
-	ws: WorkspaceId,
-	id: TaskId,
-	task: &mut Value,
-) -> crate::Result<()> {
-	Past::read(store, outside, ws, id).await?.date(task)
-}
-
 /// One Task as it is now.
 pub(super) async fn read(
 	store: &Store,
@@ -174,18 +211,31 @@ pub(super) async fn read(
 	ws: WorkspaceId,
 	id: TaskId,
 ) -> crate::Result<Reply> {
+	Reply::json(now(store, outside, actor, ws, id).await?)
+}
+
+/// What [`read`] shows, all of one snapshot.
+pub(super) async fn now(
+	store: &Store,
+	outside: &mut OutsideTx,
+	actor: &Actor,
+	ws: WorkspaceId,
+	id: TaskId,
+) -> crate::Result<Value> {
 	let (person, run) = (actor.person, actor.run);
-	let mut view = store
-		.read_workspace(outside, ws, move |state, now| {
+	store
+		.look(outside, ws, async |tx, _| {
+			let (state, _) = crate::store::load_to_read(tx, ws).await?;
+			let now = crate::store::clock(tx).await?;
 			state.access(person)?;
 			if let Some(auth) = run {
 				state.participant(auth, now)?;
 			}
-			detail(state, id, now)
+			let mut view = detail(&state, id, now)?;
+			Past::read(tx, ws, id).await?.date(&mut view)?;
+			Ok(view)
 		})
-		.await?;
-	date(store, outside, ws, id, &mut view).await?;
-	Reply::json(view)
+		.await
 }
 
 /// Everything that happened in a Task, for a person. What the other Runs did in detail is not for
@@ -199,35 +249,43 @@ pub(super) async fn timeline(
 ) -> crate::Result<Reply> {
 	require_person(actor)?;
 	let person = actor.person;
-	let mut view = store
-		.read_workspace(outside, ws, move |state, now| {
-			state.access(person)?;
-			let messages = state.thread(person, id)?;
-			let messages = json!(messages);
-			let task = state.task(id)?;
-			let mut approvals = approvals::list(state, person, &approvals::names(state))?;
-			approvals.retain(|approval| approval["task_id"] == json!(id));
-			Ok(json!({
-				"task": detail(state, id, now)?,
-				"messages": messages,
-				"claims": task.claims,
-				"artifacts": artifacts::listed(task),
-				"candidates": task.candidates,
-				"judgments": task.judgments,
-				"approvals": approvals,
-			}))
-		})
+	let view = store
+		.look(outside, ws, async |tx, _| story(tx, person, ws, id).await)
 		.await?;
-	let (steps, _) = steps(store, outside, ws, id, None).await?;
-	let mut steps: Vec<_> = steps.into_iter().map(|(_, step)| step).collect();
-	// They are shown by when they happened, which is not when they were recorded.
-	steps.sort_by(|a, b| a["started_at"].as_str().cmp(&b["started_at"].as_str()));
-	view["activities"] = json!(steps);
-	let past = Past::read(store, outside, ws, id).await?;
-	past.date(&mut view["task"])?;
-	// One entry for each grant that somebody else has had since. `claims` has the latest of each.
-	view["past_claims"] = json!(past.claims);
 	Reply::json(view)
+}
+
+/// All of a [`timeline`]. Its parts fit together only if `tx` reads one snapshot.
+async fn story(
+	tx: &mut Tx,
+	person: IdentityId,
+	ws: WorkspaceId,
+	id: TaskId,
+) -> crate::Result<Value> {
+	let (state, _) = crate::store::load_to_read(tx, ws).await?;
+	let now = crate::store::clock(tx).await?;
+	state.access(person)?;
+	let messages = json!(state.thread(person, id)?);
+	let task = state.task(id)?;
+	let mut approvals = approvals::list(&state, person, &approvals::names(&state))?;
+	approvals.retain(|approval| approval["task_id"] == json!(id));
+	let mut shown = detail(&state, id, now)?;
+	let past = Past::read(tx, ws, id).await?;
+	past.date(&mut shown)?;
+	let steps = recorded(tx, ws, id).await?;
+	Ok(json!({
+		"notices": shown["notices"].clone(),
+		"task": shown,
+		"messages": messages,
+		"claims": task.claims,
+		// One entry for each grant that somebody else has had since. `claims` has the latest of each.
+		"past_claims": past.claims,
+		"artifacts": artifacts::listed(task),
+		"candidates": task.candidates,
+		"judgments": task.judgments,
+		"approvals": approvals,
+		"activities": steps,
+	}))
 }
 
 /// What one step took in and gave out, for a person.
@@ -303,11 +361,66 @@ pub(super) async fn activity(
 mod tests {
 	use super::*;
 
-	#[test]
-	fn a_step_of_a_worker_whose_clock_is_behind_is_still_found() {
-		let at = |ms: u64| uuid::Builder::from_unix_timestamp_millis(ms, &[9; 10]).into_uuid();
-		let seen = at(1_800_000_000_000);
-		assert!(shortly_before(seen) <= at(1_799_999_995_000));
-		assert!(shortly_before(seen) > at(1_799_999_980_000));
+	/// Regression for #2099: a Goal that was revised between two reads of a timeline appeared in one
+	/// part of it and not in the other.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_commit_between_two_reads_of_a_task_shows_in_none_of_them() {
+		use crate::{
+			database::test_root,
+			testing::{PATIENCE, rival, running, workspace},
+		};
+
+		let (_db, store, ws, person) = workspace().await;
+		let auth = test_root(async |outside| running(&store, outside, ws, person).await).await;
+		let id = auth.task_id;
+		let (other, mut locks) = (store.clone(), None);
+		let (start, started) = tokio::sync::oneshot::channel();
+		// Somebody else revises the Goal, and then holds the rows of the Tenant and the Workspace.
+		let change = tokio::spawn(async move {
+			started.await.unwrap();
+			test_root(async |outside| {
+				other
+					.transact(outside, ws, move |state, now| {
+						let goal = GoalText::parse("Read the other report.")?;
+						state.revise_goal(id, person, 1.try_into()?, goal, now)
+					})
+					.await
+					.unwrap();
+			})
+			.await;
+			rival(&other, ws).await
+		});
+		let (before, inside, state) = test_root(async |outside| {
+			store
+				.look(outside, ws, async |tx, _| {
+					let before = story(tx, person, ws, id).await?;
+					start.send(()).unwrap();
+					locks = Some(change.await.unwrap());
+					let inside = tokio::time::timeout(PATIENCE, story(tx, person, ws, id));
+					let inside = inside.await.expect("waited for a lock")?;
+					let (state, _) = crate::store::load_to_read(tx, ws).await?;
+					Ok((before, inside, state))
+				})
+				.await
+				.unwrap()
+		})
+		.await;
+		assert_eq!(inside["task"]["current_goal_revision"], 1);
+		assert_eq!(inside, before);
+		let task = state.task(id).unwrap();
+		assert_eq!(
+			(task.task.current_goal_revision.get(), task.goals.len()),
+			(1, 1)
+		);
+
+		let after = test_root(async |outside| {
+			let look = store.look(outside, ws, async |tx, _| story(tx, person, ws, id).await);
+			tokio::time::timeout(PATIENCE, look).await
+		})
+		.await;
+		let after = after.expect("waited for a lock").unwrap();
+		assert_eq!(after["task"]["current_goal_revision"], 2);
+		assert_eq!(after["task"]["goals"].as_array().unwrap().len(), 2);
+		locks.unwrap().rollback().await.unwrap();
 	}
 }

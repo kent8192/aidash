@@ -11,8 +11,8 @@ pub trait OutcomeSink: Send + Sync {
 	async fn deliver(&self, outside: &mut OutsideTx, outcome: Outcome) -> Result<()>;
 }
 
-/// Server scans only return ids. Read the outcome and acknowledge it under
-/// Workspace scope, in separate short transactions around the external call.
+/// Read and acknowledge the outcome in separate, Task-scoped transactions
+/// around the external call.
 pub async fn deliver(
 	outside: &mut OutsideTx,
 	repo: &impl WorkspaceRepository,
@@ -22,7 +22,7 @@ pub async fn deliver(
 	task: TaskId,
 ) -> Result<bool> {
 	let outcome = repo
-		.read_workspace(outside, workspace, move |state, _| {
+		.read_task(outside, workspace, task, move |state, _| {
 			Ok(state.task(task)?.outcome())
 		})
 		.await?;
@@ -31,7 +31,7 @@ pub async fn deliver(
 	};
 	reclaim(outside, repo, storage, workspace, task).await?;
 	sink.deliver(outside, outcome).await?;
-	repo.transact(outside, workspace, move |state, now| {
+	repo.transact_task(outside, workspace, task, move |state, now| {
 		state.task_mut(task)?.mark_delivered(now)
 	})
 	.await

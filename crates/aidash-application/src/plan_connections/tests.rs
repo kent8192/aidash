@@ -553,10 +553,7 @@ impl Repository for Repo {
 		let Some(current) = data.owned(owner, Provider::Chatgpt) else {
 			return Ok(false);
 		};
-		if current.id != value.id
-			|| current.revision != expected_revision
-			|| current.state != State::Active
-		{
+		if current.id != value.id || current.revision != expected_revision {
 			return Ok(false);
 		}
 		let cur_state = data
@@ -644,9 +641,6 @@ impl Repository for Repo {
 				(cur_gen, base_revision, existing_intent)
 			}
 		};
-		let next_base = strand
-			.as_ref()
-			.map_or(base_revision, |update| update.row.revision);
 		if let Some(update) = strand {
 			data.check_commit()?;
 			data.rows.insert(update.row.id, update.row);
@@ -656,7 +650,7 @@ impl Repository for Repo {
 			current.id,
 			RefreshClaimState::Uncertain {
 				generation: generation + 1,
-				base_revision: next_base,
+				base_revision,
 				intent_version: intent_version.or(existing_intent),
 			},
 		);
@@ -898,8 +892,9 @@ struct Failing {
 	delete: bool,
 	/// Fail a version read, optionally removing it after it was listed.
 	read: Option<(String, bool)>,
-	/// Runs to its end before the next listing or the next deletion.
+	/// Runs to its end before the next listing, read or deletion.
 	during_versions: Option<futures_util::future::BoxFuture<'static, ()>>,
+	during_read: Option<futures_util::future::BoxFuture<'static, ()>>,
 	during_destroy: Option<futures_util::future::BoxFuture<'static, ()>>,
 	/// Runs to its end before the next resource or the next version is written.
 	during_create: Option<futures_util::future::BoxFuture<'static, ()>>,
@@ -1094,6 +1089,11 @@ impl KeyMaterialReader for FakeStore {
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString> {
+		let during = self.1.lock().unwrap().during_read.take();
+		if let Some(during) = during {
+			// Another caller runs on a task of its own, with its own root.
+			tokio::spawn(during).await.unwrap();
+		}
 		let (pinned, n) = split(version);
 		assert_eq!(pinned, resource);
 		if self.1.lock().unwrap().unreachable {
@@ -2416,6 +2416,237 @@ async fn a_cancelled_caller_does_not_lose_the_rotated_tokens() {
 	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 1);
 }
 
+/// A refresh whose lease ran out while OpenAI had not answered: another caller
+/// recorded that the connection needs reconnection before the pair was stored.
+/// `land` then lets the answer arrive, so that the refresh stores its pair.
+async fn stranded(land: bool) -> (Fixture, Pin) {
+	let gate = Arc::new(Gate::default());
+	let (fixture, pin) = expiring(FakeAuthorization {
+		gate: Some(gate.clone()),
+		..FakeAuthorization::default()
+	})
+	.await;
+	let before = only_row(&fixture).await;
+	// Another caller runs on a task of its own, with its own root.
+	let refresh = tokio::spawn({
+		let (service, pin) = (fixture.service.clone(), before.pin());
+		async move {
+			crate::OutsideTx::test_root(async |outside| {
+				service.bearer(outside, &owner(), &pin).await
+			})
+			.await
+		}
+	});
+	gate.arrived.notified().await;
+	fixture.repo.0.lock().await.expire_claims();
+	assert!(matches!(
+		bearer(&fixture, &pin).await,
+		Err(Error::Plan(Failure::NeedsReconnection))
+	));
+	let row = only_row(&fixture).await;
+	assert_eq!(row.state, State::NeedsReconnection);
+	assert_eq!(row.revision, before.revision + 1);
+	assert_eq!(row.pinned_version, before.pinned_version);
+	assert!(matches!(
+		fixture.repo.0.lock().await.claims.get(&row.id),
+		Some(RefreshClaimState::Uncertain {
+			base_revision,
+			intent_version: Some(_),
+			..
+		}) if *base_revision == before.revision
+	));
+	if land {
+		gate.answer.notify_one();
+		assert!(matches!(refresh.await.unwrap(), Err(Error::Upstream(_))));
+		assert_eq!(only_row(&fixture).await.revision, row.revision);
+	}
+	(fixture, pin)
+}
+async fn state(fixture: &Fixture) -> State {
+	crate::OutsideTx::test_root(async |outside| fixture.service.status(outside, &owner()).await)
+		.await
+		.unwrap()
+		.unwrap()
+		.state
+}
+/// Neither reading the connection nor calling with it changes what is stored.
+async fn assert_stays_stranded(fixture: &Fixture, pin: &Pin) {
+	let before = only_row(fixture).await;
+	let events = fixture.repo.0.lock().await.events.clone();
+	let stored = fixture.store.plaintexts();
+	for _ in 0..2 {
+		assert_eq!(state(fixture).await, State::NeedsReconnection);
+		assert!(matches!(
+			bearer(fixture, pin).await,
+			Err(Error::Plan(Failure::NeedsReconnection))
+		));
+	}
+	let after = only_row(fixture).await;
+	assert_eq!(after.revision, before.revision);
+	assert_eq!(after.pinned_version, before.pinned_version);
+	assert_eq!(fixture.repo.0.lock().await.events, events);
+	assert_eq!(fixture.store.plaintexts(), stored);
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 1);
+}
+
+/// The pair OpenAI issued is the only usable copy of the grant, so one stored
+/// after its refresh was given up still renews the connection.
+#[rstest::rstest]
+#[case::status(true)]
+#[case::bearer(false)]
+#[tokio::test]
+async fn a_pair_stored_after_its_refresh_was_given_up_is_recovered(#[case] with_status: bool) {
+	let (fixture, pin) = stranded(true).await;
+	let given_up = only_row(&fixture).await;
+	if with_status {
+		assert_eq!(state(&fixture).await, State::Active);
+	}
+	assert_eq!(bearer(&fixture, &pin).await.unwrap(), "access-r1");
+	let row = only_row(&fixture).await;
+	assert_eq!(row.state, State::Active);
+	assert_eq!(row.revision, given_up.revision + 1);
+	assert_ne!(row.pinned_version, given_up.pinned_version);
+	assert!(row.refreshed_at.is_some());
+	assert!(row.access_expires_at > Utc::now());
+	assert!(matches!(
+		fixture.repo.0.lock().await.claims.get(&row.id),
+		Some(RefreshClaimState::Idle { .. })
+	));
+	assert_eq!(state(&fixture).await, State::Active);
+	assert_eq!(only_row(&fixture).await.revision, row.revision);
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 1);
+}
+
+/// Only one pair of exactly the refresh that was given up proves its outcome.
+#[rstest::rstest]
+#[case::nothing_stored("nothing")]
+#[case::two_pairs("two pairs")]
+#[case::another_refresh("another refresh")]
+#[case::another_revision("another revision")]
+#[case::lost_pin("lost pin")]
+#[case::unreadable("unreadable")]
+#[case::ineligible("ineligible")]
+#[tokio::test]
+async fn a_given_up_refresh_without_its_own_pair_stays_given_up(#[case] stored: &str) {
+	let (fixture, pin) = stranded(stored != "nothing").await;
+	let row = only_row(&fixture).await;
+	let (_, pinned) = split(row.pinned_version.as_ref().unwrap());
+	{
+		let mut resources = fixture.store.0.lock().unwrap();
+		let versions = resources.get_mut(&row.secret_resource).unwrap();
+		let last = *versions.keys().max().unwrap();
+		match stored {
+			"two pairs" => {
+				let pair = versions[&last].clone();
+				versions.insert(last + 1, pair);
+			}
+			"lost pin" => {
+				versions.remove(&pinned);
+			}
+			"unreadable" => {
+				versions.insert(last + 1, "not a journal entry".into());
+			}
+			_ => {}
+		}
+	}
+	match stored {
+		"another refresh" | "another revision" => {
+			let mut data = fixture.repo.0.lock().await;
+			let Some(RefreshClaimState::Uncertain {
+				base_revision,
+				intent_version,
+				..
+			}) = data.claims.get_mut(&row.id)
+			else {
+				panic!("the refresh is uncertain");
+			};
+			if stored == "another refresh" {
+				*intent_version = Some(format!("{}/versions/99", row.secret_resource));
+			} else {
+				*base_revision -= 1;
+			}
+		}
+		"ineligible" => {
+			set_row(&fixture, |row| row.state = State::Ineligible).await;
+			assert_eq!(state(&fixture).await, State::Ineligible);
+			assert!(matches!(
+				bearer(&fixture, &pin).await,
+				Err(Error::Plan(Failure::Ineligible))
+			));
+			assert_eq!(only_row(&fixture).await.revision, row.revision);
+			return;
+		}
+		_ => {}
+	}
+	assert_stays_stranded(&fixture, &pin).await;
+}
+
+/// OpenAI's refusal, or an answer that was lost, leaves nothing to recover.
+#[rstest::rstest]
+#[case::refused(RefreshMode::Terminal)]
+#[case::unanswered(RefreshMode::Ambiguous)]
+#[tokio::test]
+async fn a_failed_refresh_is_recorded_once(#[case] mode: RefreshMode) {
+	let (fixture, pin) = expiring(FakeAuthorization {
+		refresh: mode,
+		..FakeAuthorization::default()
+	})
+	.await;
+	assert!(bearer(&fixture, &pin).await.is_err());
+	assert_stays_stranded(&fixture, &pin).await;
+}
+
+/// What the owner does while a late pair is being recovered wins.
+#[rstest::rstest]
+#[case::reconnect(true)]
+#[case::disconnect(false)]
+#[tokio::test]
+async fn recovering_a_late_pair_never_overwrites_the_owner(#[case] reconnect: bool) {
+	let (fixture, pin) = stranded(true).await;
+	let revision = only_row(&fixture).await.revision;
+	let other = Fixture {
+		repo: fixture.repo.clone(),
+		store: fixture.store.clone(),
+		authorization: fixture.authorization.clone(),
+		service: fixture.service.clone(),
+	};
+	// Once the pair is listed, only the commit can notice the change.
+	fixture.store.1.lock().unwrap().during_read = Some(Box::pin(async move {
+		if reconnect {
+			connect(&other, Some("oaiapp_1"), None).await.unwrap();
+		} else {
+			// Only its beginning: the pair is still there to be found.
+			crate::OutsideTx::test_root(async |outside| {
+				other
+					.repo
+					.begin_disconnect(outside, &owner(), revision)
+					.await
+			})
+			.await
+			.unwrap()
+			.unwrap();
+		}
+	}));
+	let served = bearer(&fixture, &pin).await;
+	let row = only_row(&fixture).await;
+	if reconnect {
+		assert_eq!(served.unwrap(), "access-1");
+		assert_eq!(row.state, State::Active);
+	} else {
+		assert!(matches!(
+			served,
+			Err(Error::Plan(Failure::NeedsReconnection))
+		));
+		assert_eq!(row.state, State::NeedsReconnection);
+		assert_eq!(row.revision, revision);
+		assert!(matches!(
+			fixture.repo.0.lock().await.claims.get(&row.id),
+			Some(RefreshClaimState::Ending { .. })
+		));
+	}
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 1);
+}
+
 /// A Run that loses its lease is drained before its successor starts: the
 /// drain waits for the refresh and does not abort it.
 #[tokio::test(start_paused = true)]
@@ -3067,6 +3298,128 @@ async fn a_refresh_finished_by_another_worker_serves_this_call(#[case] replaced:
 	);
 	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 0);
 	assert_eq!(only_row(&fixture).await.state, State::Active);
+}
+
+/// A connection whose refresh another call has sent and OpenAI has not answered.
+async fn refreshing(
+	access_left: Duration,
+	refresh: RefreshMode,
+) -> (Arc<Fixture>, Pin, Arc<Gate>, Called<String>) {
+	let gate = Arc::new(Gate::default());
+	let (fixture, pin) = expiring(FakeAuthorization {
+		gate: Some(gate.clone()),
+		refresh,
+		..FakeAuthorization::default()
+	})
+	.await;
+	set_row(&fixture, |row| {
+		row.access_expires_at = Utc::now() + access_left;
+	})
+	.await;
+	let fixture = Arc::new(fixture);
+	let leader = spawn_bearer(&fixture, &pin);
+	gate.arrived.notified().await;
+	(fixture, pin, gate, leader)
+}
+type Called<T> = tokio::task::JoinHandle<Result<T>>;
+fn spawn_bearer(fixture: &Arc<Fixture>, pin: &Pin) -> Called<String> {
+	let (fixture, pin) = (fixture.clone(), pin.clone());
+	tokio::spawn(async move { bearer(&fixture, &pin).await })
+}
+
+/// While one call refreshes ahead of the expiry, the token it replaces still
+/// serves every other call.
+#[tokio::test(start_paused = true)]
+async fn a_token_that_still_works_serves_calls_during_its_refresh() {
+	let (fixture, pin, gate, leader) = refreshing(Duration::seconds(60), RefreshMode::Ok).await;
+	let asked = tokio::time::Instant::now();
+	assert_eq!(bearer(&fixture, &pin).await.unwrap(), "access-1");
+	assert_eq!(asked.elapsed(), std::time::Duration::ZERO);
+	gate.answer.notify_one();
+	assert_eq!(leader.await.unwrap().unwrap(), "access-r1");
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 1);
+}
+
+/// Calls that need the new token wait for the one refresh that is under way,
+/// also a call whose token OpenAI has just rejected.
+#[rstest::rstest]
+#[case::expired(Duration::zero(), false)]
+#[case::about_to_expire(Duration::seconds(10), false)]
+#[case::rejected(Duration::seconds(60), true)]
+#[tokio::test(start_paused = true)]
+async fn concurrent_calls_share_the_refresh_under_way(
+	#[case] access_left: Duration,
+	#[case] rejected: bool,
+) {
+	let (fixture, pin, gate, leader) = refreshing(access_left, RefreshMode::Ok).await;
+	let followers: Vec<Called<()>> = (0..28)
+		.map(|_| {
+			let (fixture, pin) = (fixture.clone(), pin.clone());
+			tokio::spawn(async move {
+				if rejected {
+					let renewed = crate::OutsideTx::test_root(async |outside| {
+						fixture
+							.service
+							.refresh_rejected(outside, &owner(), &pin)
+							.await
+					})
+					.await?;
+					assert!(renewed);
+				}
+				assert_eq!(bearer(&fixture, &pin).await?, "access-r1");
+				Ok(())
+			})
+		})
+		.collect();
+	// Longer than a conflict's reloads would last.
+	tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+	gate.answer.notify_one();
+	assert_eq!(leader.await.unwrap().unwrap(), "access-r1");
+	for follower in followers {
+		follower.await.unwrap().unwrap();
+	}
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 1);
+}
+
+/// The refresh under way may delete the version a call is about to read.
+#[tokio::test(start_paused = true)]
+async fn a_version_replaced_during_a_refresh_is_read_again() {
+	let (fixture, pin, gate, leader) = refreshing(Duration::seconds(60), RefreshMode::Ok).await;
+	let row = only_row(&fixture).await;
+	fixture.store.1.lock().unwrap().read = Some((row.pinned_version.unwrap(), true));
+	let follower = spawn_bearer(&fixture, &pin);
+	tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+	gate.answer.notify_one();
+	leader.await.unwrap().unwrap();
+	assert_eq!(follower.await.unwrap().unwrap(), "access-r1");
+	assert_eq!(only_row(&fixture).await.state, State::Active);
+}
+
+/// A waiting call learns the end of the grant, and one whose refresh never
+/// finishes gives up before the claim's lease does.
+#[rstest::rstest]
+#[case::terminal(true)]
+#[case::stuck(false)]
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_refresh_ends_with_it_or_at_its_limit(#[case] answered: bool) {
+	let (fixture, pin, gate, _leader) = refreshing(Duration::zero(), RefreshMode::Terminal).await;
+	let asked = tokio::time::Instant::now();
+	let follower = spawn_bearer(&fixture, &pin);
+	if answered {
+		tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+		gate.answer.notify_one();
+		assert!(matches!(
+			follower.await.unwrap(),
+			Err(Error::Plan(
+				Failure::NeedsReconnection | Failure::NotConnected
+			))
+		));
+	} else {
+		assert!(matches!(follower.await.unwrap(), Err(Error::Upstream(_))));
+		let waited = asked.elapsed().as_secs();
+		assert!((15..=25).contains(&waited), "waited {waited} s");
+	}
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 1);
 }
 
 /// A callback is bound to the attempt whose `state` it returns; another

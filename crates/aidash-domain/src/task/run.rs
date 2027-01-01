@@ -53,6 +53,7 @@ text_enum! {
 		ExternalOperation => "external_operation",
 		/// Somebody's consent to an external operation.
 		Consent => "consent",
+		Peer => "peer",
 	}
 }
 
@@ -61,7 +62,7 @@ impl WaitReason {
 	fn phase(self) -> RunPhase {
 		match self {
 			Self::HumanQuestion => RunPhase::WaitingForHuman,
-			Self::ExternalOperation | Self::Consent => RunPhase::WaitingForOperation,
+			Self::ExternalOperation | Self::Consent | Self::Peer => RunPhase::WaitingForOperation,
 		}
 	}
 }
@@ -138,6 +139,12 @@ pub struct TaskRun {
 	pub lease_expires_at: Option<DateTime<Utc>>,
 	pub last_progress_at: DateTime<Utc>,
 	pub stall_warned_at: Option<DateTime<Utc>>,
+	#[serde(default)]
+	pub stall_paused_at: Option<DateTime<Utc>>,
+	#[serde(default)]
+	pub peer_wait: Option<crate::peer_wait::PeerWaitRegistration>,
+	#[serde(default)]
+	pub peer_wait_history: crate::peer_wait::PeerWaitHistory,
 	/// The last verified copy of its Scratch Space.
 	pub scratch_checkpoint_id: Option<Uuid>,
 	/// Whether it took steps after that copy, whose files are gone.
@@ -177,6 +184,9 @@ impl TaskRun {
 			lease_expires_at: None,
 			last_progress_at: now,
 			stall_warned_at: None,
+			stall_paused_at: None,
+			peer_wait: None,
+			peer_wait_history: Default::default(),
 			scratch_checkpoint_id: None,
 			scratch_gap_detected: false,
 		}
@@ -295,6 +305,7 @@ impl TaskRun {
 		self.admits(authority, now)?;
 		self.last_progress_at = now;
 		self.stall_warned_at = None;
+		self.peer_wait_history.progressed();
 		Ok(())
 	}
 
@@ -307,8 +318,15 @@ impl TaskRun {
 		now: DateTime<Utc>,
 	) -> std::result::Result<(), RunRefusal> {
 		self.admits(authority, now)?;
-		self.last_progress_at = now;
-		self.stall_warned_at = None;
+		if next == Leave::Wait(WaitReason::Peer) {
+			if self.peer_wait.is_none() || self.role_kind != RunKind::Participant {
+				return Err(RunRefusal::NotWaiting);
+			}
+			self.stall_paused_at = Some(now);
+		} else {
+			self.last_progress_at = now;
+			self.stall_warned_at = None;
+		}
 		match next {
 			Leave::Yield => self.settle_in(RunPhase::Ready),
 			Leave::Wait(reason) => {
@@ -328,7 +346,14 @@ impl TaskRun {
 			RunPhase::WaitingForHuman | RunPhase::WaitingForOperation => {
 				self.phase = RunPhase::Ready;
 				self.wait_reason = None;
-				self.last_progress_at = now;
+				if let Some(start) = self.stall_paused_at.take() {
+					let elapsed = (now - start).max(Duration::zero());
+					self.last_progress_at += elapsed;
+					self.stall_warned_at = self.stall_warned_at.map(|at| at + elapsed);
+					self.peer_wait = None;
+				} else {
+					self.last_progress_at = now;
+				}
 				Ok(())
 			}
 			RunPhase::Ready | RunPhase::Running => Err(RunRefusal::NotWaiting),
@@ -381,6 +406,8 @@ impl TaskRun {
 		self.phase = phase;
 		self.wait_reason = None;
 		if phase.has_ended() {
+			self.peer_wait = None;
+			self.stall_paused_at = None;
 			// The host reclaims the private volume and every archive under this Run's key.
 			self.scratch_checkpoint_id = None;
 		}

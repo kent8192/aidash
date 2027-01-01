@@ -121,6 +121,149 @@ test("a call whose end got lost is over when the next one starts", () => {
   ]);
 });
 
+test("calls that overlap each keep their own end and use", () => {
+  const call = (attempt_id) => ({ payload: { attempt_id } });
+  const rows = [
+    row("dispatch_started", -30, call("a")),
+    row("dispatch_started", -29, call("b")),
+    done("dispatch_finished", -28, { ...call("a"), input_tokens: 100 }),
+    // Its start got lost.
+    done("dispatch_finished", -27, { ...call("c"), input_tokens: 300 }),
+    done("dispatch_finished", -26, { ...call("b"), input_tokens: 200 }),
+  ];
+  const seen = (log) =>
+    readActivity(log, null).turns.map(({ from, until, input }) => [
+      from,
+      until,
+      input,
+    ]);
+  assert.deepEqual(seen(rows), [
+    [at(-30), at(-28), 100],
+    [at(-29), at(-26), 200],
+    [at(-27), at(-27), 300],
+  ]);
+  assert.deepEqual(seen(rows.slice(0, 3)), [
+    [at(-30), at(-28), 100],
+    [at(-29), null, null],
+  ]);
+});
+
+test("a bill that comes late belongs to the call that it names", () => {
+  const call = (attempt_id) => ({ payload: { attempt_id } });
+  const { turns, steps } = readActivity(
+    [
+      row("dispatch_started", -30, call("a")),
+      done("dispatch_finished", -28, { ...call("a"), status: "unknown" }),
+      row("dispatch_started", -27, call("b")),
+      done("dispatch_finished", -25, {
+        ...call("a"),
+        started_at: minutes(-30),
+        status: "completed",
+        input_tokens: 100,
+        cost_nanocredits: 5,
+      }),
+      done("dispatch_finished", -24, { ...call("b"), input_tokens: 200 }),
+    ],
+    null,
+  );
+  assert.deepEqual(
+    turns.map(({ from, until, status, input, cost }) => [
+      from,
+      until,
+      status,
+      input,
+      cost,
+    ]),
+    [
+      // The call itself was over when nobody waited for it any more.
+      [at(-30), at(-28), "completed", 100, 5],
+      [at(-27), at(-24), "succeeded", 200, null],
+    ],
+  );
+  const { calls, input, cost } = usedAt(tallyOf(turns, steps), at(0));
+  assert.deepEqual([calls, input, cost], [2, 300, 5]);
+});
+
+test("a call that was given up and never left is one refused call", () => {
+  const given = {
+    payload: { attempt_id: "a" },
+    started_at: minutes(-30),
+  };
+  const { turns, steps } = readActivity(
+    [
+      row("dispatch_started", -30, given),
+      done("dispatch_finished", -28, { ...given, status: "unknown" }),
+      done("dispatch_finished", -25, { ...given, status: "rejected" }),
+    ],
+    null,
+  );
+  assert.deepEqual(
+    turns.map(({ until, status, refused, cost }) => [
+      until,
+      status,
+      refused,
+      cost,
+    ]),
+    [[at(-28), "rejected", true, null]],
+  );
+  assert.equal(usedAt(tallyOf(turns, steps), at(0)).calls, 1);
+});
+
+test("a call that was given up ends there, and a late bill opens no second one", () => {
+  const call = (attempt_id) => ({ payload: { attempt_id } });
+  const asked = [
+    row("dispatch_started", -30, call("a")),
+    row("dispatch_started", -20, call("b")),
+  ];
+  const given_up = done("dispatch_finished", -21, {
+    ...call("a"),
+    started_at: minutes(-30),
+    status: "unknown",
+  });
+  const answered = done("dispatch_finished", -19, {
+    ...call("b"),
+    status: "completed",
+  });
+  const bill = done("dispatch_finished", -5, {
+    ...call("a"),
+    started_at: minutes(-30),
+    status: "completed",
+    input_tokens: 100,
+    output_tokens: 10,
+    cost_nanocredits: 5,
+  });
+  const waiting = run({
+    phase: "waiting_for_human",
+    wait_reason: "human_question",
+  });
+  const nodeOf = (activities) =>
+    tell(records({ task: { runs: [waiting] }, activities })).runs[0];
+
+  assert.equal(
+    runAt(nodeOf([...asked, answered]), at(0)).state,
+    "thinking",
+    "without its end, the call goes on",
+  );
+  const rows = [...asked, given_up, answered];
+  for (const log of [rows, [...rows, bill]]) {
+    const node = nodeOf(log);
+    assert.equal(node.turns.length, 2);
+    assert.equal(node.turns[0].until, at(-21));
+    assert.notEqual(runAt(node, at(0)).state, "thinking");
+    assert.equal(presentAt({ runs: [node] }, at(0)).busy, 0);
+  }
+  const [lost] = nodeOf(rows).turns;
+  assert.deepEqual([lost.status, lost.input], ["unknown", null]);
+  const [{ status, refused, input, output, cost }] = nodeOf([
+    ...rows,
+    bill,
+  ]).turns;
+  assert.deepEqual(
+    { status, refused, input, output, cost },
+    { status: "completed", refused: false, input: 100, output: 10, cost: 5 },
+  );
+});
+
 test("a status is free text, and only its sense counts", () => {
   const refused = (status) =>
     readActivity([done("dispatch_finished", -1, { status })], null).turns[0]

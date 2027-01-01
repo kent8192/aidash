@@ -39,7 +39,7 @@ pub(super) async fn of(
 	operation: OperationId,
 ) -> app::Result<Value> {
 	let (turn, skills, index) = store
-		.transact(outside, auth.workspace_id, move |state, now| {
+		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			let turn = aidash_harness::acp::turn(state, auth, operation, now)?;
 			state.admit(auth, now)?;
 			let mut skills = Vec::new();

@@ -52,6 +52,7 @@ impl<'a> Desk<'a> {
 				arguments,
 			},
 			investigating: self.judged.clone(),
+			started_in: Some(self.auth.generation),
 		}
 	}
 

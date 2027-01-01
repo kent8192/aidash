@@ -170,7 +170,7 @@ impl WorkClaim {
 	/// Take the claim, or wait for it. An ended grant is free at once: no cleanup has to have run.
 	///
 	/// A peer that waited goes before the last holder. `is_at_work` says whether a waiting Run
-	/// still wants or has a Slot: one that is gone or waits for a person holds nobody up.
+	/// still has priority, including during Peer Wait: one that is gone or waits for a person holds nobody up.
 	pub fn acquire(
 		&mut self,
 		run: &TaskRun,
@@ -189,12 +189,13 @@ impl WorkClaim {
 		}
 		let last_holder = self.holder_run_id;
 		self.waiting_run_ids.retain(|&waiting| is_at_work(waiting));
-		let waited = run != last_holder && self.waiting_run_ids.contains(&run);
-		let is_preceded = self
+		if self
 			.waiting_run_ids
 			.iter()
-			.any(|&waiting| waiting != run && waiting != last_holder);
-		if is_preceded && !waited {
+			.copied()
+			.find(|id| *id != last_holder)
+			.is_some_and(|first| first != run)
+		{
 			self.wait(run);
 			return Ok(Acquisition::Waiting);
 		}
@@ -208,7 +209,7 @@ impl WorkClaim {
 		Ok(Acquisition::Granted(self.claim_generation))
 	}
 
-	fn wait(&mut self, run: RunId) {
+	pub fn wait(&mut self, run: RunId) {
 		if !self.waiting_run_ids.contains(&run) {
 			self.waiting_run_ids.push(run);
 		}

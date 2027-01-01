@@ -1,6 +1,9 @@
 //! Process-level startup and migration contracts on a disposable database.
 use aidash_server_test_support::WorkspaceDatabase;
 use aidash_test_infra::postgres;
+use reinhardt::query::{
+	Expr, IntoIden as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+};
 use serde_json::{Value, json};
 use std::{net::TcpListener, time::Duration};
 use tokio::{process::Command, time::timeout};
@@ -81,7 +84,10 @@ async fn only_a_real_migration_can_establish_the_workspace_baseline() {
 		.await;
 	}
 	let schema = || async {
-		sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.workspaces') IS NOT NULL")
+		let exists = Query::select()
+			.expr(Expr::cust("to_regclass('public.workspaces') IS NOT NULL"))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query_scalar::<_, bool>(&exists)
 			.fetch_one(&connection)
 			.await
 			.unwrap()
@@ -96,8 +102,20 @@ async fn only_a_real_migration_can_establish_the_workspace_baseline() {
 	.await;
 	assert!(schema().await);
 	let runtime = sqlx::PgPool::connect(&db.server_url).await.unwrap();
-	let privileges: (bool,bool) = sqlx::query_as("SELECT has_table_privilege('reinhardt_migrations','SELECT'), has_table_privilege('reinhardt_migrations','INSERT')")
-        .fetch_one(&runtime).await.unwrap();
+	let may = |privilege: &str| {
+		SimpleExpr::FunctionCall(
+			"has_table_privilege".into_iden(),
+			vec![
+				Expr::value("reinhardt_migrations").into(),
+				Expr::value(privilege).into(),
+			],
+		)
+	};
+	let held = Query::select()
+		.expr(may("SELECT"))
+		.expr(may("INSERT"))
+		.to_string(PostgresQueryBuilder);
+	let privileges: (bool, bool) = sqlx::query_as(&held).fetch_one(&runtime).await.unwrap();
 	assert_eq!(privileges, (true, false));
 	runtime.close().await;
 	connection.close().await;

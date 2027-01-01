@@ -159,7 +159,7 @@ impl Journal for Vault {
 		resource: &str,
 	) -> PortResult<Vec<String>> {
 		self.0
-			.in_tenant(outside, tenant, async |tx| {
+			.tenant_tx(outside, tenant, async |tx| {
 				let mut rows = versions(tx, tenant, resource).await?;
 				rows.sort_by_key(|v| v.version);
 				Ok(rows
@@ -213,7 +213,7 @@ impl KeyMaterialReader for Vault {
 		version: &str,
 	) -> PortResult<SecretString> {
 		self.0
-			.in_tenant(outside, tenant, async |tx| {
+			.tenant_tx(outside, tenant, async |tx| {
 				let (_, number) =
 					number(Some(resource), version).ok_or_else(provider_credentials::retired)?;
 				read_secret_version(&self.0, tx, tenant, resource, number)

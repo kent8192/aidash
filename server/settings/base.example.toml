@@ -310,9 +310,11 @@ master_key = { env = "AIDASH_PROVIDER_STORE_MASTER_KEY" }
 # [journal_cache]
 # history_generation = 1
 
-# Tenant Cache Salt Keys for Native Runs (ADR 0016). Without
-# keys this node derives one from `core.secret_key` (ADR 0115). Rotate by adding
-# a key version and changing `current`.
+# Cache Salt Keys, which keep the prompt caches of Workspaces apart (ADR 0016).
+# Without them a key is derived from `core.secret_key` or REINHARDT_SECRET_KEY
+# (ADR 0115). A worker does not start without either. Rotate by adding a key
+# version and changing `current`. A Run keeps the version that it began with
+# while that version is configured.
 # [cache_salt]
 # current = 1
 # [[cache_salt.keys]]

@@ -28,17 +28,23 @@ use uuid::Uuid;
 mod activity;
 mod alerts;
 mod billing;
+mod contexts;
 mod demand;
 mod discussion;
 mod engine;
 mod execution;
 mod judgment;
+mod participants;
+pub use participants::{Participant, ParticipantExecution, PublishedArtifact};
+mod scratch;
 mod waits;
 pub use activity::{CountedCall, CountedReply, ToolStep};
 pub use alerts::RunCensus;
 pub use billing::{InferenceRoute, InferenceUsage, Spending};
+pub use contexts::{CONVERSATION, Contexts};
 pub use demand::worker_demand;
 pub use engine::RunDefinition;
+pub use scratch::{CommittedCopy, scratch_fallback};
 
 #[derive(Clone)]
 pub struct WorkspaceState {
@@ -88,7 +94,7 @@ pub struct TaskState {
 	/// When each Run came into the phase that it is in
 	/// ([`note_phase_changes`](WorkspaceState::note_phase_changes)).
 	pub run_phase_changed_at: BTreeMap<RunId, DateTime<Utc>>,
-	pub contexts: BTreeMap<RunId, Value>,
+	pub contexts: Contexts,
 	pub inboxes: BTreeMap<RunId, RunInbox>,
 	pub wait_keys: BTreeMap<RunId, String>,
 	pub wait_inputs: BTreeMap<RunId, Value>,
@@ -249,7 +255,7 @@ impl WorkspaceState {
 			specialists: BTreeMap::new(),
 			runs: BTreeMap::new(),
 			run_phase_changed_at: BTreeMap::new(),
-			contexts: BTreeMap::new(),
+			contexts: Contexts::default(),
 			inboxes: BTreeMap::new(),
 			wait_keys: BTreeMap::new(),
 			wait_inputs: BTreeMap::new(),
@@ -300,8 +306,10 @@ impl TaskState {
 	fn insert_run(&mut self, mut run: TaskRun) {
 		run.is_task_local_specialist =
 			run.role_kind == RunKind::Participant && self.specialists.contains_key(&run.agent());
-		self.inboxes
-			.insert(run.id, RunInbox::new(run.workspace_id, run.task_id, run.id));
+		self.inboxes.insert(
+			run.id,
+			RunInbox::new(run.workspace_id, run.task_id, run.id).joined_at(self.last_task_seq()),
+		);
 		self.runs.insert(run.id, run);
 	}
 	pub fn outcome(&self) -> Option<Outcome> {

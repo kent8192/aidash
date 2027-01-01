@@ -90,7 +90,8 @@ export type GraphCopy = {
   >;
   posted: Record<BoardEntryKind | "plain", (author: string) => string>;
   repliedTo: (author: string, other: string) => string;
-  noticed: (run: string) => string;
+  directed: (author: string, run: string) => string;
+  peerWait: (run: string, target: string) => string;
   readSource: (run: string, artifact: string) => string;
   claimed: (run: string, work: string) => string;
   released: (run: string, work: string) => string;
@@ -114,7 +115,6 @@ export type GraphCopy = {
     | "left"
     | "posted"
     | "replied"
-    | "noticed"
     | "read"
     | "claimed"
     | "released"
@@ -291,7 +291,9 @@ export const graphCopy = localized<GraphCopy>(
       goal_revised: (author) => `${author} announced a Goal revision`,
     },
     repliedTo: (author, other) => `${author} replied to ${other}`,
-    noticed: (run) => `${run} acknowledged a notice`,
+    directed: (author, run) => `${author} messaged ${run}`,
+    peerWait: (run, target) =>
+      `${run} started a Peer Wait${target && " for " + target}`,
     readSource: (run, artifact) => `${run} read ${artifact}`,
     claimed: (run, work) => `${run} claimed ${work}`,
     released: (run, work) => `${run} released ${work}`,
@@ -318,7 +320,6 @@ export const graphCopy = localized<GraphCopy>(
       left: "exited",
       posted: "posted",
       replied: "replied",
-      noticed: "read notice",
       read: "read",
       claimed: "claimed",
       released: "released",
@@ -491,7 +492,9 @@ export const graphCopy = localized<GraphCopy>(
       goal_revised: (author) => `${author} がゴール改訂を通知`,
     },
     repliedTo: (author, other) => `${author} が ${other} に返信`,
-    noticed: (run) => `${run} が通知を受信`,
+    directed: (author, run) => `${author} が ${run} に送信`,
+    peerWait: (run, target) =>
+      `${run} が${target && " " + target + " の"}待機を開始`,
     readSource: (run, artifact) => `${run} が ${artifact} を参照`,
     claimed: (run, work) => `${run} が ${work} をロック`,
     released: (run, work) => `${run} が ${work} を解放`,
@@ -515,7 +518,6 @@ export const graphCopy = localized<GraphCopy>(
       left: "終了",
       posted: "投稿",
       replied: "返信",
-      noticed: "通知確認",
       read: "参照",
       claimed: "ロック",
       released: "解放",

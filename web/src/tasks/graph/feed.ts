@@ -7,12 +7,15 @@ import type {
   Message,
   RunActivityItem,
   TaskStreamState,
+  TaskNoticeItem,
   TaskTimeline,
 } from "../../api/types.ts";
+import { isNotice, mergeNotices } from "../notices.ts";
 import { isJsonObject, parseJson } from "../../json.ts";
 
 /** What the stream of a Task tells, one thing at a time. */
 export type News =
+  | { event: "notice"; data: TaskNoticeItem }
   | { event: "message"; data: Message }
   | { event: "activity"; data: RunActivityItem }
   | { event: "state"; data: TaskStreamState };
@@ -26,6 +29,8 @@ const events = [
 /** One event of the stream; `null` for one that this version does not know. */
 export const newsOf = ({ event, data }: StreamEvent): News | null => {
   const value = parseJson(data);
+  if (event === "notice")
+    return isNotice(value) ? { event, data: value } : null;
   return events.some((known) => known === event) && isJsonObject(value)
     ? // The fields are the server's word, as in every other answer of its API.
       ({ event, data: value } as unknown as News)
@@ -35,12 +40,19 @@ export const newsOf = ({ event, data }: StreamEvent): News | null => {
 /** Whether something changed that the stream itself does not carry. */
 export const asksToRead = ({ event, data }: News): boolean => {
   switch (event) {
+    case "notice":
     case "state":
       return true;
     case "activity":
-      return data.activity_kind === "coordination_call";
+      return (
+        data.activity_kind === "coordination_call" ||
+        data.activity_kind === "notice_delivered"
+      );
     case "message":
       return (
+        !!data.recipient_run_ids?.length ||
+        !!data.reply_to_id ||
+        data.priority === "urgent" ||
         data.board_kind === "claim" ||
         data.board_kind === "candidate_submitted" ||
         data.board_kind === "judge_defect" ||
@@ -50,7 +62,11 @@ export const asksToRead = ({ event, data }: News): boolean => {
 };
 
 /** What the stream told since the timeline was read. */
-type Fresh = { messages: Message[]; activities: RunActivityItem[] };
+type Fresh = {
+  notices?: TaskNoticeItem[];
+  messages: Message[];
+  activities: RunActivityItem[];
+};
 export const nothingFresh: Fresh = { messages: [], activities: [] };
 
 /** Keeps the news, and forgets those that the timeline has by now. */
@@ -59,16 +75,39 @@ export const keepNews = (
   news: readonly News[],
   timeline: TaskTimeline | undefined,
 ): Fresh => {
+  const incoming = news.flatMap((item) =>
+    item.event === "notice" ? [item.data] : [],
+  );
+  const readNotices = new Map(
+    mergeNotices(timeline?.task?.notices, timeline?.notices).map((row) => [
+      row.id,
+      row,
+    ]),
+  );
+  const notices = mergeNotices(fresh.notices, incoming).filter((row) => {
+    const known = readNotices.get(row.id);
+    return (
+      !known ||
+      (row.presented_at && !known.presented_at) ||
+      (row.delivery_state === "presented" &&
+        known.delivery_state === "pending") ||
+      (row.interrupted_at && !known.interrupted_at) ||
+      (row.delivery_state === "downgraded" &&
+        known.delivery_state !== "downgraded")
+    );
+  });
+  const updates = notices.length ? { notices } : {};
   const messages = [...fresh.messages];
   const activities = [...fresh.activities];
   for (const { event, data } of news) {
     if (event === "message") messages.push(data);
     if (event === "activity") activities.push(data);
   }
-  if (!timeline) return { messages, activities };
+  if (!timeline) return { messages, activities, ...updates };
   const known = new Set(timeline.messages.map(({ id }) => id));
   const rows = new Map(timeline.activities.map((row) => [row.id, row]));
   return {
+    ...updates,
     messages: messages.filter(({ id }) => !known.has(id)),
     activities: activities.filter((row) => {
       const read = rows.get(row.id);
@@ -85,7 +124,11 @@ export const withNews = (
   timeline: TaskTimeline,
   fresh: Fresh,
 ): TaskTimeline => {
-  if (fresh.messages.length + fresh.activities.length === 0) return timeline;
+  if (
+    !fresh.notices?.length &&
+    fresh.messages.length + fresh.activities.length === 0
+  )
+    return timeline;
   const messages = new Map(timeline.messages.map((entry) => [entry.id, entry]));
   for (const message of fresh.messages) messages.set(message.id, message);
   const activities = new Map(timeline.activities.map((row) => [row.id, row]));
@@ -95,6 +138,9 @@ export const withNews = (
   }
   return {
     ...timeline,
+    ...(fresh.notices?.length && {
+      notices: mergeNotices(timeline.notices, fresh.notices),
+    }),
     messages: [...messages.values()],
     activities: [...activities.values()],
   };

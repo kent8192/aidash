@@ -3,6 +3,7 @@
 use crate::{
 	Store,
 	database::test_root,
+	models::TaskRuns,
 	testing::{connect, hire, in_tenant, tenant_of, workspace},
 };
 use aidash_application::{
@@ -39,6 +40,8 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use uuid::Uuid;
 
+mod coordination;
+
 async fn change<T: Send + 'static>(
 	db: &Store,
 	outside: &mut OutsideTx,
@@ -49,7 +52,16 @@ async fn change<T: Send + 'static>(
 }
 
 async fn start(db: &Store, outside: &mut OutsideTx, ws: WorkspaceId) -> RunAuthority {
-	let agent = hire(db, outside, ws, "reader", "Read the receipt.").await;
+	start_named(db, outside, ws, "reader").await
+}
+
+async fn start_named(
+	db: &Store,
+	outside: &mut OutsideTx,
+	ws: WorkspaceId,
+	name: &str,
+) -> RunAuthority {
+	let agent = hire(db, outside, ws, name, "Read the receipt.").await;
 	change(db, outside, ws, |s, now| {
 		let requester = s.tenant.owner_identity_id;
 		let new = NewTask {
@@ -707,23 +719,35 @@ async fn a_released_wait_preserves_input_and_presents_the_question_once() {
 		let first = start(&db, outside, ws).await;
 		let (task, run) = (first.task_id, first.run_id);
 		let files = json!({"files":[{"id":Uuid::new_v4(),"version":1,"path":"receipt.txt"}]});
-		let prompt = change(&db, outside, ws, |s, now| {
+		let (prompt, open) = change(&db, outside, ws, |s, now| {
 			let saved = s.task_mut(task)?;
 			saved.duty_input = Some(files.clone());
 			saved.contexts.insert(run, json!({"offset":19}));
 			s.leave(first, Leave::Wait(WaitReason::HumanQuestion), now)?;
-			s.post_person(
+			let question = |recipients, body: &str| NewMessage {
+				recipient_run_ids: recipients,
+				priority: Default::default(),
+				reason: None,
+				task_seq: 0,
+				id: Uuid::new_v4().into(),
+				reply_to: None,
+				board_kind: Some(BoardEntryKind::Question),
+				body: body.into(),
+				artifact_refs: vec![],
+			};
+			let directed = s.post_person(
 				person,
 				task,
-				NewMessage {
-					id: Uuid::new_v4().into(),
-					reply_to: None,
-					board_kind: Some(BoardEntryKind::Question),
-					body: "Who signed the receipt?".into(),
-					artifact_refs: vec![],
-				},
+				question(vec![run], "Who signed the receipt?"),
 				now,
-			)
+			)?;
+			let open = s.post_person(
+				person,
+				task,
+				question(Vec::new(), "Who can check the date?"),
+				now,
+			)?;
+			Ok((directed, open))
 		})
 		.await;
 		change(&db, outside, ws, |s, now| {
@@ -743,13 +767,20 @@ async fn a_released_wait_preserves_input_and_presents_the_question_once() {
 			);
 			let turn = s.turn(next, now)?.unwrap();
 			assert_eq!(turn.notices.len(), 1);
-			assert_eq!(turn.board.unwrap().latest, [prompt.id]);
+			assert_eq!(turn.notices[0].kind.message_id(), Some(prompt.id));
+			let board = turn.board.unwrap();
+			assert_eq!(board.latest, [open.id]);
+			assert_eq!(board.latest_question_ids, [open.id]);
 			Ok(next)
 		})
 		.await;
 		change(&db, outside, ws, |s, now| {
 			assert!(s.task(task)?.released_waits.is_empty());
 			assert!(s.task(task)?.wait_inputs.is_empty());
+			let inbox = &s.task(task)?.inboxes[&run];
+			assert_eq!(inbox.open_question_summarized_seq, open.task_seq);
+			assert_eq!(inbox.contiguous_task_seq, open.task_seq);
+			assert_eq!(inbox.presented.len(), 1);
 			assert!(s.turn(second, now)?.is_none());
 			Ok(())
 		})
@@ -913,6 +944,36 @@ async fn deferred_dreaming_survives_outcome_delivery_and_starts_once_a_model_rec
 		.await;
 		assert_eq!(wanted(&db, outside, ws).await, ActionableUnits::NONE);
 		assert!(next(&db, outside, ws).await.is_none(), "it learns once");
+	})
+	.await;
+}
+
+/// The Graph View asks for these again and again, so they come without the rest of the row.
+/// `a_file_and_the_whole_story_of_a_task_come_back_as_the_client_reads_them` has a past claim.
+#[tokio::test]
+async fn the_times_and_past_claims_of_runs_are_read_by_themselves() {
+	let (_fixture, db, ws, _) = workspace().await;
+	test_root(async |outside| {
+		let first = start(&db, outside, ws).await;
+		let task = first.task_id;
+		let (rows, past, changed, nobody) = db
+			.workspace_tx(outside, ws, async |tx| {
+				let past = super::past(tx, ws.get(), task.get()).await?;
+				let rows = TaskRuns::rows(tx, ws.get()).await?;
+				let changed = super::last_change(tx, ws.get(), task.get()).await?;
+				let nobody = super::last_change(tx, ws.get(), Uuid::new_v4()).await?;
+				Ok((rows, past, changed, nobody))
+			})
+			.await
+			.unwrap();
+		assert_eq!(past.len(), rows.len());
+		for row in &rows {
+			let known = past.iter().find(|past| past.run == row.id).unwrap();
+			assert_eq!(known.times, (row.created_at, row.phase_changed_at));
+			assert!(known.claims.is_empty());
+		}
+		assert_eq!(changed, rows.iter().map(|row| row.updated_at).max());
+		assert_eq!(nobody, None);
 	})
 	.await;
 }

@@ -89,6 +89,7 @@ fn words_before_an_appended_notice_are_quoted() {
 }.into())]
 #[case::task(mention(a_run(), "Look at page 2.").into())]
 #[case::board(BoardSummary {
+		latest_question_ids:vec![],
 	by_kind: BTreeMap::from([(BoardEntryKind::Finding, 2)]),
 	latest: vec![MessageId::new(Uuid::from_u128(4))],
 }.into())]
@@ -136,12 +137,14 @@ fn a_restored_scratch_space_states_its_gap(#[case] gap: bool, #[case] words: &st
 #[rstest]
 fn a_turn_notice_puts_each_part_under_its_own_heading() {
 	let turn = TurnNotice {
-		notices: vec![Notice {
-			id: NoticeId::new(Uuid::from_u128(5)),
-			kind: mention(a_run(), "Look at page 2."),
-			created_at: DateTime::UNIX_EPOCH,
-		}],
+		urgent_indicator: None,
+		notices: vec![Notice::new(
+			NoticeId::new(Uuid::from_u128(5)),
+			mention(a_run(), "Look at page 2."),
+			DateTime::UNIX_EPOCH,
+		)],
 		board: Some(BoardSummary {
+			latest_question_ids: vec![],
 			by_kind: BTreeMap::from([(BoardEntryKind::Finding, 2)]),
 			latest: vec![MessageId::new(Uuid::from_u128(4))],
 		}),

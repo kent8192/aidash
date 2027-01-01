@@ -19,6 +19,7 @@ use aidash_domain::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Duration;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use sqlx::Connection as _;
 use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -1133,4 +1134,373 @@ impl BlobStore for Gate {
 	async fn abort_staged_at(&self, _: OutsideIo<'_>, _: StagedBlob) -> Result<()> {
 		unreachable!("only read")
 	}
+}
+
+/// Regression: the phase came from the transaction that made the change and its time from a later
+/// one, so a Run that a Worker took in between was "ready" since the moment it began to run.
+#[tokio::test]
+async fn a_run_taken_right_after_a_stop_or_a_redo_is_shown_as_of_one_moment() {
+	let (db, store, ws, person) = workspace().await;
+	let api = Api {
+		store: &store,
+		ws,
+		person,
+	};
+	let runs = test_root(async |outside| {
+		let runs = api.start(outside).await;
+		let waiting = runs[2];
+		store
+			.transact(outside, ws, move |state, now| {
+				state.leave(waiting, aidash_domain::task::Leave::Yield, now)
+			})
+			.await
+			.unwrap();
+		runs
+	})
+	.await;
+	// From now on a Worker takes every Run that is ready before anybody can read what a change left.
+	// The trigger runs in the transaction of that change, under the Workspace lock that it holds.
+	let mut owner = sqlx::PgConnection::connect(&db.owner_url).await.unwrap();
+	sqlx::raw_sql(
+		"CREATE FUNCTION public.test_take_runs() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			UPDATE public.task_runs SET phase = 'running',
+				execution_generation = execution_generation + 1,
+				lease_holder_worker_id = 'rival', lease_expires_at = now() + interval '1 hour',
+				phase_changed_at = clock_timestamp()
+			WHERE workspace_id = NEW.workspace_id AND phase = 'ready';
+			RETURN NULL;
+		END $$;
+		CREATE CONSTRAINT TRIGGER test_take_runs AFTER INSERT OR UPDATE ON public.task_runs
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.phase IN ('ready', 'stopped'))
+			EXECUTE FUNCTION public.test_take_runs();",
+	)
+	.execute(&mut owner)
+	.await
+	.unwrap();
+	let task = runs[0].task_id;
+	test_root(async |outside| {
+		for (run, action) in [(runs[1], "stop"), (runs[0], "redo")] {
+			let route = format!("tasks/{task}/runs/{}/{action}", run.run_id);
+			let reply = api.json(outside, None, &route, Some(json!({}))).await;
+			let shown = if action == "redo" {
+				&reply["task"]
+			} else {
+				&reply
+			};
+			let now = api
+				.json(outside, None, &format!("tasks/{task}"), None)
+				.await;
+			assert_eq!(shown, &now, "{action}");
+			let phases = shown["runs"].as_array().unwrap().iter();
+			let taken = phases.filter(|run| run["phase"] == "running").count();
+			assert_eq!(taken, 2, "{action}");
+		}
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn addressed_messages_and_shared_notices_survive_reloading_the_timeline() {
+	use crate::api_schema::conformance::conforms;
+	use aidash_domain::{PeerWait, PeerWaitCondition};
+	let (_fixture, store, ws, person) = workspace().await;
+	let api = Api {
+		store: &store,
+		ws,
+		person,
+	};
+	test_root(async |outside| {
+		let runs = api.start(outside).await;
+		let (sender, recipient, waiter) = (runs[0], runs[1], runs[2]);
+		let id = sender.task_id;
+		let task = format!("tasks/{id}");
+		let path = format!("{task}/messages");
+		let urgent = |body: &str| {
+			json!({
+				"body": body, "recipient_run_ids":[recipient.run_id],
+				"priority":"urgent", "reason":"duplicate_work"
+			})
+		};
+		let post = urgent("Already done");
+		conforms("NewMessage", &post);
+		let first = api.json(outside, Some(sender), &path, Some(post)).await;
+		conforms("Message", &first);
+		assert_eq!(first["recipient_run_ids"], json!([recipient.run_id]));
+		assert_eq!(first["priority"], "urgent");
+		assert_eq!(first["reason"], "duplicate_work");
+		assert_eq!(first["task_seq"], 1);
+		for body in [
+			json!({"body":"No reason", "priority":"urgent", "recipient_run_ids":[recipient.run_id]}),
+			json!({"body":"All", "priority":"urgent", "reason":"duplicate_work"}),
+			json!({"body":"Two", "priority":"urgent", "reason":"duplicate_work",
+				"recipient_run_ids":[recipient.run_id, waiter.run_id]}),
+			json!({"body":"Self", "recipient_run_ids":[sender.run_id]}),
+			json!({"body":"Unknown", "recipient_run_ids":[Uuid::new_v4()]}),
+			json!({"body":"Typo", "recipients":[recipient.run_id]}),
+		] {
+			let error = api
+				.request(outside, Some(sender), &path, Some(body))
+				.await
+				.err()
+				.unwrap();
+			assert_eq!(
+				error.http_response().status,
+				StatusCode::UNPROCESSABLE_ENTITY
+			);
+		}
+		store
+			.transact_task(outside, ws, id, |s, now| {
+				let notice = s.next_urgent(recipient, now)?.unwrap();
+				assert!(s.note_urgent_interruption(recipient, notice.id, now)?);
+				s.turn(recipient, now)?;
+				Ok(())
+			})
+			.await
+			.unwrap();
+		let second = api
+			.json(
+				outside,
+				Some(sender),
+				&path,
+				Some(urgent("Check another source")),
+			)
+			.await;
+		let broadcast = api
+			.json(
+				outside,
+				None,
+				&path,
+				Some(json!({"body":"Pause", "priority":"urgent"})),
+			)
+			.await;
+		api.json(
+			outside,
+			None,
+			&format!("{task}/goal"),
+			Some(json!({"text":"Check both sources","expected_revision":1})),
+		)
+		.await;
+		store
+			.transact_task(outside, ws, id, |s, now| {
+				let goal = s.task(id)?.messages.last().unwrap().clone();
+				s.presented_messages(sender, &[goal], now)?;
+				s.turn(waiter, now)?;
+				s.peer_wait(
+					waiter,
+					PeerWait {
+						any_of: vec![PeerWaitCondition::Elapsed { seconds: 120 }],
+						timeout_seconds: Some(300),
+					},
+					now,
+				)?;
+				Ok(())
+			})
+			.await
+			.unwrap();
+		let detail = api.json(outside, None, &task, None).await;
+		let timeline = api
+			.json(outside, None, &format!("{task}/timeline"), None)
+			.await;
+		conforms("TaskDetail", &detail);
+		conforms("TaskTimeline", &timeline);
+		let runs = detail["runs"].as_array().unwrap();
+		conforms("TaskRun[]", &detail["runs"]);
+		assert_eq!(
+			runs.iter()
+				.filter(|r| r.get("peer_wait") == Some(&Value::Null))
+				.count(),
+			2
+		);
+		let waiting = runs
+			.iter()
+			.find(|r| r["id"] == json!(waiter.run_id))
+			.unwrap();
+		assert_eq!(waiting["wait_reason"], "peer");
+		assert_eq!(waiting["wait_detail"], "peer_wait");
+		conforms("PeerWaitRegistration", &waiting["peer_wait"]);
+		assert_eq!(
+			waiting["peer_wait"]["any_of"][0],
+			json!({"kind":"elapsed","seconds":120})
+		);
+		assert_eq!(timeline["task"]["runs"], detail["runs"]);
+		assert_eq!(timeline["task"]["notices"], detail["notices"]);
+		assert_eq!(timeline["notices"], detail["notices"]);
+		conforms("TaskNoticeItem[]", &detail["notices"]);
+		let notices = detail["notices"].as_array().unwrap();
+		assert_eq!(notices.len(), 8);
+		let directed = notices
+			.iter()
+			.find(|n| n["message_id"] == first["id"])
+			.unwrap();
+		assert_eq!(directed["run_id"], json!(recipient.run_id));
+		assert_eq!(directed["kind"], "mention");
+		assert_eq!(directed["delivery_state"], "presented");
+		assert!(directed["interrupted_at"].is_string() && directed["presented_at"].is_string());
+		let limited = notices
+			.iter()
+			.find(|n| n["message_id"] == second["id"])
+			.unwrap();
+		assert_eq!(limited["delivery_state"], "downgraded");
+		assert_eq!(limited["priority"], "high");
+		for run in [sender, recipient, waiter] {
+			let shared: Vec<_> = notices
+				.iter()
+				.filter(|n| {
+					n["run_id"] == json!(run.run_id)
+						&& n["priority"] == "urgent"
+						&& n["message_id"] != first["id"]
+				})
+				.collect();
+			assert_eq!(shared.len(), 2);
+			assert_eq!(shared[0]["message_id"], broadcast["id"]);
+			assert_eq!(shared[0]["kind"], "broadcast");
+			assert_eq!(shared[1]["kind"], "goal_revised");
+			let broadcast_state = if run == waiter {
+				"presented"
+			} else {
+				"pending"
+			};
+			assert_eq!(shared[0]["delivery_state"], broadcast_state);
+			let goal_state = if run == recipient {
+				"pending"
+			} else {
+				"presented"
+			};
+			assert_eq!(shared[1]["delivery_state"], goal_state);
+			if run == sender {
+				assert!(shared[1]["presented_at"].is_string());
+			}
+		}
+		api.json(
+			outside,
+			None,
+			&format!("{task}/runs/{}/stop", recipient.run_id),
+			Some(json!({})),
+		)
+		.await;
+		let left = api
+			.request(outside, Some(sender), &path, Some(urgent("Again")))
+			.await
+			.err()
+			.unwrap();
+		assert!(left.to_string().contains("has left"), "{left}");
+		assert_eq!(
+			left.http_response().status,
+			StatusCode::UNPROCESSABLE_ENTITY
+		);
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn monitoring_counts_each_recipient_once_and_only_times_presentations() {
+	use aidash_domain::{
+		PeerWait, PeerWaitCondition,
+		run_activity::{NewActivity, RunActivityKind},
+	};
+	let (_fixture, store, ws, person) = workspace().await;
+	let api = Api {
+		store: &store,
+		ws,
+		person,
+	};
+	test_root(async |outside| {
+		let peers = api.start(outside).await;
+		let (blocked, waiter, other) = (peers[0], peers[1], peers[2]);
+		let task = blocked.task_id;
+		let empty = api.json(outside, None, "monitoring", None).await;
+		assert_eq!(
+			empty["notice_delivery"],
+			json!({
+				"p50_ms":null,"p95_ms":null,"interruptions":0,"downgraded":0,
+				"deferred":0,"peer_waiting_runs":0
+			})
+		);
+		store
+			.transact_task(outside, ws, task, |s, now| {
+				s.peer_wait(
+					waiter,
+					PeerWait {
+						any_of: vec![PeerWaitCondition::Elapsed { seconds: 200 }],
+						timeout_seconds: Some(300),
+					},
+					now,
+				)?;
+				let since = now - Duration::minutes(7);
+				s.task_mut(task)?
+					.runs
+					.get_mut(&blocked.run_id)
+					.unwrap()
+					.last_progress_at = since;
+				s.post_person(
+					person,
+					task,
+					NewMessage {
+						id: Uuid::new_v4().into(),
+						recipient_run_ids: vec![blocked.run_id],
+						priority: NoticePriority::High,
+						reason: None,
+						task_seq: 0,
+						reply_to: None,
+						board_kind: None,
+						body: "Still waiting".into(),
+						artifact_refs: vec![],
+					},
+					since,
+				)?;
+				s.task_mut(task)?.keep(
+					other.run_id,
+					"acp",
+					&json!({"open":{"deferred_urgent_count":3}}),
+				)?;
+				let id = Uuid::new_v4();
+				for (run, notice, age, state, interrupted, latency) in [
+					(blocked, id, 5, "pending", true, 1),
+					(blocked, id, 4, "presented", true, 40),
+					(other, id, 3, "downgraded", false, 80),
+					(other, Uuid::new_v4(), 2, "presented", false, 150),
+					(other, Uuid::new_v4(), 1, "pending", true, 300),
+					(other, Uuid::new_v4(), 60, "downgraded", true, 900),
+				] {
+					let at = now - Duration::minutes(age);
+					let shown = (state != "pending").then_some(at);
+					let payload = json!({
+						"notice_id":notice, "delivery_state":state,"latency_ms":latency,
+						"presented_at":shown, "interrupted":interrupted
+					});
+					s.record_activity(
+						task,
+						run.run_id,
+						NewActivity {
+							kind: RunActivityKind::NoticeDelivered,
+							label: "mention".into(),
+							status: None,
+							started_at: at,
+							finished_at: Some(at),
+							usage: Default::default(),
+							payload: payload.as_object().unwrap().clone(),
+						},
+					)?;
+				}
+				Ok(())
+			})
+			.await
+			.unwrap();
+		let data = api
+			.json(outside, None, "monitoring?window_minutes=15", None)
+			.await;
+		crate::api_schema::conformance::conforms("WorkspaceMonitoring", &data);
+		assert_eq!(
+			data["notice_delivery"],
+			json!({
+				"p50_ms":80,"p95_ms":150,"interruptions":2,"downgraded":1,
+				"deferred":3,"peer_waiting_runs":1
+			})
+		);
+		assert!(data["alerts"].as_array().unwrap().iter().any(|a| a["kind"]
+			== "notice_delivery_blocked"
+			&& a["run_id"] == json!(blocked.run_id)));
+	})
+	.await;
 }

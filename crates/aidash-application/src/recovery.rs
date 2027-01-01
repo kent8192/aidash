@@ -18,6 +18,12 @@ pub struct ProviderThrottle {
 	pub reason: String,
 }
 
+/// A failure from before the adapter sent its request, of a kind that can also
+/// follow one. The provider has done no work for the call.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct BeforeProviderDispatch(pub crate::Error);
+
 pub use aidash_domain::outages::DependencyWait;
 
 /// The shared provider gate parked this attempt before entering the adapter.

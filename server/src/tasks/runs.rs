@@ -24,17 +24,16 @@ pub(super) async fn act(
 	require_person(actor)?;
 	let (person, body) = (actor.person, req.json()?);
 	let mut view = store
-		.transact(outside, ws, move |state, now| match action {
+		.transact_task(outside, ws, task, move |state, now| match action {
 			["stop"] => {
 				let Nothing {} = serde_json::from_value(body)?;
 				state.stop_run(task, run, person, now)?;
-				Ok(json!({"task": timeline::detail(state, task, now)?}))
+				Ok(Value::Null)
 			}
 			["redo"] => {
 				let Nothing {} = serde_json::from_value(body)?;
 				let new = state.redo_run(task, run, person, now)?;
 				Ok(json!({
-					"task": timeline::detail(state, task, now)?,
 					"stopped_run_id": run,
 					"new_run_id": new,
 				}))
@@ -48,11 +47,11 @@ pub(super) async fn act(
 		})
 		.await
 		.map_err(semantic)?;
-	if !view["task"].is_null() {
-		timeline::date(store, outside, ws, task, &mut view["task"]).await?;
-	}
+	// Another change can come right after this one, so the Task is read as a whole from then on.
 	match action {
-		["stop"] => Reply::json(view["task"].take()),
-		_ => Reply::json(view),
+		["stop"] => view = timeline::now(store, outside, actor, ws, task).await?,
+		["redo"] => view["task"] = timeline::now(store, outside, actor, ws, task).await?,
+		_ => {}
 	}
+	Reply::json(view)
 }

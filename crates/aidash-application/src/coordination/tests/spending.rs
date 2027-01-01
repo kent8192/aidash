@@ -67,7 +67,7 @@ fn a_sum_tells_known_costs_from_unknown_ones_and_from_what_a_plan_covers() {
 	// The turn of an External Agent and the one request that it made of its model.
 	call(Payment::PerRequest, Some(None));
 	call(Payment::Metered, Some(Some(30)));
-	ws.mark_unknown(lost).unwrap();
+	ws.mark_unknown(lost, NOW).unwrap();
 	assert!(ws.release_unsent(unsent, NOW).unwrap());
 
 	let expected = Spending {

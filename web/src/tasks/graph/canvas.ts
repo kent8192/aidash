@@ -1,4 +1,5 @@
 import {
+  bisectRight,
   drag,
   easeCubicOut,
   mean,
@@ -375,6 +376,16 @@ export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
         if (hub !== now) drawHub(select(element), said, busy / present || 0);
         hub = now;
       }
+      const member = figure.members[0];
+      const times =
+        member.kind === "run" && !figure.crowd
+          ? member.interruptions
+          : undefined;
+      const interruption = times?.[bisectRight(times, at) - 1];
+      const interrupted =
+        shown.has("board") &&
+        interruption !== undefined &&
+        at - interruption <= glow;
       const isPicked = near.picked === figure.id;
       const classes = [
         "figure",
@@ -382,6 +393,7 @@ export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
         entered ? stateOf(look) : "ghost",
         entered && at - figure.born <= glow && figure.id !== TASK && "fresh",
         near.figures.has(figure.id) && "near",
+        interrupted && "interrupted",
         isPicked && "picked",
       ]
         .filter(Boolean)
@@ -399,7 +411,9 @@ export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
       element.setAttribute("aria-pressed", String(isPicked));
       element.setAttribute(
         "aria-label",
-        [name, said].filter(Boolean).join(", "),
+        [name, said, interrupted && words.interrupted]
+          .filter(Boolean)
+          .join(", "),
       );
       const group = select<SVGGElement, unknown>(element);
       group.select(".number").text(number);
@@ -685,6 +699,8 @@ const nearOf = (
 
 /** Whether what happened last on a link is still true. */
 const lasts = (event: StoryEvent, story: Story, at: number): boolean => {
+  if (event.verb === "peer_wait")
+    return event.until === null || at < event.until;
   if (event.verb === "claimed") return at < event.grant.until;
   if (event.verb !== "asked" && event.verb !== "needs_consent") return false;
   const node = story.node.get(event.to);

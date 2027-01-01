@@ -42,8 +42,13 @@ export const threadOf = (
         from - SOON <= event.at &&
         event.at <= (until ?? Infinity) + SOON,
     );
+  const posted = new Set<string>();
   const said = events.flatMap((event): ThreadEntry[] => {
     if (event.from !== id || event.at > at) return [];
+    if (event.verb === "posted") {
+      if (posted.has(event.message.id)) return [];
+      posted.add(event.message.id);
+    }
     const entry = {
       id: event.id,
       from: event.at,

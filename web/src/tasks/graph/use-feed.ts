@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../../api/client";
 import { queries } from "../../api/queries";
 import { useWorkspace } from "../../workspaces/context";
+import { mergeNotices } from "../notices";
 import { useTask } from "../context";
 import {
   asksToRead,
@@ -86,10 +87,19 @@ export const useFeed = () => {
   }, [client, open, workspace.id, task.id]);
 
   const { data } = timeline;
-  const records = useMemo(
-    (): Records | undefined =>
-      data && { ...withNews(data, fresh), approvals: approvals ?? [] },
-    [data, fresh, approvals],
-  );
+  const records = useMemo((): Records | undefined => {
+    if (!data) return undefined;
+    const timeline = withNews(data, fresh);
+    const current =
+      Date.parse(task.updated_at) > Date.parse(data.task.updated_at)
+        ? task
+        : data.task;
+    return {
+      ...timeline,
+      task: current,
+      notices: mergeNotices(data.task.notices, task.notices, timeline.notices),
+      approvals: approvals ?? [],
+    };
+  }, [data, fresh, approvals, task]);
   return { timeline, records, streaming };
 };

@@ -333,7 +333,7 @@ pub(super) async fn respond(
 	if req.method == "GET" {
 		return store
 			.look(outside, ws, async |tx, now| {
-				let (state, meta) = crate::store::load_unlocked(tx, ws).await?;
+				let (state, meta) = crate::store::load_to_read(tx, ws).await?;
 				admit(&state, actor, path, req, now)?;
 				show(&state, &meta.resources, path)
 			})

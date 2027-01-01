@@ -1,6 +1,3 @@
-//! Relational projection of a locked Workspace's Tasks. The caller holds the
-//! Workspace lock through load, the application change, and save. Only changed
-//! rows are written. The app's order on reload must not depend on heap order.
 use crate::{Error, Result, models::*};
 use aidash_application::coordination::{TaskState, WorkspaceState};
 use aidash_domain::{
@@ -8,20 +5,39 @@ use aidash_domain::{
 	task::{Goal, GoalText},
 };
 use chrono::{DateTime, Utc};
-use reinhardt::db::orm::AtomicTransaction;
+use reinhardt::db::orm::{AtomicTransaction, Model};
 use std::collections::BTreeMap;
 use uuid::Uuid;
+
+macro_rules! task_rows {
+	($model:ident, $field:ident, $tx:expr, $ws:expr, $only:expr) => {{
+		let mut rows = $model::objects().filter($model::field_workspace_id().eq($ws));
+		if let Some(id) = $only {
+			rows = rows.filter($model::$field().eq(id.get()));
+		}
+		rows.all_with_executor($tx).await?
+	}};
+}
 
 mod discussion;
 mod effects;
 mod judgment;
 mod runs;
+pub(crate) mod signals;
 mod steps;
-pub(crate) use runs::past_claims;
+pub(crate) mod stream;
+pub(crate) use runs::{last_change, past, run_from_row};
 pub(crate) use steps::content_of;
 
 #[cfg(test)]
 mod tests;
+
+/// Whether to read what each Run said to its model so far, which can be megabytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Conversations {
+	Loaded,
+	LeftOut,
+}
 
 type Tx = AtomicTransaction;
 type Time = DateTime<Utc>;
@@ -32,6 +48,7 @@ pub(crate) struct Metadata {
 	run_times: BTreeMap<RunId, (Time, Time)>,
 	help_ids: BTreeMap<TaskId, Vec<Uuid>>,
 	ended: BTreeMap<TaskId, Time>,
+	stream: BTreeMap<TaskId, i64>,
 	past_claims: BTreeMap<RunId, Vec<WorkClaim>>,
 	/// The limits of new Tasks whose Duty has one of its own.
 	pub(crate) concurrency: BTreeMap<TaskId, u16>,
@@ -46,74 +63,86 @@ fn number<T: TryFrom<U>, U>(n: U) -> Result<T> {
 		.map_err(|_| Error::Invalid("Value outside the supported range".into()))
 }
 
-pub(crate) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<Metadata> {
+pub(crate) fn insert_task(state: &mut WorkspaceState, row: Tasks) -> Result<()> {
+	let id = TaskId::from(row.id);
+	let task = Task {
+		id,
+		workspace_id: row.workspace_id.into(),
+		requester_identity_id: row.requester_identity_id.into(),
+		title: row.title,
+		status: row.status.parse()?,
+		current_goal_revision: row.current_goal_revision.try_into()?,
+		initial_participants: number(row.initial_participants)?,
+		max_concurrency: number(row.max_concurrency)?,
+		max_judgment_attempts: number(row.max_judgment_attempts)?,
+		started_judgment_attempts: number(row.started_judgment_attempts)?,
+		max_all_retired_review_rounds: number(row.max_all_retired_review_rounds)?,
+		all_retired_review_rounds: number(row.all_retired_review_rounds)?,
+		deliverable_candidate_id: row.deliverable_candidate_id.map(Into::into),
+		duty_event_id: row.duty_event_id.map(Into::into),
+		created_at: row.created_at,
+		updated_at: row.updated_at,
+	};
+	state.tasks.insert(
+		id,
+		TaskState {
+			task,
+			goals: Vec::new(),
+			agents: Vec::new(),
+			available: Default::default(),
+			specialists: BTreeMap::new(),
+			runs: BTreeMap::new(),
+			contexts: Default::default(),
+			inboxes: BTreeMap::new(),
+			wait_keys: BTreeMap::new(),
+			wait_inputs: BTreeMap::new(),
+			retry_waits: BTreeMap::new(),
+			operation_waits: BTreeMap::new(),
+			released_waits: Default::default(),
+			grants: Vec::new(),
+			help: Vec::new(),
+			claims: Vec::new(),
+			renewals: Vec::new(),
+			operations: Vec::new(),
+			consents: Vec::new(),
+			messages: Vec::new(),
+			artifacts: Vec::new(),
+			withdrawn: Default::default(),
+			candidates: Vec::new(),
+			judgments: Vec::new(),
+			duty_input: None,
+			delivered_at: row.outcome_delivered_at,
+			dreaming_pending: false,
+			activities: Vec::new(),
+			activity_contents: Vec::new(),
+			counted_calls: Vec::new(),
+			counted_replies: Vec::new(),
+			run_phase_changed_at: BTreeMap::new(),
+		},
+	);
+	Ok(())
+}
+
+pub(crate) async fn load(
+	tx: &mut Tx,
+	state: &mut WorkspaceState,
+	only: Option<TaskId>,
+	conversations: Conversations,
+) -> Result<Metadata> {
 	let ws = state.workspace.id.get();
 	let mut metadata = Metadata::default();
-	for row in Tasks::rows(tx, ws).await? {
+	for row in task_rows!(Tasks, field_id, tx, ws, only) {
 		let id = TaskId::from(row.id);
 		if let Some(ended) = row.ended_at {
 			metadata.ended.insert(id, ended);
 		}
-		let task = Task {
-			id,
-			workspace_id: row.workspace_id.into(),
-			requester_identity_id: row.requester_identity_id.into(),
-			title: row.title,
-			status: row.status.parse()?,
-			current_goal_revision: row.current_goal_revision.try_into()?,
-			initial_participants: number(row.initial_participants)?,
-			max_concurrency: number(row.max_concurrency)?,
-			max_judgment_attempts: number(row.max_judgment_attempts)?,
-			started_judgment_attempts: number(row.started_judgment_attempts)?,
-			max_all_retired_review_rounds: number(row.max_all_retired_review_rounds)?,
-			all_retired_review_rounds: number(row.all_retired_review_rounds)?,
-			deliverable_candidate_id: row.deliverable_candidate_id.map(Into::into),
-			duty_event_id: row.duty_event_id.map(Into::into),
-			created_at: row.created_at,
-			updated_at: row.updated_at,
-		};
-		state.tasks.insert(
-			id,
-			TaskState {
-				task,
-				goals: Vec::new(),
-				agents: Vec::new(),
-				available: Default::default(),
-				specialists: BTreeMap::new(),
-				runs: BTreeMap::new(),
-				contexts: BTreeMap::new(),
-				inboxes: BTreeMap::new(),
-				wait_keys: BTreeMap::new(),
-				wait_inputs: BTreeMap::new(),
-				retry_waits: BTreeMap::new(),
-				operation_waits: BTreeMap::new(),
-				released_waits: Default::default(),
-				grants: Vec::new(),
-				help: Vec::new(),
-				claims: Vec::new(),
-				renewals: Vec::new(),
-				operations: Vec::new(),
-				consents: Vec::new(),
-				messages: Vec::new(),
-				artifacts: Vec::new(),
-				withdrawn: Default::default(),
-				candidates: Vec::new(),
-				judgments: Vec::new(),
-				duty_input: None,
-				delivered_at: row.outcome_delivered_at,
-				dreaming_pending: false,
-				activities: Vec::new(),
-				activity_contents: Vec::new(),
-				counted_calls: Vec::new(),
-				counted_replies: Vec::new(),
-				run_phase_changed_at: BTreeMap::new(),
-			},
-		);
+		metadata.stream.insert(id, row.stream_seq);
+		insert_task(state, row)?;
 	}
 	if state.tasks.is_empty() {
 		return Ok(metadata);
 	}
-	let mut goals = TaskGoalRevisions::rows(tx, ws).await?;
+	let mut goals = task_rows!(TaskGoalRevisions, field_task_id, tx, ws, only);
 	goals.sort_unstable_by_key(|g| g.goal_revision);
 	for row in goals {
 		state.task_mut(row.task_id.into())?.goals.push(Goal {
@@ -125,16 +154,20 @@ pub(crate) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<Meta
 			created_at: row.created_at,
 		});
 	}
-	runs::load(tx, state, &mut metadata).await?;
-	discussion::load(tx, state).await?;
-	judgment::load(tx, state).await?;
-	effects::load(tx, state).await?;
+	runs::load(tx, state, &mut metadata, only, conversations).await?;
+	if conversations == Conversations::LeftOut {
+		state.leave_out_conversations();
+	}
+	discussion::load(tx, state, only).await?;
+	judgment::load(tx, state, only).await?;
+	effects::load(tx, state, only).await?;
 	Ok(metadata)
 }
 
 fn task_row(s: &TaskState, metadata: &Metadata) -> Result<Tasks> {
 	let task = &s.task;
 	Ok(Tasks {
+		stream_seq: metadata.stream.get(&task.id).copied().unwrap_or_default(),
 		id: task.id.get(),
 		workspace_id: task.workspace_id.get(),
 		requester_identity_id: task.requester_identity_id.get(),
@@ -230,5 +263,6 @@ pub(crate) async fn save(
 		}
 	}
 	steps::forget_deleted_files(tx, before, state).await?;
-	effects::save(tx, before, state, now).await
+	effects::save(tx, before, state, now).await?;
+	Ok(())
 }

@@ -1,5 +1,7 @@
 //! A Run on an External Agent, with a job that follows a script instead of a harness.
 use super::*;
+
+mod notices;
 use crate::{
 	Binding, Invocation, Runtime, Settings, ToolOutcome, Worker, coordination, tests::Storage,
 };
@@ -46,6 +48,7 @@ enum Act {
 	See(Vec<Value>),
 	/// One request of the model through the gateway.
 	Ask(UsageOutcome),
+	Inference(watch::Sender<u64>),
 	End(Value),
 }
 use Act::{Again, Ask, Call as Do, End, Meanwhile, See};
@@ -85,6 +88,7 @@ struct Pod {
 	answers: Mutex<Vec<Result<Answer>>>,
 	cuts: Mutex<Vec<Option<Cut>>>,
 	grants: Mutex<Vec<Result<Grant>>>,
+	cancelled: tokio::sync::Notify,
 	invoked: Mutex<Vec<Invocation>>,
 	reconciled: Mutex<Vec<Invocation>>,
 }
@@ -121,6 +125,31 @@ impl Pod {
 						.await
 						.unwrap();
 					self.cuts.lock().unwrap().push(cut);
+				}
+				Act::Inference(news) => {
+					let attempt = Uuid::new_v4().into();
+					admit_request(outside, &*self.repo, auth, operation, Some(attempt))
+						.await
+						.unwrap();
+					self.repo
+						.transact(outside, auth.workspace_id, |state, now| {
+							state.post_person(
+								state.tenant.owner_identity_id,
+								auth.task_id,
+								notices::addressed(auth, "Change inputs"),
+								now,
+							)?;
+							Ok(())
+						})
+						.await
+						.unwrap();
+					news.send_replace(1);
+					tokio::time::timeout(
+						std::time::Duration::from_millis(250),
+						self.cancelled.notified(),
+					)
+					.await
+					.expect("cancel before polling fallback");
 				}
 				Ask(outcome) => {
 					let attempt = AttemptId::from(Uuid::new_v4());
@@ -190,6 +219,21 @@ impl Runtime for Pod {
 		Ok(ToolOutcome::Returned(AgentResult::Done {
 			data: json!({"sent":true}),
 		}))
+	}
+
+	async fn cancel_turn(
+		&self,
+		_: &mut OutsideTx,
+		auth: RunAuthority,
+		intent: UrgentCancel,
+	) -> Result<bool> {
+		let exchange = Exchange::load(&self.repo.snapshot(), auth)?;
+		let open = exchange.open.unwrap();
+		assert_eq!(Some(intent), open.urgent_cancel);
+		assert_eq!(intent.operation, open.operation);
+		assert_eq!(intent.generation, auth.generation);
+		self.cancelled.notify_one();
+		Ok(true)
 	}
 
 	async fn take_turn(&self, outside: &mut OutsideTx, turn: Turn) -> Result<()> {
@@ -264,6 +308,10 @@ fn visited(now: DateTime<Utc>) -> (WorkspaceState, ScratchSpace, ConnectionId) {
 
 impl Fixture {
 	fn new(script: Vec<Result<Vec<Act>>>) -> Self {
+		Self::with_steps(script, 8)
+	}
+
+	fn with_steps(script: Vec<Result<Vec<Act>>>, steps: u16) -> Self {
 		let now = Utc::now();
 		let (state, space, connection) = visited(now);
 		let owner = state.tenant.owner_identity_id;
@@ -275,6 +323,7 @@ impl Fixture {
 			answers: Mutex::default(),
 			cuts: Mutex::default(),
 			grants: Mutex::default(),
+			cancelled: tokio::sync::Notify::new(),
 			invoked: Mutex::default(),
 			reconciled: Mutex::default(),
 		});
@@ -285,7 +334,7 @@ impl Fixture {
 			Settings {
 				worker_id: "host".into(),
 				lease: LEASE.to_std().unwrap(),
-				steps_per_slot: 8.try_into().unwrap(),
+				steps_per_slot: steps.try_into().unwrap(),
 			},
 			watch::channel(false).1,
 		)
@@ -371,6 +420,10 @@ impl Fixture {
 
 fn question(body: &str) -> NewMessage {
 	NewMessage {
+		recipient_run_ids: vec![],
+		priority: Default::default(),
+		reason: None,
+		task_seq: 0,
 		id: Uuid::new_v4().into(),
 		reply_to: None,
 		board_kind: Some(BoardEntryKind::Question),
@@ -383,7 +436,15 @@ fn question(body: &str) -> NewMessage {
 fn somebody_asks(body: &'static str) -> Act {
 	meanwhile(move |state, auth, now| {
 		let owner = state.tenant.owner_identity_id;
-		state.post_person(owner, auth.task_id, question(body), now)?;
+		state.post_person(
+			owner,
+			auth.task_id,
+			NewMessage {
+				recipient_run_ids: vec![auth.run_id],
+				..question(body)
+			},
+			now,
+		)?;
 		Ok(())
 	})
 }
@@ -470,6 +531,15 @@ async fn unread_notices_go_to_the_same_session_and_those_beside_a_tool_result_do
 	let fx = Fixture::new(vec![
 		Ok(vec![
 			somebody_asks("Which edition?"),
+			meanwhile(|state, auth, now| {
+				state.post_person(
+					state.tenant.owner_identity_id,
+					auth.task_id,
+					question("Any volunteers?"),
+					now,
+				)?;
+				Ok(())
+			}),
 			Do("agent_discover", json!({})),
 			somebody_asks("And which page?"),
 			says("I compared them."),
@@ -676,7 +746,7 @@ async fn a_repeated_call_gets_its_first_answer_and_a_lost_one_is_reconciled_not_
 		somebody_asks("Which edition?"),
 		Do("message_post", post),
 		Again,
-		Do("message_read", json!({})),
+		Do("file_read", json!({})),
 		Again,
 		Do("connection_call", json!({"operation":"notify"})),
 		Again,
@@ -694,7 +764,7 @@ async fn a_repeated_call_gets_its_first_answer_and_a_lost_one_is_reconciled_not_
 			assert!(matches!(answers[5], Err(Error::Unavailable(_))));
 			let invoked = fx.pod.invoked.lock().unwrap();
 			let names: Vec<_> = invoked.iter().map(|i| i.call.name.as_str()).collect();
-			assert_eq!(names, ["message_read", "message_read", "connection_call"]);
+			assert_eq!(names, ["file_read", "file_read", "connection_call"]);
 			assert_eq!(invoked[0].id, invoked[1].id);
 		}
 		// One row for each call that was answered.
@@ -738,6 +808,53 @@ async fn a_repeated_call_gets_its_first_answer_and_a_lost_one_is_reconciled_not_
 		assert_eq!(ask(outside).await.unwrap().result["data"]["sent"], true);
 		assert_eq!(fx.pod.reconciled.lock().unwrap().len(), 1);
 		assert_eq!(fx.pod.invoked.lock().unwrap().len(), 4);
+	})
+	.await;
+}
+
+/// Regression: a former version posted the proposal in a transaction of its own. If the answer was
+/// lost, the repeated call posted it again.
+#[tokio::test]
+async fn a_proposal_that_a_former_version_left_open_is_not_posted_again() {
+	let fx = Fixture::new(vec![]);
+	OutsideTx::test_root(async |outside| {
+		let auth = fx
+			.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				state.acquire(fx.space.task_id, fx.space.run_id, "host", LEASE, now)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
+		let call = Call {
+			call_id: Uuid::new_v4(),
+			name: "goal_propose".into(),
+			arguments: json!({"proposed_text":"Read both editions","reason":"They differ"}),
+		};
+		let receipt = json!({"call_id":call.call_id, "asked_at":fx.now, "answer":null});
+		fx.change(outside, |state, _| {
+			let mut exchange = Exchange::load(state, auth)?;
+			let open = exchange.turn_mut(turn.operation).unwrap();
+			open.receipts.push(serde_json::from_value(receipt)?);
+			exchange.save(state, auth)
+		})
+		.await;
+		fx.repo.set_time(fx.now + Duration::seconds(60));
+		for _ in 0..2 {
+			let answer = call_tool(
+				outside,
+				&*fx.repo,
+				&*fx.pod,
+				auth,
+				turn.operation,
+				call.clone(),
+			)
+			.await
+			.unwrap();
+			assert_eq!(answer.result["status"], "uncertain");
+		}
+		assert!(fx.task().messages.is_empty());
+		assert!(fx.pod.reconciled.lock().unwrap().is_empty());
 	})
 	.await;
 }
@@ -1368,6 +1485,41 @@ async fn each_model_request_is_written_down_and_settled_once() {
 	.await;
 }
 
+/// The reservation of a turn stands for no call of a model, so its end is not that of one.
+#[tokio::test]
+async fn only_the_requests_of_a_turn_that_died_with_its_worker_end_as_calls() {
+	let fx = Fixture::new(vec![]);
+	OutsideTx::test_root(async |outside| {
+		let space = fx.space;
+		let auth = fx
+			.repo
+			.transact(outside, space.workspace_id, move |state, now| {
+				state.acquire(space.task_id, space.run_id, "host", LEASE, now)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
+		let request = AttemptId::from(Uuid::new_v4());
+		admit_request(outside, &*fx.repo, auth, turn.operation, Some(request))
+			.await
+			.unwrap();
+		let lost = fx
+			.repo
+			.transact(outside, space.workspace_id, move |state, now| {
+				state.reconcile_stale_dispatches(now + LEASE)
+			})
+			.await
+			.unwrap();
+		assert_eq!(lost.len(), 2);
+		assert!(lost.contains(&attempt(turn.operation)));
+		let ends = fx.rows(RunActivityKind::DispatchFinished);
+		assert_eq!(ends.len(), 1);
+		assert_eq!(ends[0].payload["attempt_id"], json!(request));
+		assert_eq!(ends[0].status.as_deref(), Some("unknown"));
+	})
+	.await;
+}
+
 #[tokio::test]
 async fn the_gateway_serves_only_the_open_turn_of_a_connection_that_still_permits_it() {
 	let fx = Fixture::new(vec![]);
@@ -1406,6 +1558,198 @@ async fn the_gateway_serves_only_the_open_turn_of_a_connection_that_still_permit
 		.await
 		.unwrap();
 		assert!(ask(outside, auth, turn.operation).await.is_err());
+	})
+	.await;
+}
+
+/// Regression: a proposal was posted in a transaction before the one that kept its receipt.
+#[tokio::test]
+async fn a_goal_proposal_is_posted_together_with_its_receipt() {
+	let fx = Fixture::new(vec![Ok(vec![
+		Do(
+			"goal_propose",
+			json!({"proposed_text":"Read both editions","reason":"They differ"}),
+		),
+		Again,
+		Do("retire", json!({})),
+		says(""),
+	])]);
+	OutsideTx::test_root(async |outside| {
+		assert_eq!(fx.work(outside).await, RunPhase::Retired);
+		assert!(fx.pod.invoked.lock().unwrap().is_empty());
+		let messages = fx.task().messages;
+		assert_eq!(messages.len(), 1);
+		assert_eq!(fx.answer(0).result["data"], json!(messages[0]));
+		assert_eq!(fx.answer(0), fx.answer(1));
+	})
+	.await;
+}
+
+/// Regression: only the last 32 calls of a turn kept their receipts, whatever they had done. A
+/// proposal that was sent again after them was posted twice.
+#[tokio::test]
+async fn a_long_turn_forgets_what_it_read_before_what_it_changed() {
+	let fx = Fixture::new(vec![]);
+	OutsideTx::test_root(async |outside| {
+		let auth = fx
+			.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				state.acquire(fx.space.task_id, fx.space.run_id, "host", LEASE, now)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
+		let ask = async |outside: &mut OutsideTx, call: &Call| {
+			call_tool(
+				outside,
+				&*fx.repo,
+				&*fx.pod,
+				auth,
+				turn.operation,
+				call.clone(),
+			)
+			.await
+			.unwrap()
+		};
+		let call = |name: &str, arguments: Value| Call {
+			call_id: Uuid::new_v4(),
+			name: name.into(),
+			arguments,
+		};
+		let proposal = call(
+			"goal_propose",
+			json!({"proposed_text":"Read both editions","reason":"They differ"}),
+		);
+		let post = call("message_post", json!({"body":"Page 1 differs."}));
+		let first = [ask(outside, &proposal).await, ask(outside, &post).await];
+		for page in 0..tools::MOST_RECEIPTS + 8 {
+			// Its answer is kept too, but it is still only something read.
+			ask(outside, &call("message_read", json!({"limit":1}))).await;
+			if page % 16 == 0 {
+				let body = format!("Page {page} is the same.");
+				ask(outside, &call("message_post", json!({"body":body}))).await;
+			}
+		}
+		let posted = fx.task().messages.len();
+		assert_eq!(ask(outside, &proposal).await, first[0]);
+		assert_eq!(ask(outside, &post).await, first[1]);
+		assert_eq!(fx.task().messages.len(), posted);
+
+		let state = fx.repo.snapshot();
+		let mut exchange = Exchange::load(&state, auth).unwrap();
+		let kept = exchange.turn_mut(turn.operation).unwrap().receipts.len();
+		assert_eq!(kept, tools::MOST_RECEIPTS);
+	})
+	.await;
+}
+
+/// Regression: a turn with 512 changes forgot the oldest one with the next call, so sending that one
+/// again changed something twice.
+#[tokio::test]
+async fn a_turn_never_forgets_what_it_changed() {
+	let fx = Fixture::new(vec![]);
+	OutsideTx::test_root(async |outside| {
+		let auth = fx
+			.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				state.acquire(fx.space.task_id, fx.space.run_id, "host", LEASE, now)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
+		let ask = async |outside: &mut OutsideTx, call: &Call| {
+			let call = call.clone();
+			call_tool(outside, &*fx.repo, &*fx.pod, auth, turn.operation, call)
+				.await
+				.unwrap()
+		};
+		let call = |name: &str, arguments: Value| Call {
+			call_id: Uuid::new_v4(),
+			name: name.into(),
+			arguments,
+		};
+		let post = call("message_post", json!({"body":"Page 1 differs."}));
+		let first = ask(outside, &post).await;
+		for page in 0..tools::MOST_RECEIPTS + 2 {
+			let body = format!("Page {page} is the same.");
+			ask(outside, &call("message_post", json!({"body":body}))).await;
+			if page % 64 == 0 {
+				ask(outside, &call("participant_list", json!({}))).await;
+			}
+		}
+		let posted = fx.task().messages.len();
+		assert_eq!(ask(outside, &post).await, first);
+		assert_eq!(fx.task().messages.len(), posted);
+	})
+	.await;
+}
+
+/// Regression: a turn that was open while Aidash was updated could neither go on nor end, because
+/// its receipts did not say yet whether the call had only read something.
+#[tokio::test]
+async fn a_turn_that_an_earlier_version_opened_goes_on_and_ends() {
+	let fx = Fixture::new(vec![]);
+	OutsideTx::test_root(async |outside| {
+		let space = fx.space;
+		let auth = fx
+			.repo
+			.transact(outside, space.workspace_id, move |state, now| {
+				state.acquire(space.task_id, space.run_id, "host", LEASE, now)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
+		let post = Call {
+			call_id: Uuid::new_v4(),
+			name: "message_post".into(),
+			arguments: json!({"body":"Page 1 differs."}),
+		};
+		let ask = async |outside: &mut OutsideTx| {
+			let call = post.clone();
+			call_tool(outside, &*fx.repo, &*fx.pod, auth, turn.operation, call)
+				.await
+				.unwrap()
+		};
+		let first = ask(outside).await;
+		fx.repo
+			.transact(outside, space.workspace_id, move |state, _| {
+				let contexts = &mut state.task_mut(space.task_id)?.contexts;
+				let exchange = &mut contexts.get_mut(&space.run_id).unwrap()[CONTEXT];
+				let mut forget = |at: &str, fields: &[&str]| {
+					let part = exchange.pointer_mut(at).unwrap().as_object_mut().unwrap();
+					for field in fields {
+						assert!(part.remove(*field).is_some(), "{at}/{field}");
+					}
+				};
+				forget("", &["context_window", "restore_input"]);
+				forget(
+					"/open",
+					&[
+						"calls",
+						"active_gateway_attempts",
+						"urgent_cancel",
+						"deferred_urgent_count",
+						"deferred_since",
+						"deferred_ids",
+						"deferral_latency_ms",
+					],
+				);
+				forget("/open/receipts/0/answer", &["is_read"]);
+				Ok(())
+			})
+			.await
+			.unwrap();
+		assert_eq!(ask(outside).await, first);
+		assert_eq!(fx.task().messages.len(), 1);
+
+		let Act::End(completion) = says("done") else {
+			unreachable!()
+		};
+		let completion = serde_json::from_value(completion).unwrap();
+		complete(outside, &*fx.repo, auth, turn.operation, completion)
+			.await
+			.unwrap();
+		assert_eq!(fx.rows(RunActivityKind::AcpTurnFinished).len(), 1);
 	})
 	.await;
 }

@@ -1,21 +1,26 @@
 //! What a Run does to its shared Task, on either engine: the tools that change its participation,
 //! what ends its turn, and how it leaves. A tool's receipt and its change commit together.
-use crate::brief;
+use crate::{activity, brief};
 use aidash_application::{
 	Error, Result,
 	coordination::{TaskState, WorkspaceState},
 	work_claims::ClaimProgress,
 };
 use aidash_domain::{
-	AgentEngine, ArtifactVersionRef, CandidateId, RunAuthority, RunPhase, WaitReason,
-	agent_result::AgentResult,
+	AgentEngine, ArtifactVersionRef, CandidateId, NoticeDeliveryState, NoticePriority,
+	PeerWaitOutcome, PeerWaitRegistration, RunAuthority, RunId, RunKind, RunPhase, WaitReason,
+	agent_code,
+	agent_result::{AgentResult, Explain, Explanation, SameCall},
 	candidate::{CandidateRefusal, Submission, Submitted},
+	duties::Definition as DutyDefinition,
 	external_operations::ClaimHold,
-	ids::{DutyId, GoalRevision, MessageId, OperationId},
+	identity::Principal,
+	ids::{DutyId, GoalRevision, MessageId, NoticeId, OperationId},
 	judgment::Verdict,
 	memory::lookup::Lookup,
 	message::{Author, BoardEntryKind, NewMessage},
 	projection::native::{Envelope, Source},
+	statement,
 	task::{
 		AgentRef, Leave,
 		help::Admission,
@@ -45,11 +50,74 @@ struct Candidate {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Post {
+	#[serde(default)]
+	recipient_run_ids: Vec<RunId>,
+	#[serde(default)]
+	priority: NoticePriority,
+	reason: Option<String>,
 	body: String,
 	board_kind: Option<BoardEntryKind>,
 	reply_to_id: Option<MessageId>,
 	#[serde(default)]
 	artifact_refs: Vec<ArtifactVersionRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+	view: Option<String>,
+	#[serde(default)]
+	message_ids: Vec<MessageId>,
+	#[serde(default)]
+	notice_ids: Vec<NoticeId>,
+	#[serde(default)]
+	unread_notices: bool,
+	#[serde(default)]
+	after_task_seq: u64,
+	limit: Option<usize>,
+}
+
+impl Read {
+	fn execute(
+		self,
+		state: &mut WorkspaceState,
+		auth: RunAuthority,
+		now: DateTime<Utc>,
+	) -> Result<Value> {
+		let participant = state.reader(auth, now)?.role_kind == RunKind::Participant;
+		let limit = self.limit.unwrap_or(50).clamp(1, 200);
+		if self.view.as_deref() == Some("board") {
+			return Ok(json!(state.task(auth.task_id)?.board(now)));
+		}
+		if self.unread_notices || !self.notice_ids.is_empty() {
+			return Ok(json!(state.read_notices(
+				auth,
+				&self.notice_ids,
+				self.after_task_seq,
+				limit,
+				now
+			)?));
+		}
+		let saved =
+			state.read_messages(auth, &self.message_ids, self.after_task_seq, limit, now)?;
+		if participant && !saved.is_empty() {
+			let mut delivered = state.task(auth.task_id)?.pending_notices(auth.run_id)?;
+			delivered.retain(|n| {
+				n.kind
+					.message_id()
+					.is_some_and(|id| saved.iter().any(|m| m.id == id))
+			});
+			state.presented_messages(auth, &saved, now)?;
+			for notice in &mut delivered {
+				notice.presented_at = Some(now);
+				if notice.delivery_state == NoticeDeliveryState::Pending {
+					notice.delivery_state = NoticeDeliveryState::Presented;
+				}
+			}
+			activity::notices(state, auth, &delivered, now)?;
+		}
+		Ok(json!(saved))
+	}
 }
 
 #[derive(Deserialize)]
@@ -111,6 +179,9 @@ pub(crate) enum Effect {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Parting {
+	PeerWait {
+		registration: PeerWaitRegistration,
+	},
 	Retire,
 	Question {
 		id: MessageId,
@@ -136,6 +207,9 @@ impl Parting {
 				return AgentResult::Done {
 					data: json!({"retired":true}),
 				};
+			}
+			Self::PeerWait { registration } => {
+				json!(PeerWaitOutcome::Waiting(registration.clone()))
 			}
 			Self::Question { id, .. } => json!({"question_id":id}),
 			Self::Operation { id } => json!({"operation_id":id}),
@@ -167,6 +241,7 @@ impl Parting {
 		now: DateTime<Utc>,
 	) -> Result<()> {
 		match self {
+			Self::PeerWait { .. } => Ok(()),
 			Self::Retire => state.leave(auth, Leave::Retire, now),
 			Self::Question { id, .. } => {
 				state.leave(auth, Leave::Wait(WaitReason::HumanQuestion), now)?;
@@ -197,9 +272,30 @@ fn decode<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T> {
 	})
 }
 
+/// One argument of a tool that ignores the ones it does not know.
+fn field<T: serde::de::DeserializeOwned>(args: &Value, name: &str) -> Result<T> {
+	serde_json::from_value(args[name].clone())
+		.map_err(|_| Error::Invalid(format!("Invalid {name}")))
+}
+
+/// Post what a person has to decide on.
+fn ask(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	body: String,
+	now: DateTime<Utc>,
+) -> Result<Value> {
+	let posted = state.post_run(auth, message(BoardEntryKind::Question, body), now)?;
+	Ok(serde_json::to_value(posted)?)
+}
+
 fn message(kind: BoardEntryKind, body: String) -> NewMessage {
 	NewMessage {
 		id: Uuid::new_v4().into(),
+		recipient_run_ids: vec![],
+		priority: NoticePriority::Normal,
+		reason: None,
+		task_seq: 0,
 		reply_to: None,
 		board_kind: Some(kind),
 		body,
@@ -276,6 +372,52 @@ fn discover(state: &WorkspaceState, task: &TaskState) -> Value {
 	json!({"agents": agents, "specialists": specialists})
 }
 
+pub(crate) fn workspace_tool(name: &str) -> bool {
+	matches!(
+		name,
+		"memory_lookup"
+			| "file_search"
+			| "file_import"
+			| "file_read"
+			| "file_save"
+			| "duty_list"
+			| "duty_create"
+			| "duty_update"
+			| "task_wait"
+	)
+}
+
+/// A change of the shared state that a Worker of an earlier version began and gave no answer to.
+struct LeftOpen;
+
+impl Explain for LeftOpen {
+	fn explain(&self) -> Explanation {
+		Explanation::new(
+			agent_code!("change_outcome_unknown"),
+			statement!(
+				"The Worker that made this change was replaced before it answered. The change may have been made. It was not made again. Check the Task's Messages or the Duties, and call this again only if it is missing there."
+			),
+			SameCall::Unknown,
+		)
+	}
+}
+
+/// What to answer to a call of `tool` that is open already.
+///
+/// An earlier version sent these to the [`Runtime`](crate::Runtime), which changed the shared state
+/// in a transaction of its own. Now [`carry_out`] commits the change with its receipt, so only that
+/// version can have left such a call open, and making the change now could make it twice.
+pub(crate) fn left_open(tool: &str) -> Option<AgentResult> {
+	matches!(
+		BuiltinTool::parse(tool)?,
+		BuiltinTool::GoalPropose
+			| BuiltinTool::ConnectionRequest
+			| BuiltinTool::DutyCreate
+			| BuiltinTool::DutyUpdate
+	)
+	.then(|| AgentResult::uncertain(&LeftOpen))
+}
+
 /// Carry out a tool that works on the shared Task. `None` is for the [`Runtime`](crate::Runtime).
 pub(crate) fn carry_out(
 	state: &mut WorkspaceState,
@@ -285,6 +427,17 @@ pub(crate) fn carry_out(
 	free_slots: u64,
 	now: DateTime<Utc>,
 ) -> Result<Option<Effect>> {
+	if tool == BuiltinTool::PeerWait {
+		let outcome = state.peer_wait(auth, decode(args)?, now)?;
+		return Ok(Some(match outcome {
+			PeerWaitOutcome::Waiting(registration) => {
+				Effect::Parting(Parting::PeerWait { registration })
+			}
+			resolved @ PeerWaitOutcome::Resolved(_) => {
+				Effect::Done(serde_json::to_value(resolved)?)
+			}
+		}));
+	}
 	// A submission can pause the Task and end the lease, so count this step while it lasts.
 	progressed(state, auth, now)?;
 	let result = match tool {
@@ -332,12 +485,18 @@ pub(crate) fn carry_out(
 			};
 			json!({"candidate_id":id,"status":status})
 		}
+		BuiltinTool::ParticipantList => serde_json::to_value(state.participant_list(auth, now)?)?,
+		BuiltinTool::MessageRead => decode::<Read>(args)?.execute(state, auth, now)?,
 		BuiltinTool::MessagePost => {
 			let post: Post = decode(args)?;
 			let posted = state.post_run(
 				auth,
 				NewMessage {
 					id: Uuid::new_v4().into(),
+					recipient_run_ids: post.recipient_run_ids,
+					priority: post.priority,
+					reason: post.reason,
+					task_seq: 0,
 					reply_to: post.reply_to_id,
 					board_kind: post.board_kind,
 					body: post.body,
@@ -346,6 +505,37 @@ pub(crate) fn carry_out(
 				now,
 			)?;
 			serde_json::to_value(posted)?
+		}
+		BuiltinTool::GoalPropose => {
+			let proposed_text: String = field(args, "proposed_text")?;
+			let reason: String = field(args, "reason")?;
+			let body = format!("Goal revision proposal:\n{proposed_text}\n\nReason: {reason}");
+			ask(state, auth, body, now)?
+		}
+		BuiltinTool::ConnectionRequest => {
+			let name: String = field(args, "name")?;
+			let destinations: Vec<String> = field(args, "destinations")?;
+			let operations: Vec<String> = field(args, "operations")?;
+			let reason: String = field(args, "reason")?;
+			let body = format!(
+				"Connection request `{name}` for destinations {destinations:?} operations {operations:?}: {reason}"
+			);
+			ask(state, auth, body, now)?
+		}
+		BuiltinTool::DutyCreate => {
+			let definition: DutyDefinition = field(args, "definition")?;
+			let id = state.draft_duty(Principal::Run(auth), definition, now)?;
+			json!(state.duties.duties.get(&id))
+		}
+		BuiltinTool::DutyUpdate => {
+			let id: DutyId = field(args, "duty_id")?;
+			let definition: DutyDefinition = field(args, "definition")?;
+			let revised = state.revise_duty(auth, id, definition, now);
+			json!(revised.map_err(|error| match error {
+				// The Agent reads why: a Duty that is no draft any more stays as it is.
+				Error::Domain(aidash_domain::Error::Conflict(words)) => Error::Invalid(words),
+				other => other,
+			})?)
 		}
 		BuiltinTool::AgentDiscover => discover(state, state.task(auth.task_id)?),
 		BuiltinTool::SpecialistCreate => {

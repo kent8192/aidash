@@ -15,6 +15,7 @@ use aidash_domain::oauth_connections::{
 use aidash_domain::{
 	TenantAccess, TenantId,
 	ids::{ConnectionId, IdentityId},
+	rotation::Recovery,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -259,7 +260,9 @@ pub trait Repository: Send + Sync {
 	async fn cancel_attempts_and_list(&self, owner: &TenantAccess) -> Result<Vec<OAuthConnection>>;
 	/// Acquires a durable refresh claim for `connection_id` at `expected_revision`.
 	/// An expired `claimed` or `dispatched` claim advances to `uncertain` instead
-	/// of silently authorizing another rotating refresh.
+	/// of silently authorizing another rotating refresh. A connection that needs
+	/// reconnection can be claimed too, to recover a pair its refresh stored
+	/// late; one that is being disconnected cannot.
 	async fn acquire_refresh_claim(
 		&self,
 		owner: &TenantAccess,
@@ -401,10 +404,19 @@ impl Service {
 		self.reader.as_deref().ok_or_else(unavailable)
 	}
 
-	pub async fn list(&self, owner: &TenantAccess) -> Result<Vec<Metadata>> {
-		let rows = self.repository.list(owner).await?;
+	pub async fn list(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &TenantAccess,
+	) -> Result<Vec<Metadata>> {
+		let mut rows = self.repository.list(owner).await?;
 		if rows.iter().any(|r| r.tenant_id != owner.tenant_id()) {
 			return Err(required());
+		}
+		for row in &mut rows {
+			// A failed recovery leaves the recorded state to show; the next
+			// call tries again.
+			let _ = self.recover_given_up(outside, owner, row).await;
 		}
 		Ok(rows.into_iter().map(Into::into).collect())
 	}
@@ -1480,37 +1492,15 @@ impl Service {
 			revision: row.revision,
 			pin: row.pinned_version.clone(),
 		};
-		let mut intent = intent_version.is_some();
-		let mut receipts = Vec::new();
-		for pin in self
-			.store
-			.versions(outside, row.tenant_id, &row.secret_resource)
-			.await?
-		{
-			if pin == row.pinned_version {
-				continue;
-			}
-			match self.read(outside, row, &pin).await? {
-				Journal::Intent { refresh_intent } if refresh_intent == base => intent = true,
-				Journal::Tokens(s) if s.replacement.as_ref() == Some(&base) => {
-					receipts.push((pin, s))
-				}
-				_ => {}
-			}
-		}
-		use aidash_domain::rotation::Recovery;
-		match Recovery::oauth(intent, receipts) {
+		let (intent, receipts) = self.scan_journal(outside, row, &base).await?;
+		match Recovery::oauth(intent || intent_version.is_some(), receipts) {
 			Recovery::Current => {
 				self.repository
 					.resolve_uncertain_refresh(owner, row.id, generation, None)
 					.await
 			}
 			Recovery::Commit((pin, s)) => {
-				row.pinned_version = pin;
-				row.access_expires_at = s.expires_at;
-				row.scopes = s.scope;
-				row.updated_at = Utc::now();
-				row.revision += 1;
+				adopt(row, pin, s);
 				self.repository
 					.resolve_uncertain_refresh(owner, row.id, generation, Some(row))
 					.await
@@ -1525,9 +1515,129 @@ impl Service {
 			}
 		}
 	}
-	async fn active_row(&self, owner: &TenantAccess, resource: &str) -> Result<OAuthConnection> {
-		let row = self
+	/// Whether the refresh that started from `base` left its intent, and the
+	/// pairs it stored.
+	async fn scan_journal(
+		&self,
+		outside: &mut crate::OutsideTx,
+		row: &OAuthConnection,
+		base: &Intent,
+	) -> Result<(bool, Vec<(String, Stored)>)> {
+		let mut intent = false;
+		let mut receipts = Vec::new();
+		for pin in self
+			.store
+			.versions(outside, row.tenant_id, &row.secret_resource)
+			.await?
+		{
+			if pin == row.pinned_version {
+				continue;
+			}
+			match self.read(outside, row, &pin).await? {
+				Journal::Intent { refresh_intent } if refresh_intent == *base => intent = true,
+				Journal::Tokens(s) if s.replacement.as_ref() == Some(base) => {
+					receipts.push((pin, s))
+				}
+				_ => {}
+			}
+		}
+		Ok((intent, receipts))
+	}
+	/// Adopts the pair of a refresh that stored it only after another call had
+	/// recorded that the connection needs reconnection. That record kept the pin
+	/// and is the one change since the refresh's base. Without exactly one pair
+	/// of that refresh nothing is written and `row` stays as it is.
+	async fn recover_given_up(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &TenantAccess,
+		row: &mut OAuthConnection,
+	) -> Result<()> {
+		// The broker keeps its own rotations (ADR 0100).
+		if self.calls.is_some() || row.state != ConnectionState::NeedsReconnection {
+			return Ok(());
+		}
+		let base = Intent {
+			connection: row.id,
+			revision: row.revision - 1,
+			pin: row.pinned_version.clone(),
+		};
+		// A journal that cannot be read proves nothing: the owner is still
+		// asked to reconnect.
+		let Ok((_, receipts)) = self.scan_journal(outside, row, &base).await else {
+			return Ok(());
+		};
+		let Recovery::Commit((pin, s)) = Recovery::oauth(true, receipts) else {
+			return Ok(());
+		};
+		let mut recovered = row.clone();
+		adopt(&mut recovered, pin.clone(), s);
+		match self
 			.repository
+			.acquire_refresh_claim(owner, row.id, row.revision, REFRESH_LEASE_SECONDS)
+			.await?
+		{
+			ClaimOutcome::Acquired(claim) => {
+				if let Err(error) = self
+					.repository
+					.mark_refresh_dispatched(owner, claim, &pin)
+					.await
+				{
+					let _ = self
+						.repository
+						.release_refresh_claim(owner, claim, None)
+						.await;
+					return Err(error);
+				}
+				if let Err(error) = self
+					.repository
+					.commit_refresh_fenced(owner, claim, &pin, &recovered)
+					.await
+				{
+					let _ = self
+						.repository
+						.mark_refresh_uncertain(owner, claim, &pin)
+						.await;
+					return Err(error);
+				}
+			}
+			// An earlier recovery of this pair was interrupted.
+			ClaimOutcome::Uncertain { generation, .. } => {
+				self.repository
+					.resolve_uncertain_refresh(owner, row.id, generation, Some(&recovered))
+					.await?;
+			}
+			ClaimOutcome::Busy => return Err(unavailable()),
+		}
+		*row = recovered;
+		Ok(())
+	}
+	/// The connection for one call, after a pair that its refresh stored late
+	/// was recovered.
+	async fn usable_row(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &TenantAccess,
+		resource: &str,
+	) -> Result<OAuthConnection> {
+		let mut row = self.live_row(owner, resource).await?;
+		match self.recover_given_up(outside, owner, &mut row).await {
+			Ok(()) if row.state == ConnectionState::Active => Ok(row),
+			Ok(()) => Err(required()),
+			// The connection changed since it was read.
+			Err(Error::Conflict(_)) => self.active_row(owner, resource).await,
+			Err(error) => Err(error),
+		}
+	}
+	async fn active_row(&self, owner: &TenantAccess, resource: &str) -> Result<OAuthConnection> {
+		let row = self.live_row(owner, resource).await?;
+		if row.state != ConnectionState::Active {
+			return Err(required());
+		}
+		Ok(row)
+	}
+	async fn live_row(&self, owner: &TenantAccess, resource: &str) -> Result<OAuthConnection> {
+		self.repository
 			.list(owner)
 			.await?
 			.into_iter()
@@ -1536,11 +1646,7 @@ impl Service {
 					&& r.state != ConnectionState::Revoked
 					&& r.resource == resource
 			})
-			.ok_or_else(required)?;
-		if row.state != ConnectionState::Active {
-			return Err(required());
-		}
-		Ok(row)
+			.ok_or_else(required)
 	}
 	/// Claims the refresh of `row`. `None` means that it needs none any more:
 	/// another call refreshed it, or an interrupted refresh was recovered. The
@@ -1638,7 +1744,7 @@ impl Service {
 			return Err(unavailable());
 		}
 		let resource = domain::canonical_resource(resource)?;
-		let mut row = self.active_row(owner, &resource).await?;
+		let mut row = self.usable_row(outside, owner, &resource).await?;
 		admit(&row, expected)?;
 		if fresh(&row) {
 			let Journal::Tokens(old) = self.read(outside, &row, &row.pinned_version).await? else {
@@ -2049,6 +2155,15 @@ impl Service {
 		}
 		Ok(())
 	}
+}
+/// Pins a pair that a refresh of `row` stored.
+fn adopt(row: &mut OAuthConnection, pin: String, pair: Stored) {
+	row.state = ConnectionState::Active;
+	row.pinned_version = pin;
+	row.access_expires_at = pair.expires_at;
+	row.scopes = pair.scope;
+	row.updated_at = Utc::now();
+	row.revision += 1;
 }
 fn numeric_pin(pin: &str) -> Result<&str> {
 	let v = pin.rsplit('/').next().ok_or_else(unavailable)?;

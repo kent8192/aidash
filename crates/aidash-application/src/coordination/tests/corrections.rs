@@ -22,11 +22,9 @@ fn report() -> NewArtifact {
 }
 fn says(body: &str, artifact_refs: Vec<ArtifactVersionRef>) -> NewMessage {
 	NewMessage {
-		id: Uuid::new_v4().into(),
-		reply_to: None,
 		board_kind: Some(BoardEntryKind::Announcement),
-		body: body.into(),
 		artifact_refs,
+		..notices::message(body)
 	}
 }
 fn statuses(ws: &WorkspaceState, task: TaskId) -> Vec<CandidateStatus> {

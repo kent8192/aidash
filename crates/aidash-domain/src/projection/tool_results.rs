@@ -136,15 +136,18 @@ pub fn compact_marker(seq: u64, name: &str, result: &Value) -> Value {
 			"task_id",
 			"message_id",
 			"reply_to_id",
+			"recipient_run_ids",
+			"task_seq",
+			"priority",
+			"notice_id",
 			"author",
 			"next_cursor",
 		],
 		"shell" | "shell_poll" | "code_interpreter" | "python_poll" => {
 			&["command_id", "exit_code", "signal", "stderr", "stdout"]
 		}
-		"task_wait" | "work_claim" | "candidate_submit" | "help_request" => {
-			&["task_id", "run_id", "claim_id", "candidate_id", "outcome"]
-		}
+		"peer_wait" | "participant_list" | "task_wait" | "work_claim" | "candidate_submit"
+		| "help_request" => &["task_id", "run_id", "claim_id", "candidate_id", "outcome"],
 		_ => &[
 			"id",
 			"version",

@@ -10,6 +10,7 @@ import { refOf } from "../artifacts-model";
 import { JudgmentRecords } from "../candidates";
 import { nextInLine } from "../claims-model";
 import { useTask } from "../context";
+import { PeerDependencies } from "../coordination";
 import { ArtifactLinks, MessageBody } from "../message";
 import { useAttention } from "../use-attention";
 import { alone } from "./cast";
@@ -88,11 +89,17 @@ const TaskDetails = ({ story, words, at, pick }: DetailsProps) => {
         {working.length > 0 && (
           <Some items={working}>
             {(node) => {
+              const peer = node.waits.find(
+                (wait) =>
+                  wait.peer &&
+                  wait.from <= at &&
+                  (wait.until === null || at < wait.until),
+              )?.peer;
               const figure = alone(node);
               return (
                 <li
                   key={node.id}
-                  className="flex min-w-0 items-baseline gap-2 py-1.5 text-xs"
+                  className="flex min-w-0 flex-wrap items-baseline gap-2 py-1.5 text-xs"
                 >
                   <span className="min-w-0 flex-1 truncate">
                     <NodeLink id={node.id} pick={pick}>
@@ -102,6 +109,11 @@ const TaskDetails = ({ story, words, at, pick }: DetailsProps) => {
                   <span className="shrink-0 text-[11px] text-faint">
                     {words.state(figure, lookOf(figure, at, story), at)}
                   </span>
+                  {peer && (
+                    <div className="w-full">
+                      <PeerDependencies wait={peer} />
+                    </div>
+                  )}
                 </li>
               );
             }}

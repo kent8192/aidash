@@ -81,6 +81,7 @@ resources! {
 	RunActivities = 640 => "run_activities",
 	RunActivityContents = 642 => "run_activity_contents",
 	RunPhaseTransitions = 644 => "run_phase_transitions",
+	TaskStateEvents = 646 => "task_state_events",
 	// What outlives a Task. A Run can save each of these while it holds its Task.
 	TenantAgents = 700 => "tenant_agents",
 	TenantPlugins = 710 => "tenant_plugins",
@@ -95,4 +96,5 @@ resources! {
 	CollectionUniqueValues = 800 => "collection_unique_values",
 	// The Configurator reports a change after making it.
 	ConfiguratorMessages = 900 => "configurator_messages",
+	AdvisoryStream = 1000 => "@stream 71003204",
 }

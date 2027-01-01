@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::{
-	collections::BTreeMap,
+	collections::{BTreeMap, HashSet, VecDeque},
 	fs::{self, File},
 	io::{self, BufReader, BufWriter, Cursor, Read, Seek},
 	path::Path,
@@ -65,6 +65,9 @@ pub(super) struct Stored {
 	tree: String,
 	manifest: Object,
 	archive: Object,
+	/// What the manifest names too, for when that is missing or damaged.
+	#[serde(default)]
+	previous: Option<Uuid>,
 }
 
 impl Stored {
@@ -106,10 +109,11 @@ pub(super) struct Package {
 	stored: Stored,
 	manifest: Vec<u8>,
 	archive: File,
+	kept: Vec<Uuid>,
 }
 
 impl Package {
-	pub(super) fn of(root: &Path, manifest: &Manifest) -> io::Result<Self> {
+	pub(super) fn of(root: &Path, manifest: &Manifest, kept: Vec<Uuid>) -> io::Result<Self> {
 		let checkpoint = manifest.checkpoint.clone();
 		let generation = ((Uuid::new_v4().as_u128() >> 65) as i64).max(2);
 		let mut packed = BufWriter::new(spool(root)?);
@@ -121,6 +125,7 @@ impl Package {
 			tree: checkpoint.sha256.clone(),
 			manifest: Object::of(&bytes[..], generation)?,
 			archive: Object::of(&mut packed, generation)?,
+			previous: manifest.previous,
 		};
 		packed.rewind()?;
 		Ok(Self {
@@ -128,6 +133,7 @@ impl Package {
 			stored,
 			manifest: bytes,
 			archive: packed,
+			kept,
 		})
 	}
 }
@@ -243,7 +249,11 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 			stored,
 			manifest,
 			archive,
+			kept,
 		} = package;
+		let gone = self
+			.delete_older(outside, auth, space, blobs, &kept)
+			.await?;
 		let mut entry = stored.clone();
 		let unchanged = self
 			.repository
@@ -257,6 +267,9 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 				let unchanged = last.is_some();
 				if let Some(last) = last {
 					entry.archive = last.archive.clone();
+				}
+				for id in &gone {
+					catalogue.remove(id);
 				}
 				catalogue.insert(id, entry);
 				save(state, space, &catalogue)?;
@@ -283,6 +296,58 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 		Ok(())
 	}
 
+	/// Delete the objects of the checkpoints that recovery cannot use any more, and return which. The
+	/// catalogue names them until the caller has saved it without them, so none is lost track of. A
+	/// failure to delete does not stop the new checkpoint.
+	async fn delete_older(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		space: ScratchSpace,
+		blobs: &dyn BlobStore,
+		kept: &[Uuid],
+	) -> Result<Vec<Uuid>> {
+		// Read under this lease: a later one can only add checkpoints after that.
+		let catalogue = self
+			.repository
+			.read_workspace(outside, space.workspace_id, move |state, now| {
+				state.admit(auth, now)?;
+				catalogue(state, space)
+			})
+			.await?;
+		let (kept, older): (Vec<_>, Vec<_>) =
+			catalogue.into_iter().partition(|(id, _)| kept.contains(id));
+		let mut gone = Vec::with_capacity(older.len());
+		for (id, stored) in older {
+			// Checkpoints of the same files share one archive.
+			let is_shared = kept
+				.iter()
+				.any(|(_, other)| other.archive == stored.archive);
+			let objects = [
+				Some(&stored.manifest),
+				(!is_shared).then_some(&stored.archive),
+			];
+			let mut deleted = Ok(());
+			for object in objects.into_iter().flatten() {
+				let (digest, generation) = object.key()?;
+				deleted = blobs
+					.delete_generation(outside, space.workspace_id, digest, generation)
+					.await;
+				if deleted.is_err() {
+					break;
+				}
+			}
+			match deleted {
+				Ok(()) => gone.push(id),
+				// It stays in the catalogue, so the next checkpoint or the purge tries again.
+				Err(error) => {
+					tracing::warn!(checkpoint = %id, %error, "an old Scratch checkpoint is still stored");
+				}
+			}
+		}
+		Ok(gone)
+	}
+
 	/// Copy the committed checkpoint to the local disk, or the newest one
 	/// before it that is undamaged. Stop at `intact`, which is already there.
 	pub(super) async fn fetch(
@@ -292,27 +357,39 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 		blobs: &dyn BlobStore,
 		intact: Option<Uuid>,
 	) -> Result<()> {
-		let (space, mut next, mut catalogue) = self
+		let (space, committed, mut catalogue) = self
 			.repository
 			.read_workspace(outside, auth.workspace_id, move |state, now| {
-				let run = state.admit(auth, now)?;
-				let (space, committed) =
-					(run.scratch_space(&auth, now)?, run.scratch_checkpoint_id);
+				let space = state.admit(auth, now)?.scratch_space(&auth, now)?;
+				let committed = state.task(auth.task_id)?.committed_scratch(auth.run_id)?;
 				Ok((space, committed, catalogue(state, space)?))
 			})
 			.await?;
-		while let Some(id) = next
-			&& next != intact
-			&& let Some(stored) = catalogue.remove(&id)
+		let mut pending: VecDeque<_> = committed.into_iter().map(|copy| copy.id).collect();
+		let mut seen = HashSet::new();
+		while let Some(id) = pending.pop_front()
+			&& Some(id) != intact
 		{
+			if !seen.insert(id) {
+				continue;
+			}
+			let Some(stored) = catalogue.remove(&id) else {
+				continue;
+			};
+			pending.extend(stored.previous);
 			let mut manifest = Vec::new();
 			download(outside, blobs, space, &stored.manifest, &mut manifest).await?;
 			let whole = stored.manifest.describes(&manifest[..]);
 			if !whole.map_err(|error| Error::Port(Box::new(error)))? {
-				break;
+				continue;
 			}
-			let record: Manifest = serde_json::from_slice(&manifest)?;
-			next = record.previous;
+			let Ok(record) = serde_json::from_slice::<Manifest>(&manifest) else {
+				continue;
+			};
+			// The catalogue of an older build does not name it.
+			if stored.previous.is_none() {
+				pending.extend(record.previous);
+			}
 			let root = self.directory(space);
 			let packed = disk(outside, move || spool(&root)).await?;
 			let mut packed = tokio::fs::File::from_std(packed);

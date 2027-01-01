@@ -114,6 +114,20 @@ impl WorkspaceState {
 		let overdue_reply = reply.and_then(|since| {
 			RunTrouble::overdue(RunAlertKind::ModelReplyOverdue, None, since, now)
 		});
+		let blocked = (run.phase.is_executing()
+			&& run.role_kind == RunKind::Participant
+			&& state.task.status == TaskStatus::Active)
+			.then(|| {
+				let inbox = state.inboxes.get(&run.id)?;
+				let since = inbox
+					.pending(&state.messages)
+					.into_iter()
+					.filter(|n| n.priority >= aidash_domain::NoticePriority::High)
+					.map(|n| n.created_at.max(run.last_progress_at))
+					.min()?;
+				RunTrouble::overdue(RunAlertKind::NoticeDeliveryBlocked, None, since, now)
+			})
+			.flatten();
 		let overdue_wait = reply
 			.is_none()
 			.then(|| self.other_wait(state, run, now))
@@ -129,6 +143,7 @@ impl WorkspaceState {
 		overdue_reply
 			.into_iter()
 			.chain(overdue_wait)
+			.chain(blocked)
 			.chain(stall(run, now))
 			.chain(tracker.streaks())
 			.collect()
@@ -147,6 +162,9 @@ impl WorkspaceState {
 				&& self.check_access(state.task.id, run.id).is_ok())
 			.then_some(RunWaitDetail::WorkerSlot.as_str()),
 			RunPhase::WaitingForOperation => {
+				if let Some(wait) = &run.peer_wait {
+					return (now >= wait.deadline_at).then_some(RunWaitDetail::PeerWait.as_str());
+				}
 				let is_excluded = matches!(
 					run.wait_reason,
 					Some(WaitReason::HumanQuestion | WaitReason::Consent)
@@ -193,7 +211,9 @@ impl WorkspaceState {
 		for run in state.runs.values().filter(|run| !run.phase.has_ended()) {
 			let tracker = state.alert_tracker(run.id)?;
 			let waits = run.phase == RunPhase::WaitingForOperation;
-			let detail = if state.awaits_model(run, &tracker, &calls).is_some() {
+			let detail = if run.wait_reason == Some(WaitReason::Peer) {
+				RunWaitDetail::PeerWait
+			} else if state.awaits_model(run, &tracker, &calls).is_some() {
 				RunWaitDetail::ModelReply
 			} else if waits && state.retry_waits.contains_key(&run.id) {
 				RunWaitDetail::RetryBackoff
@@ -313,7 +333,7 @@ impl TaskState {
 	fn end_run(&mut self, id: RunId, now: DateTime<Utc>) -> Result<()> {
 		self.runs.get_mut(&id).ok_or_else(|| missing("Run"))?.stop();
 		self.cleanup(id, now);
-		Ok(())
+		self.resolve_peer_waits(now)
 	}
 
 	fn phase_since(&self, run: &TaskRun) -> DateTime<Utc> {

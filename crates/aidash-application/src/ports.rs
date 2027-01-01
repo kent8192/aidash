@@ -1,6 +1,6 @@
 //! External services. A repository change runs inside a single short transaction.
 use crate::{OutsideTx, Result, coordination::WorkspaceState, tenants::TenantState};
-use aidash_domain::{TenantId, WorkspaceId};
+use aidash_domain::{RunAuthority, RunId, TaskId, TenantId, WorkspaceId, task::Stall};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
@@ -19,6 +19,55 @@ pub mod tools;
 /// it.
 #[async_trait]
 pub trait WorkspaceRepository: Send + Sync {
+	/// Only this Task, its attempts, current access and Registry are available.
+	/// A storage conflict may repeat the decision against a newer snapshot.
+	async fn transact_task<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		_task_id: TaskId,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send + Clone,
+	) -> Result<T> {
+		self.transact(outside, workspace, change).await
+	}
+
+	async fn read_task<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		_task_id: TaskId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		self.read_workspace(outside, workspace, inspect).await
+	}
+
+	async fn acquire_task_run(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		run_id: RunId,
+		worker: &str,
+		lease: chrono::Duration,
+	) -> Result<RunAuthority> {
+		self.transact(outside, workspace, |s, now| {
+			s.acquire(task_id, run_id, worker, lease, now)
+		})
+		.await
+	}
+
+	async fn heartbeat_run(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		lease: chrono::Duration,
+	) -> Result<Stall> {
+		self.transact(outside, auth.workspace_id, |s, now| {
+			s.heartbeat(auth, lease, now)
+		})
+		.await
+	}
+
 	async fn transact<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,
@@ -30,7 +79,9 @@ pub trait WorkspaceRepository: Send + Sync {
 	/// change it right after, as they may after [`Self::transact`] returns.
 	///
 	/// A repository with locks answers without them, so that checking the authority of a Run does
-	/// not wait for all others of its Tenant.
+	/// not wait for all others of its Tenant. It may also leave out what the Runs said to their
+	/// models ([`CONVERSATION`](crate::coordination::CONVERSATION)): reading that is refused then,
+	/// and whoever needs it transacts.
 	async fn read_workspace<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,
@@ -183,4 +234,40 @@ pub trait Credentials: Send + Sync {
 #[async_trait]
 pub trait DeploymentObserver: Send + Sync {
 	async fn observe(&self) -> Result<aidash_domain::deployment::DeploymentInventory>;
+}
+
+/// Post-commit hints only. The adapter scopes subjects to a deployment, namespace and Cell.
+/// Receivers re-read the committed rows with current access before acting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CoreNatsSignal {
+	RunNews {
+		workspace_id: WorkspaceId,
+		task_id: TaskId,
+		run_id: RunId,
+		notice_id: aidash_domain::ids::NoticeId,
+		goal_revision: aidash_domain::ids::GoalRevision,
+		priority: aidash_domain::NoticePriority,
+	},
+	WorkReady {
+		tenant_id: TenantId,
+		workspace_id: WorkspaceId,
+		task_id: TaskId,
+	},
+	DemandChanged {
+		workspace_id: WorkspaceId,
+	},
+	Enforcement {
+		workspace_id: WorkspaceId,
+		task_id: TaskId,
+		run_id: RunId,
+		execution_generation: aidash_domain::ExecutionGeneration,
+		cause: aidash_domain::notice::Interrupt,
+	},
+}
+
+/// Optional optimization. Failure cannot roll back a commit or replace periodic recovery.
+#[async_trait]
+pub trait SignalPublisher: Send + Sync {
+	async fn publish(&self, outside: &mut OutsideTx, signal: CoreNatsSignal) -> Result<()>;
 }

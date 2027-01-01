@@ -35,14 +35,16 @@ type TaskSearch = {
   view?: Exclude<TaskView, "conversation">;
   /** What the person came to settle, by the id that the Inbox gives it. */
   card?: string;
+  message?: string;
   /** The Run whose execution history is open beside the Activity. */
   run?: string;
 };
 export const taskSearch = (search: Record<string, unknown>): TaskSearch => {
-  const { view, card, run } = search;
+  const { view, card, run, message } = search;
   const named = (value: unknown) => typeof value === "string" && value !== "";
   return {
     ...(view === "activity" && { view }),
+    ...(view !== "activity" && named(message) && { message: String(message) }),
     ...(named(card) && { card: String(card) }),
     ...(view === "activity" && named(run) && { run: String(run) }),
   };

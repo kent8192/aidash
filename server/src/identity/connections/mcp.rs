@@ -6,6 +6,7 @@ use aidash_integrations::oauth::McpOAuth;
 use app::{
 	plan_connections::RefreshFailure,
 	ports::oauth::{AuthorizationServer, ClientCredentials, OAuthDiscovery, OAuthTokens, Tokens},
+	task_group::spawn_shielded_root,
 	tenants::token_hash,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -244,9 +245,15 @@ pub(super) async fn begin(
 	let browser = login::cookie(request, "aidash-session")?;
 	// Ask every rule before the first request leaves.
 	let connection = store
-		.in_tenant(outside, tenant, async |tx| {
-			let (mut state, now) = tenants::load(tx, tenant).await?;
-			prepare(&mut state, person, body, ConnectionState::Pending, now)
+		.read_tenant(outside, tenant, |state, now| {
+			let mut trial = state.clone();
+			Ok(prepare(
+				&mut trial,
+				person,
+				body,
+				ConnectionState::Pending,
+				now,
+			)?)
 		})
 		.await?;
 	let destinations: Vec<_> = connection.scope.destinations.iter().cloned().collect();
@@ -415,6 +422,7 @@ pub(super) struct Rotation {
 	tenant: TenantId,
 	connection: ConnectionId,
 	owner: Uuid,
+	generation: i64,
 	grant: Grant,
 }
 
@@ -474,12 +482,33 @@ pub(super) async fn reserve(
 		tenant: row.tenant_id.into(),
 		connection: row.id.into(),
 		owner,
+		generation: row.refresh_generation,
 		grant,
 	})))
 }
 
 impl Rotation {
-	pub(super) async fn perform(
+	/// The provider takes the old refresh token back as soon as it answers. A Run that is cut off
+	/// after that must not take the only copy of the new one with it.
+	pub(super) async fn perform<P: OAuthTokens + Clone + 'static>(
+		self,
+		store: &Store,
+		outside: &mut OutsideTx,
+		provider: &P,
+	) -> Result<SecretString> {
+		let (store, provider) = (store.clone(), provider.clone());
+		let rotated = spawn_shielded_root(outside, move |outside| {
+			Box::pin(async move { self.rotate(&store, outside, &provider).await })
+		});
+		let rotated = rotated
+			.try_join()
+			.await
+			.map_err(|_| Error::Unavailable("Connection rotation failed".into()))?;
+		rotated.apply_refusal_note();
+		rotated.value
+	}
+
+	async fn rotate(
 		self,
 		store: &Store,
 		outside: &mut OutsideTx,
@@ -489,6 +518,7 @@ impl Rotation {
 			tenant,
 			connection,
 			owner,
+			generation,
 			mut grant,
 		} = self;
 		let server = grant.server()?;
@@ -507,12 +537,22 @@ impl Rotation {
 			.in_tenant(outside, tenant, async |tx| {
 				let now = crate::store::clock(tx).await?;
 				let mut row = find_connection(tx, tenant, connection).await?;
-				if row.refresh_owner != Some(owner)
-					|| row.refresh_state != "dispatched"
-					|| row.refresh_lease_until.is_none_or(|t| t <= now)
-					|| row.refresh_base_revision != Some(row.revision)
-					|| row.refresh_intent_version != pinned(tx, &row).await?
-					|| row.state != "active"
+				// Nobody reconnected, disconnected or refreshed the Connection since.
+				let is_current = row.refresh_generation == generation
+					&& row.refresh_base_revision == Some(row.revision)
+					&& row.refresh_intent_version == pinned(tx, &row).await?
+					&& row.revoked_at.is_none();
+				let is_owner = row.refresh_owner == Some(owner)
+					&& row.refresh_state == "dispatched"
+					&& row.state == "active";
+				let is_in_time = row.refresh_lease_until.is_some_and(|until| until > now);
+				// `reserve` gave up on this rotation when its lease ran out. The answer has come after
+				// all, and nothing else is worth anything at the provider any more.
+				let is_given_up = row.refresh_owner.is_none()
+					&& row.refresh_state == "uncertain"
+					&& row.state == "needs_reconnection";
+				if !(is_current
+					&& (is_owner && is_in_time || outcome.is_ok() && (is_owner || is_given_up)))
 				{
 					return Err(missing());
 				}

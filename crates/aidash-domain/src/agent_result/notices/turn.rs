@@ -2,7 +2,7 @@
 
 use super::super::{AgentNotice, Notify, Quote, QuoteAuthor, named};
 use crate::message::Author;
-use crate::notice::{BoardSummary, Interrupt, NoticeKind, TurnNotice};
+use crate::notice::{BoardSummary, Interrupt, Notice, NoticeKind, TurnNotice, UrgentIndicator};
 use crate::{agent_code, statement};
 use chrono::SecondsFormat;
 use serde_json::json;
@@ -42,14 +42,18 @@ impl Notify for NoticeKind {
 				),
 			)
 			.quoting(said(*author, excerpt)),
+			Self::Broadcast { message_id,author,excerpt } => AgentNotice::new(
+				agent_code!("task_message"),
+				statement!("Message {message} addresses the Task.", message = *message_id),
+			).quoting(said(*author,excerpt)),
 			Self::Question {
 				message_id,
 				author,
 				excerpt,
 			} => AgentNotice::new(
-				agent_code!("question_open"),
+				agent_code!("question"),
 				statement!(
-					"Message {message} puts a question to every participant of the Task. Its beginning is quoted here.",
+					"Message {message} asks a question. Its beginning is quoted here.",
 					message = *message_id
 				),
 			)
@@ -65,6 +69,7 @@ impl Notify for NoticeKind {
 			)),
 			Self::GoalRevised {
 				message_id,
+				goal_revision,
 				excerpt,
 			} => AgentNotice::new(
 				agent_code!("goal_revised"),
@@ -73,6 +78,7 @@ impl Notify for NoticeKind {
 					message = *message_id
 				),
 			)
+			.quoting(named(json!({"goal_revision":goal_revision})))
 			.quoting(Quote::new(QuoteAuthor::Records, excerpt)),
 		}
 	}
@@ -87,8 +93,45 @@ impl Notify for BoardSummary {
 			),
 		)
 		.quoting(named(
-			json!({"entries": self.by_kind, "newest": self.latest}),
+			json!({"entries": self.by_kind, "newest": self.latest, "latest_questions": self.latest_question_ids}),
 		))
+	}
+}
+
+impl Notice {
+	pub fn render(&self) -> String {
+		let mut notice = self.kind.notice();
+		if self.priority == crate::NoticePriority::Urgent {
+			notice = notice.quoting(named(
+				json!({"priority":self.priority, "notice_id": self.id}),
+			));
+		}
+		if let Some(reason) = &self.reason
+			&& let NoticeKind::Mention { author, .. }
+			| NoticeKind::Question { author, .. }
+			| NoticeKind::Broadcast { author, .. } = &self.kind
+		{
+			notice = notice.quoting(said(*author, reason));
+		}
+		notice.render()
+	}
+}
+
+impl Notify for UrgentIndicator {
+	fn notice(&self) -> AgentNotice {
+		AgentNotice::new(
+			agent_code!("urgent_pending"),
+			statement!(
+				"Urgent information remains unread. Read the Messages or Notices named here."
+			),
+		)
+		.quoting(named(json!(self)))
+	}
+}
+
+impl BoardSummary {
+	pub fn render(&self) -> String {
+		self.notice().render()
 	}
 }
 
@@ -97,7 +140,8 @@ impl TurnNotice {
 	pub fn render(&self) -> String {
 		self.notices
 			.iter()
-			.map(|notice| notice.kind.notice().render())
+			.map(Notice::render)
+			.chain(self.urgent_indicator.iter().map(|i| i.notice().render()))
 			.chain(self.board.iter().map(|board| board.notice().render()))
 			.collect::<Vec<_>>()
 			.join("\n\n")

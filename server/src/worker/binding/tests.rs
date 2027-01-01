@@ -128,7 +128,7 @@ async fn a_worker_offers_the_slots_that_its_limits_leave_free() {
 		store.limits = limits.map(|limits| Arc::new(limits) as Arc<dyn WorkspaceLimits>);
 		let (_stopping, drain) = watch::channel(stops);
 		let worker = Runtime {
-			slots: Semaphore::new(2),
+			slots: Arc::new(Semaphore::new(2)),
 			capacity: NonZeroU16::new(4).unwrap(),
 			drain,
 			..host(&store).unwrap()
@@ -237,6 +237,7 @@ async fn an_agent_is_told_of_what_it_uses_until_that_is_turned_off() {
 				arguments: serde_json::json!({}),
 			},
 			investigating: None,
+			started_in: Some(auth.generation),
 		};
 		let answer = host(&store).unwrap().invoke(outside, invocation).await;
 		let Ok(ToolOutcome::Returned(AgentResult::Done { data })) = answer else {
@@ -254,6 +255,7 @@ async fn external_agent(
 	ws: WorkspaceId,
 	person: IdentityId,
 ) -> RunAuthority {
+	use aidash_application::ports::WorkspaceRepository;
 	let connection = ConnectionId::from(Uuid::new_v4());
 	connect(
 		store,
@@ -317,4 +319,65 @@ async fn an_external_agent_gets_no_model_from_aidash() {
 		);
 	})
 	.await;
+}
+
+/// Every model call asks this right before it leaves, also while others change the Tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_call_is_checked_without_waiting_for_the_tenant() {
+	use aidash_application::ports::WorkspaceRepository;
+	use aidash_domain::budgets::{NewReservation, Purpose};
+	let (_database, store, ws, person) = workspace().await;
+	let attempt = AttemptId::from(Uuid::new_v4());
+	let route = InferenceRoute {
+		model: "Local".into(),
+		connection_id: None,
+	};
+	let (context, endpoint) = test_root(async |outside| {
+		let auth = crate::testing::running(&store, outside, ws, person).await;
+		let (tenant, model) = store
+			.transact(outside, ws, |state, now| {
+				let new = NewReservation {
+					attempt_id: attempt,
+					tenant_id: state.tenant.id,
+					authority: auth,
+					purpose: Purpose::Participant,
+					request_digest: aidash_domain::registry::digest(&serde_json::json!({})),
+					payment: route.payment(),
+				};
+				state.reserve_inference(new, route.clone(), now)?;
+				let run = state.admit(auth, now)?;
+				Ok((state.tenant.id, model(state, run)?.definition.clone()))
+			})
+			.await
+			.unwrap();
+		let context = aidash_integrations::inference::run_context(
+			tenant,
+			auth,
+			attempt,
+			None,
+			Default::default(),
+			&model.model_id,
+		)
+		.unwrap();
+		(context, model.endpoint)
+	})
+	.await;
+	let origin = reqwest::Url::parse(&endpoint)
+		.unwrap()
+		.origin()
+		.ascii_serialization();
+	let policy = AccessPolicy {
+		store: store.clone(),
+		route,
+		keyless: KeylessAccess::permitting(PermittedOrigins::parse([&origin]).unwrap()),
+	};
+	let rival = crate::testing::rival(&store, ws).await;
+	test_root(async |outside| {
+		let checked = policy.check(outside, &context, &endpoint, &Source::Keyless);
+		tokio::time::timeout(crate::testing::PATIENCE, checked).await
+	})
+	.await
+	.expect("waited for the lock of the Tenant")
+	.unwrap();
+	rival.rollback().await.unwrap();
 }

@@ -210,6 +210,10 @@ fn external_op_concurrent_duty_race_single_dispatch_and_takeover_egress_cut() {
 	// A person who asks for the same text again asks for another effect.
 	let request = Message::post(
 		NewMessage {
+			recipient_run_ids: vec![],
+			priority: Default::default(),
+			reason: None,
+			task_seq: 0,
 			id: id(0x40),
 			reply_to: None,
 			board_kind: None,
@@ -600,6 +604,10 @@ fn a_consent_covers_only_the_operation_it_was_asked_for() {
 	let (_, consent) = reserved(&task, by, "Report is ready");
 	let request = Message::post(
 		NewMessage {
+			recipient_run_ids: vec![],
+			priority: Default::default(),
+			reason: None,
+			task_seq: 0,
 			id: id(0x40),
 			reply_to: None,
 			board_kind: None,
@@ -630,6 +638,10 @@ fn an_agents_message_is_no_request_for_a_repeat() {
 	let (run, authority) = working(&task, 1, at(0));
 	let message = Message::post(
 		NewMessage {
+			recipient_run_ids: vec![],
+			priority: Default::default(),
+			reason: None,
+			task_seq: 0,
 			id: id(0x40),
 			reply_to: None,
 			board_kind: None,
@@ -655,6 +667,10 @@ fn a_request_belongs_to_the_task_it_was_made_in() {
 	other.id = id(0x21);
 	let elsewhere = Message::post(
 		NewMessage {
+			recipient_run_ids: vec![],
+			priority: Default::default(),
+			reason: None,
+			task_seq: 0,
 			id: id(0x40),
 			reply_to: None,
 			board_kind: None,

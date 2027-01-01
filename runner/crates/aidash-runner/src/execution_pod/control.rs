@@ -6,7 +6,7 @@ use crate::{
 	task_pods::{Bound, Gate},
 };
 use aidash_runner_protocol::{
-	BackgroundProcesses, CommandRefusal, LogChunk, LogRequest,
+	BackgroundProcesses, CommandRefusal, ExecutionPodErrorCode, LogChunk, LogRequest,
 	task::{
 		Active, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, Cancelled, ChangeLog,
 		ChangeRequest, OperationRequest, RefuseCommand, RunRequest, SpaceRequest, StopRun,
@@ -47,6 +47,31 @@ impl Bound {
 		)
 		.map_err(unwritten)
 	}
+	/// What to answer about an operation without a record. `command_not_found` says
+	/// that it never started, so that the server may start it. That takes a journal
+	/// which has been there since before the Pod could take a command.
+	fn unrecorded(&self, operation: &str) -> Reply<Failure> {
+		let expired = self
+			.scope
+			.command_file(canonical(operation)?)?
+			.with_extension("expired");
+		let started = if expired.try_exists().map_err(|_| unavailable())? {
+			read(&expired).map_err(|_| unavailable())?["status"] != "refused"
+		} else {
+			let path = self.scope.space_file(&self.pod);
+			!path.try_exists().map_err(|_| unavailable())?
+				|| read(&path).map_err(|_| unavailable())?["journal_complete"] != true
+		};
+		Ok(if started {
+			crate::refusal(
+				StatusCode::CONFLICT,
+				"command_conflict".into(),
+				"The journal cannot tell whether this command ran",
+			)
+		} else {
+			fail("command_not_found")
+		})
+	}
 	/// A record that belongs to the Run a request names.
 	fn record_of(&self, operation: &str, run: &str) -> Reply<Value> {
 		let record = self.scope.record(operation)?;
@@ -82,8 +107,14 @@ impl ExecutionPodControl for Controller {
 		task: Uuid,
 		call: TaskRequest<OperationRequest>,
 	) -> Reply<CommandResult> {
-		let (at, request) = self.bind(task, call, Gate::Supervision).await?;
-		let mut record = at.scope.settle(&request.operation_id, None).await?;
+		let (at, request) = self.bind(task, call, Gate::Journal).await?;
+		let operation = &request.operation_id;
+		let mut record = match at.scope.settle(operation, None).await {
+			Err(error) if *error.code() == ExecutionPodErrorCode::CommandNotFound => {
+				return Err(at.unrecorded(operation)?);
+			}
+			settled => settled?,
+		};
 		at.scope.show_output(&mut record).await?;
 		at.reply(&record)
 	}

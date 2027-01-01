@@ -1,5 +1,6 @@
 import { formatDuration } from "../../format";
 import { useCopy, useI18n } from "../../ui";
+import { useDependency } from "../coordination";
 import { useTask } from "../context";
 import { taskWords } from "../copy";
 import type { Axis } from "./axis";
@@ -23,6 +24,7 @@ import { workOf as nameOfWork, type Words } from "./words";
 export const useLaneTip = (story: Story, words: Words, axis: Axis) => {
   const copy = useCopy(graphCopy);
   const task = useCopy(taskWords);
+  const describe = useDependency();
   const { locale } = useI18n();
   const { runName, agentName } = useTask();
   const stateOf = (node: StoryNode, at: number) => {
@@ -77,9 +79,28 @@ export const useLaneTip = (story: Story, words: Words, axis: Axis) => {
       }
       case "run": {
         const turn = turnAt(row.node, at);
+        const peer = row.node.waits.find(
+          (wait) =>
+            wait.peer &&
+            wait.from <= at &&
+            (wait.until === null || at < wait.until),
+        )?.peer;
+        const dependencies = peer && describe(peer);
+        const event = last(
+          row.events,
+          (event) =>
+            event.at <= at && Math.abs(axis.x(at) - axis.x(event.at)) <= 6,
+        );
         return says(
           runName(row.id),
           stateOf(row.node, at),
+          event ? words.title(event) : "",
+          ...(dependencies
+            ? [
+                ...dependencies.conditions.map((c) => c.name),
+                dependencies.deadline,
+              ]
+            : []),
           turn ? words.turn(turn, story.until) : "",
           turn?.refused ? words.result(turn.status) : "",
         );

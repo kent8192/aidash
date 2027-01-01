@@ -5624,6 +5624,7 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/database/native/ownership/tests.rs a_transaction_beside_a_held_one_refuses_its_locks FORUPDATE": 1,
     "server/src/database/native/tests/outside_tx.rs cancelled_atomic_and_in_scope_operations_poison_the_root LockType::Update": 1,
     "server/src/database/native/tests/outside_tx.rs lock_label LockType::Update": 1,
+    "server/src/tasks/tests.rs a_run_taken_right_after_a_stop_or_a_redo_is_shown_as_of_one_moment UPDATEpublic.task_runs": 1,
 }
 RUST_IMPL_FOR_LOCK_TYPE = re.compile(r"\bimpl\b[^\n;\"{}]*\bfor\s+(?:Update|Share)\s*(?:<|\{|where\b)")
 

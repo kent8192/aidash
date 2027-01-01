@@ -65,7 +65,8 @@ test("a person reaches all Runs, one Run, or the author of a Message", () => {
     board_kind: "question",
   });
   assert.deepEqual(send({ to: "run", run: firstRun }), {
-    body: `@${firstRun} Check table 2.`,
+    body: "Check table 2.",
+    recipient_run_ids: [firstRun],
   });
   assert.deepEqual(send({ to: "author", message: uuid(100) }), {
     body: "Check table 2.",
@@ -76,7 +77,10 @@ test("a person reaches all Runs, one Run, or the author of a Message", () => {
 test("mentions read as names, and an unknown one stays as written", () => {
   const nameOf = (id) => (id === firstRun ? "Reader 1" : null);
   assert.equal(
-    showMentions(`@${firstRun.toUpperCase()} and @${uuid(9)}`, nameOf),
+    showMentions(
+      message({ body: `@${firstRun.toUpperCase()} and @${uuid(9)}` }),
+      nameOf,
+    ),
     `@Reader 1 and @${uuid(9)}`,
   );
 });
@@ -146,9 +150,8 @@ test("the list narrows with each letter, the likeliest name first", () => {
     "Critic",
     "question",
     "everyone",
-    "Old Reader",
   ]);
-  assert.deepEqual(offered("read"), ["Reader 1", "Reader 10", "Old Reader"]);
+  assert.deepEqual(offered("read"), ["Reader 1", "Reader 10"]);
   assert.deepEqual(offered("Reader "), ["Reader 1", "Reader 10"]);
   assert.deepEqual(offered("ＣＲＩ"), ["Critic"]);
   // A whole name and the space after it lead no further.
@@ -162,13 +165,12 @@ test("the list narrows with each letter, the likeliest name first", () => {
   for (const query of ["ev", "全"])
     assert.deepEqual(offered(query, japanese), ["全員"]);
   assert.deepEqual(offered("q", null), []);
-  // A name that begins so comes first, also when its Run has ended.
   assert.deepEqual(
     offered("re", null, [
       { id: firstRun, name: "Corpus Reader", active: true },
       { id: secondRun, name: "Reader", active: false },
     ]),
-    ["Reader", "Corpus Reader"],
+    ["Corpus Reader"],
   );
 });
 
@@ -185,51 +187,30 @@ test("a picked name replaces what was typed of it", () => {
   });
 });
 
-test("names become ids, and the words around them stay", () => {
-  const encode = (raw, given = {}) =>
-    encodeConversationMessage(raw, crew, given);
-  const tenth = uuid(20);
-  for (const [raw, body] of [
-    ["@Critic Check table 2.", `@${thirdRun} Check table 2.`],
-    ["@Reader 1 go", `@${firstRun} go`],
-    ["@Reader 10 go", `@${tenth} go`],
-    [
-      "@Reader 1, @Reader 10 and @Critic: go",
-      `@${firstRun}, @${tenth} and @${thirdRun}: go`,
-    ],
-    ["「@Critic」、@Reader 1", `「@${thirdRun}」、@${firstRun}`],
-    ["ask @critic", `ask @${thirdRun}`],
-    ["＠Critic 見て", `@${thirdRun} 見て`],
-    [`@${firstRun} go`, `@${firstRun} go`],
-    ["@Old Reader why?", `@${secondRun} why?`],
+test("names, punctuation, and quoted UUIDs stay exactly as typed", () => {
+  for (const body of [
+    "@Critic Check table 2.",
+    "@Reader 1 go",
+    "@Reader 10 go",
+    "@Reader 1, @Reader 10 and @Critic: go",
+    "「@Critic」、@Reader 1",
+    "ask @critic",
+    "＠Critic 見て",
+    `@${firstRun} go`,
+    "@Old Reader why?",
+    "@Critics go",
+    "ren@Critic.example",
+    "@Reader 11",
+    "@C++ (a.b) go",
   ])
-    assert.deepEqual(encode(raw), { body }, raw);
-  // Part of a longer word is no name; without one, the Board hears of it.
-  for (const body of ["@Critics go", "ren@Critic.example", "@Reader 11"])
-    assert.deepEqual(encode(body), { body, board_kind: "announcement" });
-  // A Run called like the beginning of an id does not break that id.
-  assert.deepEqual(
-    encodeConversationMessage(
-      `@${firstRun} go`,
-      [...crew, { id: uuid(21), name: firstRun.slice(0, 8) }],
-      {},
-    ),
-    { body: `@${firstRun} go` },
-  );
-  // The sign of a pattern in a name is a letter like any other.
-  assert.deepEqual(
-    encodeConversationMessage(
-      "@C++ (a.b) go",
-      [{ id: firstRun, name: "C++ (a.b)" }],
-      {},
-    ),
-    { body: `@${firstRun} go` },
-  );
+    assert.deepEqual(encodeConversationMessage(body), {
+      body,
+      board_kind: "announcement",
+    });
 });
 
 test("a question and an announcement can be asked for by name", () => {
-  const encode = (raw, given = {}) =>
-    encodeConversationMessage(raw, crew, given);
+  const encode = encodeConversationMessage;
   const asked = { body: "Which is newest?", board_kind: "question" };
   assert.deepEqual(encode("@question Which is newest?"), asked);
   assert.deepEqual(encode("@質問　Which is newest?"), asked);
@@ -237,7 +218,7 @@ test("a question and an announcement can be asked for by name", () => {
   assert.deepEqual(encode("Which @question is newest?"), asked);
   assert.deepEqual(encode("Which is newest?", { asQuestion: true }), asked);
   assert.deepEqual(encode("@question @Critic why?"), {
-    body: `@${thirdRun} why?`,
+    body: "@Critic why?",
     board_kind: "question",
   });
   for (const raw of ["@everyone Lunch.", "@全員 Lunch.", "Lunch."])
@@ -246,7 +227,7 @@ test("a question and an announcement can be asked for by name", () => {
       board_kind: "announcement",
     });
   assert.deepEqual(encode("@everyone see @Critic"), {
-    body: `see @${thirdRun}`,
+    body: "see @Critic",
     board_kind: "announcement",
   });
   // Lines stay lines, and a longer word is no handle.
@@ -260,7 +241,7 @@ test("a question and an announcement can be asked for by name", () => {
   // A reply goes to its author, whatever else it says.
   assert.deepEqual(
     encode("@Critic is right.", { replyTo: message(), asQuestion: true }),
-    { body: `@${thirdRun} is right.`, reply_to_id: uuid(100) },
+    { body: "@Critic is right.", reply_to_id: uuid(100) },
   );
 });
 
@@ -268,7 +249,8 @@ test("the thread with a Run holds its words, its mentions and the replies", () =
   const say = (id, given) => message({ id: uuid(id), from: owner, ...given });
   const all = [
     say(1, { body: "For everyone" }),
-    say(2, { body: `@${thirdRun.toUpperCase()} look` }),
+    say(2, { body: "look", recipient_run_ids: [thirdRun] }),
+    say(8, { body: `@${thirdRun.toUpperCase()} look` }),
     say(3, { from: thirdRun, body: "Looking" }),
     say(4, { reply_to_id: uuid(3) }),
     say(5, { from: firstRun, reply_to_id: uuid(4) }),

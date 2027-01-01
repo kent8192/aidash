@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 mod cache;
 pub mod cache_salt;
-pub use cache_salt::{CacheSaltKey, CacheSaltKeys};
+pub use cache_salt::{CacheSaltKey, CacheSaltKeys, CacheSaltSettings};
 mod direct;
 mod issuer;
 pub use issuer::CapabilityIssuer;
@@ -176,13 +176,21 @@ fn admit_plan(context: &Context) -> Result<()> {
 }
 
 fn call_context(base: &Context, config: &ModelConfig, request: &ModelRequest) -> Result<Context> {
-	if request.cache_scope.as_ref().is_some_and(|scope| {
-		!base.tenant_id.get().is_nil() && Some(scope.workspace_id) != base.workspace_id
-	}) || base.run.is_some_and(|authority| {
-		request
-			.routing_run
-			.is_some_and(|run| run != authority.run_id.get())
-	}) {
+	// A turn of the Tenant Configurator is in no Workspace. Its Tenant takes the place of one, so
+	// that no other Tenant shares its cache.
+	let home = base.workspace_id.or_else(|| {
+		base.turn
+			.map(|_| aidash_domain::WorkspaceId::from(base.tenant_id.get()))
+	});
+	if request
+		.cache_scope
+		.as_ref()
+		.is_some_and(|scope| !base.tenant_id.get().is_nil() && Some(scope.workspace_id) != home)
+		|| base.run.is_some_and(|authority| {
+			request
+				.routing_run
+				.is_some_and(|run| run != authority.run_id.get())
+		}) {
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::WrongScope,
 		));
@@ -707,6 +715,23 @@ pub fn plan_provider(
 	}))
 }
 
+/// Whether an attempt has started to send its request to the provider. Until
+/// then its failure proves that the provider did no work for it.
+#[derive(Default)]
+struct Dispatch(std::sync::atomic::AtomicBool);
+impl Dispatch {
+	fn begin(&self) {
+		self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+	}
+	fn mark(&self, error: Error) -> Error {
+		if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+			error
+		} else {
+			error.before_provider_dispatch()
+		}
+	}
+}
+
 #[async_trait]
 impl ModelProvider for OpenRouterProvider {
 	async fn infer(
@@ -718,6 +743,7 @@ impl ModelProvider for OpenRouterProvider {
 		let deadline = self.config.request_timeout()?;
 		let streaming = self.config.streaming();
 		let stall = self.config.stream_stall_timeout()?;
+		let dispatch = Dispatch::default();
 		outside
 			.deadline(deadline)
 			.run(async {
@@ -886,6 +912,7 @@ impl ModelProvider for OpenRouterProvider {
 				let started = std::time::Instant::now();
 				let result = outside
 					.exclusive(async || {
+						dispatch.begin();
 						let response = streaming_body::send_with_timeouts(
 							call,
 							upload_progress,
@@ -941,8 +968,9 @@ impl ModelProvider for OpenRouterProvider {
 					"call model provider",
 					"model inference timed out",
 				)
-			})?
-			.map_err(|error| name_input_too_large(error, &self.config))
+			})
+			.flatten()
+			.map_err(|error| dispatch.mark(name_input_too_large(error, &self.config)))
 	}
 }
 

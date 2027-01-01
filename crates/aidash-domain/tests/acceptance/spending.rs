@@ -100,6 +100,19 @@ fn a_late_receipt_settles_the_original_attempt_once() {
 	assert_eq!(attempt, settled);
 }
 
+/// Giving up on an answer says nothing about the cost. Proof that the call never left does, however
+/// late it comes.
+#[test]
+fn a_lost_call_that_never_left_costs_nothing() {
+	let mut attempt = fresh(Payment::Metered);
+	attempt.mark_unknown();
+	assert!(attempt.release_unsent(at(90)));
+	assert_eq!((attempt.charge(), attempt.settled_at), (FREE, Some(at(90))));
+	assert!(!attempt.release_unsent(at(91)));
+	attempt.mark_unknown();
+	assert_eq!(attempt.state, ReservationState::Rejected);
+}
+
 /// A receipt without a price closes the attempt too. None that comes later reopens it.
 #[test]
 fn an_unknown_price_stays_unknown() {
@@ -140,7 +153,11 @@ fn an_attempt_is_recovered_and_never_made_twice() {
 		again(&lost, attempt()).unwrap(),
 		Reserved::Recovered(ReservationState::Unknown)
 	);
-	assert!(!lost.release_unsent(at(2)));
+	assert!(lost.release_unsent(at(2)));
+	assert_eq!(
+		again(&lost, attempt()).unwrap(),
+		Reserved::Recovered(ReservationState::Rejected)
+	);
 	let mut misplaced = attempt();
 	misplaced.authority.workspace_id = id(0xfe);
 	assert!(again(&first, misplaced).is_err());

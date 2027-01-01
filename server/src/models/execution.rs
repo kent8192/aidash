@@ -42,6 +42,8 @@ pub struct Tasks {
 	pub created_at: DateTime<Utc>,
 	#[field]
 	pub updated_at: DateTime<Utc>,
+	#[field]
+	pub stream_seq: i64,
 }
 write_row!(Tasks, id: field_id);
 workspace_rows!(Tasks, field_workspace_id);
@@ -105,11 +107,18 @@ pub struct TaskRuns {
 	#[field]
 	pub scratch_gap_detected: bool,
 	#[field]
+	#[serde(default)]
 	pub context_state: serde_json::Value,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
 	pub updated_at: DateTime<Utc>,
+	#[field(null = true)]
+	pub peer_wait_deadline_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub retry_wait_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub stall_paused_at: Option<DateTime<Utc>>,
 }
 write_row!(TaskRuns, id: field_id);
 workspace_rows!(TaskRuns, field_workspace_id);
@@ -253,6 +262,18 @@ pub struct Messages {
 	pub claim_id: Option<Uuid>,
 	#[field]
 	pub created_at: DateTime<Utc>,
+	#[field]
+	pub recipient_run_ids: Vec<Uuid>,
+	#[field(field_type = "text")]
+	pub priority: String,
+	#[field(field_type = "text", null = true)]
+	pub reason: Option<String>,
+	#[field]
+	pub task_seq: i64,
+	#[field(null = true)]
+	pub goal_revision: Option<i32>,
+	#[field]
+	pub stream_seq: i64,
 }
 write_row!(Messages, id: field_id);
 workspace_rows!(Messages, field_workspace_id);
@@ -278,6 +299,18 @@ pub struct RunNotices {
 	pub created_at: DateTime<Utc>,
 	#[field(null = true)]
 	pub presented_at: Option<DateTime<Utc>>,
+	#[field]
+	pub task_seq: i64,
+	#[field(field_type = "text")]
+	pub priority: String,
+	#[field(field_type = "text", null = true)]
+	pub reason: Option<String>,
+	#[field(field_type = "text")]
+	pub delivery_state: String,
+	#[field(null = true)]
+	pub interrupted_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub grouped_with: Option<Uuid>,
 }
 write_row!(RunNotices, id: field_id);
 workspace_rows!(RunNotices, field_workspace_id);
@@ -623,6 +656,8 @@ pub struct RunActivities {
 	pub source_bytes_read: i64,
 	#[field]
 	pub payload: serde_json::Value,
+	#[field]
+	pub stream_seq: i64,
 }
 write_row!(RunActivities, id: field_id);
 workspace_rows!(RunActivities, field_workspace_id);
@@ -685,3 +720,25 @@ pub struct RunPhaseTransitions {
 }
 write_row!(RunPhaseTransitions, id: field_id);
 workspace_rows!(RunPhaseTransitions, field_workspace_id);
+
+/// An immutable Task transition, including intermediate states between two stream reads.
+#[model(app_label = "execution", table_name = "task_state_events")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskStateEvents {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub workspace_id: Uuid,
+	#[field]
+	pub task_id: Uuid,
+	#[field]
+	pub stream_seq: i64,
+	#[field(field_type = "text")]
+	pub status: String,
+	#[field]
+	pub current_goal_revision: i32,
+	#[field]
+	pub recorded_at: DateTime<Utc>,
+}
+write_row!(TaskStateEvents, id: field_id);
+workspace_rows!(TaskStateEvents, field_workspace_id);

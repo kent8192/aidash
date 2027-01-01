@@ -103,7 +103,7 @@ impl<R: WorkspaceRepository> Webhooks<'_, R> {
 	) -> Result<()> {
 		let (webhook, prior) = self
 			.repository
-			.transact(outside, workspace, |state, _| {
+			.read_workspace(outside, workspace, |state, _| {
 				state.webhook(id, Some(administrator))
 			})
 			.await?;
@@ -143,7 +143,7 @@ impl<R: WorkspaceRepository> Webhooks<'_, R> {
 		}
 		let (webhook, version, enabled, requester) = self
 			.repository
-			.transact(outside, workspace, |state, _| {
+			.read_workspace(outside, workspace, |state, _| {
 				let (webhook, version) = state.webhook(id, None)?;
 				let version = version.ok_or(Error::Unauthorized)?;
 				let duty = &state.duties.duties[&id];

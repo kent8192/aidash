@@ -1,8 +1,3 @@
-//! What waits for a Worker, over all Workspaces.
-//!
-//! KEDA and every Worker ask every few seconds, so a scan takes no lock and writes nothing: nobody
-//! who changes a Workspace holds it up. Its answer may be out of date at once. Nothing starts by it,
-//! since acquisition decides again under the locks. Only ids and numbers leave the System scope.
 use super::*;
 use crate::database::scope::SystemScan;
 use aidash_application::{coordination::RunCensus, ports::WorkerScan};
@@ -13,100 +8,177 @@ use uuid::Uuid;
 /// What the autoscaler may ask for in total (ADR 0287).
 const MAX_SLOTS: u64 = 1024;
 
-/// The Workspaces with something to do, those that waited longest first.
-fn in_order(mut work: Vec<(WorkspaceId, ActionableUnits)>) -> Vec<WorkspaceId> {
-	work.sort_by_key(|(_, row)| std::cmp::Reverse(row.oldest_wait));
-	work.into_iter()
-		.filter(|(_, row)| *row != ActionableUnits::NONE)
-		.map(|(ws, _)| ws)
-		.collect()
+mod index;
+type Time = DateTime<Utc>;
+const PAGE: u64 = 256;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cursor {
+	tasks: Option<Uuid>,
+	duties: Option<Uuid>,
+	uploads: Option<Uuid>,
 }
 
-/// What `look` sees in `ws`, or `None` if it was deleted after the scan found it.
-async fn look_at<T>(
-	tx: &mut Tx,
-	ws: WorkspaceId,
-	look: impl Fn(&WorkspaceState, DateTime<Utc>) -> app::Result<T>,
-) -> app::Result<Option<T>> {
-	let mut looks = 1;
-	let state = loop {
-		match Box::pin(load(tx, ws)).await.map_err(app::Error::from) {
-			Ok((state, _)) => break state,
-			Err(app::Error::NotFound(what)) if ["Workspace", "Tenant"].contains(&&*what) => {
-				return Ok(None);
-			}
-			// A commit came between the tables. Every statement sees what is committed by then.
-			Err(error) if looks < UNLOCKED_READS && is_torn(&error) => {
-				tracing::debug!(workspace = %ws, %error, "a commit came between the parts of a scan");
-				looks += 1;
-			}
-			Err(error) => return Err(error),
+#[derive(Default, Clone, Copy)]
+struct Scan {
+	cursor: Cursor,
+	hint: Option<(WorkspaceId, TaskId)>,
+	bounded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CandidateTarget {
+	Task(TaskId),
+	Duty(Uuid),
+	Upload(Uuid),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Candidate {
+	pub tenant: TenantId,
+	pub workspace: WorkspaceId,
+	pub target: CandidateTarget,
+	pub oldest_wait: Time,
+	pub units: ActionableUnits,
+}
+
+#[derive(Default)]
+pub(crate) struct Page {
+	pub next: Cursor,
+	pub candidates: Vec<Candidate>,
+}
+
+impl Page {
+	fn add(
+		&mut self,
+		tenant: TenantId,
+		workspace: WorkspaceId,
+		target: CandidateTarget,
+		units: ActionableUnits,
+		now: Time,
+	) {
+		if units != ActionableUnits::NONE {
+			self.candidates.push(Candidate {
+				tenant,
+				workspace,
+				target,
+				oldest_wait: now - units.oldest_wait,
+				units,
+			});
 		}
-	};
-	let now = clock(tx).await?;
-	Ok(Some(look(&state, now)?))
+	}
 }
 
 impl Store {
-	/// What `look` sees in each Workspace of the deployment.
-	async fn scan<T: Send + 'static>(
+	async fn scan(
 		&self,
 		outside: &mut OutsideTx,
-		scan: SystemScan,
-		look: impl Fn(&WorkspaceState, DateTime<Utc>) -> app::Result<T> + Copy + Send,
-	) -> app::Result<Vec<(WorkspaceId, T)>> {
-		let scope = DatabaseScope::System(scan);
-		let found = self
+		mode: SystemScan,
+		scan: Scan,
+	) -> app::Result<Page> {
+		let scope = DatabaseScope::System(mode);
+		Ok(self
 			.pool
-			.atomic_with(outside, &scope, async |tx| {
-				// orm-query-exception: DISTINCT scheduler keys across the three sources.
-				let mut ids = BTreeSet::new();
-				for table in ["tasks", "duties", "uploads"] {
-					let (sql, args) = Query::select()
-						.distinct()
-						.column(Alias::new("workspace_id"))
-						.from(Alias::new(table))
-						.build(PostgresQueryBuilder);
-					for row in
-						TransactionExecutor::fetch_all(tx, &sql, convert_values(args)).await?
-					{
-						ids.insert(WorkspaceId::from(row.get::<Uuid>("workspace_id")?));
-					}
+			.atomic_read_only_with(outside, &scope, async |tx| {
+				Box::pin(index::read(tx, scan)).await
+			})
+			.await?)
+	}
+
+	/// What this Worker Pod could do now: one page after `cursor`, or the one Task of a signal.
+	pub(crate) async fn work_candidates(
+		&self,
+		outside: &mut OutsideTx,
+		cursor: Cursor,
+		hint: Option<(WorkspaceId, TaskId)>,
+	) -> app::Result<Page> {
+		self.scan(
+			outside,
+			SystemScan::ReadyRuns,
+			Scan {
+				cursor,
+				hint,
+				bounded: true,
+			},
+		)
+		.await
+	}
+
+	pub async fn earliest_deadline(&self, outside: &mut OutsideTx) -> Result<Option<Time>> {
+		self.pool
+			.atomic_read_only_with(
+				outside,
+				&DatabaseScope::System(SystemScan::WorkerDemand),
+				async |tx| index::deadline(tx).await,
+			)
+			.await
+	}
+
+	/// Where maintenance has something to look after, Runs at work included.
+	pub async fn actionable(&self, outside: &mut OutsideTx) -> app::Result<Vec<WorkspaceId>> {
+		let mut page = self
+			.scan(outside, SystemScan::ReadyRuns, Scan::default())
+			.await?;
+		page.candidates.sort_by_key(|row| row.oldest_wait);
+		let mut seen = BTreeSet::new();
+		Ok(page
+			.candidates
+			.into_iter()
+			.map(|row| row.workspace)
+			.filter(|id| seen.insert(*id))
+			.collect())
+	}
+
+	pub(crate) async fn census(&self, outside: &mut OutsideTx) -> app::Result<(RunCensus, u64)> {
+		let scope = DatabaseScope::System(SystemScan::ReadyRuns);
+		let counted = self
+			.pool
+			.atomic_read_only_with(outside, &scope, async |tx| {
+				// orm-query-exception: DISTINCT live Task keys, without historical Run contexts.
+				let (sql, args) = Query::select()
+					.distinct()
+					.columns(["workspace_id", "task_id"].map(Alias::new))
+					.from(Alias::new("task_runs"))
+					.and_where(Expr::cust(
+						"phase IN ('running','ready','waiting_for_operation','waiting_for_human')",
+					))
+					.build(PostgresQueryBuilder);
+				let mut live = Vec::new();
+				for row in TransactionExecutor::fetch_all(tx, &sql, convert_values(args)).await? {
+					live.push((
+						WorkspaceId::from(row.get::<Uuid>("workspace_id")?),
+						TaskId::from(row.get::<Uuid>("task_id")?),
+					));
 				}
-				let mut found = Vec::with_capacity(ids.len());
-				for ws in ids {
-					if let Some(row) = look_at(tx, ws, look).await? {
-						found.push((ws, row));
-					}
+				let mut census = RunCensus::default();
+				let mut peer_waiting = 0;
+				for (ws, task) in live {
+					let state = index::scoped(tx, ws, task).await?;
+					let now = clock(tx).await?;
+					peer_waiting += state
+						.task(task)?
+						.runs
+						.values()
+						.filter(|r| {
+							!r.phase.has_ended()
+								&& r.wait_reason == Some(aidash_domain::WaitReason::Peer)
+						})
+						.count() as u64;
+					census.add(&state.run_census(now)?);
 				}
-				Ok(found)
+				Ok((census, peer_waiting))
 			})
 			.await?;
-		Ok(found)
+		Ok(counted)
 	}
-	pub async fn actionable(&self, outside: &mut OutsideTx) -> app::Result<Vec<WorkspaceId>> {
-		let units = |state: &WorkspaceState, now| state.actionable_units(now);
-		Ok(in_order(
-			self.scan(outside, SystemScan::ReadyRuns, units).await?,
-		))
-	}
-	/// The same, with how all Runs are doing. Whoever asks for it reads every Workspace anyway.
-	pub(crate) async fn survey(
-		&self,
-		outside: &mut OutsideTx,
-	) -> app::Result<(Vec<WorkspaceId>, RunCensus)> {
-		let look = |state: &WorkspaceState, now| {
-			Ok((state.actionable_units(now)?, state.run_census(now)?))
-		};
-		let mut census = RunCensus::default();
-		let mut work = Vec::new();
-		for (ws, (units, runs)) in self.scan(outside, SystemScan::ReadyRuns, look).await? {
-			census.add(&runs);
-			work.push((ws, units));
-		}
-		Ok((in_order(work), census))
-	}
+
 	pub async fn worker_demand(&self, outside: &mut OutsideTx) -> Result<WorkerDemand> {
+		self.measure(outside)
+			.await
+			.inspect_err(crate::scaling::failed)
+	}
+
+	async fn measure(&self, outside: &mut OutsideTx) -> Result<WorkerDemand> {
 		let units = self.demand(outside).await?;
 		let active = units.iter().map(|u| u.active_runs).sum();
 		let read = |key: &str, default: u64| -> Result<u64> {
@@ -141,16 +213,30 @@ impl Store {
 #[async_trait::async_trait]
 impl WorkerScan for Store {
 	async fn demand(&self, outside: &mut OutsideTx) -> app::Result<Vec<ActionableUnits>> {
-		Ok(self
-			.scan(outside, SystemScan::WorkerDemand, |state, now| {
-				state.actionable_units(now)
-			})
-			.await?
-			.into_iter()
-			.map(|(_, u)| u)
-			.collect())
+		let page = self
+			.scan(outside, SystemScan::WorkerDemand, Scan::default())
+			.await?;
+		let mut workspaces = std::collections::BTreeMap::new();
+		for row in page.candidates {
+			let total = workspaces
+				.entry(row.workspace)
+				.or_insert(ActionableUnits::NONE);
+			let u = row.units;
+			total.ready_runs += u.ready_runs;
+			total.active_runs += u.active_runs;
+			total.released_waits += u.released_waits;
+			total.expired_leases += u.expired_leases;
+			total.leftovers += u.leftovers;
+			total.due_duties += u.due_duties;
+			total.undelivered_outcomes += u.undelivered_outcomes;
+			total.oldest_wait = total.oldest_wait.max(u.oldest_wait);
+		}
+		Ok(workspaces.into_values().collect())
 	}
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod release_gates_tests;

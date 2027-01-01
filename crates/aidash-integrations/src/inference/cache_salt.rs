@@ -6,7 +6,12 @@ use aidash_domain::projection::{CacheScope, SESSION_ID_PREFIX, cache_salt_line};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::{collections::BTreeMap, fmt, fmt::Write as _, sync::Arc};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	fmt,
+	fmt::Write as _,
+	sync::Arc,
+};
 
 /// One Cache Salt Key as configured in deployment settings. `Debug` shows only the
 /// version, never the secret.
@@ -22,6 +27,40 @@ impl fmt::Debug for CacheSaltKey {
 		f.debug_struct("CacheSaltKey")
 			.field("version", &self.version)
 			.finish_non_exhaustive()
+	}
+}
+
+/// The `[cache_salt]` section of the settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheSaltSettings {
+	#[serde(default)]
+	pub keys: Vec<CacheSaltKey>,
+	pub current: Option<u32>,
+}
+
+impl CacheSaltSettings {
+	/// The configured keys, or else one derived from the secret key of the deployment (ADR 0115).
+	/// The derivation is one-way, and another secret key only causes cache misses. `None` without
+	/// either.
+	pub fn keys(&self, secret_key: &str) -> Result<Option<CacheSaltKeys>> {
+		match self.current {
+			Some(current) => CacheSaltKeys::new(&self.keys, current).map(Some),
+			None if !self.keys.is_empty() => Err(Error::Invalid(
+				"cache_salt.current must name a configured key".into(),
+			)),
+			None if secret_key.trim().is_empty() => Ok(None),
+			None => {
+				let mut mac = Hmac::<Sha256>::new_from_slice(secret_key.as_bytes())
+					.map_err(|_| Error::Invalid("invalid core.secret_key".into()))?;
+				mac.update(b"aidash-cache-salt/v1");
+				let mut secret = String::with_capacity(64);
+				for byte in mac.finalize().into_bytes() {
+					let _ = write!(secret, "{byte:02x}");
+				}
+				CacheSaltKeys::new(&[CacheSaltKey { version: 1, secret }], 1).map(Some)
+			}
+		}
 	}
 }
 
@@ -68,6 +107,11 @@ impl CacheSaltKeys {
 	/// The key version new Cache Scopes use.
 	pub fn current(&self) -> u32 {
 		self.current
+	}
+
+	/// Every version that a Run may have pinned.
+	pub fn versions(&self) -> BTreeSet<u32> {
+		self.keys.keys().copied().collect()
 	}
 
 	/// Resolve a pinned version before reserving or recording an inference.
@@ -147,3 +191,6 @@ impl fmt::Debug for CacheSaltKeys {
 			.finish()
 	}
 }
+
+#[cfg(test)]
+mod tests;

@@ -242,7 +242,12 @@ async fn run_after_release(
 		super::workload::reusable(&mut *connection, age).await
 	})
 	.await
-	.map_err(|_| sqlx::Error::PoolTimedOut)
+	.map_err(|_| {
+		sqlx::Error::Io(std::io::Error::new(
+			std::io::ErrorKind::TimedOut,
+			"database connection reset timed out in after_release",
+		))
+	})
 	.and_then(|result| result);
 	if let Some(identity) = disposal_identity {
 		if matches!(reusable, Ok(true)) {

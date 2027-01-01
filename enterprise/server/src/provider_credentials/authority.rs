@@ -167,7 +167,7 @@ async fn active_run(
 	};
 	let connections = lenders(store, outside, subject.tenant_id, asked.credential).await?;
 	store
-		.transact(outside, auth.workspace_id, move |state, now| {
+		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			if state.tenant.id != subject.tenant_id || state.workspace.tenant_id != state.tenant.id
 			{
 				return Err(aidash_application::Error::ForbiddenBecause(
@@ -281,6 +281,8 @@ mod tests {
 			check(&repo, outside, &request(by_secret), &brokers())
 				.await
 				.unwrap();
+			// A broker asks before every provider call, so the question must not stop the Tenant.
+			assert_eq!(repo.exclusive_transactions(), 0);
 			for other in [
 				asked(RunSubject {
 					tenant_id: Uuid::new_v4().into(),

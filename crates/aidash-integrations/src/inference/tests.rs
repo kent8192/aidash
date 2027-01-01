@@ -2355,3 +2355,120 @@ fn broker_codes_distinguish_context_payload_body_and_uncertain_failures() {
 		Error::ProviderInputTooLarge { .. }
 	));
 }
+
+/// Whether an attempt without an answer left the process decides what it may
+/// have cost, on every transport.
+mod dispatch {
+	use super::*;
+	use aidash_application::{OutsideTx, model_calls, ports::NoProgress, provider_access::Access};
+	use aidash_domain::provider::usage::UsageOutcome;
+
+	#[derive(Clone, Copy, PartialEq)]
+	enum Resolve {
+		Fails,
+		Hangs,
+		/// Grants access to an endpoint that drops the request it read.
+		Grants,
+	}
+	struct FakeAccess(Resolve, String);
+	#[async_trait::async_trait]
+	impl ProviderAccess for FakeAccess {
+		async fn resolve(
+			&self,
+			_: &mut OutsideTx,
+			_: &Context,
+			_: &str,
+			_: &Source,
+		) -> Result<Access> {
+			match self.0 {
+				Resolve::Fails => Err(Error::upstream(
+					Service::SecretStore,
+					"read secret",
+					"store unavailable",
+				)),
+				Resolve::Hangs => std::future::pending().await,
+				Resolve::Grants => Ok(Access::direct(self.1.clone(), "fixture".to_owned().into())),
+			}
+		}
+		async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
+			unreachable!("inference never preflights a credential")
+		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn only_a_request_that_was_sent_has_an_unknown_cost(
+		#[values("chat", "responses", "plan", "direct")] transport: &str,
+		#[values(Resolve::Fails, Resolve::Hangs, Resolve::Grants)] resolve: Resolve,
+	) {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		let server = tokio::spawn(async move {
+			loop {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut [0; 1024]).await;
+			}
+		});
+		let (provider, endpoint, model) = match transport {
+			"plan" => ("chatgpt", "https://api.openai.com/v1", "gpt-6.3-astra"),
+			"direct" => (
+				"anthropic",
+				aidash_domain::provider_credentials::Provider::Anthropic.base_url(),
+				"claude-fixture",
+			),
+			"responses" => (
+				"openrouter",
+				"https://openrouter.ai/api/v1",
+				"openai/gpt-fixture",
+			),
+			_ => ("openrouter", url.as_str(), "openai/gpt-fixture"),
+		};
+		let mut config = json!({
+			"provider": provider, "model_id": model, "endpoint": endpoint,
+			"context_window": 100_000, "provider_max_output_tokens": 1024,
+			"modalities": ["text"], "cost": {},
+			"request_timeout_secs": if resolve == Resolve::Hangs { 1 } else { 30 },
+		});
+		match transport {
+			"plan" => config["plan_connection"] = json!("chatgpt"),
+			"direct" => config["provider_credential"] = json!("anthropic"),
+			"responses" => {
+				config["wire_api"] = json!("responses");
+				config["provider_credential"] = json!("openrouter");
+			}
+			_ => {}
+		}
+		let config: ModelConfig = serde_json::from_value(config).unwrap();
+		let access = Arc::new(FakeAccess(resolve, url.clone()));
+		let provider: Arc<dyn ModelProvider> = if transport == "plan" {
+			Arc::new(responses::ResponsesProvider {
+				clients: test_clients(),
+				config,
+				access,
+				context: run_context(uuid::Uuid::from_u128(1).into(), model),
+				cache_salt: None,
+				media_opener: None,
+			})
+		} else {
+			let mut context = run_context(uuid::Uuid::from_u128(1).into(), model);
+			context.data_protection = Default::default();
+			super::super::provider(test_clients(), config, access, context).unwrap()
+		};
+		let request = ModelRequest {
+			instructions: "Be precise.".into(),
+			context: json!({"task": "summarize"}).into(),
+			..Default::default()
+		};
+		let result = OutsideTx::test_root(async |outside| {
+			provider.infer(outside, request, &NoProgress).await
+		})
+		.await;
+		server.abort();
+		let expected = if resolve == Resolve::Grants {
+			UsageOutcome::Unknown
+		} else {
+			UsageOutcome::not_dispatched()
+		};
+		assert_eq!(model_calls::usage(&result), expected, "{result:?}");
+	}
+}

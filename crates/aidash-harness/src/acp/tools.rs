@@ -17,11 +17,14 @@ use chrono::Duration;
 
 /// A call without an answer is taken to be running for this long. After that it is reconciled.
 const RUNNING: Duration = Duration::seconds(60);
-/// So many calls of a turn can be repeated for the same answer.
-const MOST_RECEIPTS: usize = 32;
+/// Above so many calls of a turn, those that only read something are forgotten. A repeated one reads
+/// it again. All receipts go with the turn.
+pub(super) const MOST_RECEIPTS: usize = 512;
 
 /// The builtins that reach an External Agent. The others work inside a Pod, and it has its own.
-const OFFERED: [BuiltinTool; 19] = [
+const OFFERED: [BuiltinTool; 21] = [
+	BuiltinTool::ParticipantList,
+	BuiltinTool::PeerWait,
 	BuiltinTool::MessageRead,
 	BuiltinTool::MessageSearch,
 	BuiltinTool::MessagePost,
@@ -73,8 +76,35 @@ pub(super) struct Receipt {
 struct Kept {
 	/// `None` for what is read again instead.
 	result: Option<Value>,
+	/// The call changed nothing that a repeated one would change twice. A receipt from before this
+	/// was written down does not tell, so it is kept like that of a change.
+	#[serde(default)]
+	is_read: bool,
 	notices: Vec<Value>,
 	interrupt: Option<Cut>,
+}
+
+/// Add a receipt. Above the limit the oldest readings go, those without a kept answer first. What
+/// changed something stays, whatever the number: without its receipt, a repeated call would change
+/// it twice.
+fn keep(receipts: &mut Vec<Receipt>, receipt: Receipt) {
+	receipts.push(receipt);
+	while receipts.len() > MOST_RECEIPTS {
+		let readings = receipts.iter().enumerate().filter_map(|(index, receipt)| {
+			let kept = receipt.answer.as_ref().filter(|kept| kept.is_read)?;
+			Some((kept.result.is_some(), index))
+		});
+		let Some((_, index)) = readings.min() else {
+			return;
+		};
+		receipts.remove(index);
+	}
+}
+
+impl Receipt {
+	pub(super) fn running(&self) -> bool {
+		self.answer.is_none()
+	}
 }
 
 /// What became of a call inside the first transaction.
@@ -84,6 +114,21 @@ enum Begun {
 		invocation: Box<Invocation>,
 		is_repeated: bool,
 	},
+}
+
+async fn transact_call<T: Send + 'static>(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+	call: &Call,
+	change: impl FnOnce(&mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send + Clone,
+) -> Result<T> {
+	if coordination::workspace_tool(&call.name) {
+		repo.transact(outside, auth.workspace_id, change).await
+	} else {
+		repo.transact_task(outside, auth.workspace_id, auth.task_id, change)
+			.await
+	}
 }
 
 /// Carry out one call of the turn's Agent and tell it what happened meanwhile.
@@ -99,11 +144,10 @@ pub async fn call_tool(
 	call: Call,
 ) -> Result<Answer> {
 	let free_slots = runtime.free_slots();
-	let begun = repo
-		.transact(outside, auth.workspace_id, |state, now| {
-			begin(state, auth, operation, &call, free_slots, now)
-		})
-		.await;
+	let begun = transact_call(outside, repo, auth, &call, |state, now| {
+		begin(state, auth, operation, &call, free_slots, now)
+	})
+	.await;
 	let (invocation, is_repeated) = match begun {
 		Ok(Begun::Answered(answer)) => return Ok(answer),
 		Ok(Begun::Invoke {
@@ -126,7 +170,7 @@ pub async fn call_tool(
 		outcome => outcome?.into_parts(),
 	};
 	let result = serde_json::to_value(result)?;
-	repo.transact(outside, auth.workspace_id, |state, now| {
+	transact_call(outside, repo, auth, &call, |state, now| {
 		answer(state, auth, operation, &call, result, parting, now)
 	})
 	.await
@@ -146,6 +190,12 @@ fn begin(
 	let (Some(open), None) = (open, why) else {
 		return Ok(Begun::Answered(over(why)?));
 	};
+	if open.urgent_cancel.is_some() {
+		return Err(Error::Unavailable("the turn is being cancelled".into()));
+	}
+	if open.generation != auth.generation {
+		return Ok(Begun::Answered(over(why)?));
+	}
 	let role = open.role;
 	let receipt = open.receipts.iter().find(|r| r.call_id == call.call_id);
 	let mut is_repeated = false;
@@ -166,23 +216,22 @@ fn begin(
 		}
 		Some(_) => is_repeated = true,
 		None => {
-			open.receipts.push(Receipt {
+			let receipt = Receipt {
 				call_id: call.call_id,
 				asked_at: now,
 				answer: None,
-			});
-			if open.receipts.len() > MOST_RECEIPTS
-				&& let Some(oldest) = open.receipts.iter().position(|r| r.answer.is_some())
-			{
-				open.receipts.remove(oldest);
-			}
+			};
+			keep(&mut open.receipts, receipt);
 		}
 	}
 	exchange.save(state, auth)?;
-	coordination::progressed(state, auth, now)?;
 
 	if let Some(refusal) = refusal(state, auth, role, call)? {
 		return answer(state, auth, operation, call, refusal, None, now).map(Begun::Answered);
+	}
+	if is_repeated && let Some(unknown) = coordination::left_open(&call.name) {
+		let unknown = serde_json::to_value(unknown)?;
+		return answer(state, auth, operation, call, unknown, None, now).map(Begun::Answered);
 	}
 	let effect = match BuiltinTool::parse(&call.name) {
 		Some(tool) => coordination::carry_out(state, auth, tool, &call.arguments, free_slots, now)?,
@@ -190,6 +239,9 @@ fn begin(
 	};
 	let (result, parting) = match effect {
 		None => {
+			if BuiltinTool::parse(&call.name).is_none() {
+				coordination::progressed(state, auth, now)?;
+			}
 			let investigating = (role == RunKind::GoalJudge)
 				.then(|| brief::candidate(state, auth))
 				.transpose()?;
@@ -203,6 +255,8 @@ fn begin(
 						arguments: call.arguments.clone(),
 					},
 					investigating,
+					// A turn never outlives its generation, and no command for a Pod is offered to it.
+					started_in: Some(auth.generation),
 				}),
 				is_repeated,
 			});
@@ -290,6 +344,17 @@ fn answer(
 		Some(kept) => kept,
 		None => {
 			let mut notices = Vec::new();
+			let keep = !is_read_again(&call.name);
+			if keep && result["status"] != "rejected" {
+				open.parts.push(NativeMessage::Data {
+					envelope: brief::envelope(
+						Source::Tool,
+						json!({"tool":call.name,"call_id":call.call_id}),
+						result.clone(),
+					),
+					media: vec![],
+				});
+			}
 			// What a Run that retires has not read stays unread.
 			if why.is_none()
 				&& !retires && let Some(news) = state.turn(auth, now)?
@@ -297,6 +362,11 @@ fn answer(
 				activity::notices(state, auth, &news.notices, now)?;
 				for notice in &news.notices {
 					notices.push(serde_json::to_value(notice)?);
+				}
+				if let Some(indicator) = &news.urgent_indicator {
+					let mut kind = serde_json::to_value(indicator)?;
+					kind["kind"] = json!("urgent_indicator");
+					notices.push(json!({"kind":kind}));
 				}
 				if let Some(board) = &news.board {
 					let mut kind = serde_json::to_value(board)?;
@@ -306,8 +376,12 @@ fn answer(
 				open.parts
 					.push(brief::data(Source::TurnNotice, serde_json::to_value(news)?));
 			}
+			if why.is_none() {
+				open.record_deferral_latency(now);
+			}
 			Kept {
-				result: (!is_read_again(&call.name)).then(|| result.clone()),
+				result: keep.then(|| result.clone()),
+				is_read: is_read(&call.name),
 				notices,
 				interrupt: why.or(retires.then_some(Cut::Stop)),
 			}
@@ -316,11 +390,14 @@ fn answer(
 	match index {
 		Some(index) => open.receipts[index].answer = Some(kept.clone()),
 		// A refusal has undone the receipt with the call.
-		None => open.receipts.push(Receipt {
-			call_id: call.call_id,
-			asked_at,
-			answer: Some(kept.clone()),
-		}),
+		None => {
+			let receipt = Receipt {
+				call_id: call.call_id,
+				asked_at,
+				answer: Some(kept.clone()),
+			};
+			keep(&mut open.receipts, receipt);
+		}
 	}
 	exchange.save(state, auth)?;
 	if is_first {
@@ -333,16 +410,22 @@ fn answer(
 	})
 }
 
-/// An answer that can be long and that asking again gives as well.
-fn is_read_again(name: &str) -> bool {
+fn is_read(name: &str) -> bool {
 	BuiltinTool::parse(name).is_some_and(|tool| {
 		tool == BuiltinTool::FileImport || tool.effect() == ToolEffect::ReadOnly
 	})
 }
 
+/// An answer that can be long and that asking again gives as well. Reading a message presents its
+/// Notices, so the next reading can give another answer.
+fn is_read_again(name: &str) -> bool {
+	is_read(name) && BuiltinTool::parse(name) != Some(BuiltinTool::MessageRead)
+}
+
 /// Of all that a turn asked for, being done counts first, then a person's answer.
 fn ends_with(former: &mut Option<Parting>, new: Parting) {
 	let rank = |parting: &Parting| match parting {
+		Parting::PeerWait { .. } => 3,
 		Parting::Retire => 2,
 		Parting::Question { .. } => 1,
 		Parting::Operation { .. } | Parting::Event { .. } | Parting::Key { .. } => 0,
@@ -392,8 +475,8 @@ async fn refuse(
 	call: &Call,
 	error: Error,
 ) -> Result<Answer> {
-	repo.transact(outside, auth.workspace_id, |state, now| {
-		let result = coordination::refused(error)?;
+	let result = coordination::refused(error)?;
+	transact_call(outside, repo, auth, call, |state, now| {
 		answer(state, auth, operation, call, result, None, now)
 	})
 	.await

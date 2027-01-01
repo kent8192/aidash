@@ -25,12 +25,12 @@ use aidash_application::{
 use aidash_domain::{
 	CompletionCandidate, RunAuthority, TaskRun,
 	agent_result::AgentResult,
-	ids::{AttemptId, OperationId},
+	ids::{AttemptId, ExecutionGeneration, OperationId},
 	provider::{InputFormat, ToolCall, ToolSpec},
 };
 use async_trait::async_trait;
 use coordination::Parting;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
 /// The named Agent version's currently authorized tools, instructions and
@@ -43,6 +43,29 @@ pub struct Binding {
 	pub tools: Vec<ToolSpec>,
 	pub input_format: InputFormat,
 	pub max_output_tokens: Option<u32>,
+	/// The tokens that the Model takes at once.
+	pub context_window: usize,
+	/// Without any, no request names a Cache Scope and the provider reuses little of a prompt.
+	pub cache_keys: Option<CacheKeys>,
+	/// Whether the Model takes marks at the end of what its provider shall cache.
+	pub cache_breakpoints: bool,
+}
+
+/// The versions of the Cache Salt Keys that this deployment has (ADR 0016).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheKeys {
+	pub current: u32,
+	pub configured: BTreeSet<u32>,
+}
+
+impl CacheKeys {
+	/// The version for a Run that `pinned` one on its first call. A Run keeps it when the current one
+	/// changes, because another salt would lose all that the provider has cached for it.
+	fn version(&self, pinned: Option<u32>) -> u32 {
+		pinned
+			.filter(|version| self.configured.contains(version))
+			.unwrap_or(self.current)
+	}
 }
 
 /// Id is stable over recovery. A mutating external effect is also reserved
@@ -55,9 +78,14 @@ pub struct Invocation {
 	/// Present only for a judge. Its sandbox may inspect these exact versions,
 	/// with no ability to publish or change the submitted work.
 	pub investigating: Option<CompletionCandidate>,
+	/// The generation whose Worker opened this call. `None` if that Worker, or one that held the Run
+	/// since, can have had an earlier version, which kept no note of a command that it sent to a Pod.
+	/// The command may have run then.
+	pub started_in: Option<ExecutionGeneration>,
 }
 
 /// A waiting tool returns a receipt. Its eventual answer arrives separately.
+#[derive(Clone)]
 pub enum ToolOutcome {
 	Returned(AgentResult),
 	/// The answer gives `source_bytes` of the Workspace's files or Artifacts to the model.
@@ -111,6 +139,23 @@ pub trait Runtime: Send + Sync {
 		outside: &mut OutsideTx,
 		invocation: Invocation,
 	) -> Result<ToolOutcome>;
+
+	/// A runtime with positive knowledge of safe, cancellable inference may
+	/// attest to it here. A quiet event stream is insufficient.
+	fn safe_to_cancel_turn(&self, _auth: RunAuthority, _operation: OperationId) -> bool {
+		false
+	}
+
+	/// Request graceful cancellation of this exact job. Return true to await
+	/// its report and archives. Otherwise dropping take_turn cancels the job.
+	async fn cancel_turn(
+		&self,
+		_outside: &mut OutsideTx,
+		_auth: RunAuthority,
+		_intent: acp::UrgentCancel,
+	) -> Result<bool> {
+		Ok(false)
+	}
 
 	/// Have an External Agent take one turn, and return once its job has ended. A job that this
 	/// operation already has is found again and never started twice.

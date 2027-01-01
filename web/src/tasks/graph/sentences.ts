@@ -128,6 +128,14 @@ const phrases: Record<
     en("Posted a message to", "Posting a message to", "the Task"),
     ja("にメッセージを投稿した", "にメッセージを投稿中", "タスク"),
   ),
+  peer_wait: main(
+    en("Requested", "Requesting", "a Peer Wait"),
+    ja("を要求した", "を要求中", "他の参加者の待機"),
+  ),
+  participants: context(
+    en("Checked", "Checking", "the Participant list"),
+    ja("を確認した", "を確認中", "参加者一覧"),
+  ),
   wait: main(
     en("Started to wait for", "Starting to wait for", "an event"),
     ja("の待機を始めた", "の待機を開始中", "イベント"),
@@ -314,7 +322,8 @@ const parts: Record<Locale, Parts> = {
     exit: (code) => ` (exit code ${code})`,
     notices: {
       mention: "a message for it",
-      question: "a question for everyone",
+      question: "a question",
+      broadcast: "a Task announcement",
       stall_warning: "a warning that it made no progress",
       goal_revised: "the revised Goal",
       interrupt: "an interruption",
@@ -372,7 +381,8 @@ const parts: Record<Locale, Parts> = {
     exit: (code) => `（終了コード ${code}）`,
     notices: {
       mention: "自分宛てのメッセージ",
-      question: "全員への質問",
+      question: "質問",
+      broadcast: "タスク全体への連絡",
       stall_warning: "進捗停滞の警告",
       goal_revised: "ゴールの改訂",
       interrupt: "中断の指示",

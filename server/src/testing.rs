@@ -79,6 +79,43 @@ pub(crate) async fn rival(store: &Store, ws: WorkspaceId) -> Transaction {
 	rival
 }
 
+/// What a reader may take while a [`rival`] holds its locks. One that waits for them never ends.
+#[cfg(test)]
+pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The only Run of a new Task that `person` asked for, held by a Worker.
+#[cfg(test)]
+pub(crate) async fn running(
+	store: &Store,
+	outside: &mut OutsideTx,
+	ws: WorkspaceId,
+	person: IdentityId,
+) -> aidash_domain::RunAuthority {
+	use aidash_application::ports::WorkspaceRepository;
+	use aidash_domain::task::{GoalText, NewTask, TaskLimits};
+	let agent = hire(store, outside, ws, "reader", "Read the report.").await;
+	store
+		.transact(outside, ws, |state, now| {
+			let new = NewTask {
+				id: uuid::Uuid::new_v4().into(),
+				workspace_id: ws,
+				requester: person,
+				title: "Report".into(),
+				goal: GoalText::parse("Read the report.")?,
+				limits: TaskLimits {
+					initial_participants: 1,
+					..Default::default()
+				},
+				duty_event_id: None,
+			};
+			let task = state.start_task(new, &[agent], now)?;
+			let run = *state.task(task)?.runs.keys().next().unwrap();
+			state.acquire(task, run, "worker", chrono::Duration::minutes(5), now)
+		})
+		.await
+		.unwrap()
+}
+
 /// Change the Tenant that `ws` belongs to.
 pub(crate) async fn in_tenant<T: Send + 'static>(
 	store: &Store,

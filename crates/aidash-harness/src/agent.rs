@@ -5,16 +5,20 @@ use crate::{
 	Binding, Invocation, ToolOutcome, activity, brief,
 	coordination::{self, Effect},
 	dispatch,
+	recovery::Archive,
 };
 use aidash_application::{Error, Result, coordination::WorkspaceState};
 use aidash_domain::{
-	RunAuthority, RunKind, TaskRun,
+	AgentEngine, NoticePriority, RunAuthority, RunKind, TaskRun,
 	agent_result::AgentResult,
 	budgets::NewReservation,
 	identity::Principal,
-	ids::AttemptId,
+	ids::{AttemptId, ExecutionGeneration},
 	memory::{SourceItem, extraction::Extraction, lookup::Lookup},
-	projection::native::{Envelope, NativeContext, NativeMessage, Source},
+	projection::{
+		CacheScope,
+		native::{Envelope, NativeContext, NativeMessage, Source},
+	},
 	provider::{ModelContext, ModelRequest, ModelResponse, NUL_ARGUMENTS_MARKER, ToolCall},
 	run_activity::RunActivityKind,
 	task::Leave,
@@ -26,9 +30,54 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use uuid::Uuid;
 
-/// Where a Run's context keeps the conversation of Aidash's own loop.
-const CONTEXT: &str = "harness";
+mod compaction;
+pub(crate) use compaction::RETRIES;
 
+/// Where a Run's context keeps the conversation of Aidash's own loop.
+const CONTEXT: &str = aidash_application::coordination::CONVERSATION;
+
+/// Where it keeps what this version adds to the conversation, see [`More`]. This has no more than a
+/// few kilobytes, so it comes with every look at a Workspace.
+const MORE: &str = "harness_more";
+
+/// What a Worker of 18d2af1c9ab does not know. During a rolling upgrade such a Worker can take the
+/// Run over and give it back. It refuses a conversation with a field that it does not know, and
+/// leaves everything beside the conversation as it is. So a new field goes in here, and what that
+/// Worker has made untrue is found by `as_of`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct More {
+	/// The lease that wrote this, and the steps of the Run then.
+	as_of: Option<(ExecutionGeneration, u64)>,
+	/// The call that a Worker of this version opened last, and in which generation. It notes a
+	/// command before it sends it to a Pod.
+	tracked: Option<(Uuid, ExecutionGeneration)>,
+	/// The version of the Cache Salt Key that the first call of the Run had.
+	cache_key: Option<u32>,
+	/// What the provider counted in the last prompt. `None` after older turns were folded.
+	prompt_tokens: Option<u64>,
+	/// Stands for the turns that are no longer in the history.
+	summary: Option<compaction::Summary>,
+}
+
+impl More {
+	/// Forget what may be untrue for the holder of `generation`, who finds the Run after `steps`.
+	fn check(&mut self, generation: ExecutionGeneration, steps: u64) {
+		let Some((last, counted)) = self.as_of else {
+			return;
+		};
+		// Every lease of this version writes this first. If one did not, its Worker may have sent the
+		// open command without a note.
+		if last != generation && last.next().ok() != Some(generation) {
+			self.tracked = None;
+		}
+		if counted != steps {
+			self.prompt_tokens = None;
+		}
+	}
+}
+
+/// Exactly the fields that 18d2af1c9ab has, apart from [`More`].
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Progress {
@@ -47,6 +96,8 @@ pub(crate) struct Progress {
 	// Only a new explicit call can populate this. The lookup itself happens
 	// with the next reservation so no result or index is stored for replay.
 	lookups: Vec<(usize, Lookup)>,
+	#[serde(skip)]
+	more: More,
 }
 
 /// What a call gave back.
@@ -71,21 +122,54 @@ pub(crate) enum Action {
 	Invoke {
 		invocation: Box<Invocation>,
 		recovering: bool,
+		/// The step that the answer completes.
+		step: u64,
 	},
-	Progress,
+	/// The next call can let go of the Run at once. Nothing has changed yet: save the Scratch Space
+	/// through this step first, so that it commits with the call.
+	Save(u64),
+	/// The last step that the Run has completed.
+	Progress(u64),
 	Released,
+}
+
+/// What came of an [`Action::Save`].
+#[derive(Clone)]
+pub(crate) enum Saving {
+	/// It was not asked for yet.
+	Unasked,
+	Failed,
+	/// The copy, and the step that it was saved for.
+	Saved(Archive, u64),
+}
+
+/// Whether the Run may be let go of, or have to wait for its model, in the transaction or the Slot
+/// step that carries out `tool`. Retiring is left out, because an ended Run needs no files.
+fn can_let_go(tool: BuiltinTool) -> bool {
+	matches!(
+		tool,
+		BuiltinTool::HumanRequest
+			| BuiltinTool::TaskWait
+			| BuiltinTool::PeerWait
+			| BuiltinTool::CandidateSubmit
+			| BuiltinTool::MemoryLookup
+	)
 }
 
 impl Progress {
 	pub fn load(state: &WorkspaceState, auth: RunAuthority) -> Result<Self> {
-		let saved = state.task(auth.task_id)?.kept(auth.run_id, CONTEXT)?;
-		Ok(saved.unwrap_or_default())
+		let task = state.task(auth.task_id)?;
+		let mut progress: Self = task.kept(auth.run_id, CONTEXT)?.unwrap_or_default();
+		progress.more = task.kept(auth.run_id, MORE)?.unwrap_or_default();
+		progress.more.check(auth.generation, progress.steps);
+		Ok(progress)
 	}
 
-	pub fn save(&self, state: &mut WorkspaceState, auth: RunAuthority) -> Result<()> {
-		state
-			.task_mut(auth.task_id)?
-			.keep(auth.run_id, CONTEXT, self)
+	pub fn save(&mut self, state: &mut WorkspaceState, auth: RunAuthority) -> Result<()> {
+		self.more.as_of = Some((auth.generation, self.steps));
+		let task = state.task_mut(auth.task_id)?;
+		task.keep(auth.run_id, CONTEXT, self)?;
+		task.keep(auth.run_id, MORE, &self.more)
 	}
 
 	pub fn scratch_gap(&mut self, restored: u64) {
@@ -101,11 +185,14 @@ impl Progress {
 
 	/// Count a finished step. The Run may have been let go of by it.
 	fn count(&mut self, state: &mut WorkspaceState, auth: RunAuthority) -> Result<()> {
-		self.steps = self
-			.steps
-			.checked_add(1)
-			.ok_or_else(|| Error::Conflict("step counter exhausted".into()))?;
+		self.steps = self.next_step()?;
 		self.save(state, auth)
+	}
+
+	fn next_step(&self) -> Result<u64> {
+		self.steps
+			.checked_add(1)
+			.ok_or_else(|| Error::Conflict("step counter exhausted".into()))
 	}
 
 	fn advanced(
@@ -126,7 +213,7 @@ impl Progress {
 	pub fn recover(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
-		_: DateTime<Utc>,
+		now: DateTime<Utc>,
 	) -> Result<Option<u64>> {
 		let mut progress = Self::load(state, auth)?;
 		progress.lookups.clear();
@@ -141,7 +228,7 @@ impl Progress {
 				})
 				.ok_or_else(|| Error::Conflict("missing inference reservation".into()))?;
 			// This leaves one that is settled already as it is.
-			state.mark_unknown(attempt)?;
+			state.mark_unknown(attempt, now)?;
 			progress.inference = None;
 			progress.notice(
 				Source::Step,
@@ -163,10 +250,27 @@ impl Progress {
 		Ok(Some(progress.steps))
 	}
 
+	pub fn needs_workspace(state: &WorkspaceState, auth: RunAuthority) -> Result<bool> {
+		let progress = Self::load(state, auth)?;
+		Ok((progress.answer.is_some()
+			&& state.task(auth.task_id)?.run(auth.run_id)?.role_kind == RunKind::Dreaming)
+			|| progress
+				.calls
+				.front()
+				.is_some_and(|call| coordination::workspace_tool(&call.name)))
+	}
+
+	pub fn has_lookups(state: &WorkspaceState, auth: RunAuthority) -> Result<bool> {
+		Ok(!Self::load(state, auth)?.lookups.is_empty())
+	}
+
+	/// A copy that was saved for the next call commits only if that call is carried out. An Urgent
+	/// Notice can discard the call instead, and then the Run never takes the step of the copy.
 	pub fn next(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
 		free_slots: u64,
+		saving: &Saving,
 		now: DateTime<Utc>,
 	) -> Result<Action> {
 		let run = state.admit(auth, now)?.clone();
@@ -177,10 +281,16 @@ impl Progress {
 					if !coordination::judge(state, auth, &answer, now)? {
 						progress.notice(Source::Step, json!({"error":coordination::NO_VERDICT}));
 						progress.advanced(state, auth, now)?;
-						return Ok(Action::Progress);
+						return Ok(Action::Progress(progress.steps));
 					}
 				}
-				RunKind::Participant => coordination::depart(state, auth, &answer, now)?,
+				RunKind::Participant => {
+					if state.has_retirement_blocking_news(auth, now)? {
+						progress.save(state, auth)?;
+						return Ok(Action::Infer(Box::new(run)));
+					}
+					coordination::depart(state, auth, &answer, now)?;
+				}
 				RunKind::Dreaming => match serde_json::from_str::<Extraction>(&answer) {
 					Ok(extraction) => {
 						let leave = match state.save_extraction(
@@ -203,6 +313,27 @@ impl Progress {
 		let Some(call) = progress.calls.front().cloned() else {
 			return Ok(Action::Infer(Box::new(run)));
 		};
+		if run.role_kind == RunKind::Participant && progress.invocation.is_none() {
+			if let Some(urgent) = state.next_urgent(auth, now)?
+				&& activity::interrupt(state, auth, urgent, now)?
+			{
+				progress.discard_unstarted()?;
+				progress.save(state, auth)?;
+				return Ok(Action::Infer(Box::new(run)));
+			}
+			if state
+				.task(auth.task_id)?
+				.pending_notices(auth.run_id)?
+				.iter()
+				.any(|n| n.priority >= NoticePriority::High)
+				&& let Some(news) = state.turn(auth, now)?
+			{
+				activity::notices(state, auth, &news.notices, now)?;
+				progress
+					.responses
+					.push(brief::data(Source::TurnNotice, serde_json::to_value(news)?));
+			}
+		}
 		let refusal = if !brief::available(&call.name, run.role_kind) {
 			AgentResult::rejected(&AdmissionRefusal::RunKind)
 		} else if !progress.bound.contains(&call.name) {
@@ -214,9 +345,25 @@ impl Progress {
 			AgentResult::rejected(&ArgumentRefusal::NotDecoded {
 				words: "Arguments must be a JSON object without NUL.".into(),
 			})
+		} else if progress.invocation.is_some()
+			&& let Some(unknown) = coordination::left_open(&call.name)
+		{
+			unknown
 		} else {
 			let effect = match BuiltinTool::parse(&call.name) {
+				Some(tool) if matches!(saving, Saving::Unasked) && can_let_go(tool) => {
+					// The Notices taken in above count as told once this commits.
+					progress.save(state, auth)?;
+					return Ok(Action::Save(progress.next_step()?));
+				}
 				Some(tool) => {
+					// From here on the transaction completes the step or changes nothing. The call
+					// can end the lease, which a commit needs.
+					if let Saving::Saved(copy, step) = saving
+						&& *step == progress.next_step()?
+					{
+						state.commit_scratch(auth, copy.id, *step, &copy.sha256, now)?;
+					}
 					coordination::carry_out(state, auth, tool, &call.arguments, free_slots, now)?
 				}
 				None => None,
@@ -228,7 +375,23 @@ impl Progress {
 		};
 		progress.answered(state, auth, Returned::plain(refusal)?, now)?;
 		progress.advanced(state, auth, now)?;
-		Ok(Action::Progress)
+		Ok(Action::Progress(progress.steps))
+	}
+
+	fn discard_unstarted(&mut self) -> Result<()> {
+		let index = self
+			.history
+			.iter()
+			.rposition(|part| matches!(part, NativeMessage::Assistant { .. }))
+			.ok_or_else(|| Error::Conflict("missing assistant tool batch".into()))?;
+		let confirmed = self.history.len() - index - 1;
+		if confirmed == 0 {
+			self.history.pop();
+		} else if let NativeMessage::Assistant { tool_calls, .. } = &mut self.history[index] {
+			tool_calls.truncate(confirmed);
+		}
+		self.calls.clear();
+		Ok(())
 	}
 
 	fn invoke(
@@ -241,7 +404,11 @@ impl Progress {
 		let auth = run.authority();
 		let recovering = self.invocation.is_some();
 		let (id, _) = *self.invocation.get_or_insert_with(|| (Uuid::new_v4(), now));
+		if !recovering {
+			self.more.tracked = Some((id, auth.generation));
+		}
 		self.save(state, auth)?;
+		let step = self.next_step()?;
 		let investigating = (run.role_kind == RunKind::GoalJudge)
 			.then(|| brief::candidate(state, auth))
 			.transpose()?;
@@ -251,8 +418,13 @@ impl Progress {
 				authority: auth,
 				call,
 				investigating,
+				started_in: self
+					.more
+					.tracked
+					.and_then(|(tracked, generation)| (tracked == id).then_some(generation)),
 			}),
 			recovering,
+			step,
 		})
 	}
 
@@ -297,7 +469,7 @@ impl Progress {
 		if self.calls.is_empty() && !self.lookups.is_empty() {
 			return Ok(Action::Infer(Box::new(run)));
 		}
-		Ok(Action::Progress)
+		Ok(Action::Progress(self.steps))
 	}
 
 	/// Take in what the oldest open call returned.
@@ -372,7 +544,7 @@ impl Progress {
 				parting.leave(state, auth, now)?;
 				Ok(Action::Released)
 			}
-			None => Ok(Action::Progress),
+			None => Ok(Action::Progress(progress.steps)),
 		}
 	}
 
@@ -380,15 +552,18 @@ impl Progress {
 	pub fn reject(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
-		error: Error,
+		refusal: Value,
 		now: DateTime<Utc>,
 	) -> Result<Action> {
-		let refusal = coordination::refused(error)?;
 		state.admit(auth, now)?;
 		let mut progress = Self::load(state, auth)?;
 		if progress.invocation.is_some() {
 			return Err(Error::Conflict("already started tool".into()));
 		}
+		let waiting = progress
+			.calls
+			.front()
+			.is_some_and(|call| call.name == BuiltinTool::PeerWait.name());
 		if progress.answer.take().is_some() {
 			progress.notice(Source::Step, json!({"answer_refused":refusal}));
 		} else {
@@ -399,8 +574,12 @@ impl Progress {
 			};
 			progress.answered(state, auth, returned, now)?;
 		}
-		progress.advanced(state, auth, now)?;
-		Ok(Action::Progress)
+		if waiting {
+			progress.count(state, auth)?;
+		} else {
+			progress.advanced(state, auth, now)?;
+		}
+		Ok(Action::Progress(progress.steps))
 	}
 
 	pub fn prepare(
@@ -410,7 +589,16 @@ impl Progress {
 		attempt: AttemptId,
 		now: DateTime<Utc>,
 	) -> Result<ModelRequest> {
-		let role = state.admit(auth, now)?.role_kind;
+		let run = state.admit(auth, now)?;
+		let role = run.role_kind;
+		let window = match state.engine(run)? {
+			AgentEngine::InternalModel { model_id } => state
+				.registry
+				.models
+				.get(&model_id)
+				.map(|model| model.definition.context_window),
+			AgentEngine::ExternalAcp { .. } => None,
+		};
 		let mut progress = Self::load(state, auth)?;
 		if progress.inference.is_some() || !progress.calls.is_empty() || progress.answer.is_some() {
 			return Err(Error::Conflict("previous step has not settled".into()));
@@ -419,12 +607,14 @@ impl Progress {
 			progress.notice(Source::PodNotice, gap);
 		}
 		progress.history.append(&mut progress.responses);
-		if role != RunKind::Dreaming
-			&& let Some(news) = state.turn(auth, now)?
-		{
-			activity::notices(state, auth, &news.notices, now)?;
-			progress.notice(Source::TurnNotice, serde_json::to_value(news)?);
+		if role != RunKind::Dreaming {
+			state.begin_notice_turn(auth, window, now)?;
+			if let Some(news) = state.turn(auth, now)? {
+				activity::notices(state, auth, &news.notices, now)?;
+				progress.notice(Source::TurnNotice, serde_json::to_value(news)?);
+			}
 		}
+		progress.compact(binding.context_window);
 		let input = if role == RunKind::Dreaming {
 			let inputs = state.dreaming_inputs(auth, now)?;
 			progress.supplied = inputs.iter().map(|(source, _)| *source).collect();
@@ -450,6 +640,20 @@ impl Progress {
 			.cloned()
 			.collect();
 		progress.bound = tools.iter().map(|t| t.name.clone()).collect();
+		let cache_scope = binding.cache_keys.as_ref().map(|keys| {
+			let key_version = keys.version(progress.more.cache_key);
+			progress.more.cache_key = Some(key_version);
+			CacheScope {
+				workspace_id: auth.workspace_id,
+				key_version,
+			}
+		});
+		let task = brief::envelope(Source::Task, json!({"task_id":auth.task_id}), input);
+		let summary = progress
+			.more
+			.summary
+			.as_ref()
+			.map(compaction::Summary::envelope);
 		let request = ModelRequest {
 			instructions: format!(
 				"{}\n{}\n{}",
@@ -461,11 +665,7 @@ impl Progress {
 				revision: Default::default(),
 				run_message_summary: None,
 				standalone: false,
-				attachments: vec![brief::envelope(
-					Source::Task,
-					json!({"task_id":auth.task_id}),
-					input,
-				)],
+				attachments: std::iter::once(task).chain(summary).collect(),
 				history,
 				volatile: "{}".into(),
 				harness: None,
@@ -475,6 +675,8 @@ impl Progress {
 			max_output_tokens: binding.max_output_tokens,
 			response_format: (role == RunKind::Dreaming).then(Extraction::response_format),
 			routing_run: Some(auth.run_id.get()),
+			cache_scope,
+			cache_breakpoints: binding.cache_breakpoints,
 			..Default::default()
 		};
 		let reservation = NewReservation {
@@ -499,21 +701,46 @@ impl Progress {
 		progress.save(state, auth)
 	}
 
+	/// The provider refused the prompt as too large. `false` if it cannot get any smaller, which
+	/// leaves the call as it is.
+	pub fn retry_smaller(
+		state: &mut WorkspaceState,
+		auth: RunAuthority,
+		attempt: AttemptId,
+		tried: usize,
+	) -> Result<bool> {
+		let mut progress = Self::load(state, auth)?;
+		if progress.inference != Some(attempt) {
+			return Err(Error::Conflict("retry for another dispatch".into()));
+		}
+		if !progress.shrink(tried) {
+			return Ok(false);
+		}
+		progress.inference = None;
+		progress.save(state, auth)?;
+		Ok(true)
+	}
+
+	/// Returns the step that the reply completes.
 	pub fn answer(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
 		attempt: AttemptId,
 		mut response: ModelResponse,
 		now: DateTime<Utc>,
-	) -> Result<()> {
+	) -> Result<u64> {
 		let kind = state.admit(auth, now)?.role_kind;
 		let mut progress = Self::load(state, auth)?;
 		if progress.inference != Some(attempt) {
 			return Err(Error::Conflict("model reply is stale".into()));
 		}
+		if kind == RunKind::Participant {
+			state.note_inference_completed(auth, now)?;
+		}
 		response.sanitize_for_storage();
 		progress.lookups.clear();
 		progress.inference = None;
+		progress.more.prompt_tokens = response.reported.input_tokens;
 		if response.tool_calls.is_empty() || kind == RunKind::Dreaming {
 			progress.answer = Some(response.text);
 		} else {
@@ -529,6 +756,16 @@ impl Progress {
 				reasoning: response.reasoning,
 			});
 		}
-		progress.advanced(state, auth, now)
+		if !progress.calls.is_empty()
+			&& progress
+				.calls
+				.iter()
+				.all(|call| call.name == BuiltinTool::PeerWait.name())
+		{
+			progress.count(state, auth)?;
+		} else {
+			progress.advanced(state, auth, now)?;
+		}
+		Ok(progress.steps)
 	}
 }

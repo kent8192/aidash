@@ -103,6 +103,8 @@ async fn a_client_initializes_calls_a_tool_and_leaves() {
 		"message_read",
 		"message_post",
 		"message_search",
+		"participant_list",
+		"peer_wait",
 		"work_claim",
 		"work_claim_renew",
 		"work_claim_release",
@@ -302,6 +304,36 @@ fn a_specialist_is_described_with_what_aidash_reads() {
 	}
 	for refused in arguments["refused"].as_array().unwrap() {
 		assert!(!schema.is_valid(refused), "{refused}");
+	}
+}
+
+#[test]
+fn peer_wait_schema_accepts_every_condition_and_refuses_bad_ones() {
+	let tool = Role::Participant
+		.tools()
+		.find(|tool| tool["name"] == "peer_wait")
+		.unwrap();
+	let schema = jsonschema::validator_for(&tool["inputSchema"]).unwrap();
+	let accepted = json!({
+		"any_of": [
+			{"kind": "reply", "message_id": "0190a5c0-0000-7000-8000-0000000000b1"},
+			{"kind": "artifact", "artifact_id": "0190a5c0-0000-7000-8000-0000000000b2", "minimum_version": 2},
+			{"kind": "message_from", "run_id": "0190a5c0-0000-7000-8000-0000000000c1"},
+			{"kind": "mention"},
+			{"kind": "claim_released", "claim_id": "0190a5c0-0000-7000-8000-0000000000d1", "claim_generation": 1},
+			{"kind": "elapsed", "seconds": 30}
+		],
+		"timeout_seconds": 300
+	});
+	schema.validate(&accepted).unwrap();
+	for refused in [
+		json!({"any_of": []}),
+		json!({"any_of": [{"kind": "mention"}], "timeout_seconds": 0}),
+		json!({"any_of": [{"kind": "mention"}], "timeout_seconds": 1801}),
+		json!({"any_of": [{"kind": "elapsed", "seconds": 0}]}),
+		json!({"any_of": [{"kind": "artifact", "artifact_id": "0190a5c0-0000-7000-8000-0000000000b2", "minimum_version": 0}]}),
+	] {
+		assert!(!schema.is_valid(&refused), "{refused}");
 	}
 }
 

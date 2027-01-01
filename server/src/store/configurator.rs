@@ -207,7 +207,7 @@ impl Store {
 		outside: &mut OutsideTx,
 		tenant: TenantId,
 	) -> app::Result<Option<LentModel>> {
-		self.in_tenant(outside, tenant, async |tx| {
+		self.tenant_tx(outside, tenant, async |tx| {
 			Ok(operator(tx, tenant).await?.deployment)
 		})
 		.await

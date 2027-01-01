@@ -27,8 +27,16 @@ import { cn } from "../../lib/utils";
 import { useCopy, useI18n } from "../../ui";
 import { useWorkspace } from "../../workspaces/context";
 import { refOf } from "../artifacts-model";
+import { NoticeRows, PeerDependencies } from "../coordination";
+import { noticeAt } from "../notices";
+import { useTask } from "../context";
 import { taskWords } from "../copy";
-import { ArtifactLinks, MessageBody } from "../message";
+import {
+  AddressBadges,
+  ArtifactLinks,
+  MessageBody,
+  OriginalMessage,
+} from "../message";
 import { historyOf, isWorking, mayDecide } from "../model";
 import { RunActions } from "../run-actions";
 import { TechnicalDetails } from "../runs";
@@ -64,11 +72,19 @@ export const RunDetails = (props: RunProps) => {
       ? [{ ...refOf(event.artifact), name: event.artifact.name }]
       : [],
   );
+  const notices = node.notices
+    .filter((n) => Date.parse(n.created_at) <= at)
+    .map((n) => noticeAt(n, at));
   const waited = waits.filter(({ from }) => from <= at);
   return (
     <>
       <NowBar {...props} />
       <RunControls {...props} />
+      {!!notices.length && (
+        <div className="border-b border-border px-4 py-3">
+          <NoticeRows notices={notices} />
+        </div>
+      )}
       <InspectorSection title={copy.did} count={thread.length}>
         {thread.length === 0 ? (
           <Hint>{copy.nothing}</Hint>
@@ -92,8 +108,8 @@ export const RunDetails = (props: RunProps) => {
       {waited.length > 0 && (
         <InspectorSection title={copy.waited}>
           <ul className="grid gap-1 text-xs">
-            {waited.map(({ from, until, reason }) => (
-              <li key={from} className="flex min-w-0 gap-2">
+            {waited.map(({ from, until, reason, peer }) => (
+              <li key={reason + from} className="flex min-w-0 flex-wrap gap-2">
                 <time className="shrink-0 font-mono text-[11px] leading-[18px] text-faint">
                   {words.clock(from)}
                 </time>
@@ -101,6 +117,11 @@ export const RunDetails = (props: RunProps) => {
                 <span className="shrink-0 text-faint">
                   {formatDuration(Math.min(until ?? at, at) - from, locale)}
                 </span>
+                {peer && (
+                  <div className="w-full">
+                    <PeerDependencies wait={peer} />
+                  </div>
+                )}
               </li>
             ))}
           </ul>
@@ -397,6 +418,7 @@ const EntryBody = ({
     Math.min(entry.until ?? at, at) - entry.from,
     locale,
   );
+  const { runName } = useTask();
   switch (entry.of) {
     case "turn": {
       const { label, input, output, bytes, status, refused } = entry.turn;
@@ -446,7 +468,9 @@ const EntryBody = ({
       if (event.verb === "posted")
         return (
           <>
+            <AddressBadges message={event.message} runName={runName} />
             <MessageBody message={event.message} />
+            <OriginalMessage id={event.message.id} />
             <ArtifactLinks refs={event.message.artifact_refs} />
           </>
         );

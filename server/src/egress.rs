@@ -33,6 +33,27 @@ use scopes::DurableScopes;
 #[cfg(test)]
 mod tests;
 
+pub(crate) async fn enforce(
+	revocations: aidash_integrations::egress::Revocations,
+	mut events: tokio::sync::mpsc::Receiver<aidash_integrations::nats::WakeEvent>,
+	mut stop: watch::Receiver<bool>,
+) -> crate::Result<()> {
+	use aidash_integrations::nats::WakeEvent;
+	while !*stop.borrow() {
+		tokio::select! {
+			_ = stop.changed() => break,
+			event = events.recv() => match event {
+				Some(WakeEvent::Enforcement(signal)) => revocations.revoke(
+					signal.workspace_id.into(),signal.run_id.into(),signal.execution_generation
+				),
+				Some(_) => {},
+				None => break,
+			}
+		}
+	}
+	Ok(())
+}
+
 fn denied() -> Error {
 	Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged)
 }
@@ -192,13 +213,18 @@ async fn resolve(
 	let set = std::env::var_os("AIDASH_EGRESS_ALLOW_ALL");
 	let operator_allows_all = operator_allows_all(set.as_deref());
 	store
-		.read_workspace(outside, auth.workspace_id, move |state, now| {
-			let mut scope = scope(auth);
-			state.check_egress(&scope, auth.task_id, now)?;
-			scope.allowed_hosts = state.allowed_hosts(auth, now)?;
-			scope.operator_allows_all = operator_allows_all;
-			Ok((auth, scope))
-		})
+		.read_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| {
+				let mut scope = scope(auth);
+				state.check_egress(&scope, auth.task_id, now)?;
+				scope.allowed_hosts = state.allowed_hosts(auth, now)?;
+				scope.operator_allows_all = operator_allows_all;
+				Ok((auth, scope))
+			},
+		)
 		.await
 }
 

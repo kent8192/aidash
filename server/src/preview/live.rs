@@ -94,17 +94,21 @@ pub(super) fn by_id(
 	current(state, run, now)
 }
 
+fn saved(auth: RunAuthority, preview: &LivePreview) -> app::Result<Value> {
+	Ok(serde_json::to_value(Saved {
+		auth,
+		status: Status::of(preview),
+		address: preview.pod_host.clone(),
+		confirmed: preview.termination_confirmed,
+	})?)
+}
+
 pub(super) fn save(
 	state: &mut WorkspaceState,
 	auth: RunAuthority,
 	preview: &LivePreview,
 ) -> app::Result<()> {
-	let value = serde_json::to_value(Saved {
-		auth,
-		status: Status::of(preview),
-		address: preview.pod_host.clone(),
-		confirmed: preview.termination_confirmed,
-	})?;
+	let value = saved(auth, preview)?;
 	state
 		.task_mut(auth.task_id)?
 		.contexts
@@ -145,7 +149,7 @@ pub(super) async fn terminate(
 		return Ok(());
 	}
 	let owner = store
-		.transact(outside, preview.workspace_id, |state, now| {
+		.read_workspace(outside, preview.workspace_id, |state, now| {
 			Ok(current(state, preview.run_id, now)?
 				.filter(|(_, p)| p.id == preview.id)
 				.map(|(auth, _)| auth))
@@ -177,7 +181,7 @@ pub(crate) async fn status(
 	auth: RunAuthority,
 ) -> app::Result<Value> {
 	store
-		.transact(outside, auth.workspace_id, |state, now| {
+		.read_workspace(outside, auth.workspace_id, |state, now| {
 			state.participant(auth, now)?;
 			let (_, p) = current(state, auth.run_id, now)?
 				.filter(|(a, _)| *a == auth)
@@ -291,6 +295,48 @@ pub(crate) async fn start(
 	}
 }
 
+/// The Live preview of a Run as a person finds or leaves it.
+struct Managed {
+	may_stop: bool,
+	preview: Option<(RunAuthority, LivePreview)>,
+	/// Whether the Run context says something else, as it does once the time of a preview is over.
+	is_changed: bool,
+}
+
+/// `None` in a Workspace that does not have `run`.
+fn manage(
+	state: &WorkspaceState,
+	person: IdentityId,
+	run: RunId,
+	stop: bool,
+	now: DateTime<Utc>,
+) -> app::Result<Option<Managed>> {
+	let access = state.access(person)?;
+	let Some(task) = state.tasks.values().find(|t| t.runs.contains_key(&run)) else {
+		return Ok(None);
+	};
+	let may_stop = access
+		.require_requester_or_administrator(task.task.requester_identity_id)
+		.is_ok();
+	if stop && !may_stop {
+		return Err(denied().into());
+	}
+	let mut preview = current(state, run, now)?;
+	let mut is_changed = false;
+	if let Some((auth, preview)) = &mut preview {
+		if stop {
+			preview.stopping(StopReason::Stopped);
+		}
+		let kept = task.contexts.get(&run).and_then(|c| c.get("live_preview"));
+		is_changed = kept != Some(&saved(*auth, preview)?);
+	}
+	Ok(Some(Managed {
+		may_stop,
+		preview,
+		is_changed,
+	}))
+}
+
 pub(super) async fn management(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -299,31 +345,28 @@ pub(super) async fn management(
 	stop: bool,
 ) -> Result<Reply> {
 	for ws in store.open_workspaces(outside, person).await? {
-		let result = store
-			.transact(outside, ws, |state, now| {
-				let access = state.access(person)?;
-				let Some(task) = state.tasks.values().find(|t| t.runs.contains_key(&run)) else {
-					return Ok(None);
-				};
-				let may_stop = access
-					.require_requester_or_administrator(task.task.requester_identity_id)
-					.is_ok();
-				if stop && !may_stop {
-					return Err(denied().into());
-				}
-				let preview = if let Some((auth, mut preview)) = current(state, run, now)? {
-					if stop {
-						preview.stopping(StopReason::Stopped);
-					}
-					save(state, auth, &preview)?;
-					Some(preview)
-				} else {
-					None
-				};
-				Ok(Some((may_stop, preview)))
+		let mut found = store
+			.read_workspace(outside, ws, |state, now| {
+				manage(state, person, run, stop, now)
 			})
 			.await?;
-		if let Some((may_stop, preview)) = result {
+		// Only the Workspace of the Run is locked, and only for a change.
+		if found.as_ref().is_some_and(|found| found.is_changed) {
+			found = store
+				.transact(outside, ws, |state, now| {
+					let found = manage(state, person, run, stop, now)?;
+					if let Some((auth, preview)) = found.as_ref().and_then(|f| f.preview.as_ref()) {
+						save(state, *auth, preview)?;
+					}
+					Ok(found)
+				})
+				.await?;
+		}
+		if let Some(Managed {
+			may_stop, preview, ..
+		}) = found
+		{
+			let preview = preview.map(|(_, preview)| preview);
 			if let Some(p) = &preview {
 				terminate(store, outside, p).await?;
 			}

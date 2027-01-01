@@ -328,8 +328,21 @@ impl Error {
 	/// Admission and request encoding can both stop a call before provider I/O.
 	pub fn provider_dispatch_blocked(&self) -> bool {
 		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>()
+			|| source.is::<recovery::BeforeProviderDispatch>()
 			|| source.is::<ports::InputWithdrawn>()
 			|| source.is::<ports::cache::PrefixViolation>())
+	}
+
+	/// Record that the adapter had not sent its request when this happened.
+	/// Only the kinds that a sent request also ends with need the mark. The
+	/// others keep their variant, on which callers decide.
+	pub fn before_provider_dispatch(self) -> Self {
+		match self {
+			Self::Upstream(_) | Self::InferenceStalled => {
+				Self::Port(Box::new(recovery::BeforeProviderDispatch(self)))
+			}
+			error => error,
+		}
 	}
 
 	/// The provider answered a sent request with a failure that opened or joined
