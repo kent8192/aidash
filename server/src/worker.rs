@@ -158,7 +158,9 @@ fn executor(
 		.and_then(|s| s.parse().ok())
 		.unwrap_or_else(|| NonZeroU16::new(64).unwrap());
 	Ok(Arc::new(Worker::new(
-		Arc::new(store.clone()),
+		// The harness publishes Run transitions through this repository. Runtime
+		// tools and Scratch Storage below keep their Work connections.
+		Arc::new(store.for_control()),
 		runtime,
 		Arc::new(store.clone()),
 		Settings {
@@ -183,12 +185,30 @@ pub(crate) fn single(
 	executor(store, Arc::new(runtime), drain)
 }
 
+fn worker_slots(
+	configured: NonZeroU16,
+	admission: &database::admission::StepAdmission,
+) -> Result<NonZeroU16> {
+	permitted_slots(configured, admission.steps() as u64)
+}
+
 fn workers(
 	store: Store,
 	count: NonZeroU16,
 	bus: Option<SignalBus>,
 	events: Option<mpsc::Receiver<WakeEvent>>,
 ) -> Result<Supervisor> {
+	let configured = count;
+	let count = worker_slots(configured, &store.admission)?;
+	tracing::info!(
+		configured = configured.get(),
+		effective = count.get(),
+		work = store.pool.usage().max,
+		weight = store.admission.weight(),
+		work_steps = store.admission.work_steps(),
+		memory_bytes = store.admission.memory().ceiling_bytes(),
+		"Worker Step Admission"
+	);
 	let mut supervisor = Supervisor::new(Duration::from_secs(60));
 	let slots = Arc::new(Semaphore::new(usize::from(count.get())));
 	let drain = supervisor.stop_receiver();
@@ -496,6 +516,7 @@ async fn coordinate(
 	inbox: Arc<tokio::sync::Mutex<mpsc::Receiver<Option<WorkReadySignal>>>>,
 ) -> Result<()> {
 	let mut drain = runtime.drain.clone();
+	let recovery = runtime.store.for_recovery();
 	let mut inbox = inbox.lock().await;
 	let mut slots = FuturesUnordered::new();
 	let mut maintenance = FuturesUnordered::new();
@@ -539,8 +560,7 @@ async fn coordinate(
 			.run(async {
 				let focus = hint.map(|h| (h.workspace_id.into(), h.task_id.into()));
 				let taking = acquiring.counts().clone();
-				let page = runtime
-					.store
+				let page = recovery
 					.work_candidates(
 						outside,
 						if focus.is_some() {
@@ -565,9 +585,18 @@ async fn coordinate(
 						.map_err(|_| Error::Unavailable("Worker draining".into()))?;
 					let (worker, routes) = (worker.clone(), routes.clone());
 					let turn = acquiring.begin(job.task_id.into());
+					let admission = runtime.store.admission.clone();
+					let stopping = drain.clone();
 					let slot = spawn_isolated_root(outside, move |child| {
 						Box::pin(async move {
 							let _busy = permit;
+							// Wait before claiming a generation, without holding any database locks.
+							let mut step = admission.admit().await;
+							if *stopping.borrow() {
+								return Ok(false);
+							}
+							step.assign_workspace(job.workspace_id);
+
 							execute_slot(child, worker, routes, job.workspace_id.into(), turn).await
 						})
 					});
@@ -578,7 +607,7 @@ async fn coordinate(
 					if sample {
 						refresh = tokio::time::Instant::now() + Duration::from_secs(30);
 					}
-					let store = runtime.store.clone();
+					let store = recovery.clone();
 					maintenance.push(
 						spawn_isolated_root(outside, move |child| {
 							Box::pin(async move {
@@ -665,18 +694,20 @@ async fn maintain(
 #[async_trait]
 impl Maintenance for Store {
 	async fn due(&self, outside: &mut OutsideTx) -> Result<Vec<WorkspaceId>> {
-		let mut due = self.actionable(outside).await?;
-		due.extend(self.with_expired_texts(outside).await?);
+		let store = self.for_recovery();
+		let mut due = store.actionable(outside).await?;
+		due.extend(store.with_expired_texts(outside).await?);
 		Ok(due)
 	}
 
 	async fn maintain(&self, outside: &mut OutsideTx, ws: WorkspaceId) -> Result<()> {
-		let pending = upkeep::keep_up(outside, self, ws).await?;
+		let store = self.for_recovery();
+		let pending = upkeep::keep_up(outside, &store, ws).await?;
 		for id in pending {
-			terminal::deliver(outside, self, self, self, ws, id).await?;
+			terminal::deliver(outside, &store, &store, &store, ws, id).await?;
 		}
-		self.forget_expired_texts(outside, ws).await?;
-		crate::resources::advance(self, outside, ws).await
+		store.forget_expired_texts(outside, ws).await?;
+		crate::resources::advance(&store, outside, ws).await
 	}
 }
 
@@ -879,6 +910,18 @@ mod tests {
 		assert!(permitted_slots(requested, 0).is_err());
 		assert_eq!(permitted_slots(requested, 3).unwrap().get(), 3);
 		assert_eq!(permitted_slots(requested, u64::MAX).unwrap(), requested);
+		// 20 Work connections leave six for non-step work and two per active step.
+		let admission = database::admission::StepAdmission::new(20, 1);
+		assert_eq!(
+			worker_slots(NonZeroU16::new(64).unwrap(), &admission)
+				.unwrap()
+				.get(),
+			7
+		);
+		assert_eq!(
+			worker_slots(NonZeroU16::MIN, &admission).unwrap(),
+			NonZeroU16::MIN
+		);
 	}
 
 	#[test]
@@ -893,7 +936,15 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn a_worker_recovers_a_missed_signal_delivers_once_and_drains() {
-		let (_database, store, ws, person) = crate::testing::workspace().await;
+		let (database, store, ws, person) = crate::testing::workspace().await;
+		// Neither claiming and renewing a lease nor a maintenance pass may queue behind Work.
+		let pools = database::runtime::ProcessPools {
+			work: database.pool().await,
+			control: database.pool().await,
+			recovery: database.pool().await,
+		};
+		let isolated = Store::from_pools(pools, store.blobs.clone()).unwrap();
+		isolated.pool.close().await;
 		let auth = test_root(async |outside| {
 			let agent =
 				crate::testing::hire(&store, outside, ws, "delivery", "Deliver the answer.").await;
@@ -924,21 +975,22 @@ mod tests {
 			})
 			.await
 			.unwrap();
-			let auth = WorkspaceRepository::acquire_task_run(
-				&store,
+			let (auth, _) = single(&isolated, watch::channel(false).1)
+				.unwrap()
+				.acquire_task_next(outside, ws, id)
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(auth.run_id, run);
+			let first = store.earliest_deadline(outside).await.unwrap().unwrap();
+			WorkspaceRepository::heartbeat_run(
+				&isolated,
 				outside,
-				ws,
-				id,
-				run,
-				"first",
-				chrono::Duration::seconds(30),
+				auth,
+				chrono::Duration::minutes(1),
 			)
 			.await
 			.unwrap();
-			let first = store.earliest_deadline(outside).await.unwrap().unwrap();
-			WorkspaceRepository::heartbeat_run(&store, outside, auth, chrono::Duration::minutes(1))
-				.await
-				.unwrap();
 			assert!(store.earliest_deadline(outside).await.unwrap().unwrap() > first);
 			let demand = store.worker_demand(outside).await.unwrap();
 			assert_eq!((demand.ready_runs, demand.active_runs), (0, 1));
@@ -946,15 +998,36 @@ mod tests {
 		})
 		.await;
 		let id = auth.task_id;
-		let worker = workers(store.clone(), NonZeroU16::MIN, None, None).unwrap();
+		let worker = workers(isolated.clone(), NonZeroU16::MIN, None, None).unwrap();
 		let drained = worker.run(async {
 			tokio::time::sleep(Duration::from_millis(200)).await;
 			test_root(async |outside| {
-				WorkspaceRepository::transact_task(&store, outside, ws, id, |state, now| {
-					state.stop_task(id, person, now)
-				})
+				// A person's stop decision also commits while Work is unavailable.
+				let actor = crate::http::Actor {
+					person,
+					subject: "requester".into(),
+					email: None,
+					run: None,
+					script: None,
+				};
+				let request = crate::http::Request {
+					method: "POST".into(),
+					path: format!("/api/workspaces/{ws}/tasks/{id}/stop"),
+					headers: Default::default(),
+					query: Default::default(),
+					body: Default::default(),
+				};
+				let reply = crate::tasks::handle(
+					&isolated,
+					outside,
+					&actor,
+					ws,
+					&["tasks", &id.to_string(), "stop"],
+					&request,
+				)
 				.await
 				.unwrap();
+				assert!(reply.status.is_success());
 			})
 			.await;
 			let started = tokio::time::Instant::now();

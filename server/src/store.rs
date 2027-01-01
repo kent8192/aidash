@@ -8,8 +8,10 @@ pub(crate) mod tenants;
 use crate::{
 	Error, Result,
 	database::{
+		admission::StepAdmission,
 		lock_order::{self, SortedIds, lock_rows},
 		native::Pool,
+		runtime::ProcessPools,
 		scope::{self, DatabaseScope},
 	},
 	identity,
@@ -62,6 +64,9 @@ pub struct Store {
 	#[cfg(test)]
 	pub(crate) volume_checks: Arc<std::sync::atomic::AtomicUsize>,
 	pub pool: Pool,
+	// Gateways and single-pool fixtures have no dedicated connections.
+	pools: Option<Arc<ProcessPools>>,
+	pub(crate) admission: Arc<StepAdmission>,
 	pub signals: Option<Arc<dyn app::ports::SignalPublisher>>,
 	pub connection_broker: Option<Arc<dyn crate::identity::ConnectionBroker>>,
 	/// What the Tenant Configurator calls models with where a Credential Broker keeps the keys that
@@ -88,7 +93,43 @@ pub(crate) fn offering() -> Offering {
 const KNOWN_TENANTS: usize = 10_000;
 impl Store {
 	pub fn new(pool: Pool, blobs: Arc<dyn BlobStore>) -> Self {
+		let admission = StepAdmission::new(pool.usage().max as usize, 1);
+		Self::with_admission(pool, blobs, admission)
+	}
+	pub(crate) fn from_pools(pools: ProcessPools, blobs: Arc<dyn BlobStore>) -> Result<Self> {
+		use app::worker_budget::{WorkerSpool, WorkingMemoryBudget};
+		// The Workspace harness dispatches one tool at a time.
+		let admission = StepAdmission::with_budgets(
+			pools.work.usage().max as usize,
+			1,
+			WorkingMemoryBudget::from_env()?,
+			WorkerSpool::from_env()?,
+		);
+		let mut store = Self::with_admission(pools.work.clone(), blobs, admission);
+		store.pools = Some(Arc::new(pools));
+		Ok(store)
+	}
+
+	pub(crate) fn for_control(&self) -> Self {
+		let mut store = self.clone();
+		if let Some(pools) = &self.pools {
+			store.pool = pools.control.clone();
+		}
+		store
+	}
+
+	pub(crate) fn for_recovery(&self) -> Self {
+		let mut store = self.clone();
+		if let Some(pools) = &self.pools {
+			store.pool = pools.recovery.clone();
+		}
+		store
+	}
+
+	fn with_admission(pool: Pool, blobs: Arc<dyn BlobStore>, admission: StepAdmission) -> Self {
 		Self {
+			pools: None,
+			admission: Arc::new(admission),
 			#[cfg(test)]
 			test_root: None,
 			#[cfg(test)]
@@ -626,14 +667,15 @@ impl Store {
 		worker: &str,
 		lease: chrono::Duration,
 	) -> app::Result<RunAuthority> {
-		self.retry_task(
-			outside,
-			workspace,
-			task_id,
-			self.limits.is_some(),
-			move |state, now| state.acquire(task_id, run_id, worker, lease, now),
-		)
-		.await
+		self.for_control()
+			.retry_task(
+				outside,
+				workspace,
+				task_id,
+				self.limits.is_some(),
+				move |state, now| state.acquire(task_id, run_id, worker, lease, now),
+			)
+			.await
 	}
 
 	/// Renew one lease. A warning or reclaim needs a Task decision, so it restarts there
@@ -645,11 +687,12 @@ impl Store {
 		lease: chrono::Duration,
 	) -> app::Result<Stall> {
 		let ws = auth.workspace_id;
-		let scope = self.scope(outside, ws).await?;
+		let control = self.for_control();
+		let scope = control.scope(outside, ws).await?;
 		let tenant = scope
 			.tenant()
 			.ok_or_else(|| Error::NotFound("Tenant".into()))?;
-		let renewed = self
+		let renewed = control
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
 				protect_authority(tx, tenant.into(), ws, false).await?;
@@ -713,10 +756,11 @@ impl Store {
 		if renewed {
 			return Ok(Stall::None);
 		}
-		self.transact_task(outside, ws, auth.task_id, move |state, now| {
-			state.heartbeat(auth, lease, now)
-		})
-		.await
+		control
+			.transact_task(outside, ws, auth.task_id, move |state, now| {
+				state.heartbeat(auth, lease, now)
+			})
+			.await
 	}
 }
 

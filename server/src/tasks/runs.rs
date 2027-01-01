@@ -23,7 +23,9 @@ pub(super) async fn act(
 ) -> crate::Result<Reply> {
 	require_person(actor)?;
 	let (person, body) = (actor.person, req.json()?);
+	// Keep the short operator transition on Control. Reading the updated timeline uses Work.
 	let mut view = store
+		.for_control()
 		.transact_task(outside, ws, task, move |state, now| match action {
 			["stop"] => {
 				let Nothing {} = serde_json::from_value(body)?;
