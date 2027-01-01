@@ -10,8 +10,8 @@
 
 # CI fails below this. Raise it with each change that adds E2E coverage; never
 # lower it to land a change.
-# Measured at 53.21%, with a union of 92.68%, in CI run 52979512544.
-threshold = 53.0
+# Measured at 55.71%, with a union of 92.92%, in CI run 53108727455.
+threshold = 55.0
 # Agreed goal for the program in Issue #1127.
 target = 90.0
 # The union must strictly exceed this percentage, before rounding.
