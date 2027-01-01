@@ -131,14 +131,17 @@ async fn a_wrong_command_line_is_refused_before_anything_connects(
 	assert!(output.stdout.is_empty());
 }
 
+#[rstest]
+#[case("clear")]
+#[case("show")]
 #[tokio::test]
-async fn the_lent_model_of_a_tenant_that_is_not_here_cannot_be_changed() {
+async fn lending_refuses_an_unknown_tenant(#[case] action: &str) {
 	let db = WorkspaceDatabase::new().await;
 	let blobs = tempfile::tempdir().unwrap();
 	let unknown = "0f6f1f0e-0000-4000-8000-000000000001";
 	let output = aidash(
 		&db.server_url,
-		&["configurator-model", "clear", "--tenant", unknown],
+		&["configurator-model", action, "--tenant", unknown],
 	)
 	.env("AIDASH_BLOB_DIR", blobs.path())
 	.output();
