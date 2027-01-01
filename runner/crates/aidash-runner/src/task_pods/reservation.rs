@@ -208,7 +208,7 @@ impl Controller {
 		// Finish a stop that began. Every other one is the server's decision,
 		// also for an idle or unready Pod or one without a journal (ADR 0217).
 		if terminal["uid"] == uid || prior["unconfirmed_stop"] == true {
-			let _execution = self.execution_lock.lock().await;
+			let _execution = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
 			let current = self.space_record(p)?;
 			if terminal["uid"] != uid && current["unconfirmed_stop"] != true {
 				return Ok(());

@@ -408,6 +408,7 @@ impl Controller {
 		let p = &body["placement"];
 		if !p.is_null() {
 			let id = canonical(field(p, "pod_id")?)?;
+			scope.journal_lock = self.pod_lock(id)?;
 			scope.root = self
 				.global_root
 				.join("task-pods")
@@ -724,9 +725,9 @@ impl Controller {
 	/// operation then carries it out, also after the Runner restarts.
 	///
 	/// A lock of its own lets one caller at a time settle an operation, because
-	/// its Pod can take seconds to answer. `execution_lock` is held only to
+	/// its Pod can take seconds to answer. `journal_lock` is held only to
 	/// write the journal, or to stop the Pod. The locks are taken in this
-	/// order: a cell, its session, `execution_lock`.
+	/// order: a cell, its session, `journal_lock`.
 	pub(crate) async fn settle(&self, id: &str, stop: Option<Stop<'_>>) -> Reply<Value> {
 		if let Some(stop) = stop {
 			self.amend(id, |r| {
@@ -759,7 +760,7 @@ impl Controller {
 				.unstage(field(&ended, "pod")?, folder)
 				.await;
 		}
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.journal_lock.lock().await;
 		let current = self.record(id)?;
 		if !active(&current) {
 			return Ok(current);
@@ -1063,7 +1064,7 @@ impl Controller {
 	}
 	/// Track the processes an ended command left behind as an operation of its
 	/// own. It takes over a stop that must reach them, so the stop outlives the
-	/// Runner. Runs under `execution_lock`.
+	/// Runner. Runs under `journal_lock`.
 	fn adopt_left(&self, r: &Value) -> Reply<()> {
 		let Some(left) = r["left_running"].as_str() else {
 			return Ok(());
@@ -1156,7 +1157,7 @@ impl Controller {
 	/// Let `change` write a record that is still active. Its operation may have
 	/// ended with its Pod since the caller read it.
 	async fn amend(&self, id: &str, change: impl FnOnce(&mut Value) -> Reply<()>) -> Reply<Value> {
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.journal_lock.lock().await;
 		let mut record = self.record(id)?;
 		if active(&record) {
 			change(&mut record)?;
@@ -1164,7 +1165,7 @@ impl Controller {
 		Ok(record)
 	}
 	/// Accept a command for the Pod `name` and start it, or answer for the one
-	/// already accepted under its id. Runs under `execution_lock`.
+	/// already accepted under its id. Runs under `journal_lock`.
 	// An admission predating this Runner may cover fewer operations.
 	// The helper is immutable for a Pod UID. Older receipts need a
 	// manifest read, never another guest resource probe. When a real
@@ -1602,7 +1603,7 @@ impl Controller {
 		// Under the lock, a command that has ended is never read without what it
 		// left running.
 		let mut found = {
-			let _lock = self.execution_lock.lock().await;
+			let _lock = self.journal_lock.lock().await;
 			self.records()?
 		};
 		while let Some(r) = found.pop() {
@@ -2182,11 +2183,11 @@ impl Controller {
 			false,
 		)
 	}
-	/// Persist a closed command-admission gate under the same `execution_lock`
+	/// Persist a closed command-admission gate under the same `journal_lock`
 	/// used by `accept_command`, keeping new submissions refused through final
 	/// checkpoint capture (ADR 0278).
 	pub(crate) async fn close_command_admission(&self, pod: &str, uid: &str) -> Reply<()> {
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.journal_lock.lock().await;
 		let path = self.space_file(pod);
 		let mut state = read(&path).map_err(|_| unavailable())?;
 		let placement = self.placement.as_ref().ok_or_else(bad)?;
@@ -2305,7 +2306,7 @@ impl Controller {
 				state["guard_terminated"] = json!(true);
 			}
 		} else {
-			let _lock = self.execution_lock.lock().await;
+			let _lock = self.journal_lock.lock().await;
 			let path = self.space_file(pod);
 			if path.try_exists().map_err(|_| unavailable())? {
 				let mut state = read(&path).map_err(|_| unavailable())?;
@@ -2424,7 +2425,10 @@ impl Controller {
 	/// Stop the Pod of a Space from before Task Pods and delete its volume.
 	pub(crate) async fn purge_legacy_space(&self, space: &str) -> Reply<()> {
 		let b = json!({"scratch_space_id":canonical(space)?});
-		let _guard = self.execution_lock.lock().await;
+		let _guard = self
+			.session_lock(format!("legacy:{space}"))?
+			.lock_owned()
+			.await;
 		self.stop_pod(&b).await?;
 		let name = pod_name(&b)?;
 		let path = self.space_file(&name);

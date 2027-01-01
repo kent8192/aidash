@@ -5,6 +5,7 @@ use crate::{
 	task_pods::{Bound, live},
 };
 use aidash_runner_protocol::task::{PodSuspended, SuspendOutcome};
+use futures::{StreamExt, stream::FuturesUnordered};
 
 const DISCARD: &str = "termination_unconfirmed";
 
@@ -40,7 +41,7 @@ fn outcome(outcome: SuspendOutcome, terminated: u32) -> PodSuspended {
 }
 
 impl Bound {
-	/// The caller holds execution_lock through the last receipt. A pending fence
+	/// The caller holds the Pod lock through the last receipt. A pending fence
 	/// survives a crash, but only a confirmed scan makes retries a no-op.
 	pub(crate) async fn suspend(&self) -> Reply<PodSuspended> {
 		let scope = &self.scope;
@@ -65,7 +66,7 @@ impl Bound {
 		}
 		{
 			// Serialize the fence with any in-flight call trying to extend its lease.
-			let _lease = scope.task_lock.lock().await;
+			let _lease = scope.lease_lock(p)?.lock_owned().await;
 			state["suspended_generation"] = p["task_generation"].clone();
 			state["suspend_pending"] = json!(true);
 			save(&path, &state).map_err(unwritten)?;
@@ -251,41 +252,50 @@ impl Controller {
 	pub(crate) async fn revoke_expired(&self) {
 		let mut ticks = tokio::time::interval(Duration::from_secs(5));
 		ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+		let mut checks = FuturesUnordered::new();
 		loop {
-			ticks.tick().await;
-			if let Err(error) = self.revoke_expired_once().await {
-				tracing::warn!(%error, "Execution lease inventory unavailable");
+			tokio::select! {
+				_ = checks.next(), if !checks.is_empty() => continue,
+				_ = ticks.tick() => {}
+			}
+			match self.placed_pods().await {
+				Err(error) => tracing::warn!(%error, "Execution lease inventory unavailable"),
+				Ok(pods) => {
+					for placed in pods {
+						if !placed.placement["task_generation"].is_null() {
+							checks.push(self.revoke_if_expired(placed));
+						}
+					}
+				}
 			}
 		}
 	}
 
-	async fn revoke_expired_once(&self) -> Reply<()> {
-		for placed in self.placed_pods().await? {
-			let p = &placed.placement;
-			if p["task_generation"].is_null() {
-				continue;
+	async fn revoke_if_expired(&self, placed: crate::task_pods::Placed) {
+		let p = &placed.placement;
+		let check = async {
+			// An ensure or another scan may still own this Pod. Retry it next
+			// tick without queuing behind it or delaying another Pod's expiry.
+			let Ok(_lock) = self.pod_lock(field(p, "pod_id")?)?.try_lock_owned() else {
+				return Ok(());
+			};
+			let state = self.space_record(p)?;
+			if state["pod_uid"] != placed.uid
+				|| state["task_generation"] != p["task_generation"]
+				|| state["unconfirmed_stop"] == true
+				|| (closed(&state, p) && state["suspend_pending"] != true)
+			{
+				return Ok(());
 			}
-			let check = async {
-				let _lock = self.execution_lock.lock().await;
-				let state = self.space_record(p)?;
-				if state["pod_uid"] != placed.uid
-					|| state["task_generation"] != p["task_generation"]
-					|| state["unconfirmed_stop"] == true
-					|| (closed(&state, p) && state["suspend_pending"] != true)
-				{
-					return Ok(());
-				}
-				let at = self.bound(p)?;
-				if state["suspend_pending"] == true || at.scope.open_lease().is_err() {
-					at.suspend().await?;
-				}
-				Ok::<_, Failure>(())
+			let at = self.bound(p)?;
+			if state["suspend_pending"] == true || at.scope.open_lease().is_err() {
+				at.suspend().await?;
 			}
-			.await;
-			if let Err(error) = check {
-				tracing::warn!(%error,uid=%placed.uid,"Execution lease revocation failed");
-			}
+			Ok::<_, Failure>(())
 		}
-		Ok(())
+		.await;
+		if let Err(error) = check {
+			tracing::warn!(%error,uid=%placed.uid,"Execution lease revocation failed");
+		}
 	}
 }

@@ -40,7 +40,9 @@ pub struct Controller {
 	pub(crate) external_state: Arc<external_agent::State>,
 	pub(crate) external_lock: Lock,
 	pub(crate) task_lock: Lock,
-	pub(crate) execution_lock: Lock,
+	/// The current journal's lock. Task scopes replace the legacy journal
+	/// lock with the lock shared by all generations of their Pod row.
+	pub(crate) journal_lock: Lock,
 	pub(crate) allocation_lock: Lock,
 	pub(crate) isolated_lock: Lock,
 	pub(crate) scripts: Arc<script::Works>,
@@ -99,7 +101,7 @@ impl Controller {
 			external_state: Default::default(),
 			external_lock: Default::default(),
 			task_lock: Default::default(),
-			execution_lock: Default::default(),
+			journal_lock: Default::default(),
 			allocation_lock: Default::default(),
 			isolated_lock: Default::default(),
 			scripts: Default::default(),
@@ -278,6 +280,11 @@ impl Controller {
 			.await;
 		ended
 	}
+	/// Use the same weak registry as sessions. No registry guard crosses an await.
+	pub(crate) fn pod_lock(&self, pod_id: &str) -> Reply<Lock> {
+		self.session_lock(format!("pod:{pod_id}"))
+	}
+
 	pub(crate) fn session_lock(&self, key: String) -> Reply<Lock> {
 		Ok({
 			let mut locks = self.sessions.lock().map_err(|_| unavailable())?;

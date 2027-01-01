@@ -38,7 +38,8 @@ impl Controller {
 		let volume = Volume::of(named.as_ref())?;
 		let mut body = serde_json::to_value(&settings).map_err(|_| bad())?;
 
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
+		let _layer = self.layer_lock(&p)?.lock_owned().await;
 		still_granted(&p, lease_expires_at)?;
 		self.refuse_discarded(&p)?;
 		self.refuse_retired(&p)?;
@@ -104,7 +105,7 @@ impl Controller {
 		{
 			return Err(bad());
 		}
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
 		still_granted(&p, request.lease_expires_at)?;
 		self.refuse_retired(&p)?;
 		self.bound(&p)?.suspend().await
@@ -121,7 +122,7 @@ impl Controller {
 		{
 			return Err(bad());
 		}
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
 		self.refuse_discarded(&p)?;
 		self.refuse_retired(&p)?;
 		let (pod, claim) = self.held(&p).await?;
@@ -168,7 +169,7 @@ impl Controller {
 		{
 			return Err(bad());
 		}
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
 		self.end_pod(&p, named.reason.as_deref().unwrap_or("stopped"))
 			.await
 	}
@@ -194,7 +195,7 @@ impl Controller {
 			p["pod_generation"] = json!(generation);
 			p
 		};
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
 		// The stop proof of the last one refuses a late start of any before it,
 		// also of those that left nothing here.
 		let mut generations = BTreeSet::from([through]);
@@ -232,7 +233,7 @@ impl Controller {
 		failure.map_or(Ok(stopped), Err)
 	}
 
-	/// Runs under `execution_lock`.
+	/// Runs under the Pod lock.
 	async fn end_pod(&self, p: &V, reason: &str) -> Reply<bool> {
 		let Some(pod) = self.kube.get(&name(p)).await.map_err(|_| unavailable())? else {
 			// The guard still has to prove that a sandbox it knew has stopped.
@@ -262,7 +263,7 @@ impl Controller {
 	) -> Reply<bool> {
 		let p = accept(task, &request)?;
 		self.refuse_retired(&p)?;
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
 		let (pod, claim) = self.held(&p).await?;
 		if let Some(claim) = &claim {
 			live::check_claim(&p, claim)?;

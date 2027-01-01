@@ -304,14 +304,14 @@ impl Bound {
 	) -> Reply<T> {
 		let target = self.target().await?;
 		{
-			let _lock = self.scope.execution_lock.lock().await;
+			let _lock = self.scope.journal_lock.lock().await;
 			self.scope.touch(&target.pod, &target.uid)?;
 		}
 		self.files(operation, request).await
 	}
 	/// A late session start must not recreate a link removed by suspension.
 	async fn save_session(&self, path: &Path, value: &V) -> Reply<()> {
-		let _lock = self.scope.execution_lock.lock().await;
+		let _lock = self.scope.journal_lock.lock().await;
 		self.scope
 			.require_running(self.scope.placement.as_ref().ok_or_else(bad)?)?;
 		store(path, value)
@@ -399,7 +399,7 @@ impl Bound {
 		request.scratch_space_id.clone_from(&self.allocation);
 		let digest = request_identity(&json!(request));
 		{
-			let _lock = self.scope.execution_lock.lock().await;
+			let _lock = self.scope.journal_lock.lock().await;
 			self.scope.expire_commands()?;
 			if let Some(old) = load(&self.scope.command_file(&id)?)? {
 				if old["status"] == "refused" {
@@ -569,7 +569,7 @@ impl Bound {
 	async fn stop_preview(&self, id: &str) -> Reply<CommandResult> {
 		let path = self.scope.command_file(operation(id)?)?;
 		let record = {
-			let _lock = self.scope.execution_lock.lock().await;
+			let _lock = self.scope.journal_lock.lock().await;
 			match load(&path)? {
 				Some(record) => record,
 				None => {
@@ -811,7 +811,7 @@ impl GuestControl for Controller {
 		// helper under its receipt lock, so no lock of the Runner spans the call, and the
 		// call goes to the Pod that was checked (#2199).
 		{
-			let _lock = at.scope.execution_lock.lock().await;
+			let _lock = at.scope.journal_lock.lock().await;
 			at.scope.touch(&target.pod, &target.uid)?;
 		}
 		at.files_in(&target, "patch", &request).await

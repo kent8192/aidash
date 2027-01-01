@@ -27,7 +27,7 @@ impl Bound {
 		start: Start,
 	) -> Reply<CommandResult> {
 		request.scratch_space_id.clone_from(&self.allocation);
-		let _lock = self.scope.execution_lock.lock().await;
+		let _lock = self.scope.journal_lock.lock().await;
 		let record = self.scope.accept_command(&self.pod, request, start).await?;
 		self.reply(&record)
 	}
@@ -37,7 +37,7 @@ impl Bound {
 	/// Refuse later sessions of a Run, or all its commands.
 	async fn seal_run(&self, run: &str, all: bool) -> Reply<()> {
 		named(run)?;
-		let _lock = self.scope.execution_lock.lock().await;
+		let _lock = self.scope.journal_lock.lock().await;
 		let path = self.scope.run_fence(&self.allocation, run);
 		let sealed = path.try_exists().map_err(|_| unavailable())?
 			&& read(&path).map_err(|_| unavailable())?["all_commands"] == true;
@@ -154,7 +154,7 @@ impl ExecutionPodControl for Controller {
 			..
 		} = request;
 		let path = at.scope.command_file(canonical(&operation_id)?)?;
-		let _lock = at.scope.execution_lock.lock().await;
+		let _lock = at.scope.journal_lock.lock().await;
 		if !path.try_exists().map_err(|_| unavailable())? {
 			let expired = path.with_extension("expired");
 			if expired.try_exists().map_err(|_| unavailable())? {
@@ -322,7 +322,7 @@ impl ExecutionPodControl for Controller {
 	) -> Reply<Active> {
 		let (at, request) = self.bind(task, call, Gate::Placement).await?;
 		named(&request.viewer_id)?;
-		let _lock = at.scope.execution_lock.lock().await;
+		let _lock = at.scope.journal_lock.lock().await;
 		let path = at.scope.space_file(&at.pod);
 		let mut state = read(&path).map_err(|_| unavailable())?;
 		let until = (now() + VIEWER_SECONDS).max(state["last_command_at"].as_f64().unwrap_or(0.));

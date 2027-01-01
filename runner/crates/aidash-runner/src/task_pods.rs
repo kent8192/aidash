@@ -177,8 +177,20 @@ impl Controller {
 	fn task_folder(&self, p: &V) -> Reply<PathBuf> {
 		Ok(self.global_root.join("task-pods").join(id(&p["pod_id"])?))
 	}
+	/// A different Pod row can claim the same layer. Serialize writer checks
+	/// with creation and deletion, always after taking the Pod lock.
+	fn layer_lock(&self, p: &V) -> Reply<crate::controller::Lock> {
+		self.session_lock(format!("layer:{}", id(&p["layer_id"])?))
+	}
+
+	/// Operations also renew outside the Pod lock. Keep the check and write
+	/// atomic with suspension, independently of storage and base transfers.
+	pub(crate) fn lease_lock(&self, p: &V) -> Reply<crate::controller::Lock> {
+		self.session_lock(format!("lease:{}", id(&p["pod_id"])?))
+	}
+
 	pub(crate) async fn renew_lease(&self, p: &V, deadline: u64) -> Reply<()> {
-		let _lock = self.task_lock.lock().await;
+		let _lock = self.lease_lock(p)?.lock_owned().await;
 		self.require_running(p)?;
 		if deadline <= now() {
 			return Err(stale());
@@ -191,7 +203,7 @@ impl Controller {
 	}
 	/// The previous generation's later grant must not extend this one.
 	pub(crate) async fn replace_lease(&self, p: &V, deadline: u64) -> Reply<()> {
-		let _lock = self.task_lock.lock().await;
+		let _lock = self.lease_lock(p)?.lock_owned().await;
 		if deadline <= now() {
 			return Err(stale());
 		}
@@ -225,7 +237,8 @@ impl Controller {
 		let own = name(&placement);
 		let claim_name = live::claim_name(&own);
 
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.pod_lock(&pod_id)?.lock_owned().await;
+		let _layer = self.layer_lock(&placement)?.lock_owned().await;
 		let pods = if settings.is_some() {
 			self.pods_of(&pod_id).await?
 		} else {

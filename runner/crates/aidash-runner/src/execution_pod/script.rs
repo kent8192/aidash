@@ -151,6 +151,14 @@ impl Controller {
 		pod.root = self
 			.global_root
 			.join(claim["scope"].as_str().ok_or_else(unavailable)?);
+		// The claim can point at a different Pod than the current request.
+		let id = pod
+			.root
+			.parent()
+			.and_then(Path::file_name)
+			.and_then(|id| id.to_str())
+			.ok_or_else(unavailable)?;
+		pod.journal_lock = self.pod_lock(canonical(id)?)?;
 		Ok(pod)
 	}
 
@@ -295,7 +303,7 @@ impl Controller {
 
 	/// Records that this operation never starts, if nothing recorded it before.
 	async fn refuse_script(&self, at: &Bound, stop: &ScriptStop, claim: &Value) -> Reply<()> {
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.journal_lock.lock().await;
 		if load(&self.command_file(&stop.operation_id.to_string())?)?.is_some() {
 			return Ok(());
 		}

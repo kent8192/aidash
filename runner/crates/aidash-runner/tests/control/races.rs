@@ -221,16 +221,14 @@ async fn a_call_whose_lease_ended_while_it_waited_changes_nothing() {
 		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
 		late["body"]["lease_expires_at"] = json!(now.as_secs() + 2);
 
-		// The Pod of another Task holds the lock that both calls need.
+		// The other Pod holds the same layer while checking its image.
 		let mut other = request("pod_ensure");
 		let task = Uuid::new_v4().to_string();
 		let old = other["body"]["placement"]["task_id"].clone();
 		let path = other["path"].as_str().unwrap();
 		other["path"] = json!(path.replace(old.as_str().unwrap(), &task));
 		other["body"]["placement"]["task_id"] = json!(task);
-		for key in ["pod_id", "layer_id"] {
-			other["body"]["placement"][key] = json!(Uuid::new_v4());
-		}
+		other["body"]["placement"]["pod_id"] = json!(Uuid::new_v4());
 		accepted(&rig.server, &other).await;
 		let (hold, busy) = held(&rig, &rig.cluster.image_status, &other).await;
 		let path = late["path"].as_str().unwrap();
@@ -676,7 +674,7 @@ async fn expired_python_session_recovers_and_concurrent_expiry_never_fails_fresh
 	assert_ne!(new_session, old_session);
 
 	// 2. Concurrent shell + Python submissions observing an aged terminal
-	// record serialize cleanup under `execution_lock`, leaving one durable
+	// record serialize cleanup under the Pod lock, leaving one durable
 	// tombstone without failing either fresh submission.
 	let (mut rig2, aged_id) = commanded().await;
 	rig2.cluster.finish(&aged_id);
@@ -968,4 +966,54 @@ async fn a_lost_fork_probe_reply_requires_fresh_evidence_before_admission() {
 		json!([2440, 2440])
 	);
 	accepted(&rig.server, &command).await;
+}
+
+#[tokio::test]
+async fn a_blocked_ensure_does_not_delay_other_pods_leases_or_stops() {
+	let rig = Rig::new().await;
+	let server = &rig.server;
+	let call = |mut case: Value, id: Uuid| {
+		for key in ["pod_id", "layer_id", "scratch_space_id"] {
+			case["body"]["placement"][key] = json!(id);
+		}
+		case["body"]["scratch_space_id"] = json!(id);
+		case
+	};
+	let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let ensure = |id| call(request("pod_ensure"), id);
+	accepted(server, &ensure(b)).await;
+	let expired = accepted(server, &ensure(c)).await;
+	let pod = expired["pod"].as_str().unwrap();
+	let (hold, busy) = held(&rig, &rig.cluster.image_status, &ensure(a)).await;
+	let lease = |id: Uuid| {
+		rig.root
+			.path()
+			.join("task-pods")
+			.join(id.to_string())
+			.join("lease-1.json")
+	};
+	fs::write(lease(c), "1").unwrap();
+	let mut renew = call(request("pod_stop"), b);
+	renew["path"] = json!(renew["path"].as_str().unwrap().replace("/stop", "/renew"));
+	timeout(Duration::from_secs(2), async {
+		assert_eq!(
+			accepted(server, &renew).await["lease_expires_at"],
+			renew["body"]["lease_expires_at"]
+		);
+		server.monitor();
+		while rig.cluster.pod(pod).unwrap().metadata.annotations.unwrap()["aidash.run/command-admission"]
+			!= "0"
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		assert_eq!(
+			accepted(server, &call(request("pod_stop"), c)).await["stopped"],
+			true
+		);
+		assert!(rig.cluster.pod(pod).is_none());
+	})
+	.await
+	.expect("an unrelated Pod waited for ensure");
+	hold.release();
+	assert_eq!(answer(busy).await.0, 200);
 }
