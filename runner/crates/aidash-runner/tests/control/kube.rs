@@ -398,6 +398,26 @@ impl Cluster {
 		}
 	}
 	/// The Pod's sandbox ended and Kubernetes still lists it.
+	pub fn finish_task(&self, name: &str, phase: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods.get_mut(name).unwrap();
+		ended(pod);
+		pod.metadata.deletion_timestamp = None;
+		let status = pod.status.as_mut().unwrap();
+		status.phase = Some(phase.into());
+		if phase == "Succeeded" {
+			for container in status.container_statuses.iter_mut().flatten() {
+				container
+					.state
+					.as_mut()
+					.unwrap()
+					.terminated
+					.as_mut()
+					.unwrap()
+					.exit_code = 0;
+			}
+		}
+	}
 	pub fn crash(&self, name: &str) {
 		let mut pods = self.pods.lock().unwrap();
 		pods.get_mut(name).unwrap().status.as_mut().unwrap().phase = Some("Failed".into());
@@ -421,6 +441,12 @@ impl Cluster {
 		let mut pods = self.pods.lock().unwrap();
 		let status = pods.get_mut(name).unwrap().status.as_mut().unwrap();
 		status.conditions.as_mut().unwrap()[0].status = "False".into();
+	}
+	pub fn set_identity(&self, name: &str, uid: Option<String>, node: Option<String>) {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods.get_mut(name).unwrap();
+		pod.metadata.uid = uid;
+		pod.spec.as_mut().unwrap().node_name = node;
 	}
 	pub fn pod(&self, name: &str) -> Option<Pod> {
 		self.pods.lock().unwrap().get(name).cloned()
@@ -758,6 +784,7 @@ impl KubeTransport for Cluster {
 		Ok(p)
 	}
 	async fn get(&self, name: &str) -> Result<Option<Pod>> {
+		self.readable("get")?;
 		if self.pod_reads_hang.load(Ordering::SeqCst) {
 			std::future::pending::<()>().await;
 		}

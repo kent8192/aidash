@@ -141,7 +141,7 @@ async fn a_stop_waits_for_the_ensure_and_ends_the_generation() {
 	let record = space_record(rig.root.path(), &pod);
 	assert_eq!(record["admitted"], false);
 	assert_eq!(record["guard_terminated"], true);
-	refused(&rig.server, &ensure, "stale_generation").await;
+	refused(&rig.server, &ensure, "pod_discarded").await;
 	assert!(rig.cluster.pod(&pod).is_none());
 }
 

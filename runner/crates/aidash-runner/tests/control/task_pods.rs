@@ -109,7 +109,13 @@ async fn one_call_ends_every_generation_that_a_later_one_replaced() {
 		assert!(cluster.pod(second).is_none());
 
 		// Nothing that was sent before can start a Pod any more.
-		for late in [1, 2, 7, 399] {
+		refused(
+			&server,
+			&at(successor(&cluster, ""), 399, 399),
+			"pod_discarded",
+		)
+		.await;
+		for late in [1, 2, 7] {
 			let late = at(successor(&cluster, ""), late, late);
 			refused_as_stale(&server, &late).await;
 		}
@@ -239,8 +245,13 @@ async fn a_retired_warm_generation_never_comes_back() {
 		assert_eq!(snapshot["volumes"], json!([]));
 	}
 	refused_as_stale(&server, &warm).await;
+	let mut task = request("pod_ensure");
+	task["body"]["placement"]["pod_id"] = warm["body"]["pod_id"].clone();
+	task["body"]["placement"]["layer_id"] = warm["body"]["pod_id"].clone();
+	refused(&server, &task, "pod_discarded").await;
 	warm["body"]["generation"] = json!(2);
 	assert_eq!(accepted(&server, &warm).await, json!({"accepted":true}));
+	refused_as_stale(&server, &task).await;
 }
 
 /// An ended Pod still holds its volume, and a Runner that lost its journal
@@ -373,7 +384,7 @@ async fn lost_pod_preserves_old_uid_guard_proof_across_replacement_outage_and_re
 	assert_ne!(new_uid, old_uid);
 
 	// Stale old-UID ensure is refused without deleting the replacement Pod.
-	refused_as_stale(&server, &ensure).await;
+	refused(&server, &ensure, "pod_discarded").await;
 	assert_eq!(
 		cluster.pod(&name).unwrap().metadata.uid.as_deref(),
 		Some(new_uid.as_str())
@@ -690,7 +701,7 @@ async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_an
 	*race_cluster.replace_on_helper_manifest.lock().unwrap() = Some(replacement_uid.clone());
 	let mut race_next_cmd = request("command_submit");
 	race_next_cmd["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
-	refused(&race_server, &race_next_cmd, "stale_generation").await;
+	refused(&race_server, &race_next_cmd, "pod_discarded").await;
 
 	// Neither the old space record nor the accepted operation record is rewritten.
 	let saved_after_race: Value =
@@ -703,7 +714,7 @@ async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_an
 	assert_eq!(bg_after_race["status"], "running");
 
 	// Stale ensure must not delete the replacement Pod.
-	refused_as_stale(&race_server, &ensure).await;
+	refused(&race_server, &ensure, "pod_discarded").await;
 	assert_eq!(
 		race_cluster
 			.pod(&race_name)

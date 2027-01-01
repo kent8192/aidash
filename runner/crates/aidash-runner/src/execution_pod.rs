@@ -26,6 +26,7 @@ use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+pub(crate) use suspend::discarded;
 use uuid::Uuid;
 
 mod script;
@@ -156,16 +157,21 @@ fn holds_pod(r: &Value) -> bool {
 fn unproven(r: &Value) -> bool {
 	matches!(r["status"].as_str(), Some("queued" | "running"))
 }
-/// Refuse a Pod object that is no longer the running incarnation `uid`.
-fn live_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
-	if pod.metadata.uid.as_deref() != Some(uid) {
-		return Err(fail("stale_generation"));
+/// Check identity and terminal phases even while the Pod is pending.
+fn check_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
+	if pod_uid(pod)? != uid || crate::task_pods::live::ended(pod) {
+		return Err(discarded());
 	}
 	if pod.metadata.deletion_timestamp.is_some() {
 		return Err(fail("termination_unconfirmed"));
 	}
+	Ok(())
+}
+
+fn live_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
+	check_incarnation(pod, uid)?;
 	if pod.status.as_ref().and_then(|s| s.phase.as_deref()) != Some("Running") {
-		return Err(fail("stale_generation"));
+		return Err(unavailable());
 	}
 	Ok(())
 }
@@ -1182,10 +1188,8 @@ impl Controller {
 		let is_compatible = serde_json::from_value::<HelperManifest>(manifest.clone())
 			.is_ok_and(|m| compatible_helper(&m));
 		if !cached {
-			let current = self.pod(name).await?;
-			if current.as_ref().and_then(|p| p.metadata.uid.as_deref()) != Some(uid) {
-				return Err(fail("stale_generation"));
-			}
+			let current = self.pod(name).await?.ok_or_else(discarded)?;
+			live_incarnation(&current, uid)?;
 		}
 		if is_compatible {
 			if !cached && state["pod_uid"] == uid {
@@ -1823,7 +1827,7 @@ impl Controller {
 			&& existing_pod.is_none()
 		{
 			if !self.space_record(placement)?["pod_uid"].is_null() {
-				return Err(fail("stale_generation"));
+				return Err(discarded());
 			}
 			self.renew_lease(placement, deadline).await?;
 		}
@@ -1871,14 +1875,33 @@ impl Controller {
 					.map_err(|_| fail("startup_failed"))?
 			}
 		};
+		let uid = pod_uid(&pod)?.to_owned();
+		let path = self.space_file(&name);
+		let mut state = if path.try_exists().map_err(|_| unavailable())? {
+			read(&path).map_err(|_| unavailable())?
+		} else {
+			json!({})
+		};
+		if state["unconfirmed_stop"] == true {
+			return Err(fail("termination_unconfirmed"));
+		}
+		if !state["pod_uid"].is_null() && state["pod_uid"] != uid {
+			return Err(discarded());
+		}
+		// Remember this incarnation before waiting for CSI. Even if the
+		// initial ensure loses its response the UID cannot be issued twice.
+		if state["pod_uid"].is_null() {
+			state["journal_complete"] = json!(unused);
+			state["pod_uid"] = json!(uid);
+			state["pod"] = json!(name);
+			state["scratch_space_id"] = json!(allocation(b)?);
+			save(&path, &state).map_err(unwritten)?;
+		}
 		self.allocation_owner()
 			.register_allocation(&pod)
 			.await
 			.map_err(|_| unavailable())?;
-		let uid = pod.metadata.uid.clone().ok_or_else(unavailable)?;
-		if pod.metadata.deletion_timestamp.is_some() {
-			return Err(fail("termination_unconfirmed"));
-		}
+		check_incarnation(&pod, &uid)?;
 		let mounted = if uses_csi {
 			let claim_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
 			let found = loop {
@@ -1891,6 +1914,8 @@ impl Controller {
 					break v;
 				}
 				if tokio::time::Instant::now() >= claim_deadline {
+					let current = self.pod(&name).await?.ok_or_else(discarded)?;
+					check_incarnation(&current, &uid)?;
 					return Err(fail("volume_unprovisionable"));
 				}
 				tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1910,18 +1935,6 @@ impl Controller {
 		} else {
 			Some(format!("ephemeral-{uid}"))
 		};
-		let path = self.space_file(&name);
-		let mut state = if path.try_exists().map_err(|_| unavailable())? {
-			read(&path).map_err(|_| unavailable())?
-		} else {
-			json!({})
-		};
-		if state["unconfirmed_stop"] == true {
-			return Err(fail("termination_unconfirmed"));
-		}
-		if !state["pod_uid"].is_null() && state["pod_uid"] != uid {
-			return Err(fail("stale_generation"));
-		}
 		let actual = pod
 			.spec
 			.as_ref()
@@ -1961,10 +1974,7 @@ impl Controller {
 				self.helper(&name, &["image-status", image]).await?["image_changed"]
 					.as_bool()
 					.ok_or_else(|| fail("image_status_unavailable"))?;
-			let current = self
-				.pod(&name)
-				.await?
-				.ok_or_else(|| fail("stale_generation"))?;
+			let current = self.pod(&name).await?.ok_or_else(discarded)?;
 			live_incarnation(&current, &uid)?;
 			let recorded = state.clone();
 			if state["command_slots"] != slots {
@@ -1988,15 +1998,9 @@ impl Controller {
 			);
 		}
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
-		if state["pod_uid"].is_null() {
-			state["journal_complete"] = json!(unused);
-		}
-		state["pod_uid"] = json!(uid);
-		state["pod"] = json!(name);
 		state["claim"] = json!(claim);
 		state["claim_uid"] = json!(mounted_uid);
 		state["task_generation"] = b["placement"]["task_generation"].clone();
-		state["scratch_space_id"] = json!(allocation(b)?);
 		state["admitted"] = json!(false);
 		state
 			.as_object_mut()
@@ -2005,21 +2009,14 @@ impl Controller {
 		save(&path, &state).map_err(unwritten)?;
 		let mut prepared = false;
 		loop {
-			if pod.metadata.uid.as_ref() != Some(&uid) {
-				return Err(fail("stale_generation"));
-			}
-			if pod.metadata.deletion_timestamp.is_some() {
-				return Err(fail("termination_unconfirmed"));
-			}
+			check_incarnation(&pod, &uid)?;
 			if let Some(s) = pod.status.as_ref() {
 				match s.phase.as_deref() {
-					// Pool reconciliation holds the execution lock. Yield to leased Tasks
-					// while Kubernetes waits for capacity, keeping the spare for retry.
+					// Keep an unschedulable spare for retry.
 					Some("Pending") if warm && crate::task_pods::unschedulable(&pod) => {
 						return Err(unavailable());
 					}
 					Some("Running") => break,
-					Some("Failed" | "Succeeded") => return Err(fail("startup_failed")),
 					_ => {}
 				}
 				if !prepared
@@ -2053,7 +2050,7 @@ impl Controller {
 				return Err(fail("startup_timeout"));
 			}
 			tokio::time::sleep(Duration::from_millis(250)).await;
-			pod = self.pod(&name).await?.ok_or_else(unavailable)?;
+			pod = self.pod(&name).await?.ok_or_else(discarded)?;
 		}
 		let (guard, proof) = self.guarded(runtime, &pod, b, false).await?;
 		state["guard"] = proof;
@@ -2132,6 +2129,8 @@ impl Controller {
 			let root = "/scratch-system/image-root/rootfs";
 			let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 			while self.helper(&name, &["ready"]).await.is_err() {
+				let current = self.pod(&name).await?.ok_or_else(discarded)?;
+				live_incarnation(&current, &uid)?;
 				if tokio::time::Instant::now() >= deadline {
 					return Err(fail("startup_timeout"));
 				}
@@ -2546,6 +2545,14 @@ impl Controller {
 		}
 	}
 }
+fn pod_uid(pod: &Pod) -> Reply<&str> {
+	pod.metadata
+		.uid
+		.as_deref()
+		.filter(|uid| !uid.trim().is_empty())
+		.ok_or_else(unavailable)
+}
+
 /// What `pods/ensure` answers. The UID of the Pod-owned ephemeral volume and
 /// its Thread wipes identify the volume behind the Pod (#2188, ADR 0278).
 fn pod_receipt(
@@ -2565,8 +2572,14 @@ fn pod_receipt(
 		protocol: "aidash-runner/3".into(),
 		pod: pod_name,
 		claim: claim.into(),
-		pod_uid: pod.metadata.uid.clone(),
-		node: pod.spec.as_ref().and_then(|spec| spec.node_name.clone()),
+		pod_uid: Some(pod_uid(pod)?.to_owned()),
+		node: Some(
+			pod.spec
+				.as_ref()
+				.and_then(|spec| spec.node_name.clone())
+				.filter(|node| !node.trim().is_empty())
+				.ok_or_else(unavailable)?,
+		),
 		reused,
 		reset: false,
 		image_changed,

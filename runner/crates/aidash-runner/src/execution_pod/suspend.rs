@@ -9,7 +9,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 
 const DISCARD: &str = "termination_unconfirmed";
 
-fn discarded() -> Failure {
+pub(crate) fn discarded() -> Failure {
 	refusal(
 		StatusCode::CONFLICT,
 		Code::PodDiscarded,
@@ -126,7 +126,7 @@ impl Bound {
 }
 
 impl Controller {
-	pub(super) fn was_discarded(&self, p: &Value) -> Reply<bool> {
+	pub(crate) fn was_discarded(&self, p: &Value) -> Reply<bool> {
 		let path = self.task_journal(p)?.join("stopped.json");
 		match read(&path) {
 			Ok(record) => Ok(record["reason"] == DISCARD),
@@ -173,13 +173,9 @@ impl Controller {
 			let old = live::placement(pod).ok_or_else(bad)?;
 			match self.bound(&old)?.suspend().await?.outcome {
 				SuspendOutcome::Suspended => (),
-				SuspendOutcome::Discarded => return Err(discarded()),
-				SuspendOutcome::Absent => return Err(fail("pod_unavailable")),
+				SuspendOutcome::Discarded | SuspendOutcome::Absent => return Err(discarded()),
 			}
-			let current = self
-				.pod(name)
-				.await?
-				.ok_or_else(|| fail("pod_unavailable"))?;
+			let current = self.pod(name).await?.ok_or_else(discarded)?;
 			live_incarnation(&current, uid)?;
 			live::effective(&current, &old)?;
 			if deadline <= now() as u64 {

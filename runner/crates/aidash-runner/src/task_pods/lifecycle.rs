@@ -41,8 +41,6 @@ impl Controller {
 		let _lock = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
 		let _layer = self.layer_lock(&p)?.lock_owned().await;
 		still_granted(&p, lease_expires_at)?;
-		self.refuse_discarded(&p)?;
-		self.refuse_retired(&p)?;
 		body["placement"] = self.mountable(&p, &volume).await?;
 		self.execution_scope(&body)?
 			.ensure_pod(
@@ -57,7 +55,23 @@ impl Controller {
 	/// Check that this placement may run a Pod now, and put its generations on
 	/// the Warm Pod it takes over. Returns the placement the Pod runs with.
 	async fn mountable(&self, p: &V, volume: &Volume) -> Reply<V> {
+		// A newer placement takes precedence over evidence that this one ended.
+		if self.retired_generation(id(&p["pod_id"])?)? == positive(&p["pod_generation"])?
+			&& !self.newer_journal(p)?
+		{
+			return Err(crate::execution_pod::discarded());
+		}
+		self.refuse_other_writers(p).await?;
+		if self.stop_recorded(p)? || self.was_discarded(p)? {
+			return Err(crate::execution_pod::discarded());
+		}
 		let (pod, claim) = self.held(p).await?;
+		// Check loss before volume admission: losing a Pod also removes its PVC.
+		if pod.as_ref().is_some_and(live::ended)
+			|| (pod.is_none() && !self.space_record(p)?["pod_uid"].is_null())
+		{
+			return Err(crate::execution_pod::discarded());
+		}
 		let warm = pod.as_ref().filter(|pod| live::claimable(pod, p));
 		let effective = match &pod {
 			Some(pod) if warm.is_none() && !live::rebindable(pod, p) => live::effective(pod, p)?,
@@ -81,12 +95,6 @@ impl Controller {
 				live::check_claim(p, claim)?;
 				live::check_storage(p, claim)?;
 			}
-		}
-		self.refuse_other_writers(p).await?;
-		// A generation has one Pod. A late resend must not start a second one.
-		if pod.is_none() && (self.stop_recorded(p)? || !self.space_record(p)?["pod_uid"].is_null())
-		{
-			return Err(stale_placement(p, "generation_ended"));
 		}
 		if let Some(pod) = warm {
 			self.publish_placement(p, pod).await?;

@@ -151,7 +151,7 @@ async fn a_crashed_worker_and_lost_placement_patch_do_not_reset_the_volume() {
 	wrong["body"]["placement"]["base_manifest"] = json!("a".repeat(64));
 	refused(&rig.server, &wrong, "stale_generation").await;
 	rig.cluster.fail_binding_patch.store(true, Ordering::SeqCst);
-	assert_ne!(send(&rig.server, &next).await.0, 200);
+	assert_unavailable(&rig, &next).await;
 	refused(&rig.server, &request("command_submit"), "pod_suspended").await;
 	let receipt = accepted(&rig.server, &next).await;
 	assert_eq!(receipt["pod_uid"], first["pod_uid"]);
@@ -339,6 +339,41 @@ async fn rebind_after_a_failed_guest_probe_remains_closed_until_reverified() {
 	);
 }
 
+async fn assert_unavailable(rig: &Rig, call: &Value) {
+	let (status, body) = send(&rig.server, call).await;
+	assert_eq!(status, 503, "{body}");
+	assert_eq!(body["code"], "pod_unavailable");
+}
+
+#[tokio::test]
+async fn ensure_distinguishes_pod_loss_from_a_temporary_read_failure() {
+	for loss in ["oom", "failed", "succeeded", "missing"] {
+		let rig = Rig::new().await;
+		let (pod, _) = rig.running().await;
+		let ensure = request("pod_ensure");
+		*rig.cluster.fail_read.lock().unwrap() = Some("get");
+		for call in [&ensure, &lifecycle("suspend")] {
+			assert_unavailable(&rig, call).await;
+		}
+		*rig.cluster.fail_read.lock().unwrap() = None;
+		assert_eq!(accepted(&rig.server, &ensure).await["pod"], pod);
+		match loss {
+			"oom" => rig.cluster.exhaust_memory(&pod),
+			"failed" => rig.cluster.finish_task(&pod, "Failed"),
+			"succeeded" => rig.cluster.finish_task(&pod, "Succeeded"),
+			_ => rig.cluster.evict(&pod),
+		}
+		for generation in [1, 2] {
+			refused(
+				&rig.server,
+				&at(ensure.clone(), 1, generation),
+				"pod_discarded",
+			)
+			.await;
+		}
+	}
+}
+
 #[tokio::test]
 async fn admission_requires_the_entire_package_probe() {
 	let rig = Rig::new().await;
@@ -359,4 +394,21 @@ async fn admission_requires_the_entire_package_probe() {
 	refused(&server, &request("pod_ensure"), "admission_failed").await;
 	*rig.cluster.package_report.lock().unwrap() = None;
 	accepted(&server, &request("pod_ensure")).await;
+}
+
+#[tokio::test]
+async fn a_cached_admission_cannot_issue_a_receipt_without_uid_and_node() {
+	let rig = Rig::new().await;
+	let ensure = request("pod_ensure");
+	let pod = accepted(&rig.server, &ensure).await;
+	for missing in [None, Some(String::new())] {
+		for (uid, node) in [
+			(missing.clone(), Some("test".into())),
+			(Some(pod["pod_uid"].as_str().unwrap().into()), missing),
+		] {
+			rig.cluster
+				.set_identity(pod["pod"].as_str().unwrap(), uid, node);
+			assert_unavailable(&rig, &ensure).await;
+		}
+	}
 }
