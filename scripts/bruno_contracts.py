@@ -49,7 +49,7 @@ PARAMETERS = {
     "ver": "1", "agent_id": "{{agent}}", "plugin_id": ABSENT, "slug": "books",
     "connections": "{{connection}}", "models": "{{model}}", "skills": "{{skill}}", "uploads": "{{upload}}",
     "files": "{{file}}", "notes": "{{note}}", "records": "{{record}}", "duties": "{{duty}}",
-    "plugins": ABSENT, "scripts": ABSENT, "approvals": ABSENT,
+    "plugins": ABSENT, "scripts": ABSENT, "approvals": ABSENT, "improvements": ABSENT, "proposals": ABSENT,
 }
 TENANT, WS = "/api/tenants/{tenant}", "/api/workspaces/{ws}"
 TASK, OPEN = WS + "/tasks/{task_id}", {"task_id": "{{open_task}}", "run_id": "{{open_run}}"}
@@ -84,7 +84,8 @@ class Step:
 def duty(trigger):
     return {"title": "Morning news", "goal": "Report what is new", "input": {}, "trigger": trigger, "connection_id": None,
             "poll_script_tool_id": None, "filter_script_tool_id": None, "coalesce_by_key": False,
-            "initial_participants": 1, "max_concurrency": 2}
+            "initial_participants": 1, "max_concurrency": 2,
+            "roster": [{"agent": {"agent_id": "{{agent}}", "agent_version": "{{agent_version}}"}, "count": 1}]}
 
 
 DAILY = duty({"trigger_kind": "schedule", "trigger_config": {
@@ -100,6 +101,7 @@ SCRIPT = {"name": "count-words", "description": "Counts words", "language": "pyt
           "examples": [{"name": "one", "input": {}, "expected_output": 1}]}
 TASK_BODY = {"request": "Read one more page", "initial_participants": 1, "max_concurrency": 1}
 DELIVERY = {"external_event_key": "one", "payload": {"page": 1}}
+POLICY = {"max_hops": 4, "equivalents": [["book", "volume"]], "rejected": []}
 NOTE = {"title": "House style", "body": "Short sentences.", "tags": ["style"]}
 UPLOAD = {**TUS, "Upload-Length": "12", "Upload-Metadata": "filetype dGV4dC9wbGFpbg=="}
 UPLOAD_ID = 'res.getHeader("location").split("/").pop()'
@@ -323,6 +325,13 @@ STEPS = [
     *(Step(f"POST {WS}/approvals/{{id}}{tail}", "An unknown Approval is absent", 404,
            {"kind": "operation", "operation_id": ABSENT, "resolution": "stop"},
            why="tasks/tests.rs answers the consent and the operation that a Run waits for") for tail in ("", "/respond")),
+    *(Step(f"{method} {scope}/{collection}/{{id}}", f"An unknown {kind} is absent", 404, body,
+           why=f"resources/tests.rs exercises {flow} from a Run")
+      for scope, collection, kind, flow in [
+          (TASK, "proposals", "Task proposal", "a Task proposal"),
+          (TASK, "improvements", "improvement", "the review of an improvement"),
+          (TENANT, "improvements", "improvement to the registry", "the promotion of a registry proposal")]
+      for method, body in [("GET", None), ("POST", {"decline": True})]),
     # Only a Run works on a Task, so a person's credential must not.
     *(Step(f"POST {TASK}/{what}", "A person cannot act as a Run", 401, body,
            why="tasks/tests.rs works with a Run's credential") for what, body in [
@@ -345,6 +354,11 @@ STEPS = [
     Step("POST " + TASK + "/runs/{run_id}/alerts/acknowledge", "The owner has seen the Run's alert", body={"kind": "run_stalled"}, at=OPEN),
     Step("POST " + TASK + "/stop", "The owner stops the Task", body={}, at=OPEN, checks='expect(body.status).to.equal("stopped");'),
     # What a Workspace remembers.
+    Step("PATCH " + WS + "/memory/policy", "The owner sets the memory policy", body=POLICY,
+         checks="expect(body.max_hops).to.equal(4);"),
+    Step("PATCH " + WS + "/memory/policy", "A Member cannot change the policy", 403, {**POLICY, "max_hops": 5}, who="member"),
+    Step("GET " + WS + "/memory/policy", "A Member reads the saved policy", who="member",
+         checks=f"expect(body).to.eql({json.dumps(POLICY)});"),
     Step("POST " + WS + "/memory/notes", "The owner writes a note", body=NOTE, save={"note": "body.id"}),
     Step("PATCH " + WS + "/memory/notes/{id}", "The owner edits the note",
          body={**NOTE, "body": "Very short sentences.", "expected_revision": 1}),

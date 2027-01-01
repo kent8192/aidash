@@ -43,7 +43,7 @@ def finished_task(stack, owner, model):
     worker.wait(timeout=30)
     artifact = only(owner.api(path + "/artifacts"), "Artifact")
     return {
-        "agent": agent["id"], "task": task["id"],
+        "agent": agent["id"], "agent_version": agent["version"], "task": task["id"],
         "run": next(run["id"] for run in detail["runs"] if run["role_kind"] == "participant"),
         "activity": owner.api(path + "/timeline")["activities"][0]["id"],
         "claim": only(owner.api(path + "/claims"), "Work Claim")["id"], "artifact": artifact["id"],
