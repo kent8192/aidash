@@ -472,6 +472,7 @@ async fn execute_slot(
 			},
 		);
 	});
+	let sessions = pod_tools::PluginLease(auth);
 	let outcome = worker
 		.execute_acquired(outside, auth, start, stop, rx)
 		.await;
@@ -483,6 +484,7 @@ async fn execute_slot(
 			runs.remove(&auth.run_id.get());
 		}
 	});
+	sessions.close(outside).await;
 	outcome.map(|_| true)
 }
 

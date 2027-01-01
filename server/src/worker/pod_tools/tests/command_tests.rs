@@ -153,6 +153,12 @@ impl Sandbox {
 					return MockResponse::json(refusal).with_status(409);
 				}
 			},
+			"mcp/stop" => {
+				return MockResponse::json(
+					json!({"code":"pod_unavailable","message":"lease lost"}),
+				)
+				.with_status(409);
+			}
 			"mcp/start" => json!({"operation_id": operation}),
 			"mcp/call" => json!({"message": self.serve(&ask["message"])}),
 			_ => on_files(&self.files, route, ask),
@@ -170,7 +176,10 @@ impl Sandbox {
 			}
 			"tools/call" => {
 				let word = message["params"]["arguments"]["word"].as_str().unwrap();
-				json!({"content": [{"type": "text", "text": format!("about {word}")}]})
+				if let Ok(code) = word.parse::<i32>() {
+					return json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":code,"message":"tool failed"}});
+				}
+				json!({"isError":word=="missing","content": [{"type": "text", "text": format!("about {word}")}]})
 			}
 			other => panic!("unexpected {other}"),
 		};
@@ -543,7 +552,8 @@ async fn a_plugin_server_works_in_the_pod_until_the_plugin_is_turned_off() {
 		let told = run
 			.call(outside, Uuid::new_v4(), TOOL, word.clone(), false)
 			.await;
-		assert!(data(told).to_string().contains("about tides"));
+		let result = data(told);
+		assert_eq!(result["content"][0]["text"], "about tides");
 		{
 			// One process served the listing and the call, under the name that the server knows.
 			let heard = pod.heard.lock().unwrap();
@@ -554,6 +564,18 @@ async fn a_plugin_server_works_in_the_pod_until_the_plugin_is_turned_off() {
 				call["params"],
 				json!({"name": "look up", "arguments": word})
 			);
+		}
+		for (word, expected) in [
+			("missing", AgentStatus::Failed),
+			("-32602", AgentStatus::Failed),
+			("-32603", AgentStatus::Uncertain),
+		] {
+			let failure = run
+				.call(outside, Uuid::new_v4(), TOOL, json!({"word":word}), false)
+				.await
+				.unwrap();
+			assert_eq!(failure.status(), expected, "{failure:?}");
+			assert!(failure.explanation().is_some());
 		}
 		let missing = run
 			.call(
@@ -566,6 +588,19 @@ async fn a_plugin_server_works_in_the_pod_until_the_plugin_is_turned_off() {
 			.await
 			.unwrap();
 		assert_eq!(missing.status(), AgentStatus::Rejected);
+		let owned = || {
+			super::super::stdio_pool()
+				.lock()
+				.unwrap()
+				.keys()
+				.any(|key| key.2 == auth.run_id.get() && key.3 == auth.generation.get())
+		};
+		assert!(owned());
+		drop(super::super::PluginLease(RunAuthority {
+			generation: auth.generation.next().unwrap(),
+			..auth
+		}));
+		assert!(owned(), "another generation cannot evict the live session");
 
 		disable(&store, registrar, plugin.id).await.unwrap();
 		let offered = bound(&store, outside, auth).await.tools;
@@ -578,6 +613,8 @@ async fn a_plugin_server_works_in_the_pod_until_the_plugin_is_turned_off() {
 		let code = late.repeat_code().map(|code| code.as_str());
 		assert_eq!(code, Some("unknown_tool"));
 		assert_eq!(pod.heard.lock().unwrap().len(), heard);
+		super::super::PluginLease(auth).close(outside).await;
+		assert!(!owned());
 	})
 	.await;
 }

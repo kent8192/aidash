@@ -986,6 +986,40 @@ fn stdio_pool() -> &'static Mutex<HashMap<SessionKey, Arc<StdioSessions>>> {
 	POOL.get_or_init(Mutex::default)
 }
 
+/// Evict the exact generation even when the slot future is cancelled.
+pub(super) struct PluginLease(pub RunAuthority);
+impl PluginLease {
+	fn take_sessions(&self) -> Vec<Arc<StdioSessions>> {
+		let auth = self.0;
+		stdio_pool()
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.extract_if(|&(ws, task, run, generation, _), _| {
+				(ws, task, run, generation)
+					== (
+						auth.workspace_id.get(),
+						auth.task_id.get(),
+						auth.run_id.get(),
+						auth.generation.get(),
+					)
+			})
+			.map(|(_, session)| session)
+			.collect()
+	}
+	pub(super) async fn close(self, outside: &mut OutsideTx) {
+		for session in self.take_sessions() {
+			if let Err(error) = session.close(outside).await {
+				tracing::debug!(%error,"Run Plugin session was already unavailable");
+			}
+		}
+	}
+}
+impl Drop for PluginLease {
+	fn drop(&mut self) {
+		drop(self.take_sessions());
+	}
+}
+
 struct RunPluginAccess {
 	store: Store,
 	auth: RunAuthority,
@@ -1174,7 +1208,7 @@ pub(super) async fn call_plugin_mcp_tool(
 	invocation_id: Uuid,
 	bound_name: &str,
 	arguments: Value,
-) -> Result<Option<Value>> {
+) -> Result<Option<AgentResult>> {
 	let plugin_ids = store
 		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			let current = state.participant(auth, now)?;
@@ -1189,6 +1223,13 @@ pub(super) async fn call_plugin_mcp_tool(
 			Err(Error::NotFound(_)) => continue,
 			Err(error) => return Err(error),
 		};
+		if !loaded
+			.servers
+			.values()
+			.any(|s| matches!(s, McpServer::Stdio(_)))
+		{
+			continue;
+		}
 		let Some(sessions) = sessions_for(store, auth, plugin_id, files).await? else {
 			continue;
 		};
@@ -1227,7 +1268,7 @@ pub(super) async fn call_plugin_mcp_tool(
 					&invocation_id.to_string(),
 				)
 				.await?;
-				return Ok(Some(answer));
+				return Ok(Some(AgentResult::from_transport(answer)));
 			}
 		}
 	}

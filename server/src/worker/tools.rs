@@ -12,8 +12,8 @@ use aidash_application::{
 };
 use aidash_domain::{
 	ArtifactVersionRef, BoardEntryKind, CompletionCandidate, ForbiddenReason, RunAuthority,
-	RunKind,
-	agent_result::AgentResult,
+	RunKind, agent_code,
+	agent_result::{AgentResult, Explanation, Quote, QuoteAuthor, SameCall},
 	consent::CallEffect,
 	duties::Definition as DutyDefinition,
 	external_operations::{OperationState, Payload},
@@ -21,6 +21,7 @@ use aidash_domain::{
 	ids::DutyId,
 	message::NewMessage,
 	provider::ToolSpec,
+	statement,
 	tool::{ArgumentRefusal, BuiltinTool, Replay, ToolConfig},
 };
 use aidash_harness::{Invocation, ToolOutcome};
@@ -843,18 +844,16 @@ async fn call(
 				idempotency_key: invocation.id.to_string(),
 				input: args["input"].take(),
 			};
-			match aidash_application::script_tools::invoke(outside, store, store, &script).await? {
-				ScriptOutcome::Ended(receipt) => json!(receipt),
-				ScriptOutcome::Refused(reason) => json!({"refused":reason}),
-				ScriptOutcome::Unknown(reason) => json!({"unknown":reason}),
-			}
+			let outcome =
+				aidash_application::script_tools::invoke(outside, store, store, &script).await?;
+			return Ok(ToolOutcome::Returned(script_result(outcome)));
 		}
 		"connection_call" => return external(store, outside, auth, args, recovering).await,
 		_ if !judge && tool.starts_with("mcp__") => {
 			match pod_tools::call_plugin_mcp_tool(store, outside, auth, invocation.id, tool, args)
 				.await?
 			{
-				Some(answer) => answer,
+				Some(answer) => return Ok(ToolOutcome::Returned(answer)),
 				None => {
 					return Ok(ToolOutcome::Returned(AgentResult::rejected(
 						&ArgumentRefusal::UnknownTool,
@@ -869,6 +868,41 @@ async fn call(
 		}
 	};
 	Ok(done(data))
+}
+
+fn script_result(outcome: ScriptOutcome) -> AgentResult {
+	let quoted = |reason: String| Quote::new(QuoteAuthor::Unrecorded, reason);
+	match outcome {
+		ScriptOutcome::Ended(receipt) if receipt.ok => AgentResult::Done {
+			data: json!(receipt),
+		},
+		ScriptOutcome::Ended(receipt) => AgentResult::failed(
+			&Explanation::new(
+				agent_code!("script_failed"),
+				statement!("The script ended without a successful result."),
+				SameCall::Unknown,
+			)
+			.quoting(quoted(json!(receipt).to_string())),
+			true,
+		),
+		ScriptOutcome::Refused(reason) => AgentResult::failed(
+			&Explanation::new(
+				agent_code!("script_refused"),
+				statement!("The Runner refused the script before it ran."),
+				SameCall::Unknown,
+			)
+			.quoting(quoted(reason)),
+			false,
+		),
+		ScriptOutcome::Unknown(reason) => AgentResult::uncertain(
+			&Explanation::new(
+				agent_code!("script_outcome_unknown"),
+				statement!("The script may still be running."),
+				SameCall::Unknown,
+			)
+			.quoting(quoted(reason)),
+		),
+	}
 }
 
 async fn external(
@@ -990,6 +1024,15 @@ mod call_tests;
 mod tests {
 	use super::*;
 	use aidash_domain::agent_result::AgentStatus;
+
+	#[test]
+	fn script_refusal_and_lost_receipt_tell_the_agent_different_outcomes() {
+		let refused = script_result(ScriptOutcome::Refused("not admitted".into()));
+		assert_eq!(refused.status(), AgentStatus::Failed);
+		assert_eq!(refused.explanation().unwrap().may_have_run(), Some(false));
+		let unknown = script_result(ScriptOutcome::Unknown("lost".into()));
+		assert_eq!(unknown.status(), AgentStatus::Uncertain);
+	}
 
 	#[test]
 	fn pages_join_up_to_the_whole_file_and_never_split_a_character() {
