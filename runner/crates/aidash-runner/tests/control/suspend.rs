@@ -338,3 +338,25 @@ async fn rebind_after_a_failed_guest_probe_remains_closed_until_reverified() {
 		2
 	);
 }
+
+#[tokio::test]
+async fn admission_requires_the_entire_package_probe() {
+	let rig = Rig::new().await;
+	for field in ["installed", "user_created", "user_switch"] {
+		let mut report = json!({"installed":true, "user_created":true, "user_switch":true});
+		report[field] = json!(false);
+		*rig.cluster.package_report.lock().unwrap() = Some(report);
+		refused(&rig.server, &request("pod_ensure"), "admission_failed").await;
+	}
+	*rig.cluster.package_report.lock().unwrap() = None;
+	accepted(&rig.server, &request("pod_ensure")).await;
+
+	// An admission saved before the Runner restarted is not package evidence.
+	rig.server.shutdown().await;
+	let server = Server::start(&rig.cluster, rig.root.path()).await;
+	*rig.cluster.package_report.lock().unwrap() =
+		Some(json!({"installed":true,"user_switch":true}));
+	refused(&server, &request("pod_ensure"), "admission_failed").await;
+	*rig.cluster.package_report.lock().unwrap() = None;
+	accepted(&server, &request("pod_ensure")).await;
+}

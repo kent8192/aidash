@@ -1740,6 +1740,50 @@ impl Controller {
 		input["host_evidence"] = report;
 		Ok((guard, input))
 	}
+	/// The startup admission Pod has a read-only root. Prove installation in
+	/// the first writable guest of each runtime class before admitting work.
+	async fn verify_packages(
+		&self,
+		name: &str,
+		runtime: &dyn SandboxRuntime,
+		docker: bool,
+	) -> Reply<()> {
+		let class = runtime.class(docker)?;
+		if self
+			.package_runtimes
+			.lock()
+			.map_err(|_| unavailable())?
+			.contains(class)
+		{
+			return Ok(());
+		}
+		// Concurrent first admissions can each prove their own guest. Never
+		// make an unrelated Pod wait for this exec.
+		let mode = if docker { "docker" } else { "normal" };
+		let report = self
+			.helper(
+				name,
+				&[
+					"probe",
+					mode,
+					"/scratch-system/image-root/rootfs",
+					"packages",
+				],
+			)
+			.await?;
+		if ["installed", "user_created", "user_switch"]
+			.iter()
+			.any(|&key| report[key] != true)
+		{
+			return Err(fail("admission_failed"));
+		}
+		self.package_runtimes
+			.lock()
+			.map_err(|_| unavailable())?
+			.insert(class.to_owned());
+		Ok(())
+	}
+
 	/// Start the Pod `b` describes with a Pod-owned CSI Generic Ephemeral Volume
 	/// (or size-bounded disk `emptyDir` fallback when no storage class is
 	/// configured, ADR 0278), or prove the one that already runs.
@@ -1910,6 +1954,8 @@ impl Controller {
 			// The Pod keeps its admission while its guest is busy, but a receipt
 			// promises that it can take a command now.
 			self.helper(&name, &["ready"]).await?;
+			self.verify_packages(&name, runtime, state["docker_enabled"] == true)
+				.await?;
 			let image_changed =
 				self.helper(&name, &["image-status", image]).await?["image_changed"]
 					.as_bool()
@@ -2106,6 +2152,7 @@ impl Controller {
 				report = self.helper(&name, &["probe", mode, root, "user"]).await?;
 				verify_guest(runtime, &report, false, limit)?;
 			}
+			self.verify_packages(&name, runtime, docker).await?;
 			state["guard"]["user_evidence"] = report;
 			self.helper(&name, &["image-status", image]).await?["image_changed"]
 				.as_bool()

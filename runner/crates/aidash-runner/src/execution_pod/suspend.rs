@@ -222,32 +222,24 @@ impl Controller {
 		save(&path, state).map_err(unwritten)?;
 		self.replace_lease(p, deadline).await?;
 		self.require_current_helper(name, uid, state).await?;
+		// Suspension closed admission. Keep it closed through the probes, even
+		// when the Runner lost a previous rebind response.
+		self.helper(name, &["ready"]).await?;
+		let docker = state["docker_enabled"] == true;
+		let mode = if docker { "docker" } else { "normal" };
+		let report = self
+			.helper(
+				name,
+				&["probe", mode, "/scratch-system/image-root/rootfs", "user"],
+			)
+			.await?;
+		let limit = state["guard"]["guest_processes"]
+			.as_u64()
+			.ok_or_else(unavailable)?;
+		verify_guest(runtime, &report, docker, limit)?;
+		self.verify_packages(name, runtime, docker).await?;
+		self.open_lease()?;
 		self.allow_commands(name, uid, true, slots).await?;
-		let verify = async {
-			self.helper(name, &["ready"]).await?;
-			let docker = state["docker_enabled"] == true;
-			let mode = if docker { "docker" } else { "normal" };
-			let report = self
-				.helper(
-					name,
-					&["probe", mode, "/scratch-system/image-root/rootfs", "user"],
-				)
-				.await?;
-			let limit = state["guard"]["guest_processes"]
-				.as_u64()
-				.ok_or_else(unavailable)?;
-			verify_guest(runtime, &report, docker, limit)?;
-			self.open_lease()?;
-			Ok(report)
-		}
-		.await;
-		let report = match verify {
-			Ok(report) => report,
-			Err(error) => {
-				self.allow_commands(name, uid, false, slots).await?;
-				return Err(error);
-			}
-		};
 		state["guard"]["user_evidence"] = report;
 		state["admitted"] = json!(true);
 		state["admitted_pod_uid"] = json!(uid);

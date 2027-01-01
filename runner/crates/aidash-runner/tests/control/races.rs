@@ -51,10 +51,14 @@ fn command(root: &Path, operation: &str) -> std::path::PathBuf {
 fn command_record(root: &Path, operation: &str) -> Value {
 	serde_json::from_slice(&fs::read(command(root, operation)).unwrap()).unwrap()
 }
-fn probes(cluster: &Cluster) -> usize {
+fn probes(cluster: &Cluster) -> Vec<String> {
 	let commands = cluster.commands.lock().unwrap();
 	let probe = |c: &&Vec<String>| c.get(1).is_some_and(|s| s == "probe");
-	commands.iter().filter(probe).count()
+	commands
+		.iter()
+		.filter(probe)
+		.map(|cmd| cmd.last().unwrap().clone())
+		.collect()
 }
 
 #[tokio::test]
@@ -62,7 +66,7 @@ async fn the_next_guest_must_keep_its_limit_after_the_fork_probe() {
 	let rig = Rig::new().await;
 	rig.cluster.leak_fork_limit.store(true, Ordering::SeqCst);
 	refused(&rig.server, &request("pod_ensure"), "admission_failed").await;
-	assert_eq!(probes(&rig.cluster), 3);
+	assert_eq!(probes(&rig.cluster), ["user", "user-fork", "user"]);
 }
 
 /// The outbox and every worker repeat an ensure. Taking the admission back while
@@ -76,7 +80,10 @@ async fn a_repeated_ensure_keeps_the_admission_of_its_pod() {
 		accepted(&rig.server, &ensure)
 	);
 	assert_eq!(first["pod_uid"], second["pod_uid"]);
-	assert_eq!(probes(&rig.cluster), 3);
+	assert_eq!(
+		probes(&rig.cluster),
+		["user", "user-fork", "user", "packages"]
+	);
 	let pod = first["pod"].as_str().unwrap();
 
 	// A guest that cannot take a command yields no receipt and stays admitted.
@@ -87,7 +94,10 @@ async fn a_repeated_ensure_keeps_the_admission_of_its_pod() {
 
 	ensure["body"]["command_slots"] = json!(7);
 	accepted(&rig.server, &ensure).await;
-	assert_eq!(probes(&rig.cluster), 3);
+	assert_eq!(
+		probes(&rig.cluster),
+		["user", "user-fork", "user", "packages"]
+	);
 	assert_eq!(space_record(rig.root.path(), pod)["command_slots"], 7);
 	accepted(&rig.server, &request("file_manifest")).await;
 }
@@ -936,7 +946,7 @@ async fn a_lost_fork_probe_reply_requires_fresh_evidence_before_admission() {
 		call["body"]["placement"]["capacity"]["memory_bytes"] = json!(1 << 30);
 	}
 	assert_eq!(send(&rig.server, &ensure).await.0, 503);
-	assert_eq!(probes(&rig.cluster), 2);
+	assert_eq!(probes(&rig.cluster), ["user", "user-fork"]);
 	assert!(
 		rig.cluster
 			.guard_requests
@@ -948,7 +958,10 @@ async fn a_lost_fork_probe_reply_requires_fresh_evidence_before_admission() {
 	refused(&rig.server, &command, "admission_unverified").await;
 
 	let receipt = accepted(&rig.server, &ensure).await;
-	assert_eq!(probes(&rig.cluster), 5);
+	assert_eq!(
+		probes(&rig.cluster),
+		["user", "user-fork", "user", "user-fork", "user", "packages"]
+	);
 	let state = space_record(rig.root.path(), receipt["pod"].as_str().unwrap());
 	assert_eq!(
 		state["guard"]["user_evidence"]["process_limit"],

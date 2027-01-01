@@ -303,9 +303,14 @@ cat >pkg/DEBIAN/postinst <<'POST'
 #!/bin/sh
 set -eu
 cd "$PROBE_ROOT"
-mkdir output
-chown 65534:65534 output
-setpriv --reuid 65534 --regid 65534 --clear-groups /bin/sh -ec 'id -u >output/uid'
+mkdir -p accounts/etc/default output
+cp /etc/passwd /etc/group accounts/etc/
+useradd --prefix "$PROBE_ROOT/accounts" --system --user-group --no-create-home --no-log-init aidash-probe
+uid=$(awk -F: '$1 == "aidash-probe" {print $3}' accounts/etc/passwd)
+gid=$(awk -F: '$1 == "aidash-probe" {print $3}' accounts/etc/group)
+test "$uid" -gt 0 && test "$gid" -gt 0
+chown "$uid:$gid" output
+setpriv --reuid "$uid" --regid "$gid" --clear-groups /bin/sh -ec 'id -u >output/uid; id -g >output/gid'
 POST
 chmod 755 pkg/DEBIAN/postinst
 dpkg-deb --build pkg fixture.deb
@@ -318,12 +323,43 @@ PROBE_ROOT="$1" dpkg --admindir="$1/db" --log="$1/log" --no-triggers --install f
 		.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
 		.stdout(std::process::Stdio::null())
 		.status();
-	let file = root.join("output/uid");
-	let switched = file
-		.symlink_metadata()
-		.is_ok_and(|m| m.is_file() && m.uid() == 65534 && m.gid() == 65534)
-		&& read(&file).is_ok_and(|s| s == b"65534\n");
+	let account_id = |name: &str| -> Option<u32> {
+		fs::read_to_string(root.join("accounts/etc").join(name))
+			.ok()?
+			.lines()
+			.find_map(|line| {
+				let mut fields = line.strip_prefix("aidash-probe:")?.split(':');
+				fields.nth(1)?.parse().ok().filter(|id| *id != 0)
+			})
+	};
+	let created = account_id("passwd").zip(account_id("group"));
+	let switched = created.is_some_and(|(uid, gid)| {
+		let output = root.join("output");
+		let owned = |m: &fs::Metadata| m.uid() == uid && m.gid() == gid;
+		output
+			.symlink_metadata()
+			.is_ok_and(|m| m.is_dir() && owned(&m))
+			&& [("uid", uid), ("gid", gid)].iter().all(|(name, id)| {
+				let file = output.join(name);
+				file.symlink_metadata()
+					.is_ok_and(|m| m.is_file() && owned(&m))
+					&& read(&file).is_ok_and(|s| s == format!("{id}\n").as_bytes())
+			})
+	});
 	let installed = install.is_ok_and(|s| s.success());
 	dir.close()?;
-	Ok(json!({"installed":installed,"user_switch":switched}))
+	Ok(json!({"installed":installed,"user_created":created.is_some(),"user_switch":switched}))
+}
+
+#[test]
+#[ignore = "requires a disposable Debian guest with root and dpkg"]
+fn offline_install_creates_and_switches_user() -> Result<()> {
+	let accounts = || ["/etc/passwd", "/etc/group"].map(|file| fs::read(file).unwrap());
+	let before = accounts();
+	assert_eq!(
+		packages()?,
+		json!({"installed":true, "user_created":true, "user_switch":true})
+	);
+	assert_eq!(accounts(), before);
+	Ok(())
 }

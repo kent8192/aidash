@@ -132,6 +132,7 @@ pub struct Cluster {
 	/// Override the helper manifest returned by `aidash-pod-helper manifest`.
 	pub helper_manifest: Arc<Mutex<Option<Value>>>,
 	pub control_readable: Arc<AtomicBool>,
+	pub package_report: Arc<Mutex<Option<Value>>>,
 	pub termination: Arc<Mutex<Option<Vec<u8>>>>,
 	pub fail_binding_patch: Arc<AtomicBool>,
 	bindings: Arc<Mutex<HashMap<String, Value>>>,
@@ -1173,6 +1174,14 @@ impl KubeTransport for Cluster {
 		} else if r.command.get(1).is_some_and(|s| s == "room") {
 			let (threads, limit) = self.sampled_threads.lock().unwrap().unwrap_or((5, 128));
 			json!({"pod_uid":r.command[2],"memory_bytes":4096,"memory_limit":2147483648_u64,"threads":threads,"process_limit":limit})
+		} else if r.command.get(1).is_some_and(|s| s == "probe")
+			&& r.command.last().is_some_and(|kind| kind == "packages")
+		{
+			self.package_report
+				.lock()
+				.unwrap()
+				.clone()
+				.unwrap_or_else(|| json!({"installed":true,"user_created":true,"user_switch":true}))
 		} else if r.command.get(1).is_some_and(|s| s == "probe") {
 			let n = self.guest_limit.lock().unwrap().unwrap_or(128);
 			if r.command.last().is_some_and(|arg| arg == "user-fork")

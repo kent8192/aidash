@@ -32,6 +32,8 @@ pub struct Controller {
 	pub(crate) global_root: PathBuf,
 	pub(crate) config: Value,
 	pub(crate) probe: Arc<OnceLock<Probe>>,
+	/// Runtime classes that passed the offline package probe in an Execution Pod.
+	pub(crate) package_runtimes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 	pub(crate) index: Arc<std::sync::Mutex<Option<Arc<allocation::Index>>>>,
 	pub(crate) postgres_journal: Option<Arc<crate::journal::postgres::PostgresJournal>>,
 	pub(crate) ready_file: Option<PathBuf>,
@@ -88,6 +90,7 @@ impl Controller {
 			root,
 			config,
 			probe: Default::default(),
+			package_runtimes: Default::default(),
 			index: Default::default(),
 			postgres_journal: None,
 			ready_file: std::env::var_os("AIDASH_RUNNER_READY_FILE")
