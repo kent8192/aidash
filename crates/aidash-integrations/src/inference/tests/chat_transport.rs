@@ -508,7 +508,8 @@ async fn the_request_deadline_ends_a_call_that_never_reaches_the_provider() {
 			.await
 			.unwrap_err();
 	assert_eq!(started.elapsed().as_secs(), 5);
-	assert!(matches!(error, Error::Upstream(_)), "{error:?}");
+	// No request was sent, so the call can be repeated without paying twice.
+	assert!(error.provider_dispatch_blocked(), "{error:?}");
 	assert_eq!(error.to_string(), "model inference timed out");
 }
 

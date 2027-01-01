@@ -131,13 +131,13 @@ async fn a_wrong_command_line_is_refused_before_anything_connects(
 }
 
 #[tokio::test]
-async fn a_model_can_only_be_lent_to_a_tenant_of_this_deployment() {
+async fn the_lent_model_of_a_tenant_that_is_not_here_cannot_be_changed() {
 	let db = WorkspaceDatabase::new().await;
 	let blobs = tempfile::tempdir().unwrap();
 	let unknown = "0f6f1f0e-0000-4000-8000-000000000001";
 	let output = aidash(
 		&db.server_url,
-		&["configurator-model", "show", "--tenant", unknown],
+		&["configurator-model", "clear", "--tenant", unknown],
 	)
 	.env("AIDASH_BLOB_DIR", blobs.path())
 	.output();
@@ -149,6 +149,24 @@ async fn a_model_can_only_be_lent_to_a_tenant_of_this_deployment() {
 	assert_eq!(String::from_utf8_lossy(&output.stdout), "");
 	let error = String::from_utf8_lossy(&output.stderr);
 	assert!(error.contains("Tenant"), "{error}");
+}
+
+/// Without a salt every call would pay for its whole prompt again, and nobody would be told.
+#[tokio::test]
+async fn a_worker_without_a_key_for_its_prompt_cache_does_not_start() {
+	let db = WorkspaceDatabase::new().await;
+	let blobs = tempfile::tempdir().unwrap();
+	let output = aidash(&with_login(&db.server_url, "aidash_worker"), &["worker"])
+		.env("AIDASH_BLOB_DIR", blobs.path())
+		.env("AIDASH_PROBE_LISTEN", free_address().to_string())
+		.output();
+	let output = timeout(Duration::from_secs(60), output)
+		.await
+		.expect("the command ends")
+		.unwrap();
+	assert!(!output.status.success());
+	let error = String::from_utf8_lossy(&output.stderr);
+	assert!(error.contains("REINHARDT_SECRET_KEY"), "{error}");
 }
 
 /// Each process has its own login, which reads no more than the process needs. It starts with
@@ -198,6 +216,7 @@ async fn a_process_serves_with_its_own_login_until_it_is_told_to_end(
 	let mut process = aidash(&with_login(&db.server_url, login), &[name])
 		.env("AIDASH_BLOB_DIR", blobs.path())
 		.env("AIDASH_ISSUER_HOST", "127.0.0.1")
+		.env("REINHARDT_SECRET_KEY", "k".repeat(64))
 		.env(listen, address.to_string())
 		.spawn()
 		.unwrap();

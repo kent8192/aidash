@@ -220,7 +220,8 @@ async fn the_request_deadline_ends_a_plan_call_that_never_gets_its_token() {
 	plan.access = Arc::new(SilentAccess);
 	plan.config.request_timeout_secs = Some(5);
 	let error = infer(&plan).await.unwrap_err();
-	assert!(matches!(error, Error::Upstream(_)), "{error:?}");
+	// No request was sent, so the call can be repeated without paying twice.
+	assert!(error.provider_dispatch_blocked(), "{error:?}");
 	assert_eq!(error.to_string(), "model inference timed out");
 }
 

@@ -210,8 +210,8 @@ async fn a_faked_rollback_of_the_baseline_is_refused(
 		)
 		.collect();
 	applied.sort_by(|a, b| a.name.cmp(&b.name));
-	let of_app = applied.iter().filter(|row| row.app == "execution");
-	let newest = &of_app.last().unwrap().name;
+	let newest = applied.iter().rfind(|row| row.app == "execution");
+	let newest = &newest.unwrap().name;
 	let args = args.iter().map(|arg| match *arg {
 		NEWEST => newest.clone(),
 		arg => arg.to_owned(),
