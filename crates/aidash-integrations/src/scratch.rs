@@ -315,7 +315,10 @@ fn checkpoint_space(
 	let destination = archive(root, id);
 	fs::create_dir_all(root.join("archives"))?;
 	fs::create_dir(&destination)?;
-	let sha256 = tree::measure(&volume, Some(&destination))?;
+	let sha256 = tree::checkpoint(&volume, &destination).inspect_err(|_| {
+		// A rejected save has no manifest and must not consume the next retry's quota.
+		let _ = fs::remove_dir_all(&destination);
+	})?;
 	let previous = scratch_fallback(&access.committed, &sha256).map(|copy| copy.id);
 	// After a way back, only the manifest of the committed one names what comes before it.
 	let before = match access.newest() {

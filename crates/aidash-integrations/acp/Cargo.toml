@@ -13,6 +13,7 @@ license = "Apache-2.0"
 [features]
 history = ["dep:reqwest", "reqwest/rustls", "dep:uuid"]
 process = [
+  "dep:ignore",
   "dep:base64",
   "dep:flate2",
   "dep:reqwest",
@@ -35,6 +36,7 @@ path = "src/bin/aidash-acp.rs"
 required-features = ["process"]
 
 [dependencies]
+ignore = { version = "0.4", optional = true }
 aidash-runner-protocol = { path = "../../aidash-runner-protocol" }
 base64 = { version = "0.23", optional = true }
 flate2 = { version = "1", optional = true }

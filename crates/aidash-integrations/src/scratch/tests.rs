@@ -39,8 +39,22 @@ async fn recovery_follows_only_verified_commits_of_the_same_run_and_rechecks_on_
 			fs::write(live.join("work"), "original").unwrap();
 			fs::create_dir_all(live.join(".aidash/plugin-data")).unwrap();
 			fs::write(live.join(".aidash/plugin-data/private"), "excluded").unwrap();
+			fs::create_dir_all(live.join("env")).unwrap();
+			fs::create_dir_all(live.join("project/env")).unwrap();
+			fs::write(live.join(".archiveignore"), "*.tmp").unwrap();
+			fs::write(live.join("project/file.tmp"), "scratch").unwrap();
 			let original = commit(outside, &store, auth, 1).await;
+			assert!(live.join("project/file.tmp").exists());
 			fs::write(live.join("work"), "newer").unwrap();
+			let large = live.join("large");
+			File::create(&large)
+				.unwrap()
+				.set_len(aidash_runner_protocol::job::WORK_BYTES + 1)
+				.unwrap();
+			assert!(store.checkpoint(outside, auth, 2).await.is_err());
+			let archives = store.directory(original.space).join("archives");
+			assert_eq!(fs::read_dir(archives).unwrap().count(), 1);
+			fs::remove_file(large).unwrap();
 			let newer = commit(outside, &store, auth, 2).await;
 			// The Worker died before committing a third copy.
 			let uncommitted = store.checkpoint(outside, auth, 3).await.unwrap();
@@ -71,6 +85,10 @@ async fn recovery_follows_only_verified_commits_of_the_same_run_and_rechecks_on_
 			let live = store.volume(outside, auth).await.unwrap();
 			assert_eq!(fs::read_to_string(live.join("work")).unwrap(), "original");
 			assert!(!live.join(".aidash/plugin-data").exists());
+			assert!(!live.join("env").exists());
+			assert!(live.join("project/env").is_dir());
+			assert!(!live.join("project/file.tmp").exists());
+			assert!(live.join(".archiveignore").exists());
 			store.mount(outside, peer, None).await.unwrap();
 			let peer_volume = store.volume(outside, peer).await.unwrap();
 			assert!(!peer_volume.join("work").exists());
@@ -207,6 +225,9 @@ async fn a_fresh_stateless_worker_pod_restores_committed_checkpoint_from_blob_st
 		fs::write(live.join("draft"), "first version").unwrap();
 		commit(outside, &pod_a, first, 1).await;
 		fs::write(live.join("draft"), "second version").unwrap();
+		fs::create_dir(live.join("env")).unwrap();
+		fs::write(live.join(".archiveignore"), "!/env/\n*.log").unwrap();
+		fs::write(live.join("trace.log"), "discard").unwrap();
 		fs::create_dir_all(live.join("notes/empty")).unwrap();
 		fs::write(live.join("notes/日本 語.bin"), [0, 159, 146, 150, 0]).unwrap();
 		fs::write(live.join("run.sh"), "#!/bin/sh\n").unwrap();
@@ -234,6 +255,8 @@ async fn a_fresh_stateless_worker_pod_restores_committed_checkpoint_from_blob_st
 			fs::read_to_string(restored.join("draft")).unwrap(),
 			"second version"
 		);
+		assert!(restored.join("env").is_dir());
+		assert!(!restored.join("trace.log").exists());
 		assert!(restored.join("notes/empty").is_dir());
 		assert_eq!(
 			fs::read(restored.join("notes/日本 語.bin")).unwrap(),

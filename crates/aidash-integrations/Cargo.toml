@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+ignore = { version = "0.4", optional = true }
 aidash-runner-protocol.workspace = true
 aidash-harness = { workspace = true, optional = true }
 aes-gcm = { version = "0.10", optional = true }
@@ -121,6 +122,7 @@ cloud-adapters = [
   "dep:aidash-harness",
   "dep:aes-gcm",
   "dep:cap-std",
+  "dep:ignore",
   "dep:hkdf",
   "dep:zeroize",
   "dep:async-nats",

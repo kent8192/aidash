@@ -16,6 +16,7 @@ use std::{
 	time::{Duration, UNIX_EPOCH},
 };
 
+use super::scratch_ignore::ScratchIgnore;
 use aidash_acp::beneath::{DIRECTORY, open_file};
 use aidash_runner_protocol::job::WORK_BYTES;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -79,7 +80,13 @@ pub(crate) fn pack(
 	output: impl Write,
 ) -> io::Result<()> {
 	let root = rustix::fs::open(root, DIRECTORY, Mode::empty())?;
+	let ignore = if kept.faithful {
+		ScratchIgnore::load(|name| open_file(&root, name, OFlags::RDONLY))?
+	} else {
+		ScratchIgnore::default()
+	};
 	let mut packer = Packer {
+		ignore,
 		tar: Builder::new(GzEncoder::new(output, Compression::fast())),
 		left: kept,
 		skip,
@@ -92,6 +99,7 @@ struct Packer<'a, W: Write> {
 	tar: Builder<GzEncoder<W>>,
 	left: Kept,
 	skip: &'a [PathBuf],
+	ignore: ScratchIgnore,
 }
 
 impl<W: Write> Packer<'_, W> {
@@ -114,7 +122,11 @@ impl<W: Write> Packer<'_, W> {
 			let Ok(found) = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) else {
 				continue;
 			};
-			match FileType::from_raw_mode(found.st_mode) {
+			let kind = FileType::from_raw_mode(found.st_mode);
+			if self.ignore.excludes(&path, kind == FileType::Directory) {
+				continue;
+			}
+			match kind {
 				FileType::Directory => {
 					let open = || Ok(openat(directory, name, DIRECTORY, Mode::empty())?);
 					let Some(child) = readable(directory, name, found.st_mode, open)? else {
@@ -138,9 +150,16 @@ impl<W: Write> Packer<'_, W> {
 					if self.left.faithful {
 						header.set_mtime(metadata.mtime().try_into().unwrap_or(0));
 					}
-					// The entry needs its announced size even if the file shrinks.
-					let bytes = file.chain(io::repeat(0)).take(size);
-					self.tar.append_data(&mut header, &path, bytes)?;
+					// Never turn a concurrent truncate into a zero-padded recovery point.
+					let mut bytes = (&file).take(size);
+					self.tar.append_data(&mut header, &path, &mut bytes)?;
+					let after = file.metadata()?;
+					if bytes.limit() != 0
+						|| after.len() != size
+						|| after.modified()? != metadata.modified()?
+					{
+						return Err(io::Error::other("file changed during archive"));
+					}
 				}
 				FileType::Symlink if self.left.faithful => {
 					let Ok(target) = readlinkat(directory, name, Vec::new()) else {
@@ -319,6 +338,7 @@ mod tests {
 	fn a_profile_keeps_private_files_and_no_links() {
 		let from = tempfile::tempdir().unwrap();
 		fs::create_dir(from.path().join("nested")).unwrap();
+		fs::write(from.path().join(".archiveignore"), "*").unwrap();
 		let token = from.path().join("nested/token.json");
 		fs::write(&token, "{}").unwrap();
 		fs::set_permissions(&token, Permissions::from_mode(0o644)).unwrap();
@@ -337,6 +357,12 @@ mod tests {
 	fn the_scratch_space_comes_back_as_the_agent_left_it() {
 		let from = tempfile::tempdir().unwrap();
 		let path = |name: &str| from.path().join(name);
+		fs::create_dir(path("env")).unwrap();
+		fs::write(path("env/tool"), "transient").unwrap();
+		fs::write(path(".aidashignore"), "latest\n").unwrap();
+		fs::write(path(".archiveignore"), "*.tmp\n!keep.tmp\n").unwrap();
+		fs::write(path("keep.tmp"), "keep").unwrap();
+		fs::write(path("discard.tmp"), "discard").unwrap();
 		fs::create_dir_all(path("closed/deep")).unwrap();
 		fs::create_dir_all(path(".agents/skills/pinned")).unwrap();
 		fs::create_dir_all(path(".agents/skills/own")).unwrap();
@@ -360,9 +386,14 @@ mod tests {
 
 		let pinned = [PathBuf::from(".agents/skills/pinned")];
 		let archive = packed(from.path(), WORK, &pinned);
+		assert!(path("env/tool").exists());
 		let to = tempfile::tempdir().unwrap();
 		unpack(to.path(), WORK, &*archive).unwrap();
 		let path = |name: &str| to.path().join(name);
+		assert!(!path("env").exists());
+		assert!(!path("discard.tmp").exists());
+		assert!(path("keep.tmp").exists());
+		assert!(path(".aidashignore").exists());
 		assert_eq!(fs::read(path("latest/program")).unwrap(), b"run");
 		assert_eq!(mode(&path("closed/deep/program")), 0o755);
 		assert_eq!(mode(&path("closed/unreadable")), 0o000);
@@ -384,7 +415,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_file_that_shrinks_while_it_is_packed_keeps_the_archive_whole() {
+	fn a_file_that_shrinks_invalidates_the_save_until_a_stable_retry() {
 		/// Cuts the file at the first output, when most of it is still unread.
 		struct Cutting<'a>(&'a Path, Vec<u8>);
 		impl Write for Cutting<'_> {
@@ -408,11 +439,12 @@ mod tests {
 		.unwrap();
 		fs::write(from.path().join("next"), "whole").unwrap();
 		let mut output = Cutting(&log, Vec::new());
-		pack(from.path(), WORK, &[], &mut output).unwrap();
+		assert!(pack(from.path(), WORK, &[], &mut output).is_err());
+		let retried = packed(from.path(), WORK, &[]);
 
 		let to = tempfile::tempdir().unwrap();
-		unpack(to.path(), WORK, &*output.1).unwrap();
-		assert_eq!(fs::metadata(to.path().join("log")).unwrap().len(), 1 << 20);
+		unpack(to.path(), WORK, &*retried).unwrap();
+		assert_eq!(fs::metadata(to.path().join("log")).unwrap().len(), 0);
 		assert_eq!(fs::read(to.path().join("next")).unwrap(), b"whole");
 	}
 
@@ -433,6 +465,9 @@ mod tests {
 
 		let from = tempfile::tempdir().unwrap();
 		fs::write(from.path().join("big"), vec![1; 2048]).unwrap();
+		fs::write(from.path().join(".archiveignore"), "[bad").unwrap();
+		assert!(pack(from.path(), WORK, &[], io::sink()).is_err());
+		fs::remove_file(from.path().join(".archiveignore")).unwrap();
 		let small = Kept {
 			bytes: 1024,
 			..WORK
@@ -440,6 +475,8 @@ mod tests {
 		assert!(pack(from.path(), small, &[], io::sink()).is_err());
 		let archive = packed(from.path(), WORK, &[]);
 		assert!(unpack(to.path(), small, &*archive).is_err());
+		fs::write(from.path().join(".archiveignore"), "big").unwrap();
+		pack(from.path(), small, &[], io::sink()).unwrap();
 		let one = Kept { entries: 0, ..WORK };
 		assert!(pack(from.path(), one, &[], io::sink()).is_err());
 	}

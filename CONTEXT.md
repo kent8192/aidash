@@ -22,8 +22,11 @@ it, and can create multiple Workspaces inside it.
 Workspaces.
 
 **Tenant Registry** holds the versioned Models, Skills, Agents, Plugins,
-Script tools, Connections and Tenant secrets available to Workspaces in
-that Tenant.
+Script tools, Connections, Tenant secrets and Custom images available to
+Workspaces in that Tenant.
+
+**Custom image** is a Tenant-provided base environment for an Agent's
+work. Each Workspace approves the versions it may use.
 
 **Inbox** is a person's view of outstanding decisions and other matters
 that need attention across their Tenants and Workspaces. An item leaves
@@ -166,6 +169,10 @@ A version identifies the exact input that a Run used.
 **Scratch Space** is a Run's private working storage, created for that Run
 and reclaimed when it ends. Only the same Run can resume from its newest
 verified checkpoint, with any gap since the checkpoint visible.
+
+**Scratch checkpoint** is a recovery point for one Run. It contains the
+Run's retained working files and the information needed to rebuild its
+dependencies.
 
 **Artifact** is a result a Run explicitly publishes to the Task. Each
 version is immutable and remains usable by peers after its author retires,
@@ -519,6 +526,10 @@ the number of Workers leaves Task participation and Run identities intact.
 
 **Slot** is one unit of Worker capacity. A Run waiting for a peer, a
 person or an external result does not need a Slot.
+
+**Execution Pod** is a temporary execution environment dedicated to one
+Run. The same Run can reuse it across execution generations or continue
+in a replacement Pod.
 
 **Execution generation** identifies a Worker's current lease to execute
 a Run. Acquiring the lease advances the generation, blocking stale writes

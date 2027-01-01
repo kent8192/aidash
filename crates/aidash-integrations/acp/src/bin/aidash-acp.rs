@@ -27,6 +27,8 @@ mod control;
 mod files;
 #[path = "helpers/pod.rs"]
 mod pod;
+#[path = "helpers/scratch_ignore.rs"]
+mod scratch_ignore;
 #[path = "helpers/sign_in.rs"]
 mod sign_in;
 #[path = "helpers/storage.rs"]
