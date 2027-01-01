@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-	database::test_root,
+	database::{
+		test_database::{DatabaseFixture, pool_of},
+		test_root,
+	},
 	http,
 	models::{
 		InferenceAttempts, Messages, RunActivities, RunNotices, TaskRuns, TaskStateEvents, Tasks,
@@ -398,7 +401,8 @@ async fn provider(db: &Store, ws: WorkspaceId) -> (TcpListener, AgentRef, Keyles
 	(listener, agent, access)
 }
 
-fn pod(
+async fn pod(
+	fixture: &DatabaseFixture,
 	db: &Store,
 	keyless: KeylessAccess,
 	free: usize,
@@ -411,13 +415,20 @@ fn pod(
 	mpsc::Receiver<Option<WorkReadySignal>>,
 	watch::Sender<bool>,
 ) {
+	// Each simulated process needs its own Step Admission. The shared four-connection
+	// fixture admits only one step, while this Pod advertises up to five Slots.
+	let capacity = NonZeroU16::new(5).unwrap();
+	let pool = pool_of(fixture, "aidash_server", 16).await;
+	let mut worker = Store::new(pool, db.blobs.clone());
+	worker.signals = db.signals.clone();
+	assert!(worker.admission.steps() >= usize::from(capacity.get()));
 	let (stop, drain) = watch::channel(false);
 	let runtime = Arc::new(Runtime {
 		slots: Arc::new(Semaphore::new(free)),
-		capacity: NonZeroU16::new(5).unwrap(),
+		capacity,
 		keyless,
 		drain: drain.clone(),
-		..host(db).unwrap()
+		..host(&worker).unwrap()
 	});
 	let routes = Arc::new(Routes {
 		bus: Some(bus),
@@ -474,7 +485,7 @@ async fn queue_members(broker: &CertifiedNats) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_commit_relays_the_last_slot_to_five_free_slots() {
-	let (_fixture, mut db, ws, _) = workspace().await;
+	let (fixture, mut db, ws, _) = workspace().await;
 	let (upstream, agent, keys) = provider(&db, ws).await;
 	let mut config = CertifiedNats::default_config();
 	config["http"] = json!("127.0.0.1:8222");
@@ -486,11 +497,13 @@ async fn one_commit_relays_the_last_slot_to_five_free_slots() {
 	let (b, rb) = bus(&broker, &mut tasks, SignalRole::Worker, 5).await;
 	let (c, rc) = bus(&broker, &mut tasks, SignalRole::Worker, 0).await;
 	assert_eq!(queue_members(&broker).await, 2);
-	let (full, routes_c, inbox_c, _stop_c) = pod(&db, keys.clone(), 0, c, rc, &mut tasks);
+	let (full, routes_c, inbox_c, _stop_c) =
+		pod(&fixture, &db, keys.clone(), 0, c, rc, &mut tasks).await;
 	tasks.spawn(run_pod(full.clone(), routes_c.clone(), inbox_c));
 	let (mut first, mut routes_a, mut inbox_a, _stop_a) =
-		pod(&db, keys.clone(), 5, a, ra, &mut tasks);
-	let (mut second, mut routes_b, mut inbox_b, _stop_b) = pod(&db, keys, 5, b, rb, &mut tasks);
+		pod(&fixture, &db, keys.clone(), 5, a, ra, &mut tasks).await;
+	let (mut second, mut routes_b, mut inbox_b, _stop_b) =
+		pod(&fixture, &db, keys, 5, b, rb, &mut tasks).await;
 	let mut occupied = first.slots.clone().try_acquire_many_owned(4).unwrap();
 	assert_eq!(
 		(first.free_slots(), second.free_slots(), full.free_slots()),
@@ -1423,7 +1436,7 @@ impl SignalPublisher for Fault {
 async fn missed_publications_activate_zero_and_wake_running_workers() {
 	let broker = CertifiedNats::start(CertifiedNats::default_config(), true).await;
 	for mode in [Loss::Drop, Loss::FailedPublisher, Loss::Offline] {
-		let (_fixture, db, ws, _) = workspace().await;
+		let (fixture, db, ws, _) = workspace().await;
 		let (upstream, agent, keys) = provider(&db, ws).await;
 		let mut tasks = JoinSet::new();
 		let (server, events) = bus(&broker, &mut tasks, SignalRole::Server, 0).await;
@@ -1475,7 +1488,8 @@ async fn missed_publications_activate_zero_and_wake_running_workers() {
 		);
 		let zero = Utc::now() - at;
 		assert!(zero <= Span::seconds(1), "{mode:?}: {zero:?}");
-		let (runtime, routes, inbox, _stop) = pod(&db, keys, 2, worker, news, &mut tasks);
+		let (runtime, routes, inbox, _stop) =
+			pod(&fixture, &db, keys, 2, worker, news, &mut tasks).await;
 		tasks.spawn(run_pod(runtime, routes, inbox));
 		let _first_call = timeout(LIMIT, upstream.accept()).await.unwrap().unwrap();
 		let (second, at) = commit().await;
