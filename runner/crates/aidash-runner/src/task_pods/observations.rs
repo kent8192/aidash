@@ -117,21 +117,36 @@ pub(crate) fn out_of_memory(pod: &Pod) -> bool {
 		.any(|end| end.reason.as_deref() == Some("OOMKilled"))
 }
 
+/// Persist the same reason whether suspension or the monitor sees the exit first.
+pub(crate) fn terminal_reason(pod: &Pod) -> Option<&'static str> {
+	if out_of_memory(pod) {
+		return Some("pod_oom");
+	}
+	let status = pod.status.as_ref()?;
+	if (status.phase.as_deref() == Some("Failed") && status.reason.as_deref() == Some("Evicted"))
+		|| status
+			.init_container_statuses
+			.iter()
+			.chain(&status.container_statuses)
+			.flatten()
+			.any(|c| {
+				let end = c.state.as_ref().and_then(|s| s.terminated.as_ref());
+				matches!(
+					end.and_then(|e| e.reason.as_deref()),
+					Some("OOMKilled" | "Evicted")
+				)
+			}) {
+		return Some("pod_evicted");
+	}
+	live::ended(pod).then_some("pod_lost")
+}
+
 /// Kubernetes evidence first, then the reason this Runner stopped the Pod for.
 fn end_reason(pod: Option<&Pod>, recorded: Option<&str>) -> &'static str {
-	if pod.is_some_and(out_of_memory) {
-		return "oom";
-	}
-	let v = json!(pod);
-	let mut evicted = v["status"]["reason"] == "Evicted";
-	for key in ["initContainerStatuses", "containerStatuses"] {
-		for c in v["status"][key].as_array().into_iter().flatten() {
-			let reason = c["state"]["terminated"]["reason"].as_str();
-			evicted |= matches!(reason, Some("OOMKilled" | "Evicted"));
-		}
-	}
-	match recorded {
-		_ if evicted => "evicted",
+	let observed = pod
+		.and_then(terminal_reason)
+		.filter(|reason| *reason != "pod_lost");
+	match observed.or(recorded) {
 		Some("pod_oom") => "oom",
 		Some("pod_evicted") => "evicted",
 		Some("pod_lost" | "startup_failed") | None => "lost",

@@ -26,13 +26,17 @@ fn folder(rig: &Rig) -> std::path::PathBuf {
 	)
 }
 
-fn stopped(rig: &Rig) -> Value {
+fn stop_path(rig: &Rig) -> std::path::PathBuf {
 	let dir = folder(rig);
 	let journal = dir.join(format!(
 		"task-{}-1",
 		dir.file_name().unwrap().to_str().unwrap()
 	));
-	serde_json::from_slice(&fs::read(journal.join("stopped.json")).unwrap()).unwrap()
+	journal.join("stopped.json")
+}
+
+fn stopped(rig: &Rig) -> Value {
+	serde_json::from_slice(&fs::read(stop_path(rig)).unwrap()).unwrap()
 }
 
 #[tokio::test]
@@ -374,6 +378,114 @@ async fn ensure_distinguishes_pod_loss_from_a_temporary_read_failure() {
 	}
 }
 
+async fn terminal_task(rig: &Rig, phase: &str) -> Value {
+	let mut ensure = request("pod_ensure");
+	ensure["body"]["tenant_id"] = json!("test-tenant");
+	let receipt = accepted(&rig.server, &ensure).await;
+	let name = receipt["pod"].as_str().unwrap();
+	assert!(
+		rig.cluster
+			.pod(name)
+			.unwrap()
+			.metadata
+			.finalizers
+			.unwrap()
+			.contains(&"aidash.dev/allocation-receipt".into())
+	);
+	rig.cluster.finish_task(name, phase);
+	receipt
+}
+
+async fn assert_released(rig: &Rig, pod: &Value) {
+	assert!(rig.cluster.pod(pod["pod"].as_str().unwrap()).is_none());
+	assert!(rig.cluster.claim(pod["claim"].as_str().unwrap()).is_none());
+	let page = rig.server.call("/v1/allocations/receipts", None).await;
+	assert_eq!(page["receipts"].as_array().unwrap().len(), 1);
+	assert_eq!(page["receipts"][0]["allocation_id"], pod["pod_uid"]);
+	assert_eq!(stopped(rig)["reason"], "pod_lost");
+	refused(&rig.server, &request("pod_ensure"), "pod_discarded").await;
+}
+
+#[tokio::test]
+async fn suspend_discards_a_terminal_pod_only_after_receipt_and_deletion() {
+	for phase in ["Failed", "Succeeded"] {
+		let rig = Rig::new().await;
+		let pod = terminal_task(&rig, phase).await;
+		let answer = accepted(&rig.server, &lifecycle("suspend")).await;
+		assert_eq!(answer["outcome"], "discarded");
+		assert_eq!(answer["reason"], "pod_lost");
+		assert_released(&rig, &pod).await;
+	}
+}
+
+#[tokio::test]
+async fn monitor_reclaims_spontaneous_exits_without_a_stop_request() {
+	for phase in ["Failed", "Succeeded"] {
+		let rig = Rig::new().await;
+		let pod = terminal_task(&rig, phase).await;
+		rig.server.monitor();
+		timeout(Duration::from_secs(4), async {
+			while rig.cluster.pod(pod["pod"].as_str().unwrap()).is_some()
+				|| !stop_path(&rig).is_file()
+			{
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.expect("monitor did not settle the Pod");
+		assert_released(&rig, &pod).await;
+	}
+}
+
+#[tokio::test]
+async fn suspend_keeps_the_finalizer_until_the_receipt_can_be_saved() {
+	let rig = Rig::new().await;
+	let pod = terminal_task(&rig, "Succeeded").await;
+	let name = pod["pod"].as_str().unwrap();
+	rig.cluster.finish_time(name, None);
+	let suspend = lifecycle("suspend");
+	assert_unavailable(&rig, &suspend).await;
+	let held = rig.cluster.pod(name).unwrap();
+	assert!(
+		held.metadata
+			.finalizers
+			.unwrap()
+			.contains(&"aidash.dev/allocation-receipt".into())
+	);
+	assert!(!stop_path(&rig).is_file());
+	let page = rig.server.call("/v1/allocations/receipts", None).await;
+	assert_eq!(page["receipts"], json!([]));
+	rig.cluster.finish_time(name, Some("2026-12-01T00:00:07Z"));
+	assert_eq!(
+		accepted(&rig.server, &suspend).await["outcome"],
+		"discarded"
+	);
+	assert_released(&rig, &pod).await;
+}
+
+#[tokio::test]
+async fn suspend_retries_an_incomplete_finalizer_release() {
+	let rig = Rig::new().await;
+	let pod = terminal_task(&rig, "Failed").await;
+	rig.cluster
+		.fail_finalizer_patch
+		.store(true, Ordering::SeqCst);
+	let suspend = lifecycle("suspend");
+	assert_unavailable(&rig, &suspend).await;
+	assert!(rig.cluster.pod(pod["pod"].as_str().unwrap()).is_some());
+	assert!(!stop_path(&rig).is_file());
+	let page = rig.server.call("/v1/allocations/receipts", None).await;
+	assert_eq!(page["receipts"][0]["allocation_id"], pod["pod_uid"]);
+	rig.cluster
+		.fail_finalizer_patch
+		.store(false, Ordering::SeqCst);
+	assert_eq!(
+		accepted(&rig.server, &suspend).await["outcome"],
+		"discarded"
+	);
+	assert_released(&rig, &pod).await;
+}
+
 #[tokio::test]
 async fn admission_requires_the_entire_package_probe() {
 	let rig = Rig::new().await;
@@ -394,6 +506,49 @@ async fn admission_requires_the_entire_package_probe() {
 	refused(&server, &request("pod_ensure"), "admission_failed").await;
 	*rig.cluster.package_report.lock().unwrap() = None;
 	accepted(&server, &request("pod_ensure")).await;
+}
+
+#[tokio::test]
+async fn a_vanished_tenant_pod_still_needs_stop_proof_and_billing_reconciliation() {
+	let rig = Rig::new().await;
+	let mut ensure = request("pod_ensure");
+	ensure["body"]["tenant_id"] = json!("test-tenant");
+	let pod = accepted(&rig.server, &ensure).await;
+	let uid = pod["pod_uid"].as_str().unwrap();
+	rig.cluster.evict(pod["pod"].as_str().unwrap());
+	let suspend = lifecycle("suspend");
+	rig.cluster.lose_guard.store(true, Ordering::SeqCst);
+	assert_unavailable(&rig, &suspend).await;
+	rig.cluster.lose_guard.store(false, Ordering::SeqCst);
+	assert_eq!(accepted(&rig.server, &suspend).await["outcome"], "absent");
+	let allocation = rig
+		.root
+		.path()
+		.join("allocations")
+		.join(format!("{uid}.json"));
+	let state: Value = serde_json::from_slice(&fs::read(&allocation).unwrap()).unwrap();
+	for field in [
+		"cleanup_ready",
+		"writer_stopped",
+		"released",
+		"evidence_lost",
+	] {
+		assert_eq!(state[field], true, "{field}");
+	}
+	let page = rig.server.call("/v1/allocations/receipts", None).await;
+	assert_eq!(page["pending_evidence"], 1);
+	assert_eq!(page["receipts"], json!([]));
+
+	// A Runner that wrote the stop before reconciling the allocation may
+	// leave a stale record across an upgrade.
+	let mut before = state;
+	before["released"] = json!(false);
+	before["cleanup_ready"] = json!(false);
+	fs::write(&allocation, before.to_string()).unwrap();
+	assert_eq!(accepted(&rig.server, &suspend).await["outcome"], "absent");
+	let after: Value = serde_json::from_slice(&fs::read(allocation).unwrap()).unwrap();
+	assert_eq!(after["released"], true);
+	assert_eq!(after["cleanup_ready"], true);
 }
 
 #[tokio::test]

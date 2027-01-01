@@ -1086,6 +1086,43 @@ impl Controller {
 			.is_ok_and(|record| record["writer_stopped"] == true)
 	}
 
+	/// A forced deletion can remove the finalizer and the provider's times.
+	/// Keep missing billing evidence visible, even after a node proof lets us
+	/// stop watching this UID. Never substitute a locally estimated receipt.
+	pub(crate) async fn reconcile_absent_allocation(
+		&self,
+		name: &str,
+		uid: &str,
+		stopped: bool,
+	) -> Reply<()> {
+		let Ok(id) = Uuid::parse_str(uid) else {
+			return Ok(());
+		};
+		let _lock = self.allocation_lock.lock().await;
+		let path = self.allocation_path(id);
+		let mut record = match read(&path) {
+			Ok(record) => record,
+			Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+			Err(_) => return Err(unavailable()),
+		};
+		if record["pod_name"] != name || record["allocation_id"] != uid {
+			return Err(unavailable());
+		}
+		if record["released"] == true {
+			return Ok(());
+		}
+		confirm(&self.root, self.index()?.instance).map_err(|_| unavailable())?;
+		record["cleanup_ready"] = json!(true);
+		record["stop_requested"] = json!(true);
+		record["writer_stopped"] = json!(stopped || record["writer_stopped"] == true);
+		if record["receipt"].is_null() && record["unused"] != true {
+			record["pending_reason"] = json!("allocation provider identity/evidence lost");
+			record["evidence_lost"] = json!(true);
+		}
+		record["released"] = json!(true);
+		save(&path, &record).map_err(unwritten)
+	}
+
 	/// Delete an isolated Pod. A Pod whose time is charged first gives its
 	/// receipt, so this also works before the monitor runs. `stopped` says that
 	/// its writer has proved to be stopped; the end of the Pod then only matters
@@ -1109,6 +1146,7 @@ impl Controller {
 			.index()
 			.map_err(|_| anyhow::anyhow!("missing instance"))?
 			.instance;
+		let execution = name.starts_with("scratch-");
 		let wait = if stopped { STOPPED_WAIT } else { DELETE_WAIT };
 		let deadline = tokio::time::Instant::now() + wait;
 		// The finalizer keeps the Pod, so this times out after the request was accepted.
@@ -1137,9 +1175,16 @@ impl Controller {
 				continue;
 			}
 			if let Err(error) = self.observe_provider(id, instance).await {
+				if execution {
+					return Err(error);
+				}
 				tracing::warn!(%id, %error, "allocation provider unavailable");
 			}
 			if held.is_none() {
+				if execution {
+					let record = read(&self.allocation_path(id))?;
+					anyhow::ensure!(record["released"] == true, "allocation release unconfirmed");
+				}
 				let confirmed = stopped
 					|| read(&self.allocation_path(id))
 						.is_ok_and(|r| r["writer_stopped"] == true || r["unused"] == true);
@@ -1147,7 +1192,7 @@ impl Controller {
 				return Ok(());
 			}
 			if tokio::time::Instant::now() >= deadline {
-				anyhow::ensure!(stopped, "the Pod has not ended");
+				anyhow::ensure!(stopped && !execution, "the Pod has not ended");
 				return Ok(());
 			}
 			tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1227,6 +1272,9 @@ impl Controller {
 		}
 		if let Some(receipt) = observed {
 			v["receipt"] = receipt;
+			v.as_object_mut()
+				.ok_or_else(invalid)?
+				.remove("evidence_lost");
 			if over(&pod) {
 				v["writer_stopped"] = json!(true);
 			}
@@ -1257,6 +1305,11 @@ impl Controller {
 		}
 		save(&path, &v)?;
 		drop(lock);
+		if lost && name.starts_with("scratch-") && !node_lost(&pod) {
+			// Keep the finalizer while Kubernetes still owes this Execution
+			// Pod's terminal timestamps. The next observation can retry.
+			anyhow::bail!("Execution Pod allocation evidence is incomplete");
+		}
 		if !(cleanup || lost && v["writer_stopped"] == true) {
 			return Ok(());
 		}

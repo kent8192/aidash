@@ -48,18 +48,58 @@ impl Bound {
 		let lock = scope.session_lock(format!("checkpoint:{}", self.pod))?;
 		let _copy = lock.lock().await;
 		let p = scope.placement.as_ref().ok_or_else(bad)?;
-		if scope.was_discarded(p)? {
-			return Ok(outcome(SuspendOutcome::Discarded, 0));
-		}
-		let Some(pod) = scope.pod(&self.pod).await?.filter(|pod| !live::ended(pod)) else {
-			return Ok(outcome(SuspendOutcome::Absent, 0));
-		};
-		live::effective(&pod, p)?;
-		let uid = pod.metadata.uid.as_deref().ok_or_else(unavailable)?;
 		let path = scope.space_file(&self.pod);
 		let mut state = scope.space_record(p)?;
-		if state["pod_uid"] != uid {
+		let Some(pod) = scope.pod(&self.pod).await? else {
+			// Only a successful GET can establish absence. A vanished sandbox
+			// still needs its exact node proof and allocation reconciliation.
+			if let Some(uid) = state["pod_uid"].as_str() {
+				if state["stopped_at"].is_null() {
+					let reason = state["stop_reason"].as_str().unwrap_or("pod_lost");
+					scope
+						.stop_pod(&json!({"placement":p,"pod_uid":uid,"reason":reason}))
+						.await?;
+				} else {
+					scope
+						.allocation_owner()
+						.reconcile_absent_allocation(
+							&self.pod,
+							uid,
+							state["guard_terminated"] == true,
+						)
+						.await?;
+				}
+			}
+			return Ok(outcome(
+				if scope.was_discarded(p)? {
+					SuspendOutcome::Discarded
+				} else {
+					SuspendOutcome::Absent
+				},
+				0,
+			));
+		};
+		live::effective(&pod, p)?;
+		let uid = pod_uid(&pod)?;
+		if !state["pod_uid"].is_null() && state["pod_uid"] != uid {
 			return Err(fail("stale_generation"));
+		}
+		if live::ended(&pod) || state["unconfirmed_stop"] == true || scope.was_discarded(p)? {
+			let reason = state["stop_reason"]
+				.as_str()
+				.or_else(|| crate::task_pods::terminal_reason(&pod))
+				.unwrap_or(DISCARD);
+			scope
+				.stop_pod(&json!({"placement":p,"pod_uid":uid,"reason":reason}))
+				.await?;
+			return Ok(PodSuspended {
+				outcome: SuspendOutcome::Discarded,
+				terminated: 0,
+				reason: Some(reason.into()),
+			});
+		}
+		if state["pod_uid"].is_null() {
+			return Err(unavailable());
 		}
 		if closed(&state, p) && state["suspend_pending"] != true {
 			return Ok(outcome(SuspendOutcome::Suspended, 0));
@@ -118,9 +158,7 @@ impl Bound {
 		// Persist the discard before deletion. monitor_one resumes an incomplete stop.
 		let mut state = scope.space_record(p)?;
 		scope.closing(&path, &mut state, &body)?;
-		if let Err(error) = scope.stop_pod(&body).await {
-			tracing::warn!(%error, %uid, "Discarded Pod still needs node termination proof");
-		}
+		scope.stop_pod(&body).await?;
 		Ok(outcome(SuspendOutcome::Discarded, count.unwrap_or(0)))
 	}
 }

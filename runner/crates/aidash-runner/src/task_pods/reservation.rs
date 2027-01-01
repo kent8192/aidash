@@ -180,7 +180,10 @@ impl Controller {
 			return Ok(());
 		};
 		let prior = self.space_record(p)?;
-		if live.metadata.uid.as_deref() != Some(uid) || prior["pod_uid"] != uid {
+		if live.metadata.uid.as_deref() != Some(uid)
+			|| (!prior["pod_uid"].is_null() && prior["pod_uid"] != uid)
+			|| live::placement(&live).as_ref() != Some(p)
+		{
 			return Err(stale());
 		}
 		let journal = self.task_journal(p)?;
@@ -191,38 +194,39 @@ impl Controller {
 			return Err(stale());
 		}
 		let retirement = journal.join("retire.json");
-		let evicted = pod["status"]["phase"] == "Failed" && pod["status"]["reason"] == "Evicted";
-		let oom = pod["status"]["containerStatuses"]
-			.as_array()
-			.is_some_and(|a| {
-				a.iter()
-					.any(|c| c["state"]["terminated"]["reason"] == "OOMKilled")
-			});
-		if evicted || oom {
-			store(
-				&retirement,
-				&json!({"uid":uid,"generation":p["pod_generation"],"reason":if observations::out_of_memory(&live){"pod_oom"}else{"pod_evicted"}}),
-			)?
-		}
 		let terminal = load(&retirement)?;
-		// Finish a stop that began. Every other one is the server's decision,
-		// also for an idle or unready Pod or one without a journal (ADR 0217).
-		if terminal["uid"] == uid || prior["unconfirmed_stop"] == true {
-			let _execution = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
+		let ended = observations::terminal_reason(&live);
+		// An exited Pod still owns a volume and may have a billing finalizer.
+		// Stopping an idle or unready live Pod remains the server's decision.
+		if ended.is_some() || terminal["uid"] == uid || prior["unconfirmed_stop"] == true {
+			let Ok(_execution) = self.pod_lock(id(&p["pod_id"])?)?.try_lock_owned() else {
+				return Ok(());
+			};
 			let current = self.space_record(p)?;
-			if terminal["uid"] != uid && current["unconfirmed_stop"] != true {
+			if current["pod_uid"] != prior["pod_uid"]
+				|| current["task_generation"] != prior["task_generation"]
+				|| current["stopped_at"] != prior["stopped_at"]
+			{
 				return Ok(());
 			}
-			let reason = terminal["reason"]
+			let reason = current["stop_reason"]
 				.as_str()
-				.or(current["stop_reason"].as_str())
+				.or_else(|| {
+					terminal["reason"]
+						.as_str()
+						.filter(|_| terminal["uid"] == uid)
+				})
+				.or(ended)
 				.unwrap_or("stopped");
+			store(
+				&retirement,
+				&json!({"uid":uid,"generation":p["pod_generation"],"reason":reason}),
+			)?;
 			let request = json!({"placement":p,"pod_uid":uid,"reason":reason});
-			self.execution_scope(&request)?.stop_pod(&request).await?;
-			return store(
-				&journal.join("stopped.json"),
-				&json!({"reason":reason,"uid":uid}),
-			);
+			return self.execution_scope(&request)?.stop_pod(&request).await;
+		}
+		if prior["pod_uid"] != uid {
+			return Err(stale());
 		}
 
 		// Its containers go one after the other now, and there is nothing left to resize.

@@ -2380,12 +2380,29 @@ impl Controller {
 			self.allocation_owner()
 				.dispose(&pod, state["guard_terminated"] == true)
 				.await
-				.map_err(|_| fail("termination_unconfirmed"))?;
+				.map_err(|error| {
+					tracing::warn!(%error, %name, "Pod deletion or allocation release failed");
+					if crate::task_pods::live::ended(&pod) {
+						unavailable()
+					} else {
+						fail("termination_unconfirmed")
+					}
+				})?;
 		}
 		// Its generation never starts again. A Pod that already took over the name
 		// keeps its own commands; any older Pod's active commands settle only once
 		// that exact older UID's physical stop is proven by its own node guard.
-		let holder = json!(self.pod(&name).await?.and_then(|p| p.metadata.uid));
+		let holder = json!(self.pod(&name).await?.as_ref().map(pod_uid).transpose()?);
+		if let Some(uid) = state["pod_uid"].as_str() {
+			if holder == uid {
+				return Err(fail("termination_unconfirmed"));
+			}
+			if !b["placement"].is_null() {
+				self.allocation_owner()
+					.reconcile_absent_allocation(&name, uid, state["guard_terminated"] == true)
+					.await?;
+			}
+		}
 		for mut r in self.records()? {
 			if r["pod"] == name && active(&r) && (holder.is_null() || r["pod_uid"] != holder) {
 				let Some(record_uid) = r["pod_uid"].as_str().filter(|u| !u.is_empty()) else {

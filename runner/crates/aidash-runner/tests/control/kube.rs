@@ -133,6 +133,7 @@ pub struct Cluster {
 	pub helper_manifest: Arc<Mutex<Option<Value>>>,
 	pub control_readable: Arc<AtomicBool>,
 	pub package_report: Arc<Mutex<Option<Value>>>,
+	pub fail_finalizer_patch: Arc<AtomicBool>,
 	pub termination: Arc<Mutex<Option<Vec<u8>>>>,
 	pub fail_binding_patch: Arc<AtomicBool>,
 	bindings: Arc<Mutex<HashMap<String, Value>>>,
@@ -380,6 +381,7 @@ impl Cluster {
 					"startTime": "2026-12-01T00:00:00Z",
 					"containerStatuses": [{
 						"name": "acp",
+						"containerID": format!("containerd://{}", "a".repeat(64)),
 						"ready": false,
 						"restartCount": 0,
 						"image": "runner",
@@ -417,6 +419,21 @@ impl Cluster {
 					.exit_code = 0;
 			}
 		}
+	}
+	pub fn finish_time(&self, name: &str, time: Option<&str>) {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods.get_mut(name).unwrap();
+		let status = pod.status.as_mut().unwrap();
+		let container = &mut status.container_statuses.as_mut().unwrap()[0];
+		let end = container
+			.state
+			.as_mut()
+			.unwrap()
+			.terminated
+			.as_mut()
+			.unwrap();
+		end.finished_at = serde_json::from_value(json!(time)).unwrap();
+		revise(&mut pod.metadata);
 	}
 	pub fn crash(&self, name: &str) {
 		let mut pods = self.pods.lock().unwrap();
@@ -647,6 +664,7 @@ impl KubeTransport for Cluster {
 					"startTime": "2026-12-01T00:00:00Z",
 					"containerStatuses": [{
 						"name": "acp",
+						"containerID": format!("containerd://{}", "a".repeat(64)),
 						"ready": false,
 						"restartCount": 0,
 						"image": "runner",
@@ -838,7 +856,15 @@ impl KubeTransport for Cluster {
 				&& !held.finalizers().is_empty()
 			{
 				if held.metadata.deletion_timestamp.is_none() {
-					ended(held);
+					if held.status.as_ref().is_some_and(|s| {
+						s.start_time.is_some()
+							&& matches!(s.phase.as_deref(), Some("Failed" | "Succeeded"))
+					}) {
+						held.metadata.deletion_timestamp = deleting();
+						revise(&mut held.metadata);
+					} else {
+						ended(held);
+					}
 				}
 				anyhow::bail!("the Pod still exists");
 			} else if let Some(mut pod) = pods.remove(name) {
@@ -866,6 +892,9 @@ impl KubeTransport for Cluster {
 			}
 		}
 		let finalizers = patch["metadata"].get("finalizers").cloned();
+		if finalizers.is_some() && self.fail_finalizer_patch.load(Ordering::SeqCst) {
+			anyhow::bail!("finalizer patch unavailable");
+		}
 		pod.merge_from(serde_json::from_value(patch)?);
 		if let Some(finalizers) = finalizers {
 			// A merge patch replaces a list; `merge_from` appends to it.

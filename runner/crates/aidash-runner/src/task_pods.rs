@@ -24,7 +24,7 @@ use aidash_runner_protocol::task::{PoolRequest, PoolResponse, TaskRequest};
 use axum::http::StatusCode;
 pub(crate) use bound::{Bound, Gate};
 pub(crate) use live::{Placed, Volume};
-pub(crate) use observations::{ObservationState, out_of_memory, unschedulable};
+pub(crate) use observations::{ObservationState, out_of_memory, terminal_reason, unschedulable};
 pub(crate) use reservation::{memory_bytes, reservation};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
