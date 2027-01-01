@@ -2,6 +2,7 @@
 //! tar. The Worker, the External Agent Pod and the Execution Pod all write it
 //! with the same selection rules, so a checkpoint of one engine is read by all.
 
+pub mod packages;
 mod read;
 mod rules;
 mod walk;
@@ -30,7 +31,7 @@ use rustix::{
 
 pub use read::{empty, read, remove_tree, verify};
 pub use rules::{RULES_FILE, Rules};
-pub use write::{fingerprint, write};
+pub use write::{fingerprint, parse_fdinfo_write_flag, write};
 
 pub(crate) const MAX_DEPTH: usize = 128;
 /// How many excluded paths a [`Written`] names.
@@ -139,6 +140,9 @@ pub struct Fingerprint {
 	pub digest: String,
 	pub newest_change: Option<SystemTime>,
 	pub bytes: u64,
+	/// Number of open file descriptors writing beneath `root` when `/proc/*/fdinfo`
+	/// is readable (Linux / gVisor), or `None` when not inspectable.
+	pub open_writers: Option<u32>,
 	/// As in [`Written`]. Not in the digest: they may change while the rest is saved.
 	pub excluded: Vec<String>,
 	pub excluded_more: u32,

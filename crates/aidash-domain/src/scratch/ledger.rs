@@ -214,6 +214,25 @@ pub struct RecoveryReport {
 	pub fallback_used: bool,
 	/// Why the changes after the checkpoint were not saved, if a save had failed.
 	pub failure: Option<SaveFailureKind>,
+	/// Whether the Run received a replacement Execution Pod (so OS filesystem changes expired).
+	#[serde(default)]
+	pub pod_replaced: bool,
+	/// Why the prior Execution Pod was replaced, when known.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pod_replacement_reason: Option<String>,
+	/// Base image pinned before replacement, if it changed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub image_before: Option<String>,
+	/// Base image pinned after replacement.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub image_after: Option<String>,
+	/// Count of OS package installations/upgrades/removals recorded before replacement.
+	#[serde(default)]
+	pub os_packages_changed: u32,
+	/// Derived decision: whether excluded directories, OS packages, or base image changes
+	/// likely require rebuilding dependencies (ADR 0295 CK39).
+	#[serde(default)]
+	pub rebuild_needed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +260,30 @@ impl RecoveryReport {
 				.is_some_and(|copy| copy.purpose == CheckpointPurpose::Periodic)
 	}
 
+	/// Attach Pod/image/OS-package facts to this recovery report and compute `rebuild_needed`.
+	pub fn apply_environment_facts(
+		&mut self,
+		pod_replaced: bool,
+		pod_replacement_reason: Option<String>,
+		image_before: Option<String>,
+		image_after: Option<String>,
+		os_packages_changed: u32,
+	) {
+		let has_excluded = self
+			.checkpoint
+			.as_ref()
+			.is_some_and(|c| !c.excluded.is_empty() || c.excluded_more > 0);
+		let image_changed =
+			image_before.is_some() && image_after.is_some() && image_before != image_after;
+		self.pod_replaced = pod_replaced;
+		self.pod_replacement_reason = pod_replacement_reason;
+		self.image_before = image_before;
+		self.image_after = image_after;
+		self.os_packages_changed = os_packages_changed;
+		self.rebuild_needed =
+			pod_replaced && (has_excluded || os_packages_changed > 0 || image_changed);
+	}
+
 	/// What the Agent is told when it goes on (bounded to [`MAX_SUMMARY_CHARS`] characters).
 	pub fn summary(&self, role: RunKind) -> String {
 		let mut words = match &self.checkpoint {
@@ -250,6 +293,30 @@ impl RecoveryReport {
 			),
 			None => "No verified checkpoint exists, so the Scratch Space is empty.".to_owned(),
 		};
+		if self.pod_replaced {
+			match &self.pod_replacement_reason {
+				Some(reason) if !reason.is_empty() => {
+					let _ = write!(
+						words,
+						" Execution Pod replaced ({reason}); OS changes expired."
+					);
+				}
+				_ => words.push_str(" Execution Pod replaced; OS changes expired."),
+			}
+		}
+		if self.image_before.is_some()
+			&& self.image_after.is_some()
+			&& self.image_before != self.image_after
+		{
+			words.push_str(" Base image changed.");
+		}
+		if self.os_packages_changed > 0 {
+			let _ = write!(
+				words,
+				" {} prior OS package changes recorded.",
+				self.os_packages_changed
+			);
+		}
 		if self.fallback_used {
 			words.push_str(" A newer checkpoint failed verification and was not used.");
 		}
@@ -258,13 +325,16 @@ impl RecoveryReport {
 				" Files changed after the checkpoint may be missing. Recheck them before you use them.",
 			);
 		}
+		if self.rebuild_needed {
+			words.push_str(" Dependencies may need rebuilding.");
+		}
 		let constraint = if role == RunKind::GoalJudge {
 			"state it in your verdict"
 		} else {
 			"ask with human_request first"
 		};
 		let tail = format!(
-			" You decide what to rebuild and when. Use another version or library only if it satisfies the Task and its reproducibility requirements. If that would break a constraint such as a pinned version, {constraint}."
+			" You decide what to rebuild and when. Use another version or library only if it satisfies the Task and its reproducibility requirements. If that would break a constraint such as a pinned version, {constraint}. Call recovery_details for the full lists."
 		);
 		let mut budget =
 			MAX_SUMMARY_CHARS.saturating_sub(words.chars().count() + tail.chars().count());
@@ -353,6 +423,16 @@ pub struct CheckpointLedger {
 impl CheckpointLedger {
 	pub fn records(&self) -> &[CheckpointRecord] {
 		&self.records
+	}
+
+	/// Sum of distinct retained archive sizes currently kept by this ledger (ADR 0295 UI6).
+	pub fn retained_bytes(&self) -> u64 {
+		let mut seen = std::collections::BTreeSet::new();
+		self.records
+			.iter()
+			.filter(|record| seen.insert((&record.archive.sha256, record.archive.generation)))
+			.map(|record| record.archive.size)
+			.sum()
 	}
 
 	pub fn newest(&self) -> Option<&CheckpointRecord> {
@@ -512,6 +592,12 @@ impl CheckpointLedger {
 			last_step,
 			fallback_used,
 			failure,
+			pod_replaced: false,
+			pod_replacement_reason: None,
+			image_before: None,
+			image_after: None,
+			os_packages_changed: 0,
+			rebuild_needed: false,
 		};
 		self.recovery = Some(report.clone());
 		Some(report)

@@ -167,7 +167,10 @@ impl Controller {
 			let (at, request) = self.bind(task, call, Gate::Read).await?;
 			return at.files("usage", &request).await;
 		}
-		Ok(Usage { bytes: 0 })
+		Ok(Usage {
+			bytes: 0,
+			root_bytes: 0,
+		})
 	}
 
 	/// The claim is bound to a volume that names it back.

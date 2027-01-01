@@ -2,6 +2,7 @@ FROM rust:1.96-bookworm AS tools
 WORKDIR /build
 COPY crates/aidash-runner-protocol/ crates/aidash-runner-protocol/
 COPY crates/aidash-runner-proof/ crates/aidash-runner-proof/
+COPY crates/aidash-scratch-archive/ crates/aidash-scratch-archive/
 COPY runner/ runner/
 ARG CARGO_BUILD_JOBS=2
 RUN cargo build --manifest-path runner/Cargo.toml --locked --release -p aidash-sandbox-tools

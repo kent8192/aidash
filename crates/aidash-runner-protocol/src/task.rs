@@ -364,9 +364,114 @@ pub struct Active {
 	pub active: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
 	pub bytes: u64,
+	/// Writable overlay root filesystem usage in bytes (outside `/work`), when measured.
+	#[serde(default)]
+	pub root_bytes: u64,
+}
+
+/// `POST /v3/tasks/{task}/scratch/fingerprint`: survey `/work` without reading file contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchFingerprintRequest {
+	pub scratch_space_id: String,
+	pub quota_bytes: u64,
+}
+
+/// Answer to `scratch/fingerprint`: metadata digest, newest change timestamp, and open writers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchFingerprint {
+	pub digest: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub newest_change_unix: Option<i64>,
+	pub bytes: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub open_writers: Option<u32>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub excluded: Vec<String>,
+	#[serde(default)]
+	pub excluded_more: u32,
+}
+
+/// `POST /v3/tasks/{task}/scratch/archive`: pack `/work` as a verified gzip tar stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchArchiveReadRequest {
+	pub scratch_space_id: String,
+	pub quota_bytes: u64,
+}
+
+/// Metadata header (`X-Aidash-Archive-Facts`, base64 JSON) returned by `POST scratch/archive`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchArchiveFacts {
+	pub sha256: String,
+	pub bytes: u64,
+	pub fingerprint: String,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub excluded: Vec<String>,
+	#[serde(default)]
+	pub excluded_more: u32,
+}
+
+/// Structured error detail carried in Runner refusals for `scratch_archive_*` error codes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScratchArchiveErrorDetail {
+	InvalidRules {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		line: Option<u32>,
+	},
+	QuotaExceeded {
+		bytes: u64,
+		limit: u64,
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		largest: Vec<(String, u64)>,
+	},
+	TooManyFiles {
+		limit: usize,
+	},
+	UnsupportedFile {
+		path: String,
+	},
+	Unstable,
+}
+
+/// Request envelope header (`X-Aidash-Task-Request`, base64 JSON) for `PUT /v3/tasks/{task}/scratch/archive`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchArchiveWriteRequest {
+	pub scratch_space_id: String,
+	pub quota_bytes: u64,
+	/// When true, empty `/work` before unpacking so removed files disappear cleanly.
+	#[serde(default)]
+	pub replace: bool,
+}
+
+/// Answer to `PUT /v3/tasks/{task}/scratch/archive`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchArchiveWritten {
+	pub bytes: u64,
+	pub sha256: String,
+}
+
+/// `POST /v3/tasks/{task}/packages`: inspect installed OS packages in the Pod rootfs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesRequest {
+	pub scratch_space_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedPackage {
+	pub manager: String,
+	pub name: String,
+	pub version: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub source: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageInventoryResponse {
+	#[serde(default)]
+	pub packages: Vec<ObservedPackage>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

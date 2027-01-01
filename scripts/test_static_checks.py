@@ -1313,7 +1313,7 @@ class RunnerDockerManifestTests(unittest.TestCase):
 
     def test_every_runner_builder_copies_both_shared_crates(self):
         for name, stages in (("runner/Dockerfile", (1,)), ("runner/control.Dockerfile", (1, 3))):
-            for crate in ("aidash-runner-protocol", "aidash-runner-proof"):
+            for crate in ("aidash-runner-protocol", "aidash-runner-proof", "aidash-scratch-archive"):
                 with self.subTest(name=name, crate=crate):
                     errors = self.errors_after(name, f"COPY crates/{crate}/ crates/{crate}/\n", "")
                     self.assertEqual(

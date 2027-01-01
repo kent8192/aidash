@@ -70,6 +70,8 @@ text_enum! {
 		SourceRead => "source_read",
 		/// Execution Pod lifecycle transition (created, reused, released, discarded, lost).
 		ExecutionPod => "execution_pod",
+		/// Run environment event (checkpoint saved/failed, restored, packages changed, image pinned/replaced).
+		Environment => "environment",
 	}
 }
 

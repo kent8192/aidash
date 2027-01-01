@@ -55,6 +55,7 @@ pub mod retry;
 pub mod rotation;
 pub mod run_activity;
 pub mod run_alert;
+pub mod run_environment;
 pub mod run_input;
 pub mod scaling;
 pub mod scratch;
@@ -140,6 +141,10 @@ pub use peer_wait::{
 };
 pub use run_activity::{HarnessKind, RunActivity, RunActivityContent, RunActivityKind};
 pub use run_alert::{RunAlert, RunAlertKind, RunAlertTracker, RunCondition, RunWaitDetail};
+pub use run_environment::{
+	EnvironmentEvent, EnvironmentPodState, ImageIdentity, OsPackageChange, OsPackageManager,
+	PackageChangeKind, RunEnvironment,
+};
 pub use scratch::{
 	CheckpointLedger, CheckpointPolicy, CheckpointPurpose, CheckpointRecord, RecoveryReport,
 	SaveFailure, SaveFailureKind, ScratchSpace, StoredArchive,

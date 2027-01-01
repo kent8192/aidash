@@ -84,6 +84,7 @@ impl<'a, W: Write> Walk<'a, W> {
 			digest: format!("{:x}", self.stamps.clone().finalize()),
 			newest_change: self.newest,
 			bytes: self.bytes,
+			open_writers: None,
 			excluded: self.excluded.clone(),
 			excluded_more: self.excluded_more,
 		}

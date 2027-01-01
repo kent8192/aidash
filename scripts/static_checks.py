@@ -645,6 +645,7 @@ FORBIDDEN = {
 RUNNER_SHARED_DEPENDENCIES = {
     "aidash-runner-protocol": {"serde", "serde_json", "uuid", "thiserror"},
     "aidash-runner-proof": {"aidash-runner-protocol", "sha2", "hmac", "serde_json"},
+    "aidash-scratch-archive": {"flate2", "ignore", "rustix", "sha2", "tar", "tempfile", "thiserror"},
 }
 
 
@@ -1212,6 +1213,8 @@ def _rust_function(text, name):
 
 RUNNER_PROTOCOL = "crates/aidash-runner-protocol"
 RUNNER_PROOF = "crates/aidash-runner-proof"
+RUNNER_SCRATCH_ARCHIVE = "crates/aidash-scratch-archive"
+RUNNER_SHARED_CRATES = (RUNNER_PROTOCOL, RUNNER_PROOF, RUNNER_SCRATCH_ARCHIVE)
 
 
 def check_runner_identity(root):
@@ -1270,7 +1273,7 @@ def check_runner_proof_boundary(root):
 def check_shared_manifests(root):
     """Crates that several workspaces and images build by path cannot inherit from one of them (#2117)."""
     errors = []
-    for crate in (RUNNER_PROTOCOL, RUNNER_PROOF):
+    for crate in RUNNER_SHARED_CRATES:
         name = f"{crate}/Cargo.toml"
         stack = [((), tomllib.loads((root / name).read_text()))]
         while stack:
@@ -1330,7 +1333,7 @@ def check_runner_docker_manifests(root):
                 any("runner/Cargo.toml" in run for run in runs)
                 or not {"runner", "runner/Cargo.toml"}.isdisjoint(sources)
             ):
-                for crate in (RUNNER_PROTOCOL, RUNNER_PROOF):
+                for crate in RUNNER_SHARED_CRATES:
                     if crate not in sources:
                         errors.append(f"{name}: stage {number} builds runner/Cargo.toml and must copy {crate}/")
     return errors
@@ -1361,7 +1364,7 @@ def check_runner_image_sources(root):
                 if instruction not in ("COPY", "ADD"):
                     continue
                 for source in _context_sources(arguments):
-                    if source not in (RUNNER_PROTOCOL, RUNNER_PROOF) and source.split("/")[0] != "runner":
+                    if source not in RUNNER_SHARED_CRATES and source.split("/")[0] != "runner":
                         errors.append(f"{name}: do not copy {source}; use runner/ or a shared Runner crate")
                     found = {path.name for path in root.glob(source)}
                     if not found:

@@ -458,3 +458,118 @@ fn failed_saves_restore_directory_modes_and_honor_cancellation() {
 	assert!(!crate::walk::is_valid_entry_name(&[0xff, b'a']));
 	assert!(crate::walk::is_valid_entry_name(b"utf8-name.txt"));
 }
+
+#[test]
+fn fdinfo_write_flag_matches_gvisor_and_linux_octal_flags() {
+	// Measured on runsc 20260921.0: O_WRONLY = 02400001.
+	assert_eq!(
+		parse_fdinfo_write_flag("pos:\t0\nflags:\t02400001\nmnt_id:\t42\n"),
+		Some(true)
+	);
+	assert_eq!(parse_fdinfo_write_flag("flags:\t0100002\n"), Some(true));
+	assert_eq!(parse_fdinfo_write_flag("flags:\t02400000\n"), Some(false));
+	assert_eq!(parse_fdinfo_write_flag("pos:\t0\n"), None);
+}
+
+#[test]
+fn package_inventory_diff_and_source_sanitization() {
+	use crate::packages::{
+		PackageChangeKind, PackageManager, diff, inventory, parse_rpm_qa, sanitize_source,
+	};
+
+	assert_eq!(
+		sanitize_source("https://user:secret@deb.debian.org/debian?token=abc#frag"),
+		Some("https://deb.debian.org/debian".into())
+	);
+	assert_eq!(
+		sanitize_source("user:pass@archive.ubuntu.com/ubuntu?x=1"),
+		Some("archive.ubuntu.com/ubuntu".into())
+	);
+	assert_eq!(sanitize_source("   "), None);
+
+	let root = tempdir().unwrap();
+	let dpkg_dir = root.path().join("var/lib/dpkg");
+	let apt_dir = root.path().join("var/lib/apt/lists");
+	let apk_dir = root.path().join("lib/apk/db");
+	let apk_etc = root.path().join("etc/apk");
+	fs::create_dir_all(&dpkg_dir).unwrap();
+	fs::create_dir_all(&apt_dir).unwrap();
+	fs::create_dir_all(&apk_dir).unwrap();
+	fs::create_dir_all(&apk_etc).unwrap();
+
+	fs::write(
+		dpkg_dir.join("status"),
+		"Package: jq\nStatus: install ok installed\nVersion: 1.6-2.1\n\n\
+		 Package: removed-pkg\nStatus: deinstall ok config-files\nVersion: 0.1\n\n\
+		 Package: local-tool\nStatus: install ok installed\nVersion: 2.0\n",
+	)
+	.unwrap();
+	fs::write(
+		apt_dir.join("deb.debian.org_debian_dists_bookworm_main_binary-amd64_Packages"),
+		"Package: jq\nVersion: 1.6-2.1\n",
+	)
+	.unwrap();
+	fs::write(
+		apk_etc.join("repositories"),
+		"# comment\nhttps://tok:sec@dl-cdn.alpinelinux.org/alpine/v3.20/main?k=v\n",
+	)
+	.unwrap();
+	fs::write(apk_dir.join("installed"), "P:musl\nV:1.2.5-r0\n\n").unwrap();
+
+	let before = inventory(root.path());
+	assert_eq!(before.len(), 3);
+	assert_eq!(before[0].manager, PackageManager::Dpkg);
+	assert_eq!(before[0].name, "jq");
+	assert_eq!(
+		before[0].source.as_deref(),
+		Some("deb.debian.org/debian bookworm/main")
+	);
+	assert_eq!(before[1].name, "local-tool");
+	assert_eq!(before[1].source, None);
+	assert_eq!(before[2].manager, PackageManager::Apk);
+	assert_eq!(before[2].name, "musl");
+	assert_eq!(
+		before[2].source.as_deref(),
+		Some("https://dl-cdn.alpinelinux.org/alpine/v3.20/main")
+	);
+
+	// Upgrade jq, remove local-tool, install ripgrep.
+	fs::write(
+		dpkg_dir.join("status"),
+		"Package: jq\nStatus: install ok installed\nVersion: 1.7-1\n\n\
+		 Package: ripgrep\nStatus: install ok installed\nVersion: 14.1.0\n",
+	)
+	.unwrap();
+	let after = inventory(root.path());
+	let changes = diff(&before, &after);
+	assert_eq!(changes.len(), 3);
+	assert!(
+		changes
+			.iter()
+			.any(|c| c.change == PackageChangeKind::Upgraded
+				&& c.name == "jq"
+				&& c.previous.as_deref() == Some("1.6-2.1")
+				&& c.version.as_deref() == Some("1.7-1"))
+	);
+	assert!(
+		changes
+			.iter()
+			.any(|c| c.change == PackageChangeKind::Installed
+				&& c.name == "ripgrep"
+				&& c.version.as_deref() == Some("14.1.0"))
+	);
+	assert!(
+		changes
+			.iter()
+			.any(|c| c.change == PackageChangeKind::Removed
+				&& c.name == "local-tool"
+				&& c.previous.as_deref() == Some("2.0")
+				&& c.version.is_none())
+	);
+
+	let rpms = parse_rpm_qa("curl\t8.5.0-1.el9\tFedora\nopenssl\t3.0.7\t(none)\nbadline\n");
+	assert_eq!(rpms.len(), 2);
+	assert_eq!(rpms[0].manager, PackageManager::Rpm);
+	assert_eq!(rpms[0].source.as_deref(), Some("Fedora"));
+	assert_eq!(rpms[1].source, None);
+}
