@@ -408,6 +408,8 @@ pub mod control;
 pub mod isolated;
 pub mod job;
 pub use isolated::*;
+#[cfg(feature = "scratch-ignore")]
+pub mod scratch_ignore;
 pub mod script;
 pub mod task;
 pub mod version;

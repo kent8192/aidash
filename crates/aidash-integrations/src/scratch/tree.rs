@@ -1,6 +1,7 @@
 //! Read only beneath the source directory capability. The destination, if
 //! present, is always fresh and inaccessible to the guest while copying.
 use aidash_domain::agent_plugin::stdio_session::{DATA_DIR, PLUGINS_DIR};
+use aidash_runner_protocol::scratch_ignore::ScratchIgnore;
 use cap_std::{ambient_authority, fs::Dir};
 use sha2::{Digest, Sha256};
 use std::{
@@ -11,8 +12,46 @@ use std::{
 
 pub(super) fn measure(source: &Path, destination: Option<&Path>) -> io::Result<String> {
 	let dir = Dir::open_ambient_dir(source, ambient_authority())?;
+	hash_tree(&dir, destination, &ScratchIgnore::default())
+}
+
+pub(super) fn checkpoint(source: &Path, destination: &Path) -> io::Result<String> {
+	let dir = Dir::open_ambient_dir(source, ambient_authority())?;
+	let ignore =
+		ScratchIgnore::load(|name| open_regular(&dir, name.as_ref()).map(|(file, _)| file))?;
+	hash_tree(&dir, Some(destination), &ignore)
+}
+
+fn open_regular(
+	source: &Dir,
+	name: &Path,
+) -> io::Result<(cap_std::fs::File, cap_std::fs::Metadata)> {
+	let mut options = cap_std::fs::OpenOptions::new();
+	options.read(true);
+	#[cfg(unix)]
+	{
+		use cap_std::fs::OpenOptionsExt;
+		options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+	}
+	let file = source.open_with(name, &options)?;
+	let metadata = file.metadata()?;
+	if !metadata.is_file() {
+		return Err(invalid_file());
+	}
+	Ok((file, metadata))
+}
+
+fn hash_tree(dir: &Dir, destination: Option<&Path>, ignore: &ScratchIgnore) -> io::Result<String> {
 	let mut digest = Sha256::new();
-	visit(&dir, Path::new(""), destination, &mut digest)?;
+	let mut remaining = aidash_runner_protocol::job::WORK_BYTES;
+	visit(
+		dir,
+		Path::new(""),
+		destination,
+		&mut digest,
+		ignore,
+		&mut remaining,
+	)?;
 	Ok(format!("{:x}", digest.finalize()))
 }
 
@@ -21,6 +60,8 @@ fn visit(
 	parent: &Path,
 	destination: Option<&Path>,
 	digest: &mut Sha256,
+	ignore: &ScratchIgnore,
+	remaining: &mut u64,
 ) -> io::Result<()> {
 	let mut names = source
 		.entries()?
@@ -39,6 +80,9 @@ fn visit(
 			));
 		}
 		let metadata = source.symlink_metadata(&name)?;
+		if ignore.excludes(&relative, metadata.is_dir()) {
+			continue;
+		}
 		let target = destination.map(|d| d.join(&relative));
 		let bytes = relative.as_os_str().as_encoded_bytes();
 		digest.update((bytes.len() as u64).to_be_bytes());
@@ -48,21 +92,23 @@ fn visit(
 			if let Some(target) = target {
 				fs::create_dir(target)?;
 			}
-			visit(&source.open_dir(name)?, &relative, destination, digest)?;
+			visit(
+				&source.open_dir(name)?,
+				&relative,
+				destination,
+				digest,
+				ignore,
+				remaining,
+			)?;
 		} else if metadata.is_file() {
 			digest.update(b"f");
-			let mut options = cap_std::fs::OpenOptions::new();
-			options.read(true);
-			#[cfg(unix)]
-			{
-				use cap_std::fs::OpenOptionsExt;
-				options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-			}
-			let mut file = source.open_with(name, &options)?;
-			let opened = file.metadata()?;
-			if !opened.is_file() {
-				return Err(invalid_file());
-			}
+			let (file, opened) = open_regular(source, name.as_ref())?;
+			*remaining = remaining.checked_sub(opened.len()).ok_or_else(|| {
+				io::Error::new(
+					io::ErrorKind::FileTooLarge,
+					"Scratch checkpoint exceeds storage quota",
+				)
+			})?;
 			let mut output = target.map(File::create_new).transpose()?;
 			#[cfg(unix)]
 			{
@@ -80,10 +126,11 @@ fn visit(
 					output.set_permissions(fs::Permissions::from_mode(mode))?;
 				}
 			}
+			let mut bytes = (&file).take(opened.len());
 			let mut content = Sha256::new();
 			let mut buffer = vec![0; 65536];
 			loop {
-				let n = file.read(&mut buffer)?;
+				let n = bytes.read(&mut buffer)?;
 				if n == 0 {
 					break;
 				}
@@ -91,6 +138,13 @@ fn visit(
 				if let Some(output) = output.as_mut() {
 					output.write_all(&buffer[..n])?;
 				}
+			}
+			let after = file.metadata()?;
+			if bytes.limit() != 0
+				|| after.len() != opened.len()
+				|| after.modified()? != opened.modified()?
+			{
+				return Err(io::Error::other("file changed during checkpoint"));
 			}
 			digest.update(content.finalize());
 		} else {

@@ -19,7 +19,10 @@ Completion Candidate meets the Goal.
   - `files/` and `artifacts/` hold the copies you imported, named
     `<id>_v<version>_<name>`.
 - `/work` is your working directory and private Scratch Space. It is kept
-  between your turns, and peers never see it.
+  between your turns, and peers never see it. Checkpoints skip `/work/env/`
+  and common dependency and cache directories by default. Set Git ignore
+  patterns in `/work/.archiveignore`. Keep setup scripts and lockfiles
+  outside excluded directories so you can rebuild after a restore.
 - `/tmp` lasts for one turn.
 
 A request to change `/context` is rejected, and so is one to open `/profile`,

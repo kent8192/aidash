@@ -121,6 +121,7 @@ cloud-adapters = [
   "dep:aidash-harness",
   "dep:aes-gcm",
   "dep:cap-std",
+  "aidash-runner-protocol/scratch-ignore",
   "dep:hkdf",
   "dep:zeroize",
   "dep:async-nats",

@@ -13,6 +13,7 @@ license = "Apache-2.0"
 [features]
 history = ["dep:reqwest", "reqwest/rustls", "dep:uuid"]
 process = [
+  "aidash-runner-protocol/scratch-ignore",
   "dep:base64",
   "dep:flate2",
   "dep:reqwest",

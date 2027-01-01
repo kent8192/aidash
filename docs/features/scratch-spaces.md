@@ -10,6 +10,30 @@ A Run can publish selected results at any time.
 | A participant retires.    | Termination removes its Scratch Space. A replacement starts with its own files.                        | The replacement can read the published versions.                     |
 | An author edits a draft.  | Only the author sees the changes until publication.                                                    | An existing version is immutable. Publication creates a new version. |
 
+## Excluding files from checkpoints
+
+Put disposable dependencies in `env/` at the Scratch root. Checkpoints
+skip that directory by default. A nested `project/env/` is kept. Exclusion
+leaves live files in place, but they will be absent after a restore.
+Keep lockfiles and setup scripts outside excluded directories.
+
+Checkpoints also skip `node_modules/`, `.venv/`, `__pycache__/`,
+`.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.tox/`, `.gradle/` and
+`.cargo/registry/`. Keep a dependency or add exclusions with a UTF-8
+`.archiveignore` at the Scratch root (up to 64 KiB). To skip
+temporary files while keeping a test fixture, use these Git ignore patterns:
+
+```gitignore
+*.tmp
+!fixture.tmp
+```
+
+Rules in this file apply after the defaults. The last matching rule wins. Use `!/env/` to keep the
+root environment. To include a file inside an excluded directory, include
+its parent directories first. The root rule file stays in the checkpoint. Invalid syntax fails the save.
+The rules only affect new Scratch checkpoints. They do not change existing
+archives, session state, credentials or explicit Artifact publication.
+
 ## Publishing a handover
 
 For a long [Work Claim](shared-tasks.md#work-claims), publish completed
