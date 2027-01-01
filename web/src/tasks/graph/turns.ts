@@ -213,6 +213,7 @@ export const readActivity = (
       case "coordination_call":
       case "notice_delivered":
       case "source_read":
+      case "execution_pod":
         start(row.activity_kind, row);
         break;
       default:

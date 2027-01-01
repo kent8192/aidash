@@ -540,7 +540,15 @@ impl Slot {
 			steps_per_slot: NonZeroU16::new(16).unwrap(),
 		};
 		let worker = Arc::new(
-			Worker::new(store.clone(), Arc::new(driver), store, settings, draining).unwrap(),
+			Worker::new(
+				store.clone(),
+				Arc::new(driver),
+				store,
+				Arc::new(aidash_harness::NoopExecutionPods),
+				settings,
+				draining,
+			)
+			.unwrap(),
 		);
 		let execution = tokio::spawn(async move {
 			let (_stop, signal) = watch::channel(None);

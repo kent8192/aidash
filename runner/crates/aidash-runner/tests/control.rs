@@ -428,6 +428,16 @@ async fn server_requests_through_tcp() {
 			want["writer_frozen"] = json!(true);
 			want["termination_confirmed"] = json!(true);
 		}
+		if scenario == "pod_renew" {
+			assert_eq!(actual["lease_expires_at"], case["body"]["lease_expires_at"]);
+			want["lease_expires_at"] = actual["lease_expires_at"].clone();
+		}
+		if scenario == "pod_ensure_next_generation" {
+			let uid = actual["pod_uid"].as_str().unwrap();
+			Uuid::parse_str(uid).unwrap();
+			assert_ne!(uid, wire(&response("pod_ensure"))["pod_uid"]);
+			want["pod_uid"] = actual["pod_uid"].clone();
+		}
 		if scenario == "script_run" {
 			// The corpus shows a script that has ended. This one runs until it is stopped.
 			assert_eq!(want["status"], "completed");

@@ -265,6 +265,8 @@ const calls = [
   ["tasks.reviseGoal", ["w", "x", goal], `POST ${task}/goal`],
   ["tasks.stop", ["w", "x"], `POST ${task}/stop`],
   ["tasks.stopRun", ["w", "x", "r"], `POST ${task}/runs/r/stop`, {}],
+  ["tasks.pauseRun", ["w", "x", "r"], `POST ${task}/runs/r/pause`, {}],
+  ["tasks.resumeRun", ["w", "x", "r"], `POST ${task}/runs/r/resume`, {}],
   ["tasks.redoRun", ["w", "x", "r"], `POST ${task}/runs/r/redo`, {}],
   [
     "tasks.acknowledgeRunAlert",

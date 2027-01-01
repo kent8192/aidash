@@ -137,6 +137,8 @@ pub enum SystemScan {
 	/// Deleted Collections and records whose retention has passed, and the texts of steps of Tasks
 	/// that ended long ago.
 	DuePurges,
+	/// Execution Pods due for idle/end release or eligible for early release under resource pressure.
+	ExecutionPods,
 }
 
 impl SystemScan {
@@ -151,6 +153,7 @@ impl SystemScan {
 			Self::UnsettledInference => "unsettled-inference",
 			Self::AbandonedUploads => "abandoned-uploads",
 			Self::DuePurges => "due-purges",
+			Self::ExecutionPods => "execution-pods",
 		}
 	}
 }

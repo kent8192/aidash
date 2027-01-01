@@ -20,11 +20,8 @@ pub struct PodReceipt {
 	pub protocol: String,
 	pub pod: String,
 	pub claim: String,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub pod_uid: Option<String>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub node: Option<String>,
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub pod_uid: String,
+	pub node: String,
 	pub reused: bool,
 	#[serde(default)]
 	pub reset: bool,

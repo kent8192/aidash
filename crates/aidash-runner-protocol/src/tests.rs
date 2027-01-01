@@ -79,6 +79,8 @@ fn server_requests() {
 			"layer/release" => round_trip::<TaskRequest<LayerRelease>>,
 			"layer/prune-chunk" => round_trip::<TaskRequest<PruneChunk>>,
 			"layer/prune" => round_trip::<TaskRequest<Prune>>,
+			"pods/suspend" => round_trip::<TaskRequest<SuspendPod>>,
+			"pods/renew" => round_trip::<TaskRequest<RenewPod>>,
 			"pods/stop" | "pods/delete" => round_trip::<TaskRequest<PodLifecycle>>,
 			"pods/retire" => round_trip::<TaskRequest<RetirePods>>,
 			"/v3/task-pods/expand" => round_trip::<ExpandRequest>,
@@ -154,6 +156,8 @@ fn runner_responses() {
 			"layer/quiesce" => round_trip::<Quiescent>,
 			"layer/release" => round_trip::<Released>,
 			"layer/prune-chunk" | "layer/prune" => round_trip::<bool>,
+			"pods/suspend" => round_trip::<PodSuspended>,
+			"pods/renew" => round_trip::<PodRenewed>,
 			"pods/stop" | "pods/delete" => round_trip::<PodEnded>,
 			"pods/retire" => round_trip::<PodsRetired>,
 			"/v3/legacy-spaces/purge" => round_trip::<Deleted>,
@@ -593,6 +597,14 @@ fn pod_platform_wire_types_round_trip() {
 		"image_changed": false,
 	});
 	assert_eq!(round_trip::<PodReceipt>(&receipt), receipt);
+	for required in ["pod_uid", "node", "reused"] {
+		let mut missing = receipt.clone();
+		missing.as_object_mut().unwrap().remove(required);
+		assert!(
+			serde_json::from_value::<PodReceipt>(missing).is_err(),
+			"PodReceipt must require {required}"
+		);
+	}
 
 	let lifecycle = json!({
 		"scratch_space_id": uuid::Uuid::nil(),
@@ -600,10 +612,20 @@ fn pod_platform_wire_types_round_trip() {
 		"reason": "idle_expired",
 	});
 	assert_eq!(round_trip::<PodLifecycle>(&lifecycle), lifecycle);
+	let mut missing_reason = lifecycle.clone();
+	missing_reason.as_object_mut().unwrap().remove("reason");
+	assert!(serde_json::from_value::<PodLifecycle>(missing_reason).is_err());
+
 	let retire = json!({
 		"scratch_space_id": uuid::Uuid::nil(),
 		"through_generation": 2,
 		"reason": "run_ended",
 	});
 	assert_eq!(round_trip::<RetirePods>(&retire), retire);
+	let mut missing_retire_reason = retire.clone();
+	missing_retire_reason
+		.as_object_mut()
+		.unwrap()
+		.remove("reason");
+	assert!(serde_json::from_value::<RetirePods>(missing_retire_reason).is_err());
 }

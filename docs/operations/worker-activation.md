@@ -37,6 +37,14 @@ maximum uncompressed file bytes in one checkpoint (default 1 GiB, minimum
 For a quota or file error, correct the files or the root `.archiveignore`
 before the next save.
 
+`AIDASH_EXECUTION_POD_IDLE_SECONDS` sets how long an idle Execution Pod stays
+warm for the next execution generation of the same Run after a committed
+checkpoint. The default is 300 seconds, and the supported range is 0 to 86400
+(set `execution.pods.idleSeconds` in the Helm chart). Zero releases the Pod
+immediately after each lease ends. The always-on server process drives idle,
+resource-pressure, explicit-pause, and Run-end releases, so Execution Pods
+return to the cluster even when the Worker Deployment is scaled to zero.
+
 The Slots of one Worker process share one look at the database. It comes every
 500 milliseconds, and at once after a signal. Only as many Slots go for a Run
 as there are Runs that no other Slot of the process is about to take.

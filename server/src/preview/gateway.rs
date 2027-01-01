@@ -55,13 +55,13 @@ impl Gateway {
 						.await?;
 					return Ok((Some(permit), None));
 				};
-				let (auth, mut p) = live::by_id(&state, id, now)?.ok_or_else(denied)?;
+				let (auth, mut p, pod_gen) = live::by_id(&state, id, now)?.ok_or_else(denied)?;
 				if activity || p.needs_termination() {
 					let before = state.clone();
 					if activity {
 						p.touched(now);
 					}
-					live::save(&mut state, auth, &p)?;
+					live::save(&mut state, auth, &p, pod_gen)?;
 					Box::pin(crate::store::save(tx, &before, &state, metadata, now)).await?;
 				}
 				if !p.admits(now) {

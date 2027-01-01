@@ -161,6 +161,8 @@ pub enum Stall {
 	None,
 	Warn,
 	Reclaim,
+	/// A person explicitly paused this Run; the holder should checkpoint, yield, and release its Pod.
+	Pause,
 }
 
 impl TaskRun {
@@ -431,7 +433,7 @@ impl TaskRun {
 	pub fn act_on_stall(&mut self, now: DateTime<Utc>) -> Stall {
 		let stall = self.stall(now);
 		match stall {
-			Stall::None => {}
+			Stall::None | Stall::Pause => {}
 			Stall::Warn => self.stall_warned_at = Some(now),
 			Stall::Reclaim => self.settle_in(RunPhase::Retired),
 		}

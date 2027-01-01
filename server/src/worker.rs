@@ -31,6 +31,7 @@ use uuid::Uuid;
 mod binding;
 pub use binding::{brokered, install_credential_broker};
 pub(crate) use binding::{is_issued, origins, plugin_package};
+mod execution_pods;
 mod pod_tools;
 #[cfg(test)]
 mod required_checks_tests;
@@ -169,6 +170,7 @@ fn executor(
 		Err(error) => return Err(Error::Invalid(error.to_string())),
 	};
 	scratch::checkpoint_quota()?;
+	crate::execution_pods::configured_idle_grace()?;
 	let steps_per_slot = std::env::var("AIDASH_WORKER_STEPS_PER_SLOT")
 		.ok()
 		.and_then(|s| s.parse().ok())
@@ -180,6 +182,7 @@ fn executor(
 			Arc::new(store.for_control()),
 			runtime,
 			Arc::new(store.clone()),
+			Arc::new(execution_pods::WorkerExecutionPods::new(store.clone())),
 			Settings {
 				worker_id: Uuid::new_v4().to_string(),
 				lease: configured_lease()?,

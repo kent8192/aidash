@@ -31,7 +31,7 @@ pub struct EgressGrant {
 impl EgressGrant {
 	pub fn issue(run: &TaskRun, authority: &RunAuthority, now: DateTime<Utc>) -> Result<Self> {
 		run.admits(authority, now)?;
-		if authority.generation == ExecutionGeneration::FIRST {
+		if run.paused_at.is_some() || authority.generation == ExecutionGeneration::FIRST {
 			return Err(Error::Conflict(OPERATION_INACTIVE.into()));
 		}
 		Ok(Self {
@@ -51,7 +51,8 @@ impl EgressGrant {
 		now: DateTime<Utc>,
 	) -> Result<ScopeId> {
 		run.admits(authority, now)?;
-		if self.revoked_at.is_some()
+		if run.paused_at.is_some()
+			|| self.revoked_at.is_some()
 			|| self.workspace_id != authority.workspace_id
 			|| self.run_id != authority.run_id
 			|| self.execution_generation == ExecutionGeneration::FIRST

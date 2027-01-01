@@ -1273,6 +1273,7 @@
       },
       "last_progress_at": { "type": "string" },
       "stall_warned_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "paused_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
       "scratch_checkpoint_id": {
         "anyOf": [{ "type": "string" }, { "const": null }]
       },
@@ -1295,6 +1296,7 @@
       "lease_expires_at",
       "last_progress_at",
       "stall_warned_at",
+      "paused_at",
       "scratch_checkpoint_id",
       "scratch_gap_detected"
     ]
@@ -1780,7 +1782,8 @@
       { "const": "plan_update" },
       { "const": "coordination_call" },
       { "const": "notice_delivered" },
-      { "const": "source_read" }
+      { "const": "source_read" },
+      { "const": "execution_pod" }
     ]
   },
   "RunActivityItem": {

@@ -216,11 +216,17 @@ execution:
   sandboxImage: ""
   # Optional immutable Run images keyed by base, office, browser and data-science.
   sandboxImages: {}
+  # Execution Pod sandbox runtime interface (ADR 0295): gvisor or micro_vm.
+  runtime: gvisor
+  # Optional extended-resource accelerator requests (for example, [{resource: nvidia.com/gpu, count: 1}]).
+  accelerators: []
   runtimeClass:
     create: false
     name: ""
   pods:
     enabled: false
+    # Idle Execution Pod grace period in seconds (0..=86400; 0 releases immediately after lease end).
+    idleSeconds: 300
     # Digest-pinned image built with --target pod-base.
     helperImage: ""
     baseApplyImmediately: false

@@ -102,8 +102,8 @@ impl TaskLayerControl for Controller {
 			protocol: "aidash-runner/3".into(),
 			pod: trace().to_string(),
 			claim: request.request.scratch_space_id,
-			pod_uid: None,
-			node: None,
+			pod_uid: "00000000-0000-0000-0000-000000000012".into(),
+			node: "test".into(),
 			reused: false,
 			reset: false,
 			image_changed: false,
@@ -676,6 +676,8 @@ async fn task_layer_routes_take_their_own_requests_only() {
 	let trace = "0123456789abcdef0123456789abcdef";
 	for (scenario, want) in [
 		("pod_ensure", trace),
+		("pod_renew", r#"{"lease_expires_at":"#),
+		("pod_suspend", r#"{"outcome":"suspended""#),
 		("pod_stop", r#"{"stopped":true}"#),
 		("pod_delete", r#"{"deleted":true}"#),
 		("pod_retire", r#"{"stopped":[1]}"#),

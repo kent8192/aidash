@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   MessageCircleQuestion,
+  Pause,
+  Play,
   RotateCcw,
   SendHorizontal,
   Square,
@@ -42,6 +44,13 @@ const text = localized(
     stopBody:
       "Only this Run ends; the other Runs of the Task go on. Its Work Claims are released at once, and the Artifacts it published stay.",
     stopped: (name: string) => `${name} was stopped`,
+    pause: "Pause Run",
+    pauseTitle: (name: string) => `Pause ${name}?`,
+    pauseBody:
+      "Execution stops, a Scratch checkpoint is saved, and the Execution Pod is released immediately. Resume this Run whenever you want it to continue.",
+    paused: (name: string) => `${name} was paused`,
+    resume: "Resume Run",
+    resumed: (name: string) => `${name} was resumed`,
     redo: "Redo Run",
     redoTitle: (name: string) => `Redo ${name}?`,
     redoBody:
@@ -66,6 +75,13 @@ const text = localized(
     stopBody:
       "この Run だけが終了し、タスクのほかの Run は作業を続けます。保持中の作業ロックはすぐに解放され、公開済みの成果物は残ります。",
     stopped: (name) => `${name} を止めました`,
+    pause: "一時停止",
+    pauseTitle: (name) => `${name} を一時停止しますか？`,
+    pauseBody:
+      "実行を止めて Scratch チェックポイントを保存し、実行 Pod をすぐに解放します。いつでも再開できます。",
+    paused: (name) => `${name} を一時停止しました`,
+    resume: "再開",
+    resumed: (name) => `${name} を再開しました`,
     redo: "やり直す",
     redoTitle: (name) => `${name} をやり直しますか？`,
     redoBody:
@@ -91,6 +107,7 @@ export type RunTarget = {
   id: string;
   role: TaskRun["role_kind"];
   name: string;
+  paused?: boolean;
 };
 
 /**
@@ -109,7 +126,9 @@ export const RunActions = ({
   children?: ReactNode;
 }) => {
   const copy = useCopy(text);
-  const [doing, setDoing] = useState<"stop" | "redo" | "ask" | null>(null);
+  const [doing, setDoing] = useState<"stop" | "pause" | "redo" | "ask" | null>(
+    null,
+  );
   const close = () => setDoing(null);
   const refresh = useRefresh(run);
   const { ws, task, id, name } = run;
@@ -119,6 +138,24 @@ export const RunActions = ({
       await refresh();
       toast.success(copy.stopped(name));
       close();
+    },
+  });
+  const pause = useMutation({
+    mutationFn: () => api.tasks.pauseRun(ws, task, id),
+    onSuccess: async () => {
+      await refresh();
+      toast.success(copy.paused(name));
+      close();
+    },
+  });
+  const resume = useMutation({
+    mutationFn: () => api.tasks.resumeRun(ws, task, id),
+    onSuccess: async () => {
+      await refresh();
+      toast.success(copy.resumed(name));
+    },
+    onError: (error) => {
+      toast.error(messageOf(error));
     },
   });
   const redo = useMutation({
@@ -137,6 +174,29 @@ export const RunActions = ({
       aria-label={copy.label(name)}
       className="flex min-w-0 flex-wrap gap-1.5"
     >
+      {run.paused === false && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setDoing("pause")}
+        >
+          <Pause aria-hidden />
+          {copy.pause}
+        </Button>
+      )}
+      {run.paused === true && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={resume.isPending}
+          onClick={() => resume.mutate()}
+        >
+          <Play aria-hidden />
+          {copy.resume}
+        </Button>
+      )}
       <Button
         type="button"
         variant="outline"
@@ -170,6 +230,21 @@ export const RunActions = ({
         </Button>
       )}
       {children}
+      {doing === "pause" && (
+        <ConfirmDialog
+          title={copy.pauseTitle(name)}
+          label={copy.pause}
+          pending={pause.isPending}
+          error={pause.error}
+          confirm={() => pause.mutate()}
+          close={() => {
+            pause.reset();
+            close();
+          }}
+        >
+          <p>{copy.pauseBody}</p>
+        </ConfirmDialog>
+      )}
       {doing === "stop" && (
         <ConfirmDialog
           title={copy.stopTitle(name)}

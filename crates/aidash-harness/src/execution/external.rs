@@ -25,14 +25,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				return Ok(());
 			}
 		}
-		self.repository
-			.transact_task(
-				outside,
-				auth.workspace_id,
-				auth.task_id,
-				move |state, now| state.leave(auth, Leave::Yield, now),
-			)
-			.await
+		self.let_go(outside, auth, 0, true, PodLeave::Idle).await
 	}
 
 	/// Returns whether the Run goes on with another turn.
@@ -58,7 +51,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					return acp::settle(outside, &*self.repository, auth).await;
 				}
 				Err(error) => {
-					self.hold(outside, auth, error, None).await?;
+					self.hold(outside, auth, error, None, PreSave::None).await?;
 					return Ok(false);
 				}
 			}

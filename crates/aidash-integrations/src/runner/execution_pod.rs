@@ -6,7 +6,7 @@ use aidash_application::{
 	ports::tools::{SessionScope, TrialPlace},
 	upstream::Service,
 };
-use aidash_domain::{ForbiddenReason, scratch::execution_pod::PodCapacity};
+use aidash_domain::{ForbiddenReason, PodNeeds, RuntimeKind, scratch::execution_pod::PodCapacity};
 use aidash_runner_protocol::{
 	task::{BackgroundEnded, OperationRequest, Released, Stopped, Usage},
 	*,
@@ -137,6 +137,8 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 		script::STOP_PATH => 75,
 		// Python start/cell cover Kubernetes lookup via kube().
 		"/v2/python/start" | "/v2/python/cell" => 60,
+		"/v2/pods/suspend" => 30,
+		"/v2/pods/renew" => 15,
 		// Pod creation includes the 1800 s readiness wait (ADR 0113).
 		"/v2/layer/checkpoint" | "/v2/files/usage" => 1900,
 		path if path.starts_with("/v2/pods/") => 1900,
@@ -259,8 +261,45 @@ impl ExecutionPod<'_> {
 		image: &str,
 		slots: u32,
 		claim_uid: Option<String>,
+		tenant_id: &str,
 	) -> Result<PodReceipt> {
+		self.ensure_with_needs(
+			outside,
+			image,
+			slots,
+			claim_uid,
+			&PodNeeds::default(),
+			tenant_id,
+		)
+		.await
+	}
+
+	pub async fn ensure_with_needs(
+		&self,
+		outside: &mut OutsideTx,
+		image: &str,
+		slots: u32,
+		claim_uid: Option<String>,
+		needs: &PodNeeds,
+		tenant_id: &str,
+	) -> Result<PodReceipt> {
+		let tenant_id = tenant_id.trim();
+		if tenant_id.is_empty() {
+			return Err(Error::Invalid("missing tenant_id for Execution Pod".into()));
+		}
 		let capacity = self.lease.capacity;
+		let runtime = match needs.runtime {
+			RuntimeKind::Gvisor => task::RuntimeKind::Gvisor,
+			RuntimeKind::MicroVm => task::RuntimeKind::MicroVm,
+		};
+		let accelerators = needs
+			.accelerators
+			.iter()
+			.map(|req| task::AcceleratorRequest {
+				resource: req.resource.clone(),
+				count: req.count,
+			})
+			.collect();
 		let settings = task::EnsurePod {
 			scratch_space_id: self.run_id().to_string(),
 			image: image.into(),
@@ -270,9 +309,9 @@ impl ExecutionPod<'_> {
 			memory_bytes: capacity.memory_bytes,
 			capacity_bytes: capacity.storage_bytes,
 			docker_enabled: false,
-			runtime: task::RuntimeKind::Gvisor,
-			accelerators: Vec::new(),
-			tenant_id: None,
+			runtime,
+			accelerators,
+			tenant_id: Some(tenant_id.to_owned()),
 			task_reservation: None,
 			incarnation: Some(task::Incarnation {
 				pod_generation: self.lease.pod_generation.get(),
@@ -287,6 +326,8 @@ impl ExecutionPod<'_> {
 		};
 		let receipt: PodReceipt = self.pod_call(outside, "/v2/pods/ensure", &settings).await?;
 		if receipt.protocol != "aidash-runner/3"
+			|| receipt.pod_uid.trim().is_empty()
+			|| receipt.node.trim().is_empty()
 			|| (claim_uid.is_some() && receipt.claim_uid != claim_uid)
 		{
 			return Err(Error::upstream(
@@ -296,6 +337,33 @@ impl ExecutionPod<'_> {
 			));
 		}
 		Ok(receipt)
+	}
+
+	/// Terminate every guest process in the Pod and fence new starts/writes while keeping the volume.
+	pub async fn suspend(&self, outside: &mut OutsideTx) -> Result<task::PodSuspended> {
+		self.pod_call(
+			outside,
+			"/v2/pods/suspend",
+			&task::SuspendPod {
+				scratch_space_id: self.run_id(),
+				pod_generation: self.lease.pod_generation.get(),
+				run_id: self.run_id(),
+			},
+		)
+		.await
+	}
+
+	/// Extend the Pod's execution lease while the Worker still holds the Run.
+	pub async fn renew(&self, outside: &mut OutsideTx) -> Result<task::PodRenewed> {
+		self.pod_call(
+			outside,
+			"/v2/pods/renew",
+			&task::RenewPod {
+				scratch_space_id: self.run_id(),
+				pod_generation: self.lease.pod_generation.get(),
+			},
+		)
+		.await
 	}
 
 	pub async fn snapshot_stream<'a>(
@@ -839,16 +907,43 @@ impl ExecutionPod<'_> {
 		.await
 	}
 	pub async fn stop(&self, outside: &mut OutsideTx, scratch_space_id: &str) -> Result<()> {
-		self.pod_effect(
-			outside,
-			"/v2/pods/stop",
-			&json!({"scratch_space_id":scratch_space_id,"pod_generation":self.lease.pod_generation}),
-			"stopped",
-		)
-		.await
+		self.stop_with_reason(outside, scratch_space_id, Some("stopped"))
+			.await
+	}
+	pub async fn stop_with_reason(
+		&self,
+		outside: &mut OutsideTx,
+		scratch_space_id: &str,
+		reason: Option<&str>,
+	) -> Result<()> {
+		let reason = reason
+			.map(str::trim)
+			.filter(|r| !r.is_empty())
+			.unwrap_or("stopped");
+		let body = json!({
+			"scratch_space_id": scratch_space_id,
+			"pod_generation": self.lease.pod_generation,
+			"reason": reason,
+		});
+		self.pod_effect(outside, "/v2/pods/stop", &body, "stopped")
+			.await
 	}
 	/// End what is left of this Run's Pods up to the generation `through`, in one request.
 	pub async fn retire(&self, outside: &mut OutsideTx, through: NonZeroU64) -> Result<()> {
+		self.retire_with_reason(outside, through, Some("replaced"))
+			.await
+	}
+	pub async fn retire_with_reason(
+		&self,
+		outside: &mut OutsideTx,
+		through: NonZeroU64,
+		reason: Option<&str>,
+	) -> Result<()> {
+		let reason = reason
+			.map(str::trim)
+			.filter(|r| !r.is_empty())
+			.unwrap_or("replaced")
+			.to_owned();
 		let retired: task::PodsRetired = self
 			.pod_call(
 				outside,
@@ -856,7 +951,7 @@ impl ExecutionPod<'_> {
 				&task::RetirePods {
 					scratch_space_id: self.run_id(),
 					through_generation: through.get(),
-					reason: None,
+					reason,
 				},
 			)
 			.await?;
@@ -867,7 +962,11 @@ impl ExecutionPod<'_> {
 		self.pod_effect(
 			outside,
 			"/v2/pods/delete",
-			&json!({"scratch_space_id":scratch_space_id,"pod_generation":self.lease.pod_generation}),
+			&json!({
+				"scratch_space_id": scratch_space_id,
+				"pod_generation": self.lease.pod_generation,
+				"reason": "deleted",
+			}),
 			"deleted",
 		)
 		.await

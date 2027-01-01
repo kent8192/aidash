@@ -213,6 +213,9 @@ spec:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" (printf "aidash_%s" $role)) | quote }} }
             {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" (printf "aidash_%s" $role)) | nindent 12 }}
             - { name: AIDASH_SHARED_TASK_PODS_ALLOWED, value: {{ $.Values.execution.pods.allowSharedTaskPods | quote }} }
+            {{- $idleSeconds := 300 }}
+            {{- if and (hasKey $.Values.execution.pods "idleSeconds") (not (kindIs "invalid" $.Values.execution.pods.idleSeconds)) }}{{- $idleSeconds = int64 $.Values.execution.pods.idleSeconds }}{{- end }}
+            - { name: AIDASH_EXECUTION_POD_IDLE_SECONDS, value: {{ $idleSeconds | toString | quote }} }
             {{- with (include "aidash.memoryRecoveryEnv" $) }}
             {{- . | nindent 12 }}
             {{- end }}

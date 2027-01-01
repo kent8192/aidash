@@ -599,6 +599,24 @@ class SealAndMigrationTests(unittest.TestCase):
         self.assertEqual(app_vals["memoryRecovery"]["bucket"], "aidash-production-memory-ledger")
         self.assertEqual(app_vals["execution"]["runner"]["replicas"], 2)
         self.assertEqual(app_vals["execution"]["pods"]["storageClassName"], "standard-rwo")
+        tuned_vals = kube.app_values(
+            self.cluster,
+            "production",
+            output,
+            release,
+            "a" * 40,
+            {
+                **settings,
+                "execution": {
+                    "runtime": "micro_vm",
+                    "accelerators": [{"resource": "nvidia.com/gpu", "count": 1}],
+                    "pods": {"idleSeconds": 120},
+                },
+            },
+        )
+        self.assertEqual(tuned_vals["execution"]["pods"], {"storageClassName": "standard-rwo", "idleSeconds": 120})
+        self.assertEqual(tuned_vals["execution"]["runtime"], "micro_vm")
+        self.assertEqual(tuned_vals["execution"]["accelerators"], [{"resource": "nvidia.com/gpu", "count": 1}])
         self.assertEqual(env_vals["nats"]["replicas"], 3)
         self.assertEqual(env_vals["edge"]["replicas"], 2)
         self.assertEqual(env_vals["edge"]["tlsSecret"], kube.EDGE_TLS_SECRET)

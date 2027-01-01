@@ -26,7 +26,7 @@ use std::{
 use uuid::Uuid;
 
 /// Keeps a Pod readable until the evidence of its time is saved.
-const RECEIPT_FINALIZER: &str = "aidash.dev/allocation-receipt";
+pub(crate) const RECEIPT_FINALIZER: &str = "aidash.dev/allocation-receipt";
 /// How long a Pod may take to end once its writer is known to be stopped. The
 /// monitor saves a later receipt.
 const STOPPED_WAIT: Duration = Duration::from_secs(10);
@@ -156,7 +156,12 @@ impl State {
 			if path.file_stem().and_then(|s| s.to_str()) != Some(&id.to_string()) {
 				return Err(invalid());
 			}
-			if let Ok(operation) = identity(&v["operation_id"]) {
+			// `unconfirmed` tracks ephemeral isolated Pods (`isolated_stop_pending`),
+			// never long-lived `scratch-*` Execution Pods that survive restarts.
+			let is_execution_pod = v["pod_name"]
+				.as_str()
+				.is_some_and(|name| name.starts_with("scratch-"));
+			if !is_execution_pod && let Ok(operation) = identity(&v["operation_id"]) {
 				let key = (operation, id);
 				if v["writer_stopped"] == true
 					|| v["unused"] == true
@@ -1186,8 +1191,12 @@ impl Controller {
 					anyhow::ensure!(record["released"] == true, "allocation release unconfirmed");
 				}
 				let confirmed = stopped
-					|| read(&self.allocation_path(id))
-						.is_ok_and(|r| r["writer_stopped"] == true || r["unused"] == true);
+					|| read(&self.allocation_path(id)).is_ok_and(|r| {
+						r["writer_stopped"] == true
+							|| r["unused"] == true
+							|| identity(&r["operation_id"])
+								.is_ok_and(|op| has_verified_terminal_receipt(&r, op))
+					});
 				anyhow::ensure!(confirmed, "isolated Pod disappeared without stop proof");
 				return Ok(());
 			}

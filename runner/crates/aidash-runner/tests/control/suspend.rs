@@ -567,3 +567,206 @@ async fn a_cached_admission_cannot_issue_a_receipt_without_uid_and_node() {
 		}
 	}
 }
+
+#[tokio::test]
+async fn restarting_runner_with_a_live_execution_pod_keeps_admission_open() {
+	let rig = Rig::new().await;
+	let ensure = request("pod_ensure");
+	let pod = accepted(&rig.server, &ensure).await;
+	let uid = pod["pod_uid"].as_str().unwrap().to_owned();
+	assert!(
+		rig.root
+			.path()
+			.join("allocations")
+			.join(format!("{uid}.json"))
+			.is_file(),
+		"billed Execution Pod must register an allocation record"
+	);
+
+	rig.server.shutdown().await;
+	let restarted = Server::start(&rig.cluster, rig.root.path()).await;
+	assert_eq!(restarted.call("/v3/health", None).await["verified"], true);
+	let again = accepted(&restarted, &ensure).await;
+	assert_eq!(again["pod_uid"], uid);
+	restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn claiming_a_warm_pod_records_tenant_allocation_and_refuses_another_tenant() {
+	let rig = Rig::new().await;
+	let warm = request("warm_pod_ensure");
+	accepted(&rig.server, &warm).await;
+
+	let mut claim = request("pod_ensure");
+	claim["body"]["placement"]["pod_id"] = warm["body"]["pod_id"].clone();
+	claim["body"]["placement"]["layer_id"] = warm["body"]["pod_id"].clone();
+	let claimed = accepted(&rig.server, &claim).await;
+	let uid = claimed["pod_uid"].as_str().unwrap();
+	let alloc = rig
+		.root
+		.path()
+		.join("allocations")
+		.join(format!("{uid}.json"));
+	let record: Value = serde_json::from_slice(&fs::read(&alloc).unwrap()).unwrap();
+	assert_eq!(record["tenant"], claim["body"]["tenant_id"]);
+
+	let mut foreign = claim;
+	foreign["body"]["tenant_id"] = json!("00000000-0000-0000-0000-000000000099");
+	refused(&rig.server, &foreign, "settings_mismatch").await;
+}
+
+#[tokio::test]
+async fn a_rebind_crash_before_kube_patch_recovers_for_a_later_generation() {
+	let rig = Rig::new().await;
+	let first = accepted(&rig.server, &request("pod_ensure")).await;
+
+	// G1 -> G2 updates helper BINDING, then fails before Kubernetes placement patch.
+	let gen2 = at(request("pod_ensure"), 1, 2);
+	rig.cluster.fail_binding_patch.store(true, Ordering::SeqCst);
+	assert_unavailable(&rig, &gen2).await;
+
+	// G3 takes over while Kubernetes still holds G1 and the helper holds G2 (H2-4).
+	let gen3 = at(request("pod_ensure"), 1, 3);
+	let receipt = accepted(&rig.server, &gen3).await;
+	assert_eq!(receipt["pod_uid"], first["pod_uid"]);
+	assert_eq!(receipt["reused"], true);
+
+	let mut submit = at(request("command_submit"), 1, 3);
+	submit["body"]["operation_id"] = json!(Uuid::new_v4());
+	assert_eq!(accepted(&rig.server, &submit).await["status"], "running");
+}
+
+#[tokio::test]
+async fn settled_script_and_preview_stop_succeed_after_suspend_and_rebind() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"script_answer_seconds": 1})).await;
+	accepted(&server, &request("pod_ensure")).await;
+
+	// Start a preview and a script in G1.
+	let preview = request("preview_start");
+	accepted(&server, &preview).await;
+	let script = request("script_run");
+	let op = script["body"]["operation_id"].as_str().unwrap().to_owned();
+	accepted(&server, &script).await;
+	cluster.finish(&op);
+
+	// Suspend G1 and rebind the Pod to G2.
+	assert_eq!(
+		accepted(&server, &lifecycle("suspend")).await["outcome"],
+		"suspended"
+	);
+
+	// Settled preview_stop and script_stop for G1 both succeed after suspension (M2-2, M2-4).
+	let stopped_preview = accepted(&server, &request("preview_stop")).await;
+	assert_eq!(stopped_preview["status"], "stopped");
+	let script_receipt = accepted(&server, &request("script_stop")).await;
+	assert_eq!(script_receipt["operation_id"], op);
+	assert_ne!(script_receipt["status"], "running");
+
+	// Even after G2 rebinds the Pod, G1's settled script receipt remains readable.
+	accepted(&server, &at(request("pod_ensure"), 1, 2)).await;
+	let after_rebind = accepted(&server, &request("script_stop")).await;
+	assert_eq!(after_rebind["operation_id"], op);
+	assert_ne!(after_rebind["status"], "running");
+
+	// While an interrupted preview or script lacks `pod_stop_confirmed` (mid-suspend
+	// crash before `terminate-all` or `stop_pod` confirmed), neither `preview_stop`
+	// nor `script_stop` may confirm termination early (M2-2, M3-2, H3-3).
+	let ensure_req = request("pod_ensure");
+	let pod_id = ensure_req["body"]["placement"]["pod_id"].as_str().unwrap();
+	let preview_op = preview["body"]["operation_id"].as_str().unwrap();
+	let preview_path = root.path().join(format!(
+		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{preview_op}.json"
+	));
+	let mut preview_rec: Value = serde_json::from_slice(&fs::read(&preview_path).unwrap()).unwrap();
+	assert_eq!(preview_rec["pod_stop_confirmed"], true);
+	preview_rec["pod_stop_confirmed"] = json!(false);
+	fs::write(&preview_path, preview_rec.to_string()).unwrap();
+	let (status, refusal) = send(&server, &request("preview_stop")).await;
+	assert_eq!(status, 503, "{refusal}");
+	assert_eq!(refusal["code"], "pod_unavailable", "{refusal}");
+
+	// Also mark a script as suspend-interrupted without `pod_stop_confirmed`:
+	// `scripts/stop` must refuse instead of reporting `termination_confirmed: true`.
+	let script_path = root.path().join(format!(
+		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{op}.json"
+	));
+	let mut script_rec: Value = serde_json::from_slice(&fs::read(&script_path).unwrap()).unwrap();
+	script_rec["status"] = json!("interrupted");
+	script_rec["stop_reason"] = json!("lease_ended");
+	script_rec["pod_stop_confirmed"] = json!(false);
+	fs::write(&script_path, script_rec.to_string()).unwrap();
+	let (script_status, script_refusal) = send(&server, &request("script_stop")).await;
+	assert_eq!(script_status, 503, "{script_refusal}");
+	assert_eq!(
+		script_refusal["code"], "pod_unavailable",
+		"{script_refusal}"
+	);
+
+	// H4-1: Even when the parent script is `completed`, an unconfirmed `interrupted`
+	// `left_running` child record MUST block `termination_confirmed: true` until confirmed.
+	let left_id = format!("{op}.left");
+	let left_path = root.path().join(format!(
+		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{left_id}.json"
+	));
+	let mut left_rec = script_rec.clone();
+	left_rec["operation_id"] = json!(left_id);
+	left_rec["status"] = json!("interrupted");
+	left_rec["stop_reason"] = json!("lease_ended");
+	left_rec["pod_stop_confirmed"] = json!(false);
+	fs::write(&left_path, left_rec.to_string()).unwrap();
+	script_rec["status"] = json!("completed");
+	script_rec["pod_stop_confirmed"] = json!(true);
+	script_rec["left_running"] = json!(left_id);
+	fs::write(&script_path, script_rec.to_string()).unwrap();
+	let (left_status, left_refusal) = send(&server, &request("script_stop")).await;
+	assert_eq!(left_status, 503, "{left_refusal}");
+	assert_eq!(left_refusal["code"], "pod_unavailable", "{left_refusal}");
+
+	left_rec["pod_stop_confirmed"] = json!(true);
+	fs::write(&left_path, left_rec.to_string()).unwrap();
+	let confirmed_with_left = accepted(&server, &request("script_stop")).await;
+	assert_eq!(confirmed_with_left["operation_id"], op);
+	assert_eq!(confirmed_with_left["termination_confirmed"], true);
+	server.shutdown().await;
+}
+
+#[tokio::test]
+async fn newer_generation_can_suspend_unrebound_older_binding_but_stale_generation_cannot() {
+	let rig = Rig::new().await;
+	accepted(&rig.server, &request("pod_ensure")).await;
+	let command = accepted(&rig.server, &request("command_submit")).await;
+	assert_eq!(command["status"], "running");
+
+	// G2 suspends G1's Pod directly (e.g. G2 crashed mid-rebind before Kube patch, H3-1).
+	let suspend_g2 = at(lifecycle("suspend"), 1, 2);
+	let result = accepted(&rig.server, &suspend_g2).await;
+	assert_eq!(result["outcome"], "suspended");
+	assert_eq!(result["terminated"], 1);
+
+	// Rebind to G2, then verify stale G1 STILL cannot suspend G2.
+	accepted(&rig.server, &at(request("pod_ensure"), 1, 2)).await;
+	refused(&rig.server, &lifecycle("suspend"), "stale_generation").await;
+}
+
+#[tokio::test]
+async fn suspend_preserves_persisted_oom_reason_after_monitor_removes_pod() {
+	let rig = Rig::new().await;
+	let pod = accepted(&rig.server, &request("pod_ensure")).await;
+	let name = pod["pod"].as_str().unwrap();
+	rig.cluster.exhaust_memory(name);
+	// Monitor stops and deletes the OOM Pod before Worker calls `pods/suspend`.
+	rig.server.monitor();
+	timeout(Duration::from_secs(5), async {
+		while rig.cluster.pod(name).is_some() {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("monitor must remove the OOM Pod");
+	let reply = accepted(&rig.server, &lifecycle("suspend")).await;
+	assert_eq!(reply["outcome"], "absent");
+	assert_eq!(reply["reason"], "pod_oom");
+}

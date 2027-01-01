@@ -292,10 +292,13 @@ impl ExecutionPodControl for Controller {
 		}
 		at.record_of(&request.operation_id, &request.run_id)?;
 		let mut record = at.scope.settle(&request.operation_id, None).await?;
+		let mut confirmed =
+			record["status"] != "interrupted" || record["pod_stop_confirmed"] == true;
 		if let Some(left) = record["left_running"].as_str() {
 			record = at.scope.settle(left, None).await?;
+			confirmed = confirmed
+				&& (record["status"] != "interrupted" || record["pod_stop_confirmed"] == true);
 		}
-		let confirmed = record["status"] != "interrupted" || record["pod_stop_confirmed"] == true;
 		let same_pod = request.pod_uid.is_none_or(|uid| record["pod_uid"] == uid);
 		Ok(BackgroundEnded {
 			ended: !active(&record) && confirmed && same_pod,

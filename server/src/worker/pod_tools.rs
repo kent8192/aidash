@@ -32,6 +32,7 @@ use std::{
 	collections::{BTreeMap, HashMap},
 	fs,
 	io::{self, Read as _, Seek as _, Write as _},
+	num::NonZeroU64,
 	path::Path,
 	sync::{Arc, Mutex, OnceLock},
 	time::{Duration, Instant},
@@ -123,13 +124,13 @@ fn collect_local_files(root: &Path) -> std::result::Result<LocalFiles, SyncError
 	Ok(out)
 }
 
-/// Which Pod a command was sent to. It is saved before the command goes out, so without it the
-/// command never did, unless [`PodExecution::started_in`] is missing too. A Run makes one call at a
-/// time.
+/// Which Pod incarnation a command was sent to. It is saved before the command goes out, so
+/// without it the command never did, unless [`PodExecution::started_in`] is missing too. A Run
+/// makes one call at a time.
 #[derive(Serialize, Deserialize)]
 struct PodCommand {
 	id: Uuid,
-	generation: ExecutionGeneration,
+	pod_generation: NonZeroU64,
 }
 
 /// What a command in the Pod needs of its Run.
@@ -137,24 +138,25 @@ struct PodCommand {
 trait PodHost: Send + Sync {
 	fn spool(&self) -> &Arc<WorkerSpool>;
 	fn authority(&self) -> RunAuthority;
-	/// A lease of the Pod of `generation`, as long as the Run holds its own authority.
-	async fn lease(
+	/// A lease of the Pod incarnation `pod_generation`, as long as the Run holds its own authority.
+	async fn lease(&self, outside: &mut OutsideTx, pod_generation: NonZeroU64) -> Result<PodLease>;
+	/// Attach to (or create/rebind) the Run's Execution Pod and return its active `pod_generation`.
+	async fn ensure(
 		&self,
 		outside: &mut OutsideTx,
-		generation: ExecutionGeneration,
-	) -> Result<PodLease>;
-	/// Have the Pod of this generation. Those of earlier ones are ended by then.
-	async fn ensure(&self, outside: &mut OutsideTx, runner: &crate::registry::Runner)
-	-> Result<()>;
+		runner: &crate::registry::Runner,
+	) -> Result<NonZeroU64>;
 	async fn egress(&self, outside: &mut OutsideTx) -> Result<Option<EgressCredential>>;
-	/// The generation whose Pod `operation` was sent to.
-	async fn sent_to(
+	/// The Pod incarnation `operation` was sent to.
+	async fn sent_to(&self, outside: &mut OutsideTx, operation: Uuid)
+	-> Result<Option<NonZeroU64>>;
+	/// Remember that `operation` goes to the Pod incarnation `pod_generation`.
+	async fn sending(
 		&self,
 		outside: &mut OutsideTx,
 		operation: Uuid,
-	) -> Result<Option<ExecutionGeneration>>;
-	/// Remember that `operation` goes to the Pod of this generation.
-	async fn sending(&self, outside: &mut OutsideTx, operation: Uuid) -> Result<()>;
+		pod_generation: NonZeroU64,
+	) -> Result<()>;
 	async fn files(&self, outside: &mut OutsideTx) -> std::result::Result<LocalFiles, SyncError>;
 	async fn remove(&self, outside: &mut OutsideTx, paths: Vec<String>) -> Result<()>;
 	async fn save(&self, outside: &mut OutsideTx, files: Vec<(String, Vec<u8>)>) -> Result<()>;
@@ -175,11 +177,7 @@ impl PodHost for RunHost<'_> {
 		self.auth
 	}
 
-	async fn lease(
-		&self,
-		outside: &mut OutsideTx,
-		generation: ExecutionGeneration,
-	) -> Result<PodLease> {
+	async fn lease(&self, outside: &mut OutsideTx, pod_generation: NonZeroU64) -> Result<PodLease> {
 		let Self { auth, judge, .. } = *self;
 		self.store
 			.read_workspace(outside, auth.workspace_id, move |state, now| {
@@ -191,8 +189,9 @@ impl PodHost for RunHost<'_> {
 					.lease_expires_at
 					.filter(|end| *end > now)
 					.unwrap_or_else(|| now + chrono::Duration::minutes(1));
-				Ok(crate::registry::pod_lease_at(
-					SessionScope::Run(RunAuthority { generation, ..auth }),
+				Ok(crate::registry::pod_lease_for(
+					SessionScope::Run(auth),
+					pod_generation,
 					expires_at,
 				))
 			})
@@ -203,10 +202,10 @@ impl PodHost for RunHost<'_> {
 		&self,
 		outside: &mut OutsideTx,
 		runner: &crate::registry::Runner,
-	) -> Result<()> {
-		let lease = self.lease(outside, self.auth.generation).await?;
-		runner.ensure_pod(self.store, outside, &lease, 4).await?;
-		Ok(())
+	) -> Result<NonZeroU64> {
+		let lease = self.lease(outside, NonZeroU64::MIN).await?;
+		let (ensured, _) = runner.ensure_pod(self.store, outside, &lease, 4).await?;
+		Ok(ensured.pod_generation)
 	}
 
 	async fn egress(&self, outside: &mut OutsideTx) -> Result<Option<EgressCredential>> {
@@ -221,7 +220,7 @@ impl PodHost for RunHost<'_> {
 		&self,
 		outside: &mut OutsideTx,
 		operation: Uuid,
-	) -> Result<Option<ExecutionGeneration>> {
+	) -> Result<Option<NonZeroU64>> {
 		let auth = self.auth;
 		self.store
 			.read_workspace(outside, auth.workspace_id, move |state, now| {
@@ -230,16 +229,21 @@ impl PodHost for RunHost<'_> {
 					state.task(auth.task_id)?.kept(auth.run_id, POD_COMMAND)?;
 				Ok(kept
 					.filter(|command| command.id == operation)
-					.map(|command| command.generation))
+					.map(|command| command.pod_generation))
 			})
 			.await
 	}
 
-	async fn sending(&self, outside: &mut OutsideTx, operation: Uuid) -> Result<()> {
+	async fn sending(
+		&self,
+		outside: &mut OutsideTx,
+		operation: Uuid,
+		pod_generation: NonZeroU64,
+	) -> Result<()> {
 		let auth = self.auth;
 		let command = PodCommand {
 			id: operation,
-			generation: auth.generation,
+			pod_generation,
 		};
 		self.store
 			.transact(outside, auth.workspace_id, move |state, now| {
@@ -273,14 +277,14 @@ impl PodHost for RunHost<'_> {
 
 /// The lease of the requests of one sync.
 struct SyncLease {
-	generation: ExecutionGeneration,
+	pod_generation: NonZeroU64,
 	last: Option<(Instant, PodLease)>,
 }
 
 impl SyncLease {
-	fn new(generation: ExecutionGeneration) -> Self {
+	fn new(pod_generation: NonZeroU64) -> Self {
 		Self {
-			generation,
+			pod_generation,
 			last: None,
 		}
 	}
@@ -292,7 +296,7 @@ impl SyncLease {
 			return Ok(lease);
 		}
 		let asked = Instant::now();
-		let lease = host.lease(outside, self.generation).await?;
+		let lease = host.lease(outside, self.pod_generation).await?;
 		self.last = Some((asked, lease));
 		Ok(lease)
 	}
@@ -371,11 +375,12 @@ async fn sync_to_pod(
 	host: &dyn PodHost,
 	outside: &mut OutsideTx,
 	runner: &crate::registry::Runner,
+	pod_generation: NonZeroU64,
 ) -> std::result::Result<Inventory, SyncError> {
 	let auth = host.authority();
 	let local = host.files(outside).await?;
 	let run = auth.run_id.to_string();
-	let mut leases = SyncLease::new(auth.generation);
+	let mut leases = SyncLease::new(pod_generation);
 	let remote = remote_files(host, outside, runner, &mut leases).await?;
 	let mut known = Inventory::new();
 	for (path, bytes, sha256) in local {
@@ -492,17 +497,17 @@ async fn on_disk<T: Send + 'static>(
 		.await
 }
 
-/// Bring the files of the Pod of `generation` here. Nothing changes here before all of them have
-/// come, because the Pod can be lost at any time. If one is too large, nothing changes at all.
+/// Bring the files of the Pod of `pod_generation` here. Nothing changes here before all of them
+/// have come, because the Pod can be lost at any time. If one is too large, nothing changes at all.
 async fn sync_from_pod(
 	host: &dyn PodHost,
 	outside: &mut OutsideTx,
 	runner: &crate::registry::Runner,
-	generation: ExecutionGeneration,
+	pod_generation: NonZeroU64,
 	known: &Inventory,
 ) -> std::result::Result<(), SyncError> {
 	let run = host.authority().run_id.to_string();
-	let mut leases = SyncLease::new(generation);
+	let mut leases = SyncLease::new(pod_generation);
 	let mut remote = remote_files(host, outside, runner, &mut leases).await?;
 	remote.retain(|path, _| is_listed(path));
 	if let Some((path, (size, _))) = remote
@@ -629,18 +634,13 @@ fn is_pod_gone(error: &Error) -> bool {
 		refused_with(error),
 		Some(
 			Code::StaleGeneration
+				| Code::PodDiscarded
 				| Code::PodInterrupted
 				| Code::PodIdentityMissing
 				| Code::NodeLost
 				| Code::AdmissionUnverified
 		)
 	)
-}
-
-/// Whether the Pod of a former generation will never say what became of a command. For the
-/// generation of this Worker, the same refusal can mean that the Worker itself was replaced.
-fn is_lost(error: &Error) -> bool {
-	is_untraceable(error) || is_pod_gone(error)
 }
 
 /// Whether the Runner cannot reach the Pod, which may be gone.
@@ -776,21 +776,18 @@ pub(super) async fn execute_command(
 
 /// Run a command once, whichever Workers come and go meanwhile.
 ///
-/// Each generation of the Run has a Pod of its own, and the Runner keeps a journal for each. So a
-/// Worker that takes the Run over asks the journal of the Pod that the command was sent to. If that
-/// has nothing, the command may still be on its way there. Only after that Pod is ended does the
-/// answer hold. A Runner of the former version answers nothing about an ended Pod, and the outcome is
-/// unknown then.
-///
-/// An earlier version kept no note of the Pod. Its command is looked for in the Pod before this one,
-/// and never runs again: any Pod since the call was opened may have run it.
+/// The Run attaches to its Execution Pod first (`host.ensure`), which suspends and rebinds a live
+/// Pod from an earlier execution generation (terminating its processes and settling in-flight
+/// commands as `interrupted`) or starts a fresh incarnation if the old one was discarded/released.
+/// When recovering a command, we then check the journal of the incarnation it was sent to:
+/// completed -> sync files (if same incarnation) and return; interrupted -> `OutcomeUnknown`;
+/// `command_not_found` -> run it once now.
 async fn run_command(
 	host: &dyn PodHost,
 	outside: &mut OutsideTx,
 	runner: &crate::registry::Runner,
 	call: PodExecution,
 ) -> Result<AgentResult> {
-	let own = host.authority().generation;
 	let operation = call.operation_id;
 	let is_untracked = call.recovering && call.started_in.is_none();
 	let sent_to = if call.recovering {
@@ -798,33 +795,26 @@ async fn run_command(
 	} else {
 		None
 	};
-	let sent_to = sent_to.or_else(|| before(own).filter(|_| is_untracked));
-	if let Some(generation) = sent_to {
-		match result_of(host, outside, runner, generation, operation).await {
-			Ok(result) => {
-				return settle_earlier(host, outside, runner, generation, result).await;
-			}
-			Err(error) if never_started(&error) || is_lost(&error) => {}
-			Err(error) => return Err(error),
-		}
-	}
-	host.ensure(outside, runner).await?;
-	if let Some(generation) = sent_to {
-		match result_of(host, outside, runner, generation, operation).await {
-			Ok(result) if generation == own => {
-				return settle_earlier(host, outside, runner, generation, result).await;
+	let pod_generation = host.ensure(outside, runner).await?;
+	if let Some(sent_gen) = sent_to {
+		match result_of(host, outside, runner, sent_gen, operation).await {
+			Ok(result) if sent_gen == pod_generation => {
+				return settle_same_pod(host, outside, runner, pod_generation, result).await;
 			}
 			Ok(result) => {
-				return match until_ended(host, outside, runner, generation, result).await {
-					Ok(result) => Ok(without_files(&result)),
-					Err(error) if is_lost(&error) => {
-						Ok(AgentResult::uncertain(&Unsettled::OutcomeUnknown))
-					}
-					Err(error) => Err(error),
-				};
+				if result.status == "interrupted"
+					|| matches!(
+						result.status.as_str(),
+						"running" | "waiting" | "queued" | "starting" | "stopping"
+					) {
+					return Ok(AgentResult::uncertain(&Unsettled::OutcomeUnknown));
+				}
+				return Ok(without_files(&result));
 			}
 			Err(error) if never_started(&error) => {}
-			Err(error) if is_untraceable(&error) || (generation < own && is_pod_gone(&error)) => {
+			Err(error)
+				if is_untraceable(&error) || (sent_gen < pod_generation && is_pod_gone(&error)) =>
+			{
 				return Ok(AgentResult::uncertain(&Unsettled::OutcomeUnknown));
 			}
 			Err(error) => return Err(error),
@@ -847,7 +837,7 @@ async fn run_command(
 		notify_on_exit: false,
 		proxy_credential: host.egress(outside).await?,
 	};
-	let known = match sync_to_pod(host, outside, runner).await {
+	let known = match sync_to_pod(host, outside, runner, pod_generation).await {
 		Ok(known) => known,
 		Err(error @ SyncError::TooLarge { .. }) => {
 			let words = error.to_string();
@@ -855,8 +845,8 @@ async fn run_command(
 		}
 		Err(SyncError::Other(error)) => return Err(error),
 	};
-	host.sending(outside, operation).await?;
-	let lease = host.lease(outside, own).await?;
+	host.sending(outside, operation, pod_generation).await?;
+	let lease = host.lease(outside, pod_generation).await?;
 	let started = match runner.http.pod(&lease).execute(outside, &request).await {
 		Ok(started) => started,
 		Err(error) => {
@@ -868,32 +858,28 @@ async fn run_command(
 			return Ok(AgentResult::rejected(&Unsettled::Invalid { words }));
 		}
 	};
-	let result = until_ended(host, outside, runner, own, started).await?;
+	let result = until_ended(host, outside, runner, pod_generation, started).await?;
+	if result.status == "interrupted" {
+		return Ok(AgentResult::uncertain(&Unsettled::OutcomeUnknown));
+	}
 	// The memory limit ended the whole Pod, so there is nothing to copy. The Agent must still learn why.
 	if ended_the_pod(&result) {
 		return Ok(with_files(&result));
 	}
-	match sync_from_pod(host, outside, runner, own, &known).await {
+	match sync_from_pod(host, outside, runner, pod_generation, &known).await {
 		Ok(()) => Ok(with_files(&result)),
 		Err(error) => not_saved(error, &result),
 	}
-}
-
-/// The generation before `own`, if a Worker held that one.
-fn before(own: ExecutionGeneration) -> Option<ExecutionGeneration> {
-	ExecutionGeneration::try_from(own.get() - 1)
-		.ok()
-		.filter(|earlier| *earlier > ExecutionGeneration::FIRST)
 }
 
 async fn result_of(
 	host: &dyn PodHost,
 	outside: &mut OutsideTx,
 	runner: &crate::registry::Runner,
-	generation: ExecutionGeneration,
+	pod_generation: NonZeroU64,
 	operation: Uuid,
 ) -> Result<CommandResult> {
-	let lease = host.lease(outside, generation).await?;
+	let lease = host.lease(outside, pod_generation).await?;
 	runner
 		.http
 		.pod(&lease)
@@ -905,7 +891,7 @@ async fn until_ended(
 	host: &dyn PodHost,
 	outside: &mut OutsideTx,
 	runner: &crate::registry::Runner,
-	generation: ExecutionGeneration,
+	pod_generation: NonZeroU64,
 	mut result: CommandResult,
 ) -> Result<CommandResult> {
 	while matches!(
@@ -913,7 +899,7 @@ async fn until_ended(
 		"running" | "waiting" | "queued" | "starting" | "stopping"
 	) {
 		tokio::time::sleep(POLL_INTERVAL).await;
-		let lease = host.lease(outside, generation).await?;
+		let lease = host.lease(outside, pod_generation).await?;
 		result = runner
 			.http
 			.pod(&lease)
@@ -956,24 +942,18 @@ fn not_saved(error: SyncError, result: &CommandResult) -> Result<AgentResult> {
 	Ok(AgentResult::failed(&why, true))
 }
 
-/// Finish a command that an earlier attempt sent to the Pod of `generation`.
-async fn settle_earlier(
+/// Finish a command that ran in the active Pod incarnation `pod_generation`.
+async fn settle_same_pod(
 	host: &dyn PodHost,
 	outside: &mut OutsideTx,
 	runner: &crate::registry::Runner,
-	generation: ExecutionGeneration,
+	pod_generation: NonZeroU64,
 	result: CommandResult,
 ) -> Result<AgentResult> {
-	let own = host.authority().generation;
-	let result = match until_ended(host, outside, runner, generation, result).await {
-		Ok(result) => result,
-		Err(error) if generation < own && is_lost(&error) => {
-			// The command may still be at work until the Pod before this one is ended.
-			host.ensure(outside, runner).await?;
-			return Ok(AgentResult::uncertain(&Unsettled::OutcomeUnknown));
-		}
-		Err(error) => return Err(error),
-	};
+	let result = until_ended(host, outside, runner, pod_generation, result).await?;
+	if result.status == "interrupted" {
+		return Ok(AgentResult::uncertain(&Unsettled::OutcomeUnknown));
+	}
 	if ended_the_pod(&result) {
 		return Ok(with_files(&result));
 	}
@@ -985,7 +965,7 @@ async fn settle_earlier(
 	};
 	let since = Instant::now();
 	loop {
-		match sync_from_pod(host, outside, runner, generation, &known).await {
+		match sync_from_pod(host, outside, runner, pod_generation, &known).await {
 			Ok(()) => return Ok(with_files(&result)),
 			Err(SyncError::Other(error)) if is_pod_gone(&error) => break,
 			Err(SyncError::Other(error)) if is_pod_out_of_reach(&error) => {
@@ -996,10 +976,6 @@ async fn settle_earlier(
 			}
 			Err(error) => return not_saved(error, &result),
 		}
-	}
-	// This fails while the Runner reaches no Pod at all, and then the next attempt asks again.
-	if generation != own {
-		host.ensure(outside, runner).await?;
 	}
 	Ok(without_files(&result))
 }
@@ -1090,22 +1066,35 @@ impl PluginAccess for RunPluginAccess {
 			return Err(denied());
 		}
 		if matches!(action, PluginAction::Stop(_)) {
-			return Ok((crate::registry::pod_lease(scope), None));
+			let cached_gen = self.ensured.lock().await.map(|(_, pod_gen)| pod_gen);
+			let pod_gen = match cached_gen {
+				Some(pod_gen) => pod_gen,
+				None => self
+					.store
+					.get_execution_pod(outside, self.auth.workspace_id, self.auth.run_id)
+					.await?
+					.map_or(NonZeroU64::MIN, |pod| pod.pod_generation),
+			};
+			let lease = crate::registry::pod_lease_for(
+				scope,
+				pod_gen,
+				chrono::Utc::now() + chrono::Duration::minutes(1),
+			);
+			return Ok((lease, None));
 		}
 		let id_str = self.plugin_id.to_string();
 		let auth = self.auth;
-		let lease = self
+		let expires_at = self
 			.store
 			.read_workspace(outside, auth.workspace_id, move |state, now| {
 				let run = state.participant(auth, now)?;
 				if !state.definition(run)?.agent.uses.plugins.contains(&id_str) {
 					return Err(denied());
 				}
-				let expires_at = run
+				Ok(run
 					.lease_expires_at
 					.filter(|end| *end > now)
-					.unwrap_or_else(|| now + chrono::Duration::minutes(1));
-				Ok(crate::registry::pod_lease_at(scope, expires_at))
+					.unwrap_or_else(|| now + chrono::Duration::minutes(1)))
 			})
 			.await?;
 		let (loaded, _) = plugin_package(&self.store, outside, auth, self.plugin_id).await?;
@@ -1115,12 +1104,20 @@ impl PluginAccess for RunPluginAccess {
 		{
 			return Err(denied());
 		}
+		let current_gen = self
+			.store
+			.get_execution_pod(outside, auth.workspace_id, auth.run_id)
+			.await?
+			.map_or(NonZeroU64::MIN, |pod| pod.pod_generation);
+		let mut lease = crate::registry::pod_lease_for(scope, current_gen, expires_at);
 		let mut ensured = self.ensured.lock().await;
-		if let Some(target) = pod_ensure_target(*ensured, &lease, &action) {
-			self.runner
+		if pod_ensure_target(*ensured, &lease, &action).is_some() {
+			let (actual, _) = self
+				.runner
 				.ensure_pod(&self.store, outside, &lease, 4)
 				.await?;
-			*ensured = Some(target);
+			*ensured = Some((actual.pod_id, actual.pod_generation));
+			lease = actual;
 		}
 		Ok((lease, None))
 	}
@@ -1321,19 +1318,23 @@ mod tests {
 
 	mod command_tests;
 
-	fn sample_lease(generation: i64) -> PodLease {
+	fn sample_lease(execution_generation: i64, pod_generation: u64) -> PodLease {
 		let auth = RunAuthority {
 			workspace_id: WorkspaceId::from(Uuid::from_u128(1)),
 			task_id: TaskId::from(Uuid::from_u128(2)),
 			run_id: RunId::from(Uuid::from_u128(3)),
-			generation: ExecutionGeneration::try_from(generation).unwrap(),
+			generation: ExecutionGeneration::try_from(execution_generation).unwrap(),
 		};
-		crate::registry::pod_lease_at(SessionScope::Run(auth), Utc::now())
+		crate::registry::pod_lease_for(
+			SessionScope::Run(auth),
+			NonZeroU64::new(pod_generation).unwrap(),
+			Utc::now(),
+		)
 	}
 
 	#[test]
 	fn pod_ensure_runs_before_plugin_file_upload_and_re_ensures_only_on_new_generation() {
-		let gen1 = sample_lease(1);
+		let gen1 = sample_lease(1, 1);
 		let expected_gen1 = (gen1.pod_id, NonZeroU64::new(1).unwrap());
 		assert_eq!(
 			pod_ensure_target(None, &gen1, &PluginAction::Check),
@@ -1356,7 +1357,7 @@ mod tests {
 			None
 		);
 
-		let gen2 = sample_lease(2);
+		let gen2 = sample_lease(2, 2);
 		let expected_gen2 = (gen2.pod_id, NonZeroU64::new(2).unwrap());
 		assert_eq!(
 			pod_ensure_target(Some(expected_gen1), &gen2, &PluginAction::Check),
@@ -1395,7 +1396,8 @@ mod tests {
 	/// The status of a command, or why there is none.
 	type Answer = std::result::Result<&'static str, &'static str>;
 
-	/// The Runner, and the Scratch Space of the one Pod that lives. It lists two files at a time.
+	/// The Runner, and the Scratch Space of the one Pod incarnation that lives. It lists two files
+	/// at a time.
 	#[derive(Default)]
 	struct Pod {
 		files: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -1403,12 +1405,10 @@ mod tests {
 		huge: Mutex<BTreeMap<String, u64>>,
 		/// The file whose reading ends the Pod.
 		lost_at: Mutex<Option<String>>,
-		/// Its generation, once a test asks for one. Those before it are ended.
-		live: Mutex<i64>,
-		/// What each generation knows of its commands. None once it is lost.
-		journal: Mutex<Option<BTreeMap<(i64, String), Value>>>,
-		/// Whether the Runner is of the former version, which tells nothing of an ended generation.
-		is_former: Mutex<bool>,
+		/// Active `pod_generation` incarnation. Rebinding the same `pod_generation` preserves files.
+		live: Mutex<u64>,
+		/// What each `pod_generation` knows of its commands. None once it is lost.
+		journal: Mutex<Option<BTreeMap<(u64, String), Value>>>,
 		/// What the next questions for a result get, whatever the journal has: a status or a refusal.
 		next_answers: Mutex<VecDeque<Answer>>,
 		/// What happened, in order.
@@ -1436,7 +1436,7 @@ mod tests {
 		fn commands(
 			&self,
 			action: &str,
-			at: i64,
+			at: u64,
 			ask: &Value,
 		) -> std::result::Result<Value, &'static str> {
 			let mut live = self.live.lock().unwrap();
@@ -1445,11 +1445,30 @@ mod tests {
 				if at < *live {
 					return Err("stale_generation");
 				}
+				let reused = *live == at;
 				if at > *live {
 					self.files.lock().unwrap().clear();
+					*live = at;
+				} else if let Some(journal) = self.journal.lock().unwrap().as_mut() {
+					// Rebinding suspends first, settling any active commands as `interrupted`.
+					for ((pod_gen, _), entry) in journal.iter_mut() {
+						if *pod_gen == at
+							&& matches!(
+								entry["status"].as_str(),
+								Some("running" | "waiting" | "queued" | "starting" | "stopping")
+							) {
+							entry["status"] = json!("interrupted");
+						}
+					}
 				}
-				*live = at;
-				return Ok(json!({"protocol": "aidash-runner/3", "pod": "pod", "claim": "claim"}));
+				return Ok(json!({
+					"protocol": "aidash-runner/3",
+					"pod": "pod",
+					"claim": "claim",
+					"pod_uid": format!("uid-{at}"),
+					"node": "node-1",
+					"reused": reused,
+				}));
 			}
 			let id = ask["operation_id"].as_str().unwrap().to_owned();
 			let mut journal = self.journal.lock().unwrap();
@@ -1457,9 +1476,6 @@ mod tests {
 				self.note(format!("ask {at}"));
 				if let Some(answer) = self.next_answers.lock().unwrap().pop_front() {
 					return answer.map(|status| json!({"operation_id": id, "status": status}));
-				}
-				if *self.is_former.lock().unwrap() && at != *live {
-					return Err("stale_generation");
 				}
 				let journal = journal.as_ref().ok_or("command_conflict")?;
 				return journal.get(&(at, id)).cloned().ok_or("command_not_found");
@@ -1492,7 +1508,7 @@ mod tests {
 		fn answer(
 			&self,
 			action: &str,
-			at: i64,
+			at: u64,
 			ask: &Value,
 		) -> std::result::Result<Value, &'static str> {
 			let Some(action) = action.strip_prefix("files/") else {
@@ -1566,7 +1582,7 @@ mod tests {
 			let route = regex::Regex::new(&format!("/{action}$")).unwrap();
 			upstream.handle(rest::post(route).respond_with(move |request| {
 				let ask: Value = request.body_json().unwrap();
-				let at = ask["placement"]["pod_generation"].as_i64().unwrap();
+				let at = ask["placement"]["pod_generation"].as_u64().unwrap();
 				match pod.answer(action, at, &ask) {
 					Ok(answer) => MockResponse::json(answer),
 					Err(code) => {
@@ -1586,13 +1602,14 @@ mod tests {
 		(runner, front, upstream)
 	}
 
-	/// A Run without a database, whose Scratch Space and context outlive its Workers.
+	/// A Run without a database, whose Scratch Space and Pod incarnation outlive its Workers.
 	struct Worker {
 		spool: Arc<WorkerSpool>,
 		generation: i64,
+		pod_generation: Arc<Mutex<NonZeroU64>>,
 		pod: Arc<Pod>,
 		files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
-		sent: Arc<Mutex<Option<(Uuid, ExecutionGeneration)>>>,
+		sent: Arc<Mutex<Option<(Uuid, NonZeroU64)>>>,
 		started_in: Option<ExecutionGeneration>,
 	}
 
@@ -1603,6 +1620,7 @@ mod tests {
 			Self {
 				spool: WorkerSpool::disabled(),
 				generation: 1,
+				pod_generation: Arc::new(Mutex::new(NonZeroU64::MIN)),
 				pod: pod.clone(),
 				files: Arc::new(Mutex::new(files.into())),
 				sent: Arc::default(),
@@ -1610,16 +1628,25 @@ mod tests {
 			}
 		}
 
-		/// The Worker that takes the Run over.
+		/// The Worker that takes the Run over on the same Pod incarnation.
 		fn next(&self) -> Self {
 			Self {
 				spool: self.spool.clone(),
 				generation: self.generation + 1,
+				pod_generation: self.pod_generation.clone(),
 				pod: self.pod.clone(),
 				files: self.files.clone(),
 				sent: self.sent.clone(),
 				started_in: self.started_in,
 			}
+		}
+
+		/// Simulate the Execution Pod being replaced (incarnation advances).
+		fn replace_pod(&self) -> NonZeroU64 {
+			let mut guard = self.pod_generation.lock().unwrap();
+			let next = guard.checked_add(1).unwrap();
+			*guard = next;
+			next
 		}
 
 		fn texts(&self) -> Vec<(String, String)> {
@@ -1637,53 +1664,51 @@ mod tests {
 			&self.spool
 		}
 		fn authority(&self) -> RunAuthority {
-			let SessionScope::Run(auth) = sample_lease(self.generation).scope else {
+			let SessionScope::Run(auth) = sample_lease(self.generation, 1).scope else {
 				unreachable!()
 			};
 			auth
 		}
 
-		async fn lease(
-			&self,
-			_: &mut OutsideTx,
-			generation: ExecutionGeneration,
-		) -> Result<PodLease> {
-			let auth = RunAuthority {
-				generation,
-				..self.authority()
-			};
+		async fn lease(&self, _: &mut OutsideTx, pod_generation: NonZeroU64) -> Result<PodLease> {
 			let end = Utc::now() + chrono::Duration::minutes(1);
-			Ok(crate::registry::pod_lease_at(SessionScope::Run(auth), end))
+			Ok(crate::registry::pod_lease_for(
+				SessionScope::Run(self.authority()),
+				pod_generation,
+				end,
+			))
 		}
 
 		async fn ensure(
 			&self,
 			outside: &mut OutsideTx,
 			runner: &crate::registry::Runner,
-		) -> Result<()> {
-			let own = self.authority().generation;
-			let lease = self.lease(outside, own).await?;
+		) -> Result<NonZeroU64> {
+			let pod_gen = *self.pod_generation.lock().unwrap();
+			let lease = self.lease(outside, pod_gen).await?;
 			let pod = runner.http.pod(&lease);
-			pod.ensure(outside, &runner.image, 4, None).await?;
-			Ok(())
+			pod.ensure(outside, &runner.image, 4, None, "test-tenant")
+				.await?;
+			Ok(pod_gen)
 		}
 
 		async fn egress(&self, _: &mut OutsideTx) -> Result<Option<EgressCredential>> {
 			Ok(None)
 		}
 
-		async fn sent_to(
-			&self,
-			_: &mut OutsideTx,
-			operation: Uuid,
-		) -> Result<Option<ExecutionGeneration>> {
+		async fn sent_to(&self, _: &mut OutsideTx, operation: Uuid) -> Result<Option<NonZeroU64>> {
 			let sent = *self.sent.lock().unwrap();
 			Ok(sent.filter(|(id, _)| *id == operation).map(|(_, at)| at))
 		}
 
-		async fn sending(&self, _: &mut OutsideTx, operation: Uuid) -> Result<()> {
-			self.pod.note(format!("sending {}", self.generation));
-			*self.sent.lock().unwrap() = Some((operation, self.authority().generation));
+		async fn sending(
+			&self,
+			_: &mut OutsideTx,
+			operation: Uuid,
+			pod_generation: NonZeroU64,
+		) -> Result<()> {
+			self.pod.note(format!("sending {}", pod_generation.get()));
+			*self.sent.lock().unwrap() = Some((operation, pod_generation));
 			Ok(())
 		}
 
@@ -1770,7 +1795,7 @@ mod tests {
 	const BEFORE: [(&str, &str); 2] = [("kept.txt", "kept"), ("old.txt", "old")];
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_command_that_ended_before_the_takeover_gives_its_result_and_files() {
+	async fn a_command_that_ended_before_the_takeover_gives_its_result_and_files_on_reused_pod() {
 		let pod = Pod::recording();
 		let (runner, _front, _upstream) = runner_of(&pod).await;
 		let first = Worker::first(&pod);
@@ -1784,211 +1809,118 @@ mod tests {
 		let second = first.next();
 		let result = command(&second, &runner, true).await.unwrap();
 		assert_eq!(stdout(&result), "ran on 1");
-		assert_eq!(pod.log(), ["ask 1"], "nothing ran again or ended the Pod");
+		assert_eq!(
+			pod.log(),
+			["ensure 1", "ask 1"],
+			"rebinds the reused Pod and fetches result without re-running"
+		);
 		let after = [("kept.txt", "kept"), ("made.txt", "made on 1")];
 		assert_eq!(second.texts(), owned(&after));
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_command_that_never_arrived_runs_once_after_the_old_pod_is_ended() {
+	async fn an_in_flight_command_interrupted_on_rebind_returns_outcome_unknown() {
 		let pod = Pod::recording();
 		let (runner, _front, _upstream) = runner_of(&pod).await;
 		let first = Worker::first(&pod);
 		crate::database::test_root(async |outside| {
-			first.ensure(outside, &runner).await.unwrap();
-			first.sending(outside, OPERATION).await.unwrap();
+			let pod_gen = first.ensure(outside, &runner).await.unwrap();
+			first.sending(outside, OPERATION, pod_gen).await.unwrap();
+		})
+		.await;
+		pod.journal.lock().unwrap().as_mut().unwrap().insert(
+			(1, OPERATION.to_string()),
+			json!({"operation_id": OPERATION, "status": "running"}),
+		);
+		pod.log();
+
+		let second = first.next();
+		let result = command(&second, &runner, true).await.unwrap();
+		assert_eq!(uncertain(&result).0, "command_outcome_unknown");
+		assert_eq!(pod.log(), ["ensure 1", "ask 1"]);
+		assert_eq!(second.texts(), owned(&BEFORE));
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_command_that_never_arrived_runs_once_after_attaching() {
+		let pod = Pod::recording();
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let first = Worker::first(&pod);
+		crate::database::test_root(async |outside| {
+			let pod_gen = first.ensure(outside, &runner).await.unwrap();
+			first.sending(outside, OPERATION, pod_gen).await.unwrap();
 		})
 		.await;
 		pod.log();
 
 		let second = first.next();
 		let result = command(&second, &runner, true).await.unwrap();
-		assert_eq!(stdout(&result), "ran on 2");
-		let order = ["ask 1", "ensure 2", "ask 1", "sending 2", "run 2"];
+		assert_eq!(stdout(&result), "ran on 1");
+		let order = ["ensure 1", "ask 1", "sending 1", "run 1"];
 		assert_eq!(pod.log(), order);
-		let after = [("kept.txt", "kept"), ("made.txt", "made on 2")];
+		let after = [("kept.txt", "kept"), ("made.txt", "made on 1")];
 		assert_eq!(second.texts(), owned(&after));
 
 		// The next Worker finds it where it ran.
 		let result = command(&second.next(), &runner, true).await.unwrap();
-		assert_eq!(stdout(&result), "ran on 2");
-		assert_eq!(pod.log(), ["ask 2"]);
+		assert_eq!(stdout(&result), "ran on 1");
+		assert_eq!(pod.log(), ["ensure 1", "ask 1"]);
 	}
 
 	#[rstest::rstest]
 	#[case::the_first_of_its_run(None)]
-	#[case::after_another_one(Some((Uuid::from_u128(8), ExecutionGeneration::FIRST)))]
+	#[case::after_another_one(Some((Uuid::from_u128(8), NonZeroU64::MIN)))]
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn a_command_that_was_never_sent_runs_without_asking_for_it(
-		#[case] kept: Option<(Uuid, ExecutionGeneration)>,
+		#[case] kept: Option<(Uuid, NonZeroU64)>,
 	) {
 		let pod = Pod::recording();
 		let (runner, _front, _upstream) = runner_of(&pod).await;
 		let worker = Worker::first(&pod).next();
 		*worker.sent.lock().unwrap() = kept;
 		let result = command(&worker, &runner, true).await.unwrap();
-		assert_eq!(stdout(&result), "ran on 2");
-		assert_eq!(pod.log(), ["ensure 2", "sending 2", "run 2"]);
-	}
-
-	/// A Worker of a former version. It ran the command and ended before it brought the files here.
-	/// It kept no note of where the command went.
-	async fn former_version(pod: &Arc<Pod>, runner: &crate::registry::Runner) -> Worker {
-		let mut worker = Worker::first(pod);
-		worker.started_in = None;
-		let files = worker.files.lock().unwrap().clone();
-		command(&worker, runner, false).await.unwrap();
-		*worker.files.lock().unwrap() = files;
-		*worker.sent.lock().unwrap() = None;
-		pod.log();
-		worker
-	}
-
-	/// Regression: without a note, the next Worker took it that the command had never been sent, and
-	/// ran it a second time.
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_command_of_a_former_version_gives_its_result_and_files() {
-		let pod = Pod::recording();
-		let (runner, _front, _upstream) = runner_of(&pod).await;
-		let second = former_version(&pod, &runner).await.next();
-		let result = command(&second, &runner, true).await.unwrap();
 		assert_eq!(stdout(&result), "ran on 1");
-		assert_eq!(pod.log(), ["ask 1"]);
-		let after = [("kept.txt", "kept"), ("made.txt", "made on 1")];
-		assert_eq!(second.texts(), owned(&after));
+		assert_eq!(pod.log(), ["ensure 1", "sending 1", "run 1"]);
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_command_of_a_former_version_whose_pod_is_gone_gives_its_result() {
+	async fn an_untracked_command_from_a_former_version_does_not_run_again() {
 		let pod = Pod::recording();
 		let (runner, _front, _upstream) = runner_of(&pod).await;
-		let second = former_version(&pod, &runner).await.next();
-		crate::database::test_root(async |outside| {
-			second.ensure(outside, &runner).await.unwrap();
-		})
-		.await;
-		pod.log();
-		let result = command(&second, &runner, true).await.unwrap();
-		let (code, quoted) = uncertain(&result);
-		assert_eq!(code, "command_files_lost");
-		assert!(quoted.contains("ran on 1"), "{quoted}");
-		assert_eq!(pod.log(), ["ask 1", "ensure 2"]);
-	}
-
-	/// Nobody can tell then whether it ran, also if the Runner has no record of it: a Pod before the
-	/// last one may have run it.
-	#[rstest::rstest]
-	#[case::no_record(2, Some(BTreeMap::new()), None, &["ask 1", "ensure 2", "ask 1"])]
-	#[case::no_journal(2, None, None, &["ask 1", "ensure 2", "ask 1"])]
-	#[case::noted_by_a_later_worker(3, Some(BTreeMap::new()), Some(2), &["ask 2", "ensure 3", "ask 2"])]
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_command_of_a_former_version_without_a_result_does_not_run_again(
-		#[case] generation: i64,
-		#[case] journal: Option<BTreeMap<(i64, String), Value>>,
-		#[case] noted: Option<i64>,
-		#[case] order: &[&str],
-	) {
-		let pod = Pod::recording();
-		let (runner, _front, _upstream) = runner_of(&pod).await;
-		let mut worker = former_version(&pod, &runner).await;
-		*pod.journal.lock().unwrap() = journal;
-		*worker.sent.lock().unwrap() =
-			noted.map(|at| (OPERATION, ExecutionGeneration::try_from(at).unwrap()));
-		while worker.generation < generation {
-			worker = worker.next();
-		}
-		let result = command(&worker, &runner, true).await.unwrap();
+		let mut worker = Worker::first(&pod);
+		worker.started_in = None;
+		let result = command(&worker.next(), &runner, true).await.unwrap();
 		assert_eq!(uncertain(&result).0, "command_outcome_unknown");
-		assert_eq!(pod.log(), order);
+		assert_eq!(pod.log(), ["ensure 1"]);
 		assert_eq!(worker.texts(), owned(&BEFORE));
 	}
 
-	/// The result on the first Pod is out of sight two takeovers later, and the command still does not
-	/// run again.
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_command_of_a_former_version_does_not_run_again_after_two_takeovers() {
-		let pod = Pod::recording();
-		let (runner, _front, _upstream) = runner_of(&pod).await;
-		let third = former_version(&pod, &runner).await.next().next();
-		let result = command(&third, &runner, true).await.unwrap();
-		assert_eq!(uncertain(&result).0, "command_outcome_unknown");
-		assert_eq!(pod.log(), ["ask 2", "ensure 3", "ask 2"]);
-		assert_eq!(third.texts(), owned(&BEFORE));
-	}
-
-	/// Regression: the server is updated before its Runner, and a former Runner refuses every question
-	/// about an ended generation. The refusal ended the call as an error, so every next Worker asked
-	/// the same in vain.
 	#[rstest::rstest]
-	#[case::of_a_former_worker(None)]
-	#[case::noted_by_its_worker(Some(1))]
+	#[case::pod_discarded(Err("pod_discarded"))]
+	#[case::stale_generation(Err("stale_generation"))]
+	#[case::command_conflict(Err("command_conflict"))]
+	#[case::interrupted(Ok("interrupted"))]
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_command_that_a_former_runner_tells_nothing_of_does_not_run_again(
-		#[case] noted: Option<i64>,
+	async fn a_command_on_a_replaced_pod_without_a_terminal_result_returns_outcome_unknown(
+		#[case] answer: Answer,
 	) {
 		let pod = Pod::recording();
-		*pod.is_former.lock().unwrap() = true;
 		let (runner, _front, _upstream) = runner_of(&pod).await;
-		let noted = noted.map(|at| ExecutionGeneration::try_from(at).unwrap());
-		let mut first = Worker::first(&pod);
-		first.started_in = noted;
-		*first.sent.lock().unwrap() = noted.map(|at| (OPERATION, at));
-		crate::database::test_root(async |outside| {
-			first.ensure(outside, &runner).await.unwrap();
-		})
-		.await;
-		pod.log();
-
+		let first = Worker::first(&pod);
+		*first.sent.lock().unwrap() = Some((OPERATION, NonZeroU64::MIN));
 		let second = first.next();
+		second.replace_pod();
+		pod.next_answers.lock().unwrap().push_back(answer);
 		let result = command(&second, &runner, true).await.unwrap();
 		assert_eq!(uncertain(&result).0, "command_outcome_unknown");
-		assert_eq!(pod.log(), ["ask 1", "ensure 2", "ask 1"]);
-		assert_eq!(second.texts(), owned(&BEFORE));
-	}
-
-	/// Regression: this ended the call as an error too. The Pod of this Worker is there before the
-	/// Agent reads that nobody knows the outcome, so the command runs in no other Pod any more.
-	#[rstest::rstest]
-	#[case::before_the_next_pod(
-		&[Ok("running"), Err("stale_generation")],
-		&["ask 1", "ask 1", "ensure 2"],
-	)]
-	#[case::untraceable_before_the_next_pod(
-		&[Ok("running"), Err("command_conflict")],
-		&["ask 1", "ask 1", "ensure 2"],
-	)]
-	#[case::after_the_next_pod(
-		&[Err("command_not_found"), Ok("running"), Err("stale_generation")],
-		&["ask 1", "ensure 2", "ask 1", "ask 1"],
-	)]
-	#[case::untraceable_after_the_next_pod(
-		&[Err("command_not_found"), Ok("running"), Err("command_conflict")],
-		&["ask 1", "ensure 2", "ask 1", "ask 1"],
-	)]
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_command_that_is_lost_while_a_later_worker_waits_for_it_does_not_run_again(
-		#[case] answers: &[Answer],
-		#[case] order: &[&str],
-	) {
-		let pod = Pod::recording();
-		let (runner, _front, _upstream) = runner_of(&pod).await;
-		let second = Worker::first(&pod).next();
-		*second.sent.lock().unwrap() =
-			Some((OPERATION, before(second.authority().generation).unwrap()));
-		pod.next_answers.lock().unwrap().extend(answers);
-		let result = command(&second, &runner, true).await.unwrap();
-		assert_eq!(uncertain(&result).0, "command_outcome_unknown");
-		assert_eq!(pod.log(), order);
+		assert_eq!(pod.log(), ["ensure 2", "ask 1"]);
 		assert_eq!(second.texts(), owned(&BEFORE));
 	}
 
 	/// The Worker after it settles the command then, and this one has nothing to say about it.
 	#[rstest::rstest]
-	#[case::after_its_pod_is_there(
-		&[Err("command_not_found"), Err("stale_generation")],
-		&["ask 2", "ensure 2", "ask 2"],
-	)]
-	#[case::while_it_waits(&[Ok("running"), Err("stale_generation")], &["ask 2", "ask 2"])]
+	#[case::after_attaching(&[Err("stale_generation")], &["ensure 1", "ask 1"])]
+	#[case::while_it_waits(&[Ok("running"), Err("stale_generation")], &["ensure 1", "ask 1", "ask 1"])]
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn a_worker_that_is_itself_replaced_does_not_call_the_outcome_unknown(
 		#[case] answers: &[Answer],
@@ -1997,7 +1929,7 @@ mod tests {
 		let pod = Pod::recording();
 		let (runner, _front, _upstream) = runner_of(&pod).await;
 		let second = Worker::first(&pod).next();
-		*second.sent.lock().unwrap() = Some((OPERATION, second.authority().generation));
+		*second.sent.lock().unwrap() = Some((OPERATION, NonZeroU64::MIN));
 		pod.next_answers.lock().unwrap().extend(answers);
 		let error = command(&second, &runner, true).await.unwrap_err();
 		let refusal = refused_with(&error);
@@ -2019,12 +1951,12 @@ mod tests {
 		let second = first.next();
 		let result = command(&second, &runner, true).await.unwrap();
 		assert_eq!(uncertain(&result).0, "command_outcome_unknown");
-		assert_eq!(pod.log(), ["ask 1", "ensure 2", "ask 1"]);
+		assert_eq!(pod.log(), ["ensure 1", "ask 1"]);
 		assert_eq!(second.texts(), owned(&BEFORE));
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_command_whose_pod_is_gone_says_that_its_files_are_lost() {
+	async fn a_command_whose_pod_was_replaced_says_that_its_files_are_lost() {
 		let pod = Pod::recording();
 		let (runner, _front, _upstream) = runner_of(&pod).await;
 		let first = Worker::first(&pod);
@@ -2032,17 +1964,14 @@ mod tests {
 		command(&first, &runner, false).await.unwrap();
 		*first.files.lock().unwrap() = files;
 		let second = first.next();
-		crate::database::test_root(async |outside| {
-			second.ensure(outside, &runner).await.unwrap();
-		})
-		.await;
+		second.replace_pod();
 		pod.log();
 
 		let result = command(&second, &runner, true).await.unwrap();
 		let (code, quoted) = uncertain(&result);
 		assert_eq!(code, "command_files_lost");
 		assert!(quoted.contains("ran on 1"), "{quoted}");
-		assert_eq!(pod.log(), ["ask 1", "ensure 2"]);
+		assert_eq!(pod.log(), ["ensure 2", "ask 1"]);
 		assert_eq!(second.texts(), owned(&BEFORE));
 	}
 
@@ -2071,7 +2000,7 @@ mod tests {
 		let (code, quoted) = uncertain(&result);
 		assert_eq!(code, "command_files_lost");
 		assert!(quoted.contains("ran on 1"), "{quoted}");
-		assert_eq!(pod.log(), ["ask 1", "ensure 2"]);
+		assert_eq!(pod.log(), ["ensure 1", "ask 1"]);
 		assert_eq!(second.texts(), owned(&BEFORE));
 	}
 
@@ -2095,16 +2024,16 @@ mod tests {
 		pod.files.lock().unwrap().clone_from(&there);
 		crate::database::test_root(async |outside| {
 			let known = inventory(&worker, outside).await.unwrap();
-			let generation = worker.authority().generation;
+			let pod_gen = NonZeroU64::MIN;
 			let other = worker.spool.try_create("other", 1, "test").unwrap();
 			let before = worker.texts();
-			let error=sync_from_pod(&worker, outside, &runner, generation, &known).await.unwrap_err();
+			let error=sync_from_pod(&worker, outside, &runner, pod_gen, &known).await.unwrap_err();
 assert!(matches!(&error,SyncError::Other(Error::Unavailable(reason)) if reason.contains("worker_spool")),"{error:?}");
 			assert_eq!(worker.texts(), before);
 			assert_eq!(worker.spool.snapshot().used_bytes, 1);
 			assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 			drop(other);
-			sync_from_pod(&worker, outside, &runner, generation, &known)
+			sync_from_pod(&worker, outside, &runner, pod_gen, &known)
 				.await
 				.unwrap();
 		})
@@ -2139,7 +2068,7 @@ assert!(matches!(&error,SyncError::Other(Error::Unavailable(reason)) if reason.c
 
 		// The Worker ended before it kept that answer.
 		let result = command_in(&first.next(), &runner, Some("/etc"), true).await;
-		let order = ["ask 1", "ensure 2", "ask 1", "sending 2", "refuse 2"];
+		let order = ["ensure 1", "ask 1", "sending 1", "refuse 1"];
 		assert_eq!(pod.log(), order);
 		refused(result);
 	}
@@ -2273,7 +2202,9 @@ assert!(matches!(&error,SyncError::Other(Error::Unavailable(reason)) if reason.c
 					.await
 					.unwrap();
 			}
-			let known = sync_to_pod(&host, outside, &runner).await.unwrap();
+			let known = sync_to_pod(&host, outside, &runner, NonZeroU64::MIN)
+				.await
+				.unwrap();
 			assert_eq!(known.len(), before.len());
 			{
 				let mut files = pod.files.lock().unwrap();
@@ -2284,7 +2215,7 @@ assert!(matches!(&error,SyncError::Other(Error::Unavailable(reason)) if reason.c
 				files.insert("new.txt".into(), moved);
 				files.insert("z.txt".into(), b"changed".to_vec());
 			}
-			sync_from_pod(&host, outside, &runner, auth.generation, &known)
+			sync_from_pod(&host, outside, &runner, NonZeroU64::MIN, &known)
 				.await
 				.unwrap();
 			let left: Vec<_> = host
@@ -2324,8 +2255,8 @@ assert!(matches!(&error,SyncError::Other(Error::Unavailable(reason)) if reason.c
 					.await
 					.unwrap();
 			}
-			*pod.live.lock().unwrap() = auth.generation.get();
-			sync_to_pod(&host, outside, &runner).await.unwrap();
+			*pod.live.lock().unwrap() = 1;
+			sync_to_pod(&host, outside, &runner, NonZeroU64::MIN).await.unwrap();
 			let there = pod.files.lock().unwrap().clone();
 
 			let size = MAX_SYNC_FILE_BYTES + 1;
@@ -2383,9 +2314,11 @@ assert!(matches!(&error,SyncError::Other(Error::Unavailable(reason)) if reason.c
 			let auth = run_at_work(&store, outside, ws, person).await;
 			let host = host_of(&store, auth);
 			assert_eq!(host.sent_to(outside, OPERATION).await.unwrap(), None);
-			host.sending(outside, OPERATION).await.unwrap();
+			host.sending(outside, OPERATION, NonZeroU64::MIN)
+				.await
+				.unwrap();
 			let sent = host.sent_to(outside, OPERATION).await.unwrap();
-			assert_eq!(sent, Some(auth.generation));
+			assert_eq!(sent, Some(NonZeroU64::MIN));
 			let other = host.sent_to(outside, Uuid::from_u128(8)).await.unwrap();
 			assert_eq!(other, None);
 			let kept: Option<Value> = store
@@ -2394,15 +2327,18 @@ assert!(matches!(&error,SyncError::Other(Error::Unavailable(reason)) if reason.c
 				})
 				.await
 				.unwrap();
-			let expected = json!({"id": OPERATION, "generation": auth.generation});
+			let expected = json!({"id": OPERATION, "pod_generation": 1});
 			assert_eq!(kept, Some(expected));
 
 			// A Worker that lost the Run records nothing, and gets no lease of any Pod.
 			let generation = auth.generation.next().unwrap();
 			let stranger = host_of(&store, RunAuthority { generation, ..auth });
-			stranger.sending(outside, OPERATION).await.unwrap_err();
 			stranger
-				.lease(outside, auth.generation)
+				.sending(outside, OPERATION, NonZeroU64::MIN)
+				.await
+				.unwrap_err();
+			stranger
+				.lease(outside, NonZeroU64::MIN)
 				.await
 				.err()
 				.unwrap();
@@ -2439,13 +2375,14 @@ assert!(matches!(&error,SyncError::Other(Error::Unavailable(reason)) if reason.c
 				.await
 				.expect("a look at the volume waited for the lock")
 				.unwrap();
-			let known = tokio::time::timeout(limit, sync_to_pod(&host, outside, &runner))
-				.await
-				.expect("a sync to the Pod waited for the lock")
-				.unwrap();
+			let known =
+				tokio::time::timeout(limit, sync_to_pod(&host, outside, &runner, NonZeroU64::MIN))
+					.await
+					.expect("a sync to the Pod waited for the lock")
+					.unwrap();
 			assert!(pod.files.lock().unwrap().contains_key("mine.txt"));
 			*pod.files.lock().unwrap() = many("made");
-			let back = sync_from_pod(&host, outside, &runner, auth.generation, &known);
+			let back = sync_from_pod(&host, outside, &runner, NonZeroU64::MIN, &known);
 			tokio::time::timeout(limit, back)
 				.await
 				.expect("a sync from the Pod waited for the lock")
@@ -2472,7 +2409,7 @@ assert!(matches!(&error,SyncError::Other(Error::Unavailable(reason)) if reason.c
 			let nothing = Inventory::new();
 			*pod.files.lock().unwrap() = many("made");
 			store.volume_checks.store(0, Relaxed);
-			sync_from_pod(&host, outside, &runner, auth.generation, &nothing)
+			sync_from_pod(&host, outside, &runner, NonZeroU64::MIN, &nothing)
 				.await
 				.unwrap();
 			assert_eq!(store.volume_checks.load(Relaxed), 2);
@@ -2485,7 +2422,7 @@ assert!(matches!(&error,SyncError::Other(Error::Unavailable(reason)) if reason.c
 			std::os::unix::fs::symlink(elsewhere.path(), root.join("link")).unwrap();
 			for path in ["link/file", "../file"] {
 				*pod.files.lock().unwrap() = [(path.to_owned(), b"escape".to_vec())].into();
-				sync_from_pod(&host, outside, &runner, auth.generation, &nothing)
+				sync_from_pod(&host, outside, &runner, NonZeroU64::MIN, &nothing)
 					.await
 					.unwrap_err();
 			}

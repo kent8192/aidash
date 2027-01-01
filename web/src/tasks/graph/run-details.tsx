@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   Bell,
+  Box,
   Cpu,
   FileText,
   ListTodo,
@@ -164,6 +165,7 @@ const RunControls = ({ node, story, words }: RunProps) => {
           id: run.id,
           role: run.role_kind,
           name: words.name(alone(node)),
+          paused: run.paused_at !== null,
         }}
         // The address waits for the new Run, which nothing here knows yet.
         redone={(run_id) =>
@@ -298,6 +300,7 @@ type Kind = {
     | "kindRead"
     | "kindPlan"
     | "kindNotice"
+    | "kindExecutionPod"
     | "kindMessage";
 };
 const message: Kind = {
@@ -330,6 +333,11 @@ const kinds: Record<
     name: "kindPlan",
   },
   notice_delivered: { icon: Bell, tint: "text-warning", name: "kindNotice" },
+  execution_pod: {
+    icon: Box,
+    tint: "text-muted-foreground",
+    name: "kindExecutionPod",
+  },
 };
 const kindOf = (entry: ThreadEntry): Kind => {
   switch (entry.of) {

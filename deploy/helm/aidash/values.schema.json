@@ -144,9 +144,40 @@
     "execution": {
       "type": "object",
       "properties": {
+        "runtime": {
+          "enum": ["gvisor", "micro_vm"],
+          "default": "gvisor"
+        },
+        "accelerators": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "required": ["resource", "count"],
+            "additionalProperties": false,
+            "properties": {
+              "resource": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        },
         "pods": {
           "type": "object",
           "properties": {
+            "idleSeconds": {
+              "description": "Idle Execution Pod grace period in seconds (0..=86400).",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400,
+              "default": 300
+            },
             "storageProfile": {
               "enum": ["auto", "local", "network"],
               "default": "auto"

@@ -901,6 +901,12 @@ impl KubeTransport for Cluster {
 			pod.metadata.finalizers = serde_json::from_value(finalizers)?;
 			if pod.finalizers().is_empty() && pod.metadata.deletion_timestamp.is_some() {
 				let removed = pods.remove(name).unwrap();
+				if let Some(successor) = self.replace_on_delete.lock().unwrap().take() {
+					let mut replacement = ready(removed.clone());
+					replacement.metadata.uid = Some(successor);
+					replacement.metadata.deletion_timestamp = None;
+					pods.insert(name.into(), replacement);
+				}
 				drop(pods);
 				self.gc_owned_claims(removed.metadata.uid.as_deref().unwrap());
 				return Ok(removed);

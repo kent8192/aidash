@@ -126,6 +126,7 @@ impl WorkspaceState {
 		crate::egress::revoke_stale(&mut state.grants, run, now);
 		state.grants.push(EgressGrant::issue(run, &auth, now)?);
 		state.released_waits.remove(&id);
+		state.pod_leaves.remove(&id);
 		self.keep_engine(auth)?;
 		Ok(auth)
 	}
@@ -146,6 +147,9 @@ impl WorkspaceState {
 			.ok_or_else(|| missing("Run"))?;
 		run.renew_lease(&auth, lease, now)
 			.map_err(aidash_domain::Error::from)?;
+		if run.paused_at.is_some() {
+			return Ok(Stall::Pause);
+		}
 		self.detect_stall(auth.task_id, auth.run_id, now)
 	}
 
@@ -204,7 +208,7 @@ impl WorkspaceState {
 				state.cleanup(id, now);
 				self.advance(task, now)?;
 			}
-			Stall::None => {}
+			Stall::None | Stall::Pause => {}
 		}
 		Ok(stall)
 	}
@@ -221,6 +225,22 @@ impl WorkspaceState {
 		state.cleanup(auth.run_id, now);
 		if ended {
 			self.advance(auth.task_id, now)?
+		}
+		Ok(())
+	}
+
+	/// Record the Execution Pod state transition (`Idle` or `Release`) to commit in the same
+	/// transaction as the Run's lease release so no crash or stop signal can separate them.
+	pub fn note_pod_leave(&mut self, auth: RunAuthority, leave: PodLeave) -> Result<()> {
+		let state = self.task_mut(auth.task_id)?;
+		let run = state.run(auth.run_id)?;
+		if run.execution_generation != auth.generation {
+			return Err(aidash_domain::Error::from(RunRefusal::Superseded).into());
+		}
+		if !run.phase.has_ended() {
+			state
+				.pod_leaves
+				.insert(auth.run_id, (auth.generation, leave));
 		}
 		Ok(())
 	}
@@ -260,6 +280,20 @@ impl WorkspaceState {
 			.runs
 			.get_mut(&auth.run_id)
 			.ok_or_else(|| missing("Run"))?;
+		if cause == Interrupt::Paused {
+			let _ = run.pause(now);
+			run.leave(&auth, Leave::Yield, now)
+				.map_err(aidash_domain::Error::from)?;
+			state.cleanup(auth.run_id, now);
+			state.pod_leaves.insert(
+				auth.run_id,
+				(
+					auth.generation,
+					PodLeave::Release(aidash_domain::PodReason::Paused),
+				),
+			);
+			return Ok(());
+		}
 		run.stop();
 		state.cleanup(auth.run_id, now);
 		state.resolve_peer_waits(now)

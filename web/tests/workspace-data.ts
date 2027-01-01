@@ -237,6 +237,7 @@ export const run = (given: Partial<TaskRun> = {}): TaskRun => ({
   lease_expires_at: minutes(1),
   last_progress_at: minutes(-1),
   stall_warned_at: null,
+  paused_at: null,
   scratch_checkpoint_id: null,
   scratch_gap_detected: false,
   ...given,

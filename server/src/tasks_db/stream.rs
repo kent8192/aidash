@@ -78,6 +78,11 @@ impl Event {
 	}
 }
 
+pub(crate) async fn number_activity(tx: &mut Tx, workspace: Uuid, activity_id: Uuid) -> Result<()> {
+	try_lock(tx).await?;
+	Event::Activity(activity_id).number(tx, workspace).await
+}
+
 pub(crate) async fn publish(
 	tx: &mut Tx,
 	before: &WorkspaceState,

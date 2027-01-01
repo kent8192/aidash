@@ -567,12 +567,21 @@ impl Bound {
 	/// Stop a preview, or refuse one that has not started: its start may still
 	/// be on the way.
 	async fn stop_preview(&self, id: &str) -> Reply<CommandResult> {
+		// Read both space state and command record atomically under `journal_lock`
+		// (the Pod lock) so `stop_preview` can never combine a stale `suspend_pending=false`
+		// with an unconfirmed `interrupted` record written mid-suspend (M2-2, M3-2).
 		let path = self.scope.command_file(operation(id)?)?;
 		let record = {
 			let _lock = self.scope.journal_lock.lock().await;
-			match load(&path)? {
+			let space = load(&self.scope.space_file(&self.pod))?;
+			let record = match load(&path)? {
 				Some(record) => record,
 				None => {
+					if space.as_ref().is_some_and(|space| {
+						space["suspend_pending"] == true || space["unconfirmed_stop"] == true
+					}) {
+						return Err(unavailable());
+					}
 					if load(&path.with_extension("expired"))?.is_some() {
 						return Err(failure(Code::CommandNotFound));
 					}
@@ -586,7 +595,22 @@ impl Bound {
 					store(&path, &refused)?;
 					refused
 				}
+			};
+			if record["kind"] == "preview" && record["status"] == "interrupted" {
+				if record["pod_stop_confirmed"] == true {
+					return self.reply(&json!({
+						"operation_id": id,
+						"status": "stopped",
+					}));
+				}
+				return Err(unavailable());
 			}
+			if space.as_ref().is_some_and(|space| {
+				space["suspend_pending"] == true || space["unconfirmed_stop"] == true
+			}) {
+				return Err(unavailable());
+			}
+			record
 		};
 		if record["kind"] == "preview" && record["status"] == "refused" {
 			return self.reply(&json!({
@@ -981,7 +1005,10 @@ impl GuestControl for Controller {
 		task: Uuid,
 		call: TaskRequest<OperationRequest>,
 	) -> Reply<CommandResult> {
-		let (at, request) = self.bind(task, call, Gate::Placement).await?;
+		// Use Gate::Journal so a preview stopped by completed suspension or a
+		// replaced generation returns its settled journal proof without letting
+		// expired leases or in-flight suspend_pending confirm termination (M2-2).
+		let (at, request) = self.bind(task, call, Gate::Journal).await?;
 		let lock = self.session_lock(at.allocation.clone())?;
 		let _serial = lock.lock().await;
 		at.stop_preview(&request.operation_id).await

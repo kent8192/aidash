@@ -727,7 +727,35 @@ class ChartsTest(unittest.TestCase):
             'endpoint': 'https://runner.default.workload.aidash.internal:8949',
             'image': runner_profile['runner']['image'],
             'runtime_class': select(objects, 'RuntimeClass', '')['metadata']['name'],
-            'namespace': select(objects, 'Namespace', '-sandbox')['metadata']['name']})
+            'namespace': select(objects, 'Namespace', '-sandbox')['metadata']['name'],
+            'runtime': 'gvisor',
+            'accelerators': []})
+        self.assertEqual(runner_profile['runner']['default_runtime'], 'gvisor')
+        for role in ('server', 'worker'):
+            self.assertEqual(self.container_env(objects, '-aidash-' + role)['AIDASH_EXECUTION_POD_IDLE_SECONDS'], '300')
+        # Zero idle grace, micro_vm runtime, and accelerator requests pass through cleanly.
+        tuned_execution = dict(
+            execution,
+            runtime='micro_vm',
+            accelerators=[{'resource': 'nvidia.com/gpu', 'count': 1}],
+            pods={'idleSeconds': 0},
+        )
+        tuned = render(self.aidash, dict(values, execution=tuned_execution))
+        tuned_profile = json.loads(self.mounted(tuned, 'server', 'AIDASH_CAPABILITY_PROFILE'))
+        self.assertEqual(tuned_profile['runner']['runtime'], 'micro_vm')
+        self.assertEqual(tuned_profile['runner']['accelerators'], [{'resource': 'nvidia.com/gpu', 'count': 1}])
+        tuned_runner_profile = json.loads(select(tuned, 'ConfigMap', '-execution-profile')['data']['profile.json'])
+        self.assertEqual(tuned_runner_profile['runner']['default_runtime'], 'micro_vm')
+        for role in ('server', 'worker'):
+            self.assertEqual(self.container_env(tuned, '-aidash-' + role)['AIDASH_EXECUTION_POD_IDLE_SECONDS'], '0')
+        for invalid_execution in (
+            dict(execution, pods={'idleSeconds': -1}),
+            dict(execution, pods={'idleSeconds': 86401}),
+            dict(execution, runtime='kata'),
+            dict(execution, accelerators=[{'resource': 'gpu', 'count': 1}]),
+        ):
+            with self.subTest(invalid_execution=invalid_execution), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(values, execution=invalid_execution))
         # The operation limit never exceeds the maximum time limit.
         short = render(self.aidash, dict(values, execution=dict(execution, limits={'maximum_seconds': 30})))
         profile = json.loads(self.mounted(short, 'server', 'AIDASH_CAPABILITY_PROFILE'))

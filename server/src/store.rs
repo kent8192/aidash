@@ -2,6 +2,7 @@ mod configurator;
 pub(crate) use configurator::lent_key_name;
 pub(crate) mod demand;
 mod directory;
+pub(crate) mod execution_pods;
 pub(crate) mod registry;
 mod retention;
 pub(crate) mod tenants;
@@ -83,6 +84,10 @@ pub struct Store {
 	pub(crate) receipt_keys: crate::tasks::ReceiptKeys,
 	/// A Workspace never moves to another Tenant, so an answer stays true.
 	tenants: Arc<Mutex<HashMap<WorkspaceId, TenantId>>>,
+	/// Wakes the server's Execution Pod release loop when a Pod enters `releasing` or pressure hits.
+	pub(crate) pod_wakeup: Arc<tokio::sync::Notify>,
+	/// Set when `ensure` sees `unschedulable` or `volume_unprovisionable`, prompting early idle release.
+	pub(crate) pod_pressure: Arc<std::sync::atomic::AtomicBool>,
 }
 /// How this deployment is offered decides who may sign in to an External Agent.
 pub(crate) fn offering() -> Offering {
@@ -149,7 +154,20 @@ impl Store {
 			identity: Default::default(),
 			receipt_keys: Default::default(),
 			tenants: Default::default(),
+			pod_wakeup: Arc::new(tokio::sync::Notify::new()),
+			pod_pressure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		}
+	}
+
+	pub(crate) fn note_pod_pressure(&self) {
+		self.pod_pressure
+			.store(true, std::sync::atomic::Ordering::Release);
+		self.pod_wakeup.notify_one();
+	}
+
+	pub(crate) fn take_pod_pressure(&self) -> bool {
+		self.pod_pressure
+			.swap(false, std::sync::atomic::Ordering::AcqRel)
 	}
 	/// The scope of a Workspace, for a caller that was given only its id. It says nothing about who
 	/// may enter.
@@ -551,7 +569,7 @@ impl Store {
 			.atomic_with(outside, &scope, async move |tx| {
 				protect_write(tx, tenant, workspace, write, self.limits.is_some()).await?;
 				let loaded = tasks_db::Conversations::Loaded;
-				let (mut state, metadata) =
+				let (mut state, mut metadata) =
 					Box::pin(load_scope(tx, workspace, write.task(), loaded)).await?;
 				let now = clock(tx).await?;
 				let mut before = state.clone();
@@ -563,6 +581,13 @@ impl Store {
 					runner.pin_images(&before, &mut state)?;
 				}
 				state.note_phase_changes(&before, now);
+				let pod_leave_releasing = crate::store::execution_pods::prepare_pod_leaves(
+					tx,
+					&mut state,
+					&mut metadata.tasks,
+					now,
+				)
+				.await?;
 				if let Some(limits) = &self.limits {
 					if let Some(id) = write.task() {
 						let acquired = state.task(id)?.runs.values().any(|r| {
@@ -587,10 +612,15 @@ impl Store {
 				} else {
 					Box::pin(save(tx, &before, &state, metadata, now)).await?;
 				}
-				Ok(Some((output, Box::new((before, state)), now)))
+				Ok(Some((
+					output,
+					Box::new((before, state)),
+					now,
+					pod_leave_releasing,
+				)))
 			})
 			.await?;
-		let Some((output, committed, now)) = result else {
+		let Some((output, committed, now, pod_leave_releasing)) = result else {
 			return Ok(None);
 		};
 		let (before, state) = &*committed;
@@ -602,7 +632,19 @@ impl Store {
 				None
 			});
 		let changes = tasks_db::signals::Changes::between(before, state, now);
+		let wake_pods = pod_leave_releasing
+			|| state.tasks.iter().any(|(task_id, task)| {
+				let old_task = before.tasks.get(task_id);
+				task.runs.iter().any(|(run_id, run)| {
+					let old_run = old_task.and_then(|t| t.runs.get(run_id));
+					(run.phase.has_ended() && old_run.is_some_and(|p| !p.phase.has_ended()))
+						|| old_run.is_some_and(|p| p.paused_at != run.paused_at)
+				})
+			});
 		drop(committed);
+		if wake_pods {
+			self.pod_wakeup.notify_one();
+		}
 		if let Some(counted) = counted {
 			counted.record();
 		}
@@ -745,10 +787,12 @@ impl Store {
 				let run = tasks_db::run_from_row(&row)?;
 				state.task_mut(auth.task_id)?.runs.insert(run.id, run);
 				let now = clock(tx).await?;
-				if state.admit(auth, now)?.stall(now) != Stall::None {
-					return Ok(false);
+				let admitted = state.admit(auth, now)?;
+				let paused = admitted.paused_at.is_some();
+				if !paused && admitted.stall(now) != Stall::None {
+					return Ok(None);
 				}
-				state.heartbeat(auth, lease, now)?;
+				let outcome = state.heartbeat(auth, lease, now)?;
 				let end = state.task(auth.task_id)?.run(auth.run_id)?.lease_expires_at;
 				let changed = TaskRuns::objects()
 					.filter(TaskRuns::field_workspace_id().eq(ws.get()))
@@ -760,11 +804,11 @@ impl Store {
 				if changed != 1 {
 					return Err(Error::Conflict("Run lease changed".into()));
 				}
-				Ok(true)
+				Ok(Some(outcome))
 			})
 			.await?;
-		if renewed {
-			return Ok(Stall::None);
+		if let Some(outcome) = renewed {
+			return Ok(outcome);
 		}
 		control
 			.transact_task(outside, ws, auth.task_id, move |state, now| {

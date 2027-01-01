@@ -48,6 +48,7 @@ fn reuse_across_execution_generations_keeps_pod_generation_and_replaces_after_re
 	let gen1 = run.authority();
 	let mut pod = RunPod::start(gen1, IMAGE_A.into(), RuntimeKind::Gvisor, T0);
 	assert_eq!(pod.pod_generation.get(), 1);
+	assert_eq!(pod.bound_execution_generation, None);
 	assert_eq!(pod.state, RunPodState::Starting);
 	assert_eq!(pod.replacements, 0);
 
@@ -68,6 +69,7 @@ fn reuse_across_execution_generations_keeps_pod_generation_and_replaces_after_re
 	)
 	.unwrap();
 	assert_eq!(pod.state, RunPodState::Running);
+	assert_eq!(pod.bound_execution_generation, Some(gen1.generation));
 	assert_eq!(pod.pod_uid.as_deref(), Some("uid-1"));
 	assert_eq!(pod.node.as_deref(), Some("node-a"));
 	assert_eq!(pod.reason, PodReason::Created);
@@ -95,6 +97,8 @@ fn reuse_across_execution_generations_keeps_pod_generation_and_replaces_after_re
 	);
 	assert_eq!(pod.pod_generation.get(), 1);
 	assert_eq!(pod.execution_generation, gen2.generation);
+	// Confirmed Runner binding remains gen1 until attached() confirms gen2 (H3-1).
+	assert_eq!(pod.bound_execution_generation, Some(gen1.generation));
 	assert_eq!(pod.state, RunPodState::Starting);
 	assert_eq!(pod.idle_since, None);
 	assert_eq!(pod.release_at, None);
@@ -122,6 +126,7 @@ fn reuse_across_execution_generations_keeps_pod_generation_and_replaces_after_re
 	)
 	.unwrap();
 	assert_eq!(pod.state, RunPodState::Running);
+	assert_eq!(pod.bound_execution_generation, Some(gen2.generation));
 	assert_eq!(pod.reason, PodReason::Reused);
 
 	// Runner reports pod_discarded during ensure -> replace bumps pod_generation once.
@@ -134,11 +139,60 @@ fn reuse_across_execution_generations_keeps_pod_generation_and_replaces_after_re
 		)
 		.unwrap();
 	assert_eq!(next_pod_gen.get(), 2);
+	assert_eq!(pod.bound_execution_generation, None);
 	assert_eq!(pod.replacements, 1);
 	assert_eq!(pod.pod_uid, None);
 	assert_eq!(pod.node, None);
 	assert_eq!(pod.state, RunPodState::Starting);
 	assert_eq!(pod.reason, PodReason::TerminationUnconfirmed);
+
+	// M5-1: A Starting replacement whose reason came from the previous incarnation's
+	// TerminationUnconfirmed must NOT leak that old reason into its own PodLost -> Gone.
+	let mut replaced = pod.clone();
+	replaced
+		.retired(
+			&gen2,
+			replaced.pod_generation,
+			NonZeroU64::new(1).unwrap(),
+			at(22),
+		)
+		.unwrap();
+	replaced.release(PodReason::PodLost, at(23));
+	assert_eq!(replaced.state, RunPodState::Releasing);
+	assert_eq!(replaced.reason, PodReason::PodLost);
+	replaced.gone(PodReason::PodLost, at(24)).unwrap();
+	assert_eq!(replaced.state, RunPodState::Gone);
+	assert_eq!(replaced.reason, PodReason::PodLost);
+
+	// Direct Starting -> Gone(PodLost) also uses the new incarnation's PodLost.
+	let mut direct_lost = pod.clone();
+	direct_lost
+		.retired(
+			&gen2,
+			direct_lost.pod_generation,
+			NonZeroU64::new(1).unwrap(),
+			at(22),
+		)
+		.unwrap();
+	direct_lost.gone(PodReason::PodLost, at(23)).unwrap();
+	assert_eq!(direct_lost.reason, PodReason::PodLost);
+
+	// M4-1: Once already Releasing(OutOfMemory), stale PodLost in release() or gone()
+	// preserves OutOfMemory.
+	let mut oom_pod = pod.clone();
+	oom_pod
+		.retired(
+			&gen2,
+			oom_pod.pod_generation,
+			NonZeroU64::new(1).unwrap(),
+			at(22),
+		)
+		.unwrap();
+	oom_pod.release(PodReason::OutOfMemory, at(23));
+	oom_pod.release(PodReason::PodLost, at(24));
+	assert_eq!(oom_pod.reason, PodReason::OutOfMemory);
+	oom_pod.gone(PodReason::PodLost, at(25)).unwrap();
+	assert_eq!(oom_pod.reason, PodReason::OutOfMemory);
 
 	// Releasing -> attach while release is in flight creates pod_generation 3 and retires 2.
 	pod.release(PodReason::ResourcePressure, at(25));
@@ -158,9 +212,21 @@ fn reuse_across_execution_generations_keeps_pod_generation_and_replaces_after_re
 	assert_eq!(pod.pod_generation.get(), 3);
 	assert_eq!(pod.replacements, 2);
 
+	// Gone refuses while retire_through is still pending (H3-2).
+	assert!(pod.gone(PodReason::OutOfMemory, at(29)).is_err());
+	assert_eq!(pod.state, RunPodState::Starting);
+	pod.retired(
+		&gen3,
+		pod.pod_generation,
+		NonZeroU64::new(2).unwrap(),
+		at(29),
+	)
+	.unwrap();
+
 	// Gone -> attach creates pod_generation 4 with no retire_through needed.
-	pod.gone(PodReason::OutOfMemory, at(30));
+	pod.gone(PodReason::OutOfMemory, at(30)).unwrap();
 	assert_eq!(pod.state, RunPodState::Gone);
+	assert_eq!(pod.bound_execution_generation, None);
 	assert_eq!(pod.pod_uid, None);
 	assert_eq!(pod.node, None);
 	assert_eq!(
@@ -281,7 +347,7 @@ fn is_due_covers_idle_expiry_ended_run_pause_releasing_and_crashed_worker() {
 	);
 
 	// Gone is never due.
-	pod.gone(PodReason::ImageRevoked, at(27));
+	pod.gone(PodReason::ImageRevoked, at(27)).unwrap();
 	assert_eq!(pod.is_due(&run, GRACE, at(999)), None);
 }
 

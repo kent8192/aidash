@@ -62,6 +62,7 @@ resources! {
 	Tasks = 400 => "tasks",
 	TaskGoalRevisions = 410 => "task_goal_revisions",
 	TaskRuns = 420 => "task_runs",
+	ExecutionPods = 425 => "execution_pods",
 	TaskSpecialists = 430 => "task_specialists",
 	TaskHelpRequests = 440 => "task_help_requests",
 	ScriptCalls = 450 => "script_calls",

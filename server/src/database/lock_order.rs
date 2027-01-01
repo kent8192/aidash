@@ -129,6 +129,7 @@ entities!(Identities => "id", OidcExchanges => "id", Tenants => "id", Workspaces
     ExternalOperations => "id", RunActivities => "id", RunPhaseTransitions => "id", TenantAgents => "id",
     TenantPlugins => "id", Uploads => "id", MemoryNotes => "id", Collections => "id",
     CollectionRules => "id", CollectionRecords => "id", ConfiguratorMessages => "id");
+entities!(ExecutionPods => "run_id");
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SortedIds<T>(Vec<T>);

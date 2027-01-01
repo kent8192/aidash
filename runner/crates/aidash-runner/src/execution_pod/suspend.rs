@@ -32,6 +32,14 @@ fn closed(state: &Value, placement: &Value) -> bool {
 		.is_some_and(|(held, requested)| held >= requested)
 }
 
+fn read_optional(path: &std::path::Path) -> Reply<Option<Value>> {
+	match read(path) {
+		Ok(value) => Ok(Some(value)),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+		Err(_) => Err(unavailable()),
+	}
+}
+
 fn outcome(outcome: SuspendOutcome, terminated: u32) -> PodSuspended {
 	PodSuspended {
 		outcome,
@@ -70,16 +78,34 @@ impl Bound {
 						.await?;
 				}
 			}
-			return Ok(outcome(
-				if scope.was_discarded(p)? {
-					SuspendOutcome::Discarded
-				} else {
-					SuspendOutcome::Absent
-				},
-				0,
-			));
+			let stopped_reason = read_optional(&scope.root.join("stopped.json"))?
+				.and_then(|v| v["reason"].as_str().map(str::to_owned));
+			let retired_reason = read_optional(&scope.root.join("retire.json"))?
+				.filter(|v| state["pod_uid"].is_null() || v["uid"] == state["pod_uid"])
+				.and_then(|v| v["reason"].as_str().map(str::to_owned));
+			let persisted_reason = if state["out_of_memory"] == true {
+				Some("pod_oom".to_owned())
+			} else {
+				state["stop_reason"]
+					.as_str()
+					.map(str::to_owned)
+					.or(stopped_reason)
+					.or(retired_reason)
+			};
+			if scope.was_discarded(p)? {
+				return Ok(PodSuspended {
+					outcome: SuspendOutcome::Discarded,
+					terminated: 0,
+					reason: Some(persisted_reason.unwrap_or_else(|| DISCARD.into())),
+				});
+			}
+			return Ok(PodSuspended {
+				outcome: SuspendOutcome::Absent,
+				terminated: 0,
+				reason: persisted_reason,
+			});
 		};
-		live::effective(&pod, p)?;
+		let p = &live::suspendable(&pod, p)?;
 		let uid = pod_uid(&pod)?;
 		if !state["pod_uid"].is_null() && state["pod_uid"] != uid {
 			return Err(fail("stale_generation"));
@@ -149,6 +175,18 @@ impl Bound {
 		if let Some(count) = count
 			&& receipt["confirmed"] == true
 		{
+			// Stamp confirmed termination on records interrupted by this suspend BEFORE
+			// clearing `suspend_pending` so `scripts/stop`, `preview_stop`, and
+			// `background_ended` all share one immutable confirmation proof (H3-3, M3-2).
+			for mut record in scope.records()? {
+				if record["pod_uid"] == uid
+					&& record["status"] == "interrupted"
+					&& record["pod_stop_confirmed"] != true
+				{
+					record["pod_stop_confirmed"] = json!(true);
+					scope.persist(&record)?;
+				}
+			}
 			let mut state = scope.space_record(p)?;
 			state["suspend_pending"] = json!(false);
 			save(&path, &state).map_err(unwritten)?;
@@ -207,6 +245,7 @@ impl Controller {
 		let name = pod.metadata.name.as_deref().ok_or_else(unavailable)?;
 		let uid = pod.metadata.uid.as_deref().ok_or_else(unavailable)?;
 		let generation = p["task_generation"].as_u64().ok_or_else(bad)?;
+		let path = self.space_file(name);
 		if live::rebindable(pod, p) {
 			let old = live::placement(pod).ok_or_else(bad)?;
 			match self.bound(&old)?.suspend().await?.outcome {
@@ -219,11 +258,52 @@ impl Controller {
 			if deadline <= now() as u64 {
 				return Err(fail("stale_generation"));
 			}
-			if self
+			// Persist the intended rebind target BEFORE mutating the helper's
+			// BINDING file so a crash before Kubernetes patch can still advance
+			// from an interrupted intermediate generation to a newer one (H2-4).
+			*state = self.space_record(p)?;
+			let mut targets = state["rebind_targets"]
+				.as_array()
+				.cloned()
+				.unwrap_or_default();
+			let prior_candidates: Vec<Value> = targets
+				.iter()
+				.rev()
+				.filter(|candidate| {
+					*candidate != &old
+						&& *candidate != p && candidate["task_generation"]
+						.as_u64()
+						.is_some_and(|held| held < generation)
+				})
+				.cloned()
+				.collect();
+			if !targets.iter().any(|candidate| candidate == p) {
+				targets.push(p.clone());
+			}
+			state["rebind_targets"] = Value::Array(targets);
+			state["rebind_pending"] = json!(true);
+			save(&path, state).map_err(unwritten)?;
+
+			let mut rebound = self
 				.helper(name, &["rebind-task", &old.to_string(), &p.to_string()])
 				.await
-				.is_err()
-			{
+				.is_ok();
+			if !rebound {
+				for candidate in &prior_candidates {
+					if self
+						.helper(
+							name,
+							&["rebind-task", &candidate.to_string(), &p.to_string()],
+						)
+						.await
+						.is_ok()
+					{
+						rebound = true;
+						break;
+					}
+				}
+			}
+			if !rebound {
 				// A lost reply is safe to replay only when fenced-exec proves
 				// that the requested binding is already in place.
 				self.helper(
@@ -240,6 +320,9 @@ impl Controller {
 			}
 			self.publish_placement(p, &current).await?;
 			*state = self.space_record(p)?;
+			if let Some(fields) = state.as_object_mut() {
+				fields.remove("rebind_targets");
+			}
 		} else {
 			live::effective(pod, p)?;
 			if closed(state, p) {
@@ -249,7 +332,6 @@ impl Controller {
 				return self.renew_lease(p, deadline).await;
 			}
 		}
-		let path = self.space_file(name);
 		state["task_generation"] = json!(generation);
 		state["suspended_generation"] = Value::Null;
 		state["rebind_pending"] = json!(true);

@@ -90,6 +90,8 @@ const SCOPED: &[(&str, &str)] = &[
 	("/tasks/{task_id}/timeline", "get"),
 	("/tasks/{task_id}/activities/{activity_id}", "get"),
 	("/tasks/{task_id}/runs/{run_id}/stop", "post"),
+	("/tasks/{task_id}/runs/{run_id}/pause", "post"),
+	("/tasks/{task_id}/runs/{run_id}/resume", "post"),
 	("/tasks/{task_id}/runs/{run_id}/redo", "post"),
 	("/tasks/{task_id}/runs/{run_id}/alerts/acknowledge", "post"),
 	("/tasks/{task_id}/goal", "post"),
@@ -382,7 +384,9 @@ fn response_schema(path: &str, method: &str) -> Value {
 		"/tasks/{task_id}" => "Task",
 		"/tasks/{task_id}/timeline" => "TaskTimeline",
 		"/tasks/{task_id}/activities/{activity_id}" => "RunActivityDetail",
-		"/tasks/{task_id}/runs/{run_id}/stop" => "TaskDetail",
+		"/tasks/{task_id}/runs/{run_id}/stop"
+		| "/tasks/{task_id}/runs/{run_id}/pause"
+		| "/tasks/{task_id}/runs/{run_id}/resume" => "TaskDetail",
 		"/tasks/{task_id}/runs/{run_id}/redo" => "RunRedoResult",
 		"/tasks/{task_id}/runs/{run_id}/alerts/acknowledge" => "RunAlertAck",
 		"/tasks/{task_id}/goal" => "GoalRevision",

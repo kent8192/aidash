@@ -111,6 +111,32 @@ pub(crate) const CLAIM_WAIT: Duration = Duration::from_secs(5);
 fn fail(code: &str) -> Failure {
 	crate::refusal(StatusCode::CONFLICT, code.into(), &code.replace('_', " "))
 }
+pub(crate) fn settings_mismatch() -> Failure {
+	fail("settings_mismatch")
+}
+pub(crate) fn request_digest(b: &Value) -> String {
+	request_identity(b)
+}
+pub(crate) fn validate_tenant(tenant: &str) -> Reply<&str> {
+	named(tenant)
+}
+pub(crate) fn settings_hash(b: &Value, claim_name: &str, tenant: &Value) -> Reply<String> {
+	let image = field(b, "image")?;
+	let docker = b["docker_enabled"].as_bool().ok_or_else(bad)?;
+	let memory = b["memory_bytes"].as_u64().ok_or_else(bad)?;
+	let cpu = b["cpu_millis"]
+		.as_u64()
+		.or_else(|| b["cpu"].as_u64()?.checked_mul(1000))
+		.ok_or_else(bad)?;
+	Ok(request_identity(&json!({
+		"image": image,
+		"docker": docker,
+		"memory": memory,
+		"cpu": cpu,
+		"tenant": tenant,
+		"claim": claim_name,
+	})))
+}
 fn field<'a>(b: &'a Value, key: &str) -> Reply<&'a str> {
 	named(b[key].as_str().unwrap_or_default())
 }
@@ -2404,16 +2430,25 @@ impl Controller {
 			}
 		}
 		for mut r in self.records()? {
-			if r["pod"] == name && active(&r) && (holder.is_null() || r["pod_uid"] != holder) {
+			if r["pod"] == name
+				&& (active(&r) || (r["status"] == "interrupted" && r["pod_stop_confirmed"] != true))
+				&& (holder.is_null() || r["pod_uid"] != holder)
+			{
 				let Some(record_uid) = r["pod_uid"].as_str().filter(|u| !u.is_empty()) else {
 					return Err(fail("termination_unconfirmed"));
 				};
 				self.confirm_uid_stopped(&name, record_uid, Some(&mut state))
 					.await?;
-				self.settle_lost(&mut r)?;
+				if active(&r) {
+					self.settle_lost(&mut r)?;
+				} else {
+					r["pod_stop_confirmed"] = json!(true);
+					self.persist(&r)?;
+				}
 			}
 		}
 		state["unconfirmed_stop"] = json!(false);
+		state["suspend_pending"] = json!(false);
 		state["stopped_at"] = json!(now());
 		if !b["placement"].is_null() {
 			let reason = if self.was_discarded(&b["placement"])? {
@@ -2589,14 +2624,13 @@ fn pod_receipt(
 		protocol: "aidash-runner/3".into(),
 		pod: pod_name,
 		claim: claim.into(),
-		pod_uid: Some(pod_uid(pod)?.to_owned()),
-		node: Some(
-			pod.spec
-				.as_ref()
-				.and_then(|spec| spec.node_name.clone())
-				.filter(|node| !node.trim().is_empty())
-				.ok_or_else(unavailable)?,
-		),
+		pod_uid: pod_uid(pod)?.to_owned(),
+		node: pod
+			.spec
+			.as_ref()
+			.and_then(|spec| spec.node_name.clone())
+			.filter(|node| !node.trim().is_empty())
+			.ok_or_else(unavailable)?,
 		reused,
 		reset: false,
 		image_changed,
@@ -2824,9 +2858,7 @@ fn manifest(
 	let execution = json!({"name":"execution","image":base,"command":[BASE,"bootstrap"],"readinessProbe":{"exec":{"command":[BASE,"ready"]},"periodSeconds":2,"timeoutSeconds":5},"securityContext":sec,"env":env,"volumeMounts":mounts});
 	labels["aidash-v2"] = json!("true");
 	labels["aidash-sandbox"] = json!("true");
-	let hash = request_identity(
-		&json!({"image":image,"docker":docker,"memory":memory,"cpu":cpu,"tenant":b["tenant_id"],"claim":claim_name}),
-	);
+	let hash = settings_hash(b, &claim_name, &b["tenant_id"])?;
 	let metadata = json!({"name":name,"labels":labels,"annotations":{"aidash.run/settings":hash,"aidash.run/task-reservation":reservation.to_string(),"aidash.run/epoch":(now() as u64).to_string(),"aidash.run/task-placement":placement.to_string()}});
 	let spec = json!({"runtimeClassName":runtime,"nodeSelector":selector,"tolerations":cfg["tolerations"],"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,"hostNetwork":false,"hostPID":false,"hostIPC":false,"volumes":volumes,"containers":[execution],"initContainers":[helpers,init],"resources":{"requests":requests,"limits":capacity}});
 	Ok(

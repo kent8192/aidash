@@ -125,7 +125,7 @@ pub use consent::{
 };
 pub use duties::Duty;
 pub use execution_pod::{
-	AcceleratorRequest, Attach, PodNeeds, PodReason, RunPod, RunPodState, RuntimeKind,
+	AcceleratorRequest, Attach, PodLeave, PodNeeds, PodReason, RunPod, RunPodState, RuntimeKind,
 };
 pub use external_operations::ExternalOperation;
 pub use ids::{ArtifactId, CandidateId, ExecutionGeneration, RunId, TaskId, TenantId, WorkspaceId};

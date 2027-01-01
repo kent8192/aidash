@@ -360,6 +360,7 @@ impl Fixture {
 			repo.clone(),
 			pod.clone(),
 			Arc::new(Storage::default()),
+			Arc::new(crate::NoopExecutionPods),
 			Settings {
 				worker_id: "host".into(),
 				lease: LEASE.to_std().unwrap(),

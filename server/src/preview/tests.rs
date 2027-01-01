@@ -269,7 +269,7 @@ async fn a_live_origin_is_fenced_by_the_run_generation_and_never_exposes_the_pod
 				let auth = state.acquire(task, run, "first", Duration::minutes(2), now)?;
 				let mut preview = LivePreview::starting(id, ws, run, port, Limits::default(), now)?;
 				preview.serving("10.0.0.9", now);
-				live::save(state, auth, &preview)?;
+				live::save(state, auth, &preview, None)?;
 				Ok(auth)
 			})
 			.await
@@ -307,7 +307,7 @@ async fn a_live_origin_is_fenced_by_the_run_generation_and_never_exposes_the_pod
 					Duration::minutes(2),
 					now,
 				)?;
-				let (_, old) = live::by_id(state, id, now)?.unwrap();
+				let (_, old, _) = live::by_id(state, id, now)?.unwrap();
 				assert_eq!(old.stop_reason(), Some(StopReason::RunAuthorityRevoked));
 				assert!(!old.admits(now));
 				Ok(())
@@ -340,7 +340,7 @@ async fn a_live_preview_is_found_without_waiting_for_the_tenant() {
 				let mut preview =
 					LivePreview::starting(id, ws, auth.run_id, port, Limits::default(), now)?;
 				preview.serving("10.0.0.9", now);
-				live::save(state, auth, &preview)
+				live::save(state, auth, &preview, None)
 			})
 			.await
 			.unwrap();
@@ -400,7 +400,7 @@ async fn a_live_preview_is_found_without_waiting_for_the_tenant() {
 		let _ = handle(&store, outside, &by, &path, &request("POST", json!({}))).await;
 		let is_open = store
 			.read_workspace(outside, ws, |state, now| {
-				let (_, preview) = live::by_id(state, id, now)?.unwrap();
+				let (_, preview, _) = live::by_id(state, id, now)?.unwrap();
 				Ok(preview.running())
 			})
 			.await

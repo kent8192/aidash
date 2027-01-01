@@ -11,6 +11,7 @@ mod api_schema;
 pub mod database;
 pub mod egress;
 pub mod error;
+pub mod execution_pods;
 pub mod http;
 pub mod identity;
 pub mod models;

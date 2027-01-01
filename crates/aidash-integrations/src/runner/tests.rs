@@ -93,7 +93,8 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 		.route(
 			&task_route("pods/delete"),
 			post(|Json(body): Json<Value>| async move {
-				let valid = asked(body) == json!({"scratch_space_id":SPACE,"pod_generation":1});
+				let valid = asked(body)
+					== json!({"scratch_space_id":SPACE,"pod_generation":1,"reason":"deleted"});
 				Json(json!({"gone":valid}))
 			}),
 		)
@@ -102,7 +103,7 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 			post(|Json(body): Json<Value>| async move {
 				assert_eq!(
 					asked(body),
-					json!({"scratch_space_id":SPACE,"through_generation":1})
+					json!({"scratch_space_id":SPACE,"through_generation":1,"reason":"replaced"})
 				);
 				Json(json!({"stopped":[1]}))
 			}),
@@ -1037,7 +1038,7 @@ async fn script_wire_uses_workspace_and_resuming_never_resubmits_an_operation() 
 				assert_eq!(body["placement"]["scratch_space_id"], json!(SPACE));
 				let value = match (seen.fetch_add(1, Ordering::SeqCst), route.as_str()) {
 					(0, "pods/ensure") => {
-						assert!(body.get("tenant_id").is_none());
+						assert_eq!(body["tenant_id"], "tenant-1");
 						assert_eq!(body["docker_enabled"], false);
 						assert_eq!(
 							body["cpu_millis"],
@@ -1047,7 +1048,14 @@ async fn script_wire_uses_workspace_and_resuming_never_resubmits_an_operation() 
 							body["capacity_bytes"],
 							body["placement"]["capacity"]["storage_bytes"]
 						);
-						json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"})
+						json!({
+							"protocol": "aidash-runner/3",
+							"pod": "pod",
+							"claim": "claim",
+							"pod_uid": "uid-1",
+							"node": "node-1",
+							"reused": false
+						})
 					}
 					(1, "scripts/run") => {
 						assert_eq!(body["operation_id"], json!(operation));
@@ -1129,7 +1137,7 @@ async fn script_wire_uses_workspace_and_resuming_never_resubmits_an_operation() 
 			sandbox
 				.runner
 				.pod(&lease())
-				.ensure(outside, "image", 1, None)
+				.ensure(outside, "image", 1, None, "tenant-1")
 				.await
 				.unwrap();
 			assert_eq!(
@@ -1351,7 +1359,16 @@ async fn a_tenant_trial_ensures_and_releases_a_pod_under_its_own_identity() {
 					"pods/ensure" => {
 						assert_eq!(body["image"], "image");
 						assert_eq!(body["fresh"], true);
-						json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim","claim_uid":"uid"})
+						assert_eq!(body["tenant_id"], "tenant-9");
+						json!({
+							"protocol": "aidash-runner/3",
+							"pod": "pod",
+							"claim": "claim",
+							"pod_uid": "uid-9",
+							"node": "node-9",
+							"reused": false,
+							"claim_uid": "uid"
+						})
 					}
 					"layer/release" => {
 						assert_eq!(body["claim_uid"], "uid");
@@ -1374,7 +1391,10 @@ async fn a_tenant_trial_ensures_and_releases_a_pod_under_its_own_identity() {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async |outside| {
-			let receipt = client.ensure(outside, "image", 1, None).await.unwrap();
+			let receipt = client
+				.ensure(outside, "image", 1, None, "tenant-9")
+				.await
+				.unwrap();
 			assert_eq!(receipt.claim_uid.as_deref(), Some("uid"));
 			client.release(outside, receipt.claim_uid).await.unwrap();
 		},
@@ -1390,7 +1410,14 @@ async fn a_reply_that_does_not_confirm_the_request_is_an_error() {
 		post(|Path(call): Path<String>| async move {
 			Json(match call.as_str() {
 				"pods/ensure" => {
-					json!({"protocol":"aidash-runner/2","pod":"pod","claim":"claim"})
+					json!({
+						"protocol": "aidash-runner/2",
+						"pod": "pod",
+						"claim": "claim",
+						"pod_uid": "uid-1",
+						"node": "node-1",
+						"reused": false
+					})
 				}
 				"pods/stop" => json!({"stopped":false}),
 				other => panic!("unexpected call {other}"),
@@ -1403,7 +1430,7 @@ async fn a_reply_that_does_not_confirm_the_request_is_an_error() {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async |outside| {
-			let ensured = client.ensure(outside, "image", 1, None).await;
+			let ensured = client.ensure(outside, "image", 1, None, "tenant-1").await;
 			assert!(
 				matches!(&ensured, Err(Error::Upstream(failure)) if failure.to_string() == "unexpected Pod or protocol"),
 				"{ensured:?}"
@@ -1459,6 +1486,148 @@ async fn a_preview_stop_fails_unless_its_own_process_is_shown_to_have_ended() {
 				matches!(&stuck, Err(Error::Upstream(failure)) if failure.to_string() == "termination unconfirmed"),
 				"{stuck:?}"
 			);
+		},
+	))
+	.await;
+}
+
+/// A Person or Duty Script runs on a disposable Trial Pod whose 30 s lease must be renewed on
+/// observe polls while running, and must not renew once the deadline has passed (H7).
+#[tokio::test]
+async fn trial_script_observe_renews_pod_lease_while_running_and_stops_when_renew_denied() {
+	use crate::sandbox::{ScriptAccess, ScriptAction, ScriptSandbox};
+	use aidash_application::{
+		ports::tools::TrialPlace,
+		script_tools::{
+			ScriptCall, ScriptCaller, ScriptRun, ScriptRunner, ScriptStatus, ScriptVersion,
+		},
+	};
+	use aidash_domain::registry::bindings::QualifiedRef;
+	use aidash_runner_protocol::EgressCredential;
+	use std::{
+		num::NonZeroU32,
+		sync::{
+			Arc,
+			atomic::{AtomicBool, AtomicUsize, Ordering},
+		},
+	};
+
+	let workspace_id = Uuid::from_u128(0x1234).into();
+	let person_id = Uuid::from_u128(0x5678).into();
+	let operation_id = Uuid::new_v4();
+	let allow_renew = Arc::new(AtomicBool::new(true));
+	let renew_count = Arc::new(AtomicUsize::new(0));
+
+	struct TrialAccess {
+		workspace_id: aidash_domain::WorkspaceId,
+		operation_id: Uuid,
+		allow_renew: Arc<AtomicBool>,
+	}
+	#[async_trait::async_trait]
+	impl ScriptAccess for TrialAccess {
+		async fn admit(
+			&self,
+			_: &mut OutsideTx,
+			_: &ScriptRun<'_>,
+			action: ScriptAction,
+		) -> Result<(PodLease, Option<EgressCredential>)> {
+			if action == ScriptAction::Renew && !self.allow_renew.load(Ordering::SeqCst) {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
+			}
+			Ok((
+				PodLease {
+					scope: SessionScope::Trial {
+						place: TrialPlace::Workspace(self.workspace_id),
+						id: self.operation_id,
+					},
+					pod_id: self.operation_id,
+					..lease()
+				},
+				None,
+			))
+		}
+	}
+
+	let renews = renew_count.clone();
+	let app = Router::new().route(
+		&format!("/v3/tasks/{operation_id}/{{*route}}"),
+		post(move |Path(route): Path<String>| {
+			let renews = renews.clone();
+			async move {
+				Json(match route.as_str() {
+					"commands/result" => json!({
+						"operation_id": operation_id,
+						"status": "running",
+						"scratch_space_id": operation_id,
+						"run_id": operation_id,
+					}),
+					"pods/renew" => {
+						renews.fetch_add(1, Ordering::SeqCst);
+						json!({"lease_expires_at": chrono::Utc::now().timestamp() + 30})
+					}
+					other => panic!("unexpected trial route {other}"),
+				})
+			}
+		}),
+	);
+	let (_server, client, _keys) = serve(app).await;
+	let sandbox = ScriptSandbox {
+		runner: Arc::new(client),
+		access: Arc::new(TrialAccess {
+			workspace_id,
+			operation_id,
+			allow_renew: allow_renew.clone(),
+		}),
+		example_seconds: NonZeroU32::new(60).unwrap(),
+	};
+	let version = ScriptVersion {
+		tenant_id: Uuid::from_u128(1).into(),
+		id: Uuid::new_v4(),
+		reference: QualifiedRef {
+			id: "long".into(),
+			version: "1.0.0".into(),
+		},
+		description: String::new(),
+		config: serde_json::from_value(json!({
+			"language": "python",
+			"source": "print('{}')",
+			"replay": "read_only",
+			"declared_effects": [],
+			"input_schema": {},
+			"output_schema": {},
+			"examples": [{"name": "smoke", "input": {}, "expected_output": {}}],
+		}))
+		.unwrap(),
+		artifacts: vec![],
+	};
+	let call = ScriptCall {
+		workspace_id,
+		caller: ScriptCaller::Person(person_id),
+		script_tool_id: version.id,
+		idempotency_key: "trial-renew".into(),
+		input: json!({}),
+	};
+	let poll = ScriptRun {
+		operation_id,
+		call: &call,
+		version: &version,
+		seconds: NonZeroU32::new(600).unwrap(),
+		resumed: true,
+	};
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let r1 = sandbox.start_or_poll(outside, &poll).await.unwrap();
+			assert_eq!(r1.status, ScriptStatus::Running);
+			assert_eq!(renew_count.load(Ordering::SeqCst), 1);
+
+			// Once deadline passes (Renew refused), observe does not renew further.
+			allow_renew.store(false, Ordering::SeqCst);
+			let r2 = sandbox.start_or_poll(outside, &poll).await.unwrap();
+			assert_eq!(r2.status, ScriptStatus::Running);
+			assert_eq!(renew_count.load(Ordering::SeqCst), 1);
 		},
 	))
 	.await;

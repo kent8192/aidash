@@ -389,6 +389,7 @@ impl Fixture {
 				repo.clone(),
 				runtime.clone(),
 				storage.clone(),
+				Arc::new(crate::NoopExecutionPods),
 				Settings {
 					worker_id: "reader".into(),
 					lease: Duration::from_secs(30),
@@ -1911,6 +1912,7 @@ async fn a_long_checkpoint_retry_window_is_not_cut_by_stall_reclamation() {
 				repo.clone(),
 				runtime.clone(),
 				storage.clone(),
+				Arc::new(crate::NoopExecutionPods),
 				Settings {
 					worker_id: "reader".into(),
 					lease: Duration::from_secs(30),
@@ -2013,6 +2015,7 @@ async fn renewals(outage: Duration, failure: fn() -> Error) -> (Result<Option<Ru
 			repo.clone(),
 			slow,
 			fx.storage.clone(),
+			Arc::new(crate::NoopExecutionPods),
 			settings,
 			fx.drain.subscribe(),
 		);
@@ -2271,6 +2274,712 @@ async fn first_inference_uses_only_the_volatile_suffix_for_automatic_recall() {
 			);
 		}
 		assert_eq!(requests[0].instructions, requests[1].instructions);
+	})
+	.await;
+}
+
+#[derive(Default)]
+struct RecordingPods {
+	events: Arc<Mutex<Vec<String>>>,
+	renews: std::sync::atomic::AtomicUsize,
+	fail_suspend: AtomicBool,
+}
+
+#[async_trait]
+impl crate::ExecutionPods for RecordingPods {
+	async fn renew(&self, _: &mut OutsideTx, _: RunAuthority) -> Result<()> {
+		self.renews.fetch_add(1, Ordering::SeqCst);
+		Ok(())
+	}
+
+	async fn suspend(&self, _: &mut OutsideTx, _: RunAuthority) -> Result<bool> {
+		self.events.lock().unwrap().push("suspend".into());
+		if self.fail_suspend.load(Ordering::SeqCst) {
+			return Err(Error::Unavailable("pod suspend unconfirmed".into()));
+		}
+		Ok(true)
+	}
+
+	async fn leave(&self, _: &mut OutsideTx, _: RunAuthority, how: crate::PodLeave) -> Result<()> {
+		let label = match how {
+			crate::PodLeave::Idle => "leave:idle".into(),
+			crate::PodLeave::Release(reason) => format!("leave:release:{reason}"),
+		};
+		self.events.lock().unwrap().push(label);
+		Ok(())
+	}
+}
+
+struct TracingStorage {
+	inner: Arc<Storage>,
+	events: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl ScratchStorage for TracingStorage {
+	async fn is_mounted(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<bool> {
+		self.inner.is_mounted(outside, auth).await
+	}
+
+	async fn verify(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		record: &CheckpointRecord,
+	) -> Result<bool> {
+		self.inner.verify(outside, auth, record).await
+	}
+
+	async fn mount(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		record: Option<&CheckpointRecord>,
+	) -> Result<()> {
+		self.inner.mount(outside, auth, record).await
+	}
+
+	async fn checkpoint(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		step: u64,
+		purpose: CheckpointPurpose,
+	) -> std::result::Result<CheckpointRecord, SaveError> {
+		self.events
+			.lock()
+			.unwrap()
+			.push(format!("checkpoint:{purpose}"));
+		self.inner.checkpoint(outside, auth, step, purpose).await
+	}
+
+	async fn purge(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
+		self.inner.purge(outside, space).await
+	}
+}
+
+struct TracingRepo {
+	inner: MemoryRepository,
+	events: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl WorkspaceRepository for TracingRepo {
+	async fn transact<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		let events = self.events.clone();
+		self.inner
+			.transact(outside, workspace, move |state, now| {
+				let before = state
+					.tasks
+					.values()
+					.flat_map(|t| t.runs.values())
+					.map(|r| (r.id, r.phase, r.scratch_checkpoint_id))
+					.collect::<Vec<_>>();
+				let out = change(state, now)?;
+				let after = state
+					.tasks
+					.values()
+					.flat_map(|t| t.runs.values())
+					.map(|r| (r.id, r.phase, r.scratch_checkpoint_id))
+					.collect::<Vec<_>>();
+				if before != after {
+					events.lock().unwrap().push("commit".into());
+				}
+				Ok(out)
+			})
+			.await
+	}
+
+	async fn read_workspace<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		self.inner.read_workspace(outside, workspace, inspect).await
+	}
+}
+
+#[tokio::test]
+async fn let_go_orders_suspend_checkpoint_commit_then_idle_or_save_failed() {
+	for save_fails in [false, true] {
+		OutsideTx::test_root(async |outside| {
+			let now = Utc::now();
+			let (mut state, leased) = participants(1, now);
+			state.leave(leased[0], Leave::Yield, now).unwrap();
+			let space = ScratchSpace {
+				workspace_id: leased[0].workspace_id,
+				task_id: leased[0].task_id,
+				run_id: leased[0].run_id,
+			};
+			let events = Arc::new(Mutex::new(Vec::<String>::new()));
+			let repo = Arc::new(TracingRepo {
+				inner: MemoryRepository::new(state),
+				events: events.clone(),
+			});
+			let runtime = Arc::new(Environment::default());
+			let storage_inner = Arc::new(Storage::default());
+			if save_fails {
+				*storage_inner.refused.lock().unwrap() = Some(SaveFailureKind::QuotaExceeded {
+					bytes: 2048,
+					limit: 1024,
+					largest: Vec::new(),
+				});
+			}
+			let storage = Arc::new(TracingStorage {
+				inner: storage_inner,
+				events: events.clone(),
+			});
+			let pods = Arc::new(RecordingPods {
+				events: events.clone(),
+				..Default::default()
+			});
+			let (_drain, rx) = watch::channel(false);
+			let worker = Arc::new(
+				Worker::new(
+					repo.clone(),
+					runtime.clone(),
+					storage,
+					pods,
+					Settings {
+						worker_id: "reader".into(),
+						lease: Duration::from_secs(30),
+						steps_per_slot: 1.try_into().unwrap(),
+					},
+					rx,
+				)
+				.unwrap()
+				.with_checkpoint_retry(Duration::ZERO),
+			);
+			runtime
+				.model
+				.reply(vec![call("participant_list", json!({}))], "");
+			let (_stop, stop_rx) = watch::channel(None);
+			let phase = worker.execute(outside, space, stop_rx).await.unwrap();
+			assert_eq!(phase, Some(RunPhase::Ready));
+			let log = events.lock().unwrap().clone();
+			let suspend_at = log.iter().position(|e| e == "suspend").expect("suspend");
+			let cp_at = log
+				.iter()
+				.position(|e| e == "checkpoint:release")
+				.expect("release checkpoint");
+			let commit_at = log
+				.iter()
+				.rposition(|e| e == "commit")
+				.expect("yield commit");
+			let expected_leave = if save_fails {
+				"leave:release:save_failed"
+			} else {
+				"leave:idle"
+			};
+			let leave_at = log
+				.iter()
+				.position(|e| e == expected_leave)
+				.unwrap_or_else(|| panic!("missing {expected_leave} in {log:?}"));
+			assert!(
+				suspend_at < cp_at && cp_at < commit_at && commit_at < leave_at,
+				"wrong order: {log:?}"
+			);
+		})
+		.await;
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_interrupt_saves_yields_releases_pod_without_stopping_and_long_call_renews_pod() {
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		state.leave(leased[0], Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: leased[0].workspace_id,
+			task_id: leased[0].task_id,
+			run_id: leased[0].run_id,
+		};
+		let events = Arc::new(Mutex::new(Vec::<String>::new()));
+		let repo = Arc::new(ClockedRepo {
+			inner: MemoryRepository::new(state),
+			base: now,
+			origin: Instant::now(),
+		});
+		let runtime = Arc::new(Environment::default());
+		let storage = Arc::new(TracingStorage {
+			inner: Arc::new(Storage::default()),
+			events: events.clone(),
+		});
+		let pods = Arc::new(RecordingPods {
+			events: events.clone(),
+			..Default::default()
+		});
+		let (_drain, rx) = watch::channel(false);
+		let slow = Arc::new(Slow(runtime.clone()));
+		let worker = Arc::new(
+			Worker::new(
+				repo.clone(),
+				slow,
+				storage,
+				pods.clone(),
+				Settings {
+					worker_id: "reader".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: 4.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap(),
+		);
+		runtime.model.reply(vec![call("retire", json!({}))], "");
+		let (stop, stop_rx) = watch::channel(None);
+		let trigger = async {
+			runtime.model.started.notified().await;
+			// Hold past 10s so hold_lease triggers at least one ExecutionPods::renew.
+			tokio::time::sleep(Duration::from_secs(12)).await;
+			// Pause the Run in DB and send Interrupt::Paused.
+			let snapshot = repo.inner.snapshot();
+			let requester = snapshot.tasks[&space.task_id].task.requester_identity_id;
+			let repo_bg = repo.clone();
+			tokio::spawn(async move {
+				OutsideTx::test_root(async |o| {
+					repo_bg
+						.transact(o, space.workspace_id, move |state, at| {
+							state.pause_run(space.task_id, space.run_id, requester, at)?;
+							Ok(())
+						})
+						.await
+						.unwrap();
+				})
+				.await;
+			})
+			.await
+			.unwrap();
+			stop.send_replace(Some(Interrupt::Paused));
+		};
+		let (phase, ()) = tokio::join!(worker.execute(outside, space, stop_rx), trigger);
+		assert_eq!(phase.unwrap(), Some(RunPhase::Ready));
+		assert!(
+			pods.renews.load(Ordering::SeqCst) >= 1,
+			"expected pod renew"
+		);
+		let run = repo.inner.snapshot().tasks[&space.task_id].runs[&space.run_id].clone();
+		assert_eq!(run.phase, RunPhase::Ready);
+		assert!(run.paused_at.is_some());
+		let log = events.lock().unwrap().clone();
+		assert!(log.contains(&"suspend".to_owned()), "{log:?}");
+		assert!(log.contains(&"checkpoint:release".to_owned()), "{log:?}");
+		assert!(log.contains(&"leave:release:paused".to_owned()), "{log:?}");
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn slot_yield_after_tool_runs_post_suspend_release_checkpoint_and_notes_pod_leave() {
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		state.leave(leased[0], Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: leased[0].workspace_id,
+			task_id: leased[0].task_id,
+			run_id: leased[0].run_id,
+		};
+		let events = Arc::new(Mutex::new(Vec::<String>::new()));
+		let repo = Arc::new(TracingRepo {
+			inner: MemoryRepository::new(state),
+			events: events.clone(),
+		});
+		let runtime = Arc::new(Environment::default());
+		let storage = Arc::new(TracingStorage {
+			inner: Arc::new(Storage::default()),
+			events: events.clone(),
+		});
+		let pods = Arc::new(RecordingPods {
+			events: events.clone(),
+			..Default::default()
+		});
+		let (_drain, rx) = watch::channel(false);
+		let worker = Arc::new(
+			Worker::new(
+				repo.clone(),
+				runtime.clone(),
+				storage,
+				pods,
+				Settings {
+					worker_id: "reader".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: 2.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap(),
+		);
+		runtime
+			.model
+			.reply(vec![call("workspace_tool", json!({}))], "");
+		let (_stop, stop_rx) = watch::channel(None);
+		let phase = worker.execute(outside, space, stop_rx).await.unwrap();
+		assert_eq!(phase, Some(RunPhase::Ready));
+		let log = events.lock().unwrap().clone();
+		let step_cp = log
+			.iter()
+			.position(|e| e == "checkpoint:step")
+			.expect("pre-suspend step checkpoint");
+		let suspend_at = log.iter().position(|e| e == "suspend").expect("suspend");
+		let release_cp = log
+			.iter()
+			.position(|e| e == "checkpoint:release")
+			.expect("post-suspend release checkpoint");
+		let leave_at = log
+			.iter()
+			.position(|e| e == "leave:idle")
+			.expect("leave idle");
+		assert!(
+			step_cp < suspend_at && suspend_at < release_cp && release_cp < leave_at,
+			"expected step checkpoint then suspend -> release checkpoint -> idle, got: {log:?}"
+		);
+		let snapshot = repo.inner.snapshot();
+		let (_, recorded_leave) = snapshot.tasks[&space.task_id].pod_leaves[&space.run_id];
+		assert_eq!(recorded_leave, crate::PodLeave::Idle);
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn throttled_inference_runs_suspend_release_checkpoint_and_leaves_pod_idle() {
+	use aidash_application::recovery::ProviderThrottle;
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		state.leave(leased[0], Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: leased[0].workspace_id,
+			task_id: leased[0].task_id,
+			run_id: leased[0].run_id,
+		};
+		let events = Arc::new(Mutex::new(Vec::<String>::new()));
+		let repo = Arc::new(TracingRepo {
+			inner: MemoryRepository::new(state),
+			events: events.clone(),
+		});
+		let runtime = Arc::new(Environment::default());
+		runtime
+			.model
+			.replies
+			.lock()
+			.unwrap()
+			.push_back(Err(Error::Port(Box::new(ProviderThrottle {
+				status: 429,
+				retry_after: Some(Duration::from_secs(20)),
+				reason: "busy".into(),
+			}))));
+		let storage = Arc::new(TracingStorage {
+			inner: Arc::new(Storage::default()),
+			events: events.clone(),
+		});
+		let pods = Arc::new(RecordingPods {
+			events: events.clone(),
+			..Default::default()
+		});
+		let (_drain, rx) = watch::channel(false);
+		let worker = Arc::new(
+			Worker::new(
+				repo.clone(),
+				runtime,
+				storage,
+				pods,
+				Settings {
+					worker_id: "reader".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: 3.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap(),
+		);
+		let (_stop, stop_rx) = watch::channel(None);
+		let phase = worker.execute(outside, space, stop_rx).await.unwrap();
+		assert_eq!(phase, Some(RunPhase::WaitingForOperation));
+		let log = events.lock().unwrap().clone();
+		let suspend_at = log.iter().position(|e| e == "suspend").expect("suspend");
+		let release_cp = log
+			.iter()
+			.position(|e| e == "checkpoint:release")
+			.expect("release checkpoint");
+		let leave_at = log
+			.iter()
+			.position(|e| e == "leave:idle")
+			.expect("leave idle");
+		assert!(
+			suspend_at < release_cp && release_cp < leave_at,
+			"expected suspend -> release checkpoint -> idle, got: {log:?}"
+		);
+		let snapshot = repo.inner.snapshot();
+		let (_, recorded_leave) = snapshot.tasks[&space.task_id].pod_leaves[&space.run_id];
+		assert_eq!(recorded_leave, crate::PodLeave::Idle);
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn suspend_failure_blocks_checkpoint_yield_and_idle_transition() {
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		state.leave(leased[0], Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: leased[0].workspace_id,
+			task_id: leased[0].task_id,
+			run_id: leased[0].run_id,
+		};
+		let events = Arc::new(Mutex::new(Vec::<String>::new()));
+		let repo = Arc::new(TracingRepo {
+			inner: MemoryRepository::new(state),
+			events: events.clone(),
+		});
+		let runtime = Arc::new(Environment::default());
+		runtime
+			.model
+			.reply(vec![call("participant_list", json!({}))], "");
+		let storage = Arc::new(TracingStorage {
+			inner: Arc::new(Storage::default()),
+			events: events.clone(),
+		});
+		let pods = Arc::new(RecordingPods {
+			events: events.clone(),
+			fail_suspend: AtomicBool::new(true),
+			..Default::default()
+		});
+		let (_drain, rx) = watch::channel(false);
+		let worker = Arc::new(
+			Worker::new(
+				repo.clone(),
+				runtime,
+				storage,
+				pods,
+				Settings {
+					worker_id: "reader".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: 1.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap(),
+		);
+		let (_stop, stop_rx) = watch::channel(None);
+		let err = worker.execute(outside, space, stop_rx).await.unwrap_err();
+		assert!(matches!(err, Error::Unavailable(_)), "unexpected: {err:?}");
+		let log = events.lock().unwrap().clone();
+		assert!(log.contains(&"suspend".to_owned()), "{log:?}");
+		assert!(
+			!log.contains(&"checkpoint:release".to_owned()),
+			"must not checkpoint after failed suspend: {log:?}"
+		);
+		assert!(
+			!log.iter().any(|e| e.starts_with("leave:")),
+			"must not leave pod after failed suspend: {log:?}"
+		);
+		let snapshot = repo.inner.snapshot();
+		let task = &snapshot.tasks[&space.task_id];
+		assert_eq!(task.runs[&space.run_id].phase, RunPhase::Running);
+		assert!(!task.pod_leaves.contains_key(&space.run_id));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn initial_pause_skips_unmounted_save_and_renews_lease_on_mounted_save_failure() {
+	// Case 1: unmounted before restore -> skips release_copy, releases as Paused.
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		state.leave(leased[0], Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: leased[0].workspace_id,
+			task_id: leased[0].task_id,
+			run_id: leased[0].run_id,
+		};
+		let events = Arc::new(Mutex::new(Vec::<String>::new()));
+		let repo = Arc::new(ClockedRepo {
+			inner: MemoryRepository::new(state),
+			base: now,
+			origin: Instant::now(),
+		});
+		let storage_inner = Arc::new(Storage::default());
+		storage_inner.is_gone.store(true, Ordering::SeqCst);
+		let storage = Arc::new(TracingStorage {
+			inner: storage_inner,
+			events: events.clone(),
+		});
+		let pods = Arc::new(RecordingPods {
+			events: events.clone(),
+			..Default::default()
+		});
+		let (_drain, rx) = watch::channel(false);
+		let worker = Arc::new(
+			Worker::new(
+				repo.clone(),
+				Arc::new(Environment::default()),
+				storage,
+				pods,
+				Settings {
+					worker_id: "reader".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: 2.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap(),
+		);
+		let (_stop, stop_rx) = watch::channel(Some(Interrupt::Paused));
+		let phase = worker.execute(outside, space, stop_rx).await.unwrap();
+		assert_eq!(phase, Some(RunPhase::Ready));
+		let log = events.lock().unwrap().clone();
+		assert!(log.contains(&"suspend".to_owned()), "{log:?}");
+		assert!(
+			!log.contains(&"checkpoint:release".to_owned()),
+			"unmounted pause must skip release checkpoint: {log:?}"
+		);
+		assert!(log.contains(&"leave:release:paused".to_owned()), "{log:?}");
+		let (_, recorded_leave) =
+			repo.inner.snapshot().tasks[&space.task_id].pod_leaves[&space.run_id];
+		assert_eq!(
+			recorded_leave,
+			crate::PodLeave::Release(aidash_domain::PodReason::Paused)
+		);
+	})
+	.await;
+
+	// Case 2: mounted with transient save failure longer than the 30s lease ->
+	// hold_lease keeps renewing the lease, then records Release(SaveFailed) on expiry.
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		state.leave(leased[0], Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: leased[0].workspace_id,
+			task_id: leased[0].task_id,
+			run_id: leased[0].run_id,
+		};
+		let events = Arc::new(Mutex::new(Vec::<String>::new()));
+		let repo = Arc::new(ClockedRepo {
+			inner: MemoryRepository::new(state),
+			base: now,
+			origin: Instant::now(),
+		});
+		let storage_inner = Arc::new(Storage::default());
+		storage_inner.is_broken.store(true, Ordering::SeqCst);
+		let storage = Arc::new(TracingStorage {
+			inner: storage_inner,
+			events: events.clone(),
+		});
+		let pods = Arc::new(RecordingPods {
+			events: events.clone(),
+			..Default::default()
+		});
+		let (_drain, rx) = watch::channel(false);
+		let worker = Arc::new(
+			Worker::new(
+				repo.clone(),
+				Arc::new(Environment::default()),
+				storage,
+				pods,
+				Settings {
+					worker_id: "reader".into(),
+					lease: Duration::from_secs(12),
+					steps_per_slot: 2.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap()
+			.with_checkpoint_retry(Duration::from_secs(20)),
+		);
+		let (_stop, stop_rx) = watch::channel(Some(Interrupt::Paused));
+		let phase = worker.execute(outside, space, stop_rx).await.unwrap();
+		assert_eq!(phase, Some(RunPhase::Ready));
+		let log = events.lock().unwrap().clone();
+		assert!(log.contains(&"checkpoint:release".to_owned()), "{log:?}");
+		assert!(
+			log.contains(&"leave:release:save_failed".to_owned()),
+			"failed pause save must release as save_failed: {log:?}"
+		);
+		let (_, recorded_leave) =
+			repo.inner.snapshot().tasks[&space.task_id].pod_leaves[&space.run_id];
+		assert_eq!(
+			recorded_leave,
+			crate::PodLeave::Release(aidash_domain::PodReason::SaveFailed)
+		);
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn memory_lookup_after_save_yields_idle_not_save_failed() {
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		state.leave(leased[0], Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: leased[0].workspace_id,
+			task_id: leased[0].task_id,
+			run_id: leased[0].run_id,
+		};
+		let events = Arc::new(Mutex::new(Vec::<String>::new()));
+		let repo = Arc::new(TracingRepo {
+			inner: MemoryRepository::new(state),
+			events: events.clone(),
+		});
+		let runtime = Arc::new(Environment::default());
+		runtime
+			.model
+			.reply(vec![call("memory_lookup", json!({"query": "status"}))], "");
+		runtime
+			.model
+			.reply(vec![call("participant_list", json!({}))], "");
+		let storage = Arc::new(TracingStorage {
+			inner: Arc::new(Storage::default()),
+			events: events.clone(),
+		});
+		let pods = Arc::new(RecordingPods {
+			events: events.clone(),
+			..Default::default()
+		});
+		let (_drain, rx) = watch::channel(false);
+		let worker = Arc::new(
+			Worker::new(
+				repo.clone(),
+				runtime,
+				storage,
+				pods,
+				Settings {
+					worker_id: "reader".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: 4.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap(),
+		);
+		let (_stop, stop_rx) = watch::channel(None);
+		let phase = worker.execute(outside, space, stop_rx).await.unwrap();
+		assert_eq!(phase, Some(RunPhase::Ready));
+		let log = events.lock().unwrap().clone();
+		assert!(log.contains(&"suspend".to_owned()), "{log:?}");
+		assert!(log.contains(&"checkpoint:release".to_owned()), "{log:?}");
+		assert!(
+			log.contains(&"leave:idle".to_owned()),
+			"successful save before memory_lookup must leave Idle: {log:?}"
+		);
+		assert!(
+			!log.contains(&"leave:release:save_failed".to_owned()),
+			"must not mark save_failed after successful save: {log:?}"
+		);
+		let (_, recorded_leave) =
+			repo.inner.snapshot().tasks[&space.task_id].pod_leaves[&space.run_id];
+		assert_eq!(recorded_leave, crate::PodLeave::Idle);
 	})
 	.await;
 }

@@ -338,6 +338,7 @@ async fn interrupt(external: bool) {
 				cancel: Notify::new(),
 			}),
 			Arc::new(store.clone()),
+			Arc::new(aidash_harness::NoopExecutionPods),
 			Settings {
 				worker_id: "receiver".into(),
 				lease: Wall::from_secs(60),

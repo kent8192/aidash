@@ -593,6 +593,34 @@ def app_values(cluster, identity, output, release, sha, settings):
             "iam.gke.io/gcp-service-account": output["preview_service_account"]
         }
 
+    execution_settings = settings.get("execution") or {}
+    pods = {"storageClassName": "standard-rwo"}
+    if "idleSeconds" in (execution_settings.get("pods") or {}):
+        pods["idleSeconds"] = execution_settings["pods"]["idleSeconds"]
+    execution = {
+        "sandboxNamespace": sandbox,
+        "trustedNamespace": trusted,
+        "installerNamespace": installer,
+        "createNamespaces": True,
+        "sandboxImage": image(release, "sandbox"),
+        "runtimeClass": {"create": True, "name": "aidash-gvisor-" + identity},
+        "installer": {"enabled": True, "image": control},
+        "guard": {"enabled": True, "image": control},
+        # GKE's own CSI class. Task Layers must not share a Node's 50 GB boot disk (ADR 0278).
+        "pods": pods,
+        "runner": {
+            "enabled": True,
+            "replicas": 2 if identity == PRODUCTION else 1,
+            "image": control,
+            "serviceAccount": {"annotations": runner_annotations},
+        },
+        "egress": egress(identity, settings["provider"], output),
+    }
+    if "runtime" in execution_settings:
+        execution["runtime"] = execution_settings["runtime"]
+    if "accelerators" in execution_settings:
+        execution["accelerators"] = execution_settings["accelerators"]
+
     values = {
         "image": {"repository": repository, "digest": digest},
         "deployment": {"id": "aidash://" + output["runtime_secret"], "endpoint": "https://" + output["hostname"],
@@ -616,25 +644,7 @@ def app_values(cluster, identity, output, release, sha, settings):
         "server": role(output["server_service_account"]),
         "worker": role(output["worker_service_account"]),
         "environment": {"nodeSelector": selector, "tolerations": tolerations},
-        "execution": {
-            "sandboxNamespace": sandbox,
-            "trustedNamespace": trusted,
-            "installerNamespace": installer,
-            "createNamespaces": True,
-            "sandboxImage": image(release, "sandbox"),
-            "runtimeClass": {"create": True, "name": "aidash-gvisor-" + identity},
-            "installer": {"enabled": True, "image": control},
-            "guard": {"enabled": True, "image": control},
-            # GKE's own CSI class. Task Layers must not share a Node's 50 GB boot disk (ADR 0278).
-            "pods": {"storageClassName": "standard-rwo"},
-            "runner": {
-                "enabled": True,
-                "replicas": 2 if identity == PRODUCTION else 1,
-                "image": control,
-                "serviceAccount": {"annotations": runner_annotations},
-            },
-            "egress": egress(identity, settings["provider"], output),
-        },
+        "execution": execution,
     }
     if database_values:
         values["database"] = database_values

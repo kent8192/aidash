@@ -55,6 +55,27 @@ text_enum! {
 	}
 }
 
+impl PodReason {
+	/// Whether `self` is a confirmed specific Pod-loss cause that must not be
+	/// downgraded back to generic [`Self::PodLost`] by a concurrent caller (M3-3, M4-1).
+	pub const fn is_specific_loss(self) -> bool {
+		matches!(
+			self,
+			Self::OutOfMemory | Self::Evicted | Self::TerminationUnconfirmed
+		)
+	}
+
+	/// Prefer an already-confirmed specific Pod-loss cause over a stale generic
+	/// [`Self::PodLost`] supplied concurrently.
+	pub const fn resolve_loss(current: Self, incoming: Self) -> Self {
+		if matches!(incoming, Self::PodLost) && current.is_specific_loss() {
+			current
+		} else {
+			incoming
+		}
+	}
+}
+
 /// A Kubernetes extended resource request for an Execution Pod (e.g. `nvidia.com/gpu`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +167,15 @@ pub enum Attach {
 	Same,
 }
 
+/// How the Worker leaves a Run's Execution Pod when giving up its lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodLeave {
+	/// Keep the Pod warm for the Deployment idle grace period after a committed checkpoint.
+	Idle,
+	/// Release the Pod immediately for `reason`.
+	Release(PodReason),
+}
+
 /// Authoritative server-side record of a Run's Execution Pod (`execution_pods`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunPod {
@@ -154,6 +184,13 @@ pub struct RunPod {
 	pub run_id: RunId,
 	pub pod_generation: NonZeroU64,
 	pub execution_generation: ExecutionGeneration,
+	/// Last execution generation confirmed bound on the Runner via [`Self::attached`].
+	/// Preserved across an unconfirmed [`Attach::Rebind`] so suspend can recover a
+	/// mid-rebind crash without hitting `stale_generation` (H3-1).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub bound_execution_generation: Option<ExecutionGeneration>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub retire_through: Option<NonZeroU64>,
 	pub state: RunPodState,
 	pub pod_uid: Option<String>,
 	pub node: Option<String>,
@@ -180,6 +217,8 @@ impl RunPod {
 			run_id: authority.run_id,
 			pod_generation: NonZeroU64::MIN,
 			execution_generation: authority.generation,
+			bound_execution_generation: None,
+			retire_through: None,
 			state: RunPodState::Starting,
 			pod_uid: None,
 			node: None,
@@ -215,8 +254,12 @@ impl RunPod {
 		let next = previous
 			.checked_add(1)
 			.ok_or_else(|| Error::Conflict("Execution Pod generation exhausted".into()))?;
+		if self.state != RunPodState::Gone {
+			self.retire_through = Some(previous);
+		}
 		self.pod_generation = next;
 		self.execution_generation = authority.generation;
+		self.bound_execution_generation = None;
 		self.state = RunPodState::Starting;
 		self.pod_uid = None;
 		self.node = None;
@@ -333,6 +376,7 @@ impl RunPod {
 			));
 		}
 		self.state = RunPodState::Running;
+		self.bound_execution_generation = Some(authority.generation);
 		if let Some(uid) = uid.filter(|s| !s.is_empty()) {
 			self.pod_uid = Some(uid);
 		}
@@ -347,6 +391,31 @@ impl RunPod {
 			PodReason::Created
 		};
 		self.updated_at = now;
+		Ok(())
+	}
+
+	/// Clear the pending retirement fence once the Runner confirms `pods/retire`
+	/// through at least `self.retire_through` (H2-3).
+	pub fn retired(
+		&mut self,
+		authority: &RunAuthority,
+		pod_generation: NonZeroU64,
+		through: NonZeroU64,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		self.check_scope(authority)?;
+		if self.execution_generation != authority.generation
+			|| self.pod_generation != pod_generation
+		{
+			return Err(RunRefusal::Superseded.into());
+		}
+		if self
+			.retire_through
+			.is_some_and(|pending| pending <= through)
+		{
+			self.retire_through = None;
+			self.updated_at = now;
+		}
 		Ok(())
 	}
 
@@ -373,6 +442,9 @@ impl RunPod {
 
 	/// Keep the Pod warm for `grace` after a committed checkpoint at lease end.
 	/// When `grace <= 0`, schedules immediate release instead of entering `Idle`.
+	/// Also permits a newer execution generation that never rebound an older
+	/// generation's Pod to mark it `Idle` after confirming suspension (H2-2),
+	/// preserving `self.execution_generation` as the Pod's actual Runner binding.
 	pub fn idle(
 		&mut self,
 		authority: &RunAuthority,
@@ -380,13 +452,16 @@ impl RunPod {
 		now: DateTime<Utc>,
 	) -> Result<()> {
 		self.check_scope(authority)?;
-		if self.execution_generation != authority.generation {
+		if authority.generation < self.execution_generation {
 			return Err(RunRefusal::Superseded.into());
 		}
 		if matches!(self.state, RunPodState::Releasing | RunPodState::Gone) {
 			return Err(Error::Conflict(
 				"Execution Pod is already releasing or gone".into(),
 			));
+		}
+		if self.state == RunPodState::Idle && self.execution_generation < authority.generation {
+			return Ok(());
 		}
 		if grace <= Duration::zero() {
 			self.state = RunPodState::Releasing;
@@ -408,22 +483,43 @@ impl RunPod {
 		if self.state == RunPodState::Gone {
 			return;
 		}
+		let was_releasing = self.state == RunPodState::Releasing;
 		self.state = RunPodState::Releasing;
 		self.idle_since = None;
 		self.release_at = Some(self.release_at.map_or(now, |at| at.min(now)));
-		self.reason = why;
+		self.reason = if was_releasing {
+			PodReason::resolve_loss(self.reason, why)
+		} else {
+			why
+		};
 		self.updated_at = now;
 	}
 
 	/// Record confirmed disposal or loss of the current incarnation.
-	pub fn gone(&mut self, why: PodReason, now: DateTime<Utc>) {
+	/// Refuses while an older incarnation still has a pending `retire_through`
+	/// fence so prior Pods can never leak behind a `Gone` row (H3-2), and
+	/// preserves a more specific confirmed loss reason over a stale `PodLost`
+	/// when finishing an already-`Releasing` incarnation (M4-1, M5-1).
+	pub fn gone(&mut self, why: PodReason, now: DateTime<Utc>) -> Result<()> {
+		if self.retire_through.is_some() {
+			return Err(Error::Conflict(
+				"prior Execution Pod generations are not retired".into(),
+			));
+		}
+		let was_releasing = self.state == RunPodState::Releasing;
 		self.state = RunPodState::Gone;
+		self.bound_execution_generation = None;
 		self.pod_uid = None;
 		self.node = None;
 		self.idle_since = None;
 		self.release_at = None;
-		self.reason = why;
+		self.reason = if was_releasing {
+			PodReason::resolve_loss(self.reason, why)
+		} else {
+			why
+		};
 		self.updated_at = now;
+		Ok(())
 	}
 
 	/// Whether the always-on server release loop should stop this Pod now, and why.

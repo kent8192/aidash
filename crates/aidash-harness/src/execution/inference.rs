@@ -11,6 +11,12 @@ use aidash_domain::{
 };
 use uuid::Uuid;
 
+enum InferStep {
+	Done(Action),
+	Retry,
+	Hold,
+}
+
 impl<R: WorkspaceRepository + 'static> Worker<R> {
 	async fn interrupt_inference(
 		&self,
@@ -61,13 +67,16 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			.await
 	}
 
+	/// Returns `(action, pod_left)` where `pod_left` is `true` when `hold()` already suspended,
+	/// checkpointed, committed the wait + pod leave, and notified `ExecutionPods::leave`.
 	pub(super) async fn infer(
 		&self,
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
 		run: TaskRun,
 		news: &mut watch::Receiver<u64>,
-	) -> Result<Action> {
+		pre_save: PreSave,
+	) -> Result<(Action, bool)> {
 		let mut retry = PlanRetry::default();
 		let mut refusals = 0;
 		loop {
@@ -75,15 +84,15 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			let binding = match self.runtime.bind(outside, &run, id).await {
 				Ok(binding) => binding,
 				Err(error) => {
-					self.hold(outside, auth, error, None).await?;
-					return Ok(Action::Released);
+					self.hold(outside, auth, error, None, pre_save).await?;
+					return Ok((Action::Released, true));
 				}
 			};
 			if let Err(error) = binding.provider.admit(outside, &mut retry).await {
 				// Learning can always wait, whatever keeps the provider from answering.
 				let retry = (run.role_kind == RunKind::Dreaming).then_some(RETRY);
-				self.hold(outside, auth, error, retry).await?;
-				return Ok(Action::Released);
+				self.hold(outside, auth, error, retry, pre_save).await?;
+				return Ok((Action::Released, true));
 			}
 			let request = self
 				.repository
@@ -115,12 +124,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 							move |state, now| state.leave(auth, Leave::Failed, now),
 						)
 						.await?;
-					return Ok(Action::Released);
+					return Ok((Action::Released, false));
 				}
 				Err(error) => {
 					// The Model may have been turned off since the binding was read.
-					self.hold(outside, auth, error, None).await?;
-					return Ok(Action::Released);
+					self.hold(outside, auth, error, None, pre_save).await?;
+					return Ok((Action::Released, true));
 				}
 				Ok(request) => request,
 			};
@@ -165,8 +174,8 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			let is_too_large = response
 				.as_ref()
 				.is_err_and(|error| error.input_rejection().is_some());
-			let response = &response;
-			let repeat = self
+			let response_ref = &response;
+			let step = self
 				.repository
 				.transact_task(
 					outside,
@@ -180,16 +189,16 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 						if let Err(error) = state.admit(auth, now) {
 							return Ok(Err(error));
 						}
-						match response {
+						match response_ref {
 							Ok(reply) => {
 								let step = Progress::answer(state, auth, id, reply.clone(), now)?;
-								Ok(Ok(Some(Action::Progress(step))))
+								Ok(Ok(InferStep::Done(Action::Progress(step))))
 							}
 							Err(_) if refreshed && rejected => {
 								Progress::retry(state, auth, id)?;
-								Ok(Ok(None))
+								Ok(Ok(InferStep::Retry))
 							}
-							Err(error) => {
+							Err(_) => {
 								let is_paid =
 									state.reservations.get(&id).is_some_and(|reservation| {
 										reservation.state == ReservationState::Completed
@@ -198,7 +207,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 									&& is_too_large && refusals < RETRIES
 									&& Progress::retry_smaller(state, auth, id, refusals)?
 								{
-									return Ok(Ok(None));
+									return Ok(Ok(InferStep::Retry));
 								}
 								// Nothing answers a lost call later, so the Run asks again
 								// while this attempt stays open for a late receipt.
@@ -207,20 +216,29 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 									// The same conversation would be refused again, or
 									// paid for again without an answer.
 									state.leave(auth, Leave::Failed, now)?;
-								} else if !state.wait_model_unbound(auth, now)? {
-									let delay = passes_in(error, now).unwrap_or(RETRY);
-									state.wait_model_retry(auth, delay, now)?;
+									Ok(Ok(InferStep::Done(Action::Released)))
+								} else {
+									// Defer parking to `hold()` so suspend -> release_copy ->
+									// commit + note_pod_leave -> pods.leave always runs in order.
+									Ok(Ok(InferStep::Hold))
 								}
-								Ok(Ok(Some(Action::Released)))
 							}
 						}
 					},
 				)
 				.await??;
-			if let Some(action) = repeat {
-				return Ok(action);
+			match step {
+				InferStep::Done(action) => return Ok((action, false)),
+				InferStep::Hold => {
+					let error = response.expect_err("Hold only follows Err(response)");
+					self.hold(outside, auth, error, Some(RETRY), pre_save)
+						.await?;
+					return Ok((Action::Released, true));
+				}
+				InferStep::Retry => {
+					refusals += usize::from(is_too_large);
+				}
 			}
-			refusals += usize::from(is_too_large);
 		}
 	}
 }

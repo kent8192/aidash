@@ -30,7 +30,8 @@
         "floor_memory_bytes": 268435456,
         "start_cpu_millis": 250,
         "start_memory_bytes": 536870912
-      }
+      },
+      "tenant_id": "00000000-0000-0000-0000-000000000011"
     },
     "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure",
     "scenario": "pod_ensure"
@@ -821,6 +822,56 @@
       "pod_generation": 1,
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/renew",
+    "scenario": "pod_renew"
+  },
+  {
+    "body": {
+      "lease_expires_at": 1800000030,
+      "placement": {
+        "base_manifest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "capacity": {
+          "cpu_millis": 1000,
+          "memory_bytes": 2147483648,
+          "storage_bytes": 10737418240
+        },
+        "layer_id": "00000000-0000-0000-0000-000000000006",
+        "manifest_bytes": 2,
+        "pod_generation": 1,
+        "pod_id": "00000000-0000-0000-0000-000000000005",
+        "scratch_space_id": "00000000-0000-0000-0000-000000000001",
+        "task_generation": 1,
+        "task_id": "00000000-0000-0000-0000-000000000004"
+      },
+      "pod_generation": 1,
+      "run_id": "00000000-0000-0000-0000-000000000002",
+      "scratch_space_id": "00000000-0000-0000-0000-000000000001"
+    },
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/suspend",
+    "scenario": "pod_suspend"
+  },
+  {
+    "body": {
+      "lease_expires_at": 1800000030,
+      "placement": {
+        "base_manifest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "capacity": {
+          "cpu_millis": 1000,
+          "memory_bytes": 2147483648,
+          "storage_bytes": 10737418240
+        },
+        "layer_id": "00000000-0000-0000-0000-000000000006",
+        "manifest_bytes": 2,
+        "pod_generation": 1,
+        "pod_id": "00000000-0000-0000-0000-000000000005",
+        "scratch_space_id": "00000000-0000-0000-0000-000000000001",
+        "task_generation": 1,
+        "task_id": "00000000-0000-0000-0000-000000000004"
+      },
+      "pod_generation": 1,
+      "reason": "stopped",
+      "scratch_space_id": "00000000-0000-0000-0000-000000000001"
+    },
     "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/stop",
     "scenario": "pod_stop"
   },
@@ -843,6 +894,7 @@
         "task_id": "00000000-0000-0000-0000-000000000004"
       },
       "pod_generation": 1,
+      "reason": "deleted",
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
     "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/delete",
@@ -866,6 +918,7 @@
         "task_generation": 1,
         "task_id": "00000000-0000-0000-0000-000000000004"
       },
+      "reason": "replaced",
       "scratch_space_id": "00000000-0000-0000-0000-000000000001",
       "through_generation": 1
     },
@@ -933,7 +986,8 @@
         "floor_memory_bytes": 268435456,
         "start_cpu_millis": 250,
         "start_memory_bytes": 536870912
-      }
+      },
+      "tenant_id": "00000000-0000-0000-0000-000000000011"
     },
     "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure",
     "scenario": "pod_ensure_next_generation"

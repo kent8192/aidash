@@ -119,6 +119,8 @@ pub struct TaskRuns {
 	pub retry_wait_at: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	pub stall_paused_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub paused_at: Option<DateTime<Utc>>,
 }
 write_row!(TaskRuns, id: field_id);
 workspace_rows!(TaskRuns, field_workspace_id);
@@ -742,3 +744,44 @@ pub struct TaskStateEvents {
 }
 write_row!(TaskStateEvents, id: field_id);
 workspace_rows!(TaskStateEvents, field_workspace_id);
+
+#[model(app_label = "execution", table_name = "execution_pods")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionPods {
+	#[field(primary_key = true)]
+	pub run_id: Uuid,
+	#[field]
+	pub workspace_id: Uuid,
+	#[field]
+	pub task_id: Uuid,
+	#[field]
+	pub pod_generation: i64,
+	#[field]
+	pub execution_generation: i64,
+	#[field(null = true)]
+	pub bound_execution_generation: Option<i64>,
+	#[field(null = true)]
+	pub retire_through: Option<i64>,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field(field_type = "text", null = true)]
+	pub pod_uid: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub node: Option<String>,
+	#[field(field_type = "text")]
+	pub image: String,
+	#[field(field_type = "text")]
+	pub runtime: String,
+	#[field(null = true)]
+	pub idle_since: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub release_at: Option<DateTime<Utc>>,
+	#[field]
+	pub replacements: i32,
+	#[field(field_type = "text")]
+	pub reason: String,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}
+write_row!(ExecutionPods, run_id: field_run_id);
+workspace_rows!(ExecutionPods, field_workspace_id);

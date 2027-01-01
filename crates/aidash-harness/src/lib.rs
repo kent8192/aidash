@@ -15,8 +15,10 @@ mod brief;
 mod coordination;
 mod dispatch;
 pub mod execution;
+pub mod execution_pods;
 pub mod recovery;
 pub use execution::{Settings, Worker};
+pub use execution_pods::{ExecutionPods, NoopExecutionPods, PodLeave};
 
 use aidash_application::{
 	OutsideTx, Result,

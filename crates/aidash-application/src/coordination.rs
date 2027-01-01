@@ -2,10 +2,11 @@
 //! authoritative rows and the database clock. I/O happens between changes.
 use crate::{Error, Result, registry::Registry};
 use aidash_domain::{
-	Artifact, ArtifactVersionRef, CompletionCandidate, Consent, ExternalOperation, ForbiddenReason,
-	JudgmentAttempt, Message, RunActivity, RunActivityContent, RunAuthority, RunId, RunInbox,
-	RunKind, Task, TaskId, TaskRun, TaskStatus, Tenant, TenantAccess, TenantMembership, WorkClaim,
-	Workspace, WorkspaceConnection, WorkspaceMembership,
+	Artifact, ArtifactVersionRef, CompletionCandidate, Consent, ExecutionGeneration,
+	ExternalOperation, ForbiddenReason, JudgmentAttempt, Message, PodLeave, RunActivity,
+	RunActivityContent, RunAuthority, RunId, RunInbox, RunKind, Task, TaskId, TaskRun, TaskStatus,
+	Tenant, TenantAccess, TenantMembership, WorkClaim, Workspace, WorkspaceConnection,
+	WorkspaceMembership,
 	budgets::Reservation,
 	egress::EgressGrant,
 	ids::{AttemptId, ConnectionId, IdentityId, OperationId},
@@ -128,6 +129,8 @@ pub struct TaskState {
 	/// What came to an end in this transaction, for the metrics of the process.
 	pub counted_calls: Vec<CountedCall>,
 	pub counted_replies: Vec<CountedReply>,
+	/// Post-lease Execution Pod transitions to apply atomically when this transaction commits.
+	pub pod_leaves: BTreeMap<RunId, (ExecutionGeneration, PodLeave)>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -285,6 +288,7 @@ impl WorkspaceState {
 			activity_contents: Vec::new(),
 			counted_calls: Vec::new(),
 			counted_replies: Vec::new(),
+			pod_leaves: BTreeMap::new(),
 		};
 		if state.task.duty_event_id.is_some() {
 			state.discovery.starting = first.clone();

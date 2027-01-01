@@ -22,7 +22,8 @@ pub fn revoke_stale(grants: &mut [EgressGrant], run: &TaskRun, now: DateTime<Utc
 		if grant.workspace_id == run.workspace_id
 			&& grant.run_id == run.id
 			&& (grant.execution_generation != run.execution_generation
-				|| run.phase != RunPhase::Running)
+				|| run.phase != RunPhase::Running
+				|| run.paused_at.is_some())
 		{
 			grant.revoked_at.get_or_insert(now);
 		}

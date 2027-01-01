@@ -290,6 +290,15 @@ async fn execute() -> Result<()> {
 			}
 			result
 		});
+		let pods_service = crate::execution_pods::serve(store.for_recovery(), stop_rx.clone());
+		let pods_shutdown = sender.clone();
+		background.spawn(async move {
+			let result = pods_service.await;
+			if result.is_err() {
+				pods_shutdown.send_replace(true);
+			}
+			result
+		});
 	}
 	for (name, service) in extension.services(&store, stop_rx.clone()) {
 		let shutdown = sender.clone();

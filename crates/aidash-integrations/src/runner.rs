@@ -51,6 +51,10 @@ impl RunnerRefusal {
 						| Code::SettingsMismatch
 						| Code::AdmissionUnverified
 						| Code::StaleGeneration
+						| Code::PodSuspended
+						| Code::PodDiscarded
+						| Code::RuntimeUnavailable
+						| Code::AcceleratorUnavailable
 						| Code::McpBusy
 				)
 		})
@@ -215,6 +219,22 @@ impl RunnerHttp {
 			return Ok(json!({"status":"absent"}));
 		}
 		Err(refused)
+	}
+
+	/// Poll the Runner's Task Pod observation stream (ADR 0217 / ADR 0295).
+	pub async fn observations(
+		&self,
+		outside: &mut OutsideTx,
+		boot: Option<uuid::Uuid>,
+		after: u64,
+	) -> Result<aidash_runner_protocol::task::ObservationPoll> {
+		let path = match boot {
+			Some(boot) => format!("/v3/task-pods/observations?boot={boot}&after={after}"),
+			None => format!("/v3/task-pods/observations?after={after}"),
+		};
+		let value = self.request(outside, "GET", &path, None).await?;
+		serde_json::from_value(value)
+			.map_err(|error| Error::upstream(Service::Runner, "decode Runner observations", error))
 	}
 }
 #[cfg(test)]

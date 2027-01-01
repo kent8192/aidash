@@ -6,17 +6,21 @@ pub mod timings;
 pub mod upkeep;
 
 use crate::{
-	Runtime,
+	ExecutionPods, PodLeave, Runtime,
 	agent::{Action, Progress, Saving},
 	coordination,
 	recovery::{self, SaveError, ScratchStorage},
 };
 use aidash_application::{
-	Error, OutsideTx, Result, coordination::WorkspaceState, ports::WorkspaceRepository,
-	recovery::ProviderAdmissionWait, task_group::spawn_isolated_root,
+	Error, OutsideTx, Result,
+	coordination::WorkspaceState,
+	ports::WorkspaceRepository,
+	recovery::ProviderAdmissionWait,
+	task_group::{IsolatedHandle, spawn_isolated_root},
 };
 use aidash_domain::{
-	CheckpointPurpose, CheckpointRecord, RunAuthority, RunPhase, SaveFailureKind, ScratchSpace,
+	CheckpointPurpose, CheckpointRecord, PodReason, RunAuthority, RunPhase, SaveFailureKind,
+	ScratchSpace,
 	notice::Interrupt,
 	task::{Leave, Stall},
 };
@@ -47,6 +51,8 @@ pub(crate) const UNBOUND_RETRY: chrono::Duration = chrono::Duration::seconds(60)
 const HEARTBEAT_RETRY: Duration = Duration::from_secs(1);
 /// How long before its lease runs out a step is cut that nobody could renew the lease for.
 const LEASE_MARGIN: Duration = Duration::from_secs(2);
+/// How often `hold_lease` renews the Run's Execution Pod lease after a successful DB heartbeat.
+const POD_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Whether a failed renewal says nothing about the authority of the Run, so that the next one may
 /// succeed. What the Workspace itself refused stays refused.
@@ -59,6 +65,14 @@ struct Completed {
 	step: u64,
 	/// Whether the committed copy of the Scratch Space goes through it.
 	is_saved: bool,
+}
+
+/// Whether this step already performed a post-suspend release checkpoint before entering `hold`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreSave {
+	None,
+	Committed,
+	Failed,
 }
 
 /// When a refusal is worth another try. `None` is an error that no time cures.
@@ -95,6 +109,7 @@ pub struct Worker<R> {
 	repository: Arc<R>,
 	runtime: Arc<dyn Runtime>,
 	scratch: Arc<dyn ScratchStorage>,
+	pods: Arc<dyn ExecutionPods>,
 	settings: Settings,
 	lease: chrono::Duration,
 	drain: watch::Receiver<bool>,
@@ -105,6 +120,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		repository: Arc<R>,
 		runtime: Arc<dyn Runtime>,
 		scratch: Arc<dyn ScratchStorage>,
+		pods: Arc<dyn ExecutionPods>,
 		settings: Settings,
 		drain: watch::Receiver<bool>,
 	) -> Result<Self> {
@@ -120,6 +136,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			repository,
 			runtime,
 			scratch,
+			pods,
 			settings,
 			lease,
 			drain,
@@ -285,18 +302,28 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		news: watch::Receiver<u64>,
 	) -> Result<RunPhase> {
 		let cause = *interrupt.borrow_and_update();
-		let result = if let Some(reason) = cause {
-			self.repository
-				.transact_task(
-					outside,
-					auth.workspace_id,
-					auth.task_id,
-					move |state, now| state.interrupt(auth, reason, now),
-				)
-				.await
-		} else {
-			self.supervise(outside, auth, start.elapsed(), interrupt, news)
-				.await
+		let result = match cause {
+			Some(Interrupt::Paused) => {
+				self.supervise(outside, auth, start.elapsed(), interrupt, news, true)
+					.await
+			}
+			Some(reason) => {
+				if let Err(error) = self.pods.suspend(outside, auth).await {
+					tracing::warn!(run_id = %auth.run_id, %error, "could not suspend Pod on interrupt");
+				}
+				self.repository
+					.transact_task(
+						outside,
+						auth.workspace_id,
+						auth.task_id,
+						move |state, now| state.interrupt(auth, reason, now),
+					)
+					.await
+			}
+			None => {
+				self.supervise(outside, auth, start.elapsed(), interrupt, news, false)
+					.await
+			}
 		};
 		let phase = self
 			.repository
@@ -305,6 +332,13 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			})
 			.await?;
 		if phase.has_ended() {
+			if let Err(error) = self
+				.pods
+				.leave(outside, auth, PodLeave::Release(PodReason::RunEnded))
+				.await
+			{
+				tracing::warn!(run_id = %auth.run_id, %error, "could not schedule Pod release on Run end");
+			}
 			recovery::reclaim_run(
 				outside,
 				&*self.repository,
@@ -328,9 +362,10 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		elapsed: Duration,
 		interrupt: &mut watch::Receiver<Option<Interrupt>>,
 		news: watch::Receiver<u64>,
+		initial_pause: bool,
 	) -> Result<()> {
 		let Err(error) = self
-			.hold_lease(outside, auth, elapsed, interrupt, news)
+			.hold_lease(outside, auth, elapsed, interrupt, news, initial_pause)
 			.await
 		else {
 			return Ok(());
@@ -355,39 +390,108 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		elapsed: Duration,
 		interrupt: &mut watch::Receiver<Option<Interrupt>>,
 		news: watch::Receiver<u64>,
+		initial_pause: bool,
 	) -> Result<()> {
 		let worker = self.clone();
 		let mut held_until = Instant::now() + self.settings.lease.saturating_sub(elapsed);
 		let mut step = spawn_isolated_root(outside, move |child| {
-			Box::pin(
-				async move { timings::with_lease(elapsed, worker.drive(child, auth, news)).await },
-			)
+			if initial_pause {
+				Box::pin(async move { worker.pause_yield(child, auth).await })
+			} else {
+				Box::pin(async move {
+					timings::with_lease(elapsed, worker.drive(child, auth, news)).await
+				})
+			}
 		});
+		let mut pod_renew: Option<IsolatedHandle<Result<()>>> = None;
+		let mut last_pod_renew = Instant::now();
+		let mut pausing = initial_pause;
 		let mut listening = true;
 		let period = (self.settings.lease / 3).min(Duration::from_secs(3));
 		let mut tick = tokio::time::interval_at(Instant::now() + period, period);
 		tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-		loop {
+		let outcome = loop {
 			tokio::select! {
 				biased;
 				changed = interrupt.changed(), if listening => {
 					listening = changed.is_ok();
 					let cause = *interrupt.borrow_and_update();
-					if let Some(reason)=cause {
-						step.abort_and_join().await;
-						break self.repository.transact_task(outside,auth.workspace_id,auth.task_id,move |state,now|{
-							state.interrupt(auth,reason,now)
-						}).await;
+					match cause {
+						Some(Interrupt::Paused) if !pausing => {
+							pausing = true;
+							if let Some(handle) = pod_renew.take() {
+								handle.abort_and_join().await;
+							}
+							step.abort_and_join().await;
+							let worker = self.clone();
+							step = spawn_isolated_root(outside, move |child| {
+								Box::pin(async move { worker.pause_yield(child, auth).await })
+							});
+						}
+						Some(Interrupt::Paused) => {}
+						Some(reason) => {
+							if let Some(handle) = pod_renew.take() {
+								handle.abort_and_join().await;
+							}
+							step.abort_and_join().await;
+							if let Err(error) = self.pods.suspend(outside, auth).await {
+								tracing::warn!(run_id = %auth.run_id, %error, "could not suspend Pod on interrupt");
+							}
+							break self.repository.transact_task(outside,auth.workspace_id,auth.task_id,move |state,now|{
+								state.interrupt(auth,reason,now)
+							}).await;
+						}
+						None => {}
 					}
 				}
 				done = step.wait() => break done.value,
+				done = async {
+					match pod_renew.as_mut() {
+						Some(handle) => handle.wait().await,
+						None => std::future::pending().await,
+					}
+				}, if pod_renew.is_some() => {
+					pod_renew = None;
+					if let Err(error) = done.value {
+						tracing::warn!(run_id = %auth.run_id, %error, "Execution Pod lease renewal failed");
+					}
+				}
 				_ = tick.tick() => {
 					let asked = Instant::now();
 					let heartbeat = self.repository.heartbeat_run(outside,auth,self.lease).await;
 					match heartbeat {
-						Ok(Stall::None|Stall::Warn) => held_until = asked + self.settings.lease,
+						Ok(Stall::None|Stall::Warn) => {
+							held_until = asked + self.settings.lease;
+							if !pausing && pod_renew.is_none() && last_pod_renew.elapsed() >= POD_RENEW_INTERVAL {
+								last_pod_renew = Instant::now();
+								let pods = self.pods.clone();
+								pod_renew = Some(spawn_isolated_root(outside, move |child| {
+									Box::pin(async move { pods.renew(child, auth).await })
+								}));
+							}
+						}
+						Ok(Stall::Pause) => {
+							held_until = asked + self.settings.lease;
+							if !pausing {
+								pausing = true;
+								if let Some(handle) = pod_renew.take() {
+									handle.abort_and_join().await;
+								}
+								step.abort_and_join().await;
+								let worker = self.clone();
+								step = spawn_isolated_root(outside, move |child| {
+									Box::pin(async move { worker.pause_yield(child, auth).await })
+								});
+							}
+						}
 						Ok(Stall::Reclaim) => {
+							if let Some(handle) = pod_renew.take() {
+								handle.abort_and_join().await;
+							}
 							step.abort_and_join().await;
+							if let Err(error) = self.pods.suspend(outside, auth).await {
+								tracing::warn!(run_id = %auth.run_id, %error, "could not suspend Pod on stall reclaim");
+							}
 							break Ok(())
 						}
 						Err(error) if may_pass(&error) && Instant::now() + LEASE_MARGIN < held_until => {
@@ -395,13 +499,20 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 							tick.reset_after(HEARTBEAT_RETRY);
 						}
 						Err(error) => {
+							if let Some(handle) = pod_renew.take() {
+								handle.abort_and_join().await;
+							}
 							step.abort_and_join().await;
 							break Err(error)
 						}
 					}
 				}
 			}
+		};
+		if let Some(handle) = pod_renew.take() {
+			handle.abort_and_join().await;
 		}
+		outcome
 	}
 
 	/// Take the Run's next steps on the engine it has now.
@@ -442,22 +553,95 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		auth: RunAuthority,
 		error: Error,
 		retry: Option<chrono::Duration>,
+		pre_save: PreSave,
 	) -> Result<()> {
 		tracing::warn!(run_id = %auth.run_id, %error, "no model call was made");
-		let is_held = self
+		let (may_hold, is_external, step) = self
 			.repository
 			.transact_task(outside, auth.workspace_id, auth.task_id, |state, now| {
-				if state.wait_model_unbound(auth, now)? {
-					return Ok(true);
-				}
-				let Some(delay) = passes_in(&error, now).or(retry) else {
-					return Ok(false);
+				let run = state.admit(auth, now)?;
+				let can_hold =
+					state.engine(run).is_err() || passes_in(&error, now).or(retry).is_some();
+				let is_external = state
+					.engine(run)
+					.is_ok_and(|engine| engine.harness_kind().is_external());
+				let step = if can_hold && !is_external {
+					Progress::load(state, auth)?.steps
+				} else {
+					0
 				};
-				state.wait_model_retry(auth, delay, now)?;
-				Ok(true)
+				Ok((can_hold, is_external, step))
 			})
 			.await?;
-		if is_held { Ok(()) } else { Err(error) }
+		let mut saved_copy = None;
+		let mut leave = PodLeave::Idle;
+		if may_hold {
+			match pre_save {
+				PreSave::None => {
+					self.pods.suspend(outside, auth).await?;
+					let mounted = if is_external {
+						false
+					} else {
+						self.scratch.is_mounted(outside, auth).await?
+					};
+					if mounted {
+						saved_copy = self.release_copy(outside, auth, step).await;
+						if saved_copy.is_none() {
+							leave = PodLeave::Release(PodReason::SaveFailed);
+						}
+					}
+				}
+				PreSave::Committed => {
+					leave = PodLeave::Idle;
+				}
+				PreSave::Failed => {
+					leave = PodLeave::Release(PodReason::SaveFailed);
+				}
+			}
+		}
+		let copy_for_tx = saved_copy.clone();
+		let error_ref = &error;
+		let (is_held, ended) = self
+			.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					if let Some(copy) = &copy_for_tx {
+						state.commit_checkpoint(auth, copy.clone(), now)?;
+					}
+					let held = if state.wait_model_unbound(auth, now)? {
+						true
+					} else if let Some(delay) = passes_in(error_ref, now).or(retry) {
+						state.wait_model_retry(auth, delay, now)?;
+						true
+					} else {
+						false
+					};
+					if !held {
+						return Ok((false, false));
+					}
+					let ended = state
+						.task(auth.task_id)?
+						.run(auth.run_id)?
+						.phase
+						.has_ended();
+					if !ended {
+						state.note_pod_leave(auth, leave)?;
+					}
+					Ok((true, ended))
+				},
+			)
+			.await?;
+		if is_held {
+			if !ended {
+				self.pods.leave(outside, auth, leave).await?;
+			}
+			Ok(())
+		} else {
+			Err(error)
+		}
 	}
 
 	async fn work(
@@ -512,18 +696,30 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		news: &mut watch::Receiver<u64>,
 	) -> Result<Option<Completed>> {
 		let mut saving = Saving::Unasked;
+		let mut suspended_live_pod = false;
 		let mut decided = self.next(outside, auth, &saving).await;
 		if let Ok((Action::Save(step), _)) = decided {
+			suspended_live_pod = self.pods.suspend(outside, auth).await?;
 			saving = match self.release_copy(outside, auth, step).await {
 				Some(copy) => Saving::Saved(copy, step),
 				None => Saving::Failed,
 			};
 			decided = self.next(outside, auth, &saving).await;
 		}
-		let (done, is_saved) = match decided {
-			Ok((Action::Infer(run), _)) => {
-				let answered = timings::model(self.infer(outside, auth, *run, news)).await?;
-				(answered, false)
+		let save_requested = !matches!(saving, Saving::Unasked);
+		let save_failed = matches!(saving, Saving::Failed);
+		let (done, step_saved, post_suspend_saved, waited, pod_left) = match decided {
+			Ok((Action::Infer(run), saved_in_next)) => {
+				let pre_save = if saved_in_next {
+					PreSave::Committed
+				} else if matches!(saving, Saving::Failed) {
+					PreSave::Failed
+				} else {
+					PreSave::None
+				};
+				let (answered, pod_left) =
+					timings::model(self.infer(outside, auth, *run, news, pre_save)).await?;
+				(answered, false, saved_in_next, false, pod_left)
 			}
 			Ok((
 				Action::Invoke {
@@ -549,10 +745,16 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					other => other?,
 				};
 				// The answer can let go of the Run, so what the tool left commits with it.
-				let copy = match &outcome {
+				let waits = matches!(
+					outcome,
 					crate::ToolOutcome::WaitingForOperation(_)
-					| crate::ToolOutcome::WaitingForEvent(_) => self.release_copy(outside, auth, step).await,
-					_ => self.copy(outside, auth, step).await,
+						| crate::ToolOutcome::WaitingForEvent(_)
+				);
+				let copy = if waits {
+					self.pods.suspend(outside, auth).await?;
+					self.release_copy(outside, auth, step).await
+				} else {
+					self.copy(outside, auth, step).await
 				};
 				let is_saved = copy.is_some();
 				let done = self
@@ -565,15 +767,32 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 							if let Some(copy) = &copy {
 								state.commit_checkpoint(auth, copy.clone(), now)?;
 							}
-							Progress::tool(state, auth, id, outcome, now)
+							let done = Progress::tool(state, auth, id, outcome, now)?;
+							if waits
+								&& matches!(done, Action::Released)
+								&& !state
+									.task(auth.task_id)?
+									.run(auth.run_id)?
+									.phase
+									.has_ended()
+							{
+								let how = if is_saved {
+									PodLeave::Idle
+								} else {
+									PodLeave::Release(PodReason::SaveFailed)
+								};
+								state.note_pod_leave(auth, how)?;
+							}
+							Ok(done)
 						},
 					)
 					.await?;
-				(done, is_saved)
+				(done, is_saved, is_saved, waits, false)
 			}
 			Err(error) => {
 				let refusal = coordination::refused(error)?;
-				self.repository
+				let (done, is_saved) = self
+					.repository
 					.transact_task(
 						outside,
 						auth.workspace_id,
@@ -592,17 +811,72 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 							Ok((done, is_saved))
 						},
 					)
-					.await?
+					.await?;
+				(done, is_saved, is_saved, false, false)
 			}
 			Ok((Action::Released, is_saved)) => {
 				timings::outcome("released");
-				(Action::Released, is_saved)
+				(Action::Released, is_saved, is_saved, false, false)
 			}
-			Ok(other) => other,
+			Ok((other, is_saved)) => (other, is_saved, is_saved, false, false),
 		};
 		match done {
-			Action::Progress(step) => Ok(Some(Completed { step, is_saved })),
-			Action::Released => Ok(None),
+			Action::Progress(step) => {
+				if suspended_live_pod {
+					// A live Pod was suspended before a `Save` tool that ended up not releasing.
+					// Yield so the next execution generation cleanly rebinds the Pod.
+					if post_suspend_saved || save_failed {
+						let how = if post_suspend_saved {
+							PodLeave::Idle
+						} else {
+							PodLeave::Release(PodReason::SaveFailed)
+						};
+						self.repository
+							.transact_task(
+								outside,
+								auth.workspace_id,
+								auth.task_id,
+								move |state, now| {
+									state.leave(auth, Leave::Yield, now)?;
+									state.note_pod_leave(auth, how)
+								},
+							)
+							.await?;
+						self.pods.leave(outside, auth, how).await?;
+					} else {
+						self.let_go(outside, auth, step, false, PodLeave::Idle)
+							.await?;
+					}
+					return Ok(None);
+				}
+				Ok(Some(Completed {
+					step,
+					is_saved: step_saved,
+				}))
+			}
+			Action::Released => {
+				if !pod_left && (waited || save_requested) {
+					let ended = self
+						.repository
+						.read_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
+							Ok(state
+								.task(auth.task_id)?
+								.run(auth.run_id)?
+								.phase
+								.has_ended())
+						})
+						.await?;
+					if !ended {
+						let how = if post_suspend_saved {
+							PodLeave::Idle
+						} else {
+							PodLeave::Release(PodReason::SaveFailed)
+						};
+						self.pods.leave(outside, auth, how).await?;
+					}
+				}
+				Ok(None)
+			}
 			Action::Infer(_) | Action::Invoke { .. } | Action::Save(_) => {
 				Err(Error::Internal("unfinished step".into()))
 			}
@@ -622,11 +896,20 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		let saving = saving.clone();
 		let step = move |state: &mut WorkspaceState, now| {
 			let action = Progress::next(state, auth, free_slots, &saving, now)?;
-			let committed = state
-				.task(auth.task_id)?
-				.run(auth.run_id)?
-				.scratch_checkpoint_id;
+			let run = state.task(auth.task_id)?.run(auth.run_id)?;
+			let committed = run.scratch_checkpoint_id;
 			let is_saved = matches!(&saving, Saving::Saved(copy, _) if committed == Some(copy.id));
+			if matches!(action, Action::Released)
+				&& !run.phase.has_ended()
+				&& !matches!(saving, Saving::Unasked)
+			{
+				let how = if is_saved {
+					PodLeave::Idle
+				} else {
+					PodLeave::Release(PodReason::SaveFailed)
+				};
+				state.note_pod_leave(auth, how)?;
+			}
 			Ok((action, is_saved))
 		};
 		let in_task = step.clone();
@@ -761,17 +1044,28 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		Ok(true)
 	}
 
-	/// Give the Slot back between two steps, even if the bounded retry window elapsed.
-	async fn yield_slot(
+	/// Suspend the Execution Pod, save a release checkpoint if needed, commit the Run yield
+	/// together with the Pod leave intent, and notify the Pod port (`Idle` on committed save,
+	/// `SaveFailed` on required save failure, or an explicit `Release(reason)`).
+	async fn let_go(
 		&self,
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
-		last: Completed,
+		step: u64,
+		skip_save: bool,
+		how: PodLeave,
 	) -> Result<()> {
-		let copy = if last.is_saved {
+		self.pods.suspend(outside, auth).await?;
+		let copy = if skip_save {
 			None
 		} else {
-			self.release_copy(outside, auth, last.step).await
+			self.release_copy(outside, auth, step).await
+		};
+		let has_copy = skip_save || copy.is_some();
+		let leave_how = if !has_copy {
+			PodLeave::Release(PodReason::SaveFailed)
+		} else {
+			how
 		};
 		self.repository
 			.transact_task(
@@ -782,9 +1076,57 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					if let Some(copy) = &copy {
 						state.commit_checkpoint(auth, copy.clone(), now)?;
 					}
-					state.leave(auth, Leave::Yield, now)
+					state.leave(auth, Leave::Yield, now)?;
+					state.note_pod_leave(auth, leave_how)
 				},
 			)
+			.await?;
+		self.pods.leave(outside, auth, leave_how).await
+	}
+
+	/// Explicit pause: stop execution, suspend, save with bounded retries when a Scratch volume
+	/// is mounted for this lease, yield, and release the Pod immediately (`Paused` on save or
+	/// unmounted, `SaveFailed` if a required save failed).
+	async fn pause_yield(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<()> {
+		let (step, is_external) = self
+			.repository
+			.transact_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
+				let run = state.task(auth.task_id)?.run(auth.run_id)?;
+				let is_external = state
+					.engine(run)
+					.is_ok_and(|engine| engine.harness_kind().is_external());
+				let step = if is_external {
+					0
+				} else {
+					Progress::load(state, auth)?.steps
+				};
+				Ok((step, is_external))
+			})
+			.await?;
+		let mounted = if is_external {
+			false
+		} else {
+			self.scratch.is_mounted(outside, auth).await?
+		};
+		self.let_go(
+			outside,
+			auth,
+			step,
+			!mounted,
+			PodLeave::Release(PodReason::Paused),
+		)
+		.await
+	}
+
+	/// Give the Slot back between two steps, even if the bounded retry window elapsed.
+	/// Never reuses a pre-suspend `Step` checkpoint as a post-suspend `Release` checkpoint.
+	async fn yield_slot(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		last: Completed,
+	) -> Result<()> {
+		self.let_go(outside, auth, last.step, false, PodLeave::Idle)
 			.await
 	}
 }

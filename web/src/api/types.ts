@@ -559,6 +559,7 @@ export type TaskRun = {
   lease_expires_at: string | null;
   last_progress_at: string;
   stall_warned_at: string | null;
+  paused_at: string | null;
   scratch_checkpoint_id: string | null;
   scratch_gap_detected: boolean;
 };
@@ -781,7 +782,8 @@ export type RunActivityKind =
   | "plan_update"
   | "coordination_call"
   | "notice_delivered"
-  | "source_read";
+  | "source_read"
+  | "execution_pod";
 /** One thing a Run did. Secrets and sign-in profiles are never in it. */
 export type RunActivityItem = {
   id: string;

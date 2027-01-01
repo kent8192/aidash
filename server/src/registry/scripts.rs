@@ -203,7 +203,16 @@ async fn admit(
 		if now < held + chrono::Duration::seconds(i64::from(seconds.get()) + 60) {
 			return Ok(None);
 		}
-		current.logs = json!([{"resumed_at":now}]);
+		if let Some(entry) = current
+			.logs
+			.as_array_mut()
+			.and_then(|arr| arr.first_mut())
+			.and_then(Value::as_object_mut)
+		{
+			entry.insert("resumed_at".into(), json!(now));
+		} else {
+			current.logs = json!([{"resumed_at": now}]);
+		}
 		current.put(tx).await?;
 		return Ok(Some(ScriptAdmission::Execute {
 			operation_id: current.id,

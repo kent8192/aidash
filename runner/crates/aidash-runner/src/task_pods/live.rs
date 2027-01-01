@@ -354,6 +354,44 @@ impl Controller {
 			.map_err(|_| unavailable())?;
 		Ok(())
 	}
+
+	/// Claim a Warm Pod for a Task, stamping its tenant allocation origin and
+	/// finalizer alongside its Task placement.
+	pub(crate) async fn claim_warm_pod(
+		&self,
+		p: &V,
+		pod: &Pod,
+		settings_hash: &str,
+		tenant: &str,
+		digest: &str,
+	) -> Reply<()> {
+		let mut finalizers = pod.metadata.finalizers.clone().unwrap_or_default();
+		if !finalizers
+			.iter()
+			.any(|held| held == crate::allocation::RECEIPT_FINALIZER)
+		{
+			finalizers.push(crate::allocation::RECEIPT_FINALIZER.into());
+		}
+		let patch = json!({"metadata":{
+			"uid": pod.metadata.uid.as_ref().ok_or_else(stale)?,
+			"resourceVersion": pod.metadata.resource_version.as_ref().ok_or_else(stale)?,
+			"labels": {TASK_GENERATION: p["task_generation"].to_string()},
+			"annotations": {
+				PLACEMENT: p.to_string(),
+				"aidash.run/settings": settings_hash,
+				"aidash/area": id(&p["pod_id"])?,
+				"aidash/epoch": positive(&p["pod_generation"])?.to_string(),
+				"aidash/tenant": tenant,
+				"aidash/digest": digest,
+			},
+			"finalizers": finalizers,
+		}});
+		self.kube
+			.patch(&name(p), patch)
+			.await
+			.map_err(|_| unavailable())?;
+		Ok(())
+	}
 }
 
 /// The claim belongs to this Layer. Its labels never change, so they say nothing
@@ -427,12 +465,46 @@ pub(crate) fn effective(pod: &Pod, p: &V) -> Reply<V> {
 	if recorded == *p {
 		return Ok(recorded);
 	}
+	if aligned_storage(&recorded, p) {
+		Ok(recorded)
+	} else {
+		Err(stale_placement(p, "placement_mismatch"))
+	}
+}
+
+fn aligned_storage(recorded: &V, p: &V) -> bool {
 	if recorded["capacity"].is_object() && p["capacity"].is_object() {
 		let mut resized = recorded.clone();
 		resized["capacity"]["storage_bytes"] = p["capacity"]["storage_bytes"].clone();
-		if resized == *p {
-			return Ok(recorded);
-		}
+		return resized == *p;
 	}
-	Err(stale_placement(p, "placement_mismatch"))
+	false
+}
+
+/// The placement a live Pod runs with when `pods/suspend` names the same
+/// incarnation at the same or a newer execution generation (`held <= requested`).
+/// Lets a newer generation recovering from a mid-rebind crash suspend the Pod's
+/// actual older binding while still refusing stale generations (`held > requested`)
+/// or any task/manifest/capacity mismatch (H3-1).
+pub(crate) fn suspendable(pod: &Pod, p: &V) -> Reply<V> {
+	let recorded = placement(pod).ok_or_else(|| stale_placement(p, "missing_placement"))?;
+	if recorded == *p {
+		return Ok(recorded);
+	}
+	if !same_incarnation(&recorded, p)
+		|| recorded["task_id"].is_null()
+		|| recorded["task_generation"]
+			.as_u64()
+			.zip(p["task_generation"].as_u64())
+			.is_none_or(|(held, requested)| held > requested)
+	{
+		return Err(stale_placement(p, "placement_mismatch"));
+	}
+	let mut aligned = recorded.clone();
+	aligned["task_generation"] = p["task_generation"].clone();
+	if aligned == *p || aligned_storage(&aligned, p) {
+		Ok(recorded)
+	} else {
+		Err(stale_placement(p, "placement_mismatch"))
+	}
 }

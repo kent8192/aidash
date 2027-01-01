@@ -32,6 +32,10 @@ impl Controller {
 				|| named.task_generation != placement.fence.task_generation
 		}) || settings.scratch_space_id != placement.scratch_space_id.to_string()
 			|| settings.capacity_bytes != placement.capacity.storage_bytes
+			|| settings
+				.tenant_id
+				.as_deref()
+				.is_none_or(|tenant| tenant.trim().is_empty())
 		{
 			return Err(bad());
 		}
@@ -41,7 +45,7 @@ impl Controller {
 		let _lock = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
 		let _layer = self.layer_lock(&p)?.lock_owned().await;
 		still_granted(&p, lease_expires_at)?;
-		body["placement"] = self.mountable(&p, &volume).await?;
+		body["placement"] = self.mountable(&p, &volume, &body).await?;
 		self.execution_scope(&body)?
 			.ensure_pod(
 				&body,
@@ -54,7 +58,7 @@ impl Controller {
 
 	/// Check that this placement may run a Pod now, and put its generations on
 	/// the Warm Pod it takes over. Returns the placement the Pod runs with.
-	async fn mountable(&self, p: &V, volume: &Volume) -> Reply<V> {
+	async fn mountable(&self, p: &V, volume: &Volume, body: &V) -> Reply<V> {
 		// A newer placement takes precedence over evidence that this one ended.
 		if self.retired_generation(id(&p["pod_id"])?)? == positive(&p["pod_generation"])?
 			&& !self.newer_journal(p)?
@@ -97,7 +101,26 @@ impl Controller {
 			}
 		}
 		if let Some(pod) = warm {
-			self.publish_placement(p, pod).await?;
+			let claim_name = live::claim_name(&name(p));
+			let existing = pod
+				.metadata
+				.annotations
+				.as_ref()
+				.and_then(|notes| notes.get("aidash.run/settings"))
+				.map(String::as_str);
+			let warm_hash = crate::execution_pod::settings_hash(body, &claim_name, &V::Null)?;
+			let claimed_hash =
+				crate::execution_pod::settings_hash(body, &claim_name, &body["tenant_id"])?;
+			if existing != Some(warm_hash.as_str()) && existing != Some(claimed_hash.as_str()) {
+				return Err(crate::execution_pod::settings_mismatch());
+			}
+			let tenant =
+				crate::execution_pod::validate_tenant(body["tenant_id"].as_str().ok_or_else(bad)?)?;
+			let mut marked = body.clone();
+			marked["placement"] = p.clone();
+			let digest = crate::execution_pod::request_digest(&marked);
+			self.claim_warm_pod(p, pod, &claimed_hash, tenant, &digest)
+				.await?;
 		}
 		Ok(effective)
 	}
@@ -174,12 +197,12 @@ impl Controller {
 		let (placement, named) = (&request.placement, &request.request);
 		if named.scratch_space_id != placement.scratch_space_id
 			|| named.pod_generation != placement.fence.pod_generation
+			|| named.reason.trim().is_empty()
 		{
 			return Err(bad());
 		}
 		let _lock = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
-		self.end_pod(&p, named.reason.as_deref().unwrap_or("stopped"))
-			.await
+		self.end_pod(&p, named.reason.trim()).await
 	}
 
 	/// End the Pods of every generation up to the one named, and answer which had
@@ -195,6 +218,7 @@ impl Controller {
 		let through = named.through_generation;
 		if named.scratch_space_id != placement.scratch_space_id
 			|| !(1..=placement.fence.pod_generation).contains(&through)
+			|| named.reason.trim().is_empty()
 		{
 			return Err(bad());
 		}
@@ -224,13 +248,7 @@ impl Controller {
 		let (mut stopped, mut failure) = (Vec::new(), None);
 		for &generation in generations.range(..=through).rev() {
 			// One that does not end must not keep the others.
-			match self
-				.end_pod(
-					&older(generation),
-					named.reason.as_deref().unwrap_or("stopped"),
-				)
-				.await
-			{
+			match self.end_pod(&older(generation), named.reason.trim()).await {
 				Ok(true) => stopped.push(generation),
 				Ok(false) => {}
 				Err(error) => {

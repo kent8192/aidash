@@ -582,6 +582,20 @@ export const api = {
         path`/api/workspaces/${ws}/tasks/${task}/runs/${run}/stop`,
         {},
       ),
+    /** Suspends, checkpoints, and releases one Run's Pod until resumed. */
+    pauseRun: (ws: string, task: string, run: string) =>
+      send<TaskDetail>(
+        "POST",
+        path`/api/workspaces/${ws}/tasks/${task}/runs/${run}/pause`,
+        {},
+      ),
+    /** Allows a paused Run to be scheduled again. */
+    resumeRun: (ws: string, task: string, run: string) =>
+      send<TaskDetail>(
+        "POST",
+        path`/api/workspaces/${ws}/tasks/${task}/runs/${run}/resume`,
+        {},
+      ),
     /** Ends one Run and starts the same Agent over. */
     redoRun: (ws: string, task: string, run: string) =>
       send<RunRedoResult>(

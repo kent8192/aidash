@@ -552,13 +552,12 @@ pub struct PodRenewed {
 	pub lease_expires_at: i64,
 }
 
-/// `pods/stop` and `pods/delete`: the Space and the generation to end.
+/// `pods/stop` and `pods/delete`: the Space, generation, and reason to end.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PodLifecycle {
 	pub scratch_space_id: Uuid,
 	pub pod_generation: u64,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub reason: Option<String>,
+	pub reason: String,
 }
 
 /// What `pods/stop` or `pods/delete` ended; `gone` when no Pod was there.
@@ -578,8 +577,7 @@ pub struct PodEnded {
 pub struct RetirePods {
 	pub scratch_space_id: Uuid,
 	pub through_generation: u64,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub reason: Option<String>,
+	pub reason: String,
 }
 
 /// The generations that still had a Pod, newest first.

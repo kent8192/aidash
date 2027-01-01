@@ -53,7 +53,7 @@ fn page(query: &mut SelectStatement, key: &str, after: Option<Uuid>, bounded: bo
 fn scheduled_runs(scan: Scan) -> Expr {
 	let running = if scan.bounded {
 		format!(
-			"item.phase = 'running' AND (
+			"item.phase = 'running' AND item.paused_at IS NULL AND (
             item.lease_expires_at IS NULL OR item.lease_expires_at <= statement_timestamp()
             OR COALESCE(item.stall_warned_at + interval '{} seconds',
                        item.last_progress_at + interval '{} seconds') <= statement_timestamp())",
@@ -64,10 +64,10 @@ fn scheduled_runs(scan: Scan) -> Expr {
 		"item.phase = 'running'".into()
 	};
 	let branches = [
-		"item.phase = 'ready'",
+		"item.phase = 'ready' AND item.paused_at IS NULL",
 		&running,
-		"item.retry_wait_at <= statement_timestamp()",
-		"item.peer_wait_deadline_at <= statement_timestamp()",
+		"item.retry_wait_at <= statement_timestamp() AND item.paused_at IS NULL",
+		"item.peer_wait_deadline_at <= statement_timestamp() AND item.paused_at IS NULL",
 	];
 	if scan.hint.is_some() {
 		return Expr::exists(related("task_runs", &branches.join(" OR ")));
@@ -125,7 +125,7 @@ fn tasks(scan: Scan) -> SelectStatement {
 		.expr(Expr::cust(
 			"COALESCE(jsonb_agg(jsonb_build_array(
             r.phase,r.role_kind,r.last_progress_at,r.lease_expires_at,
-            r.wait_reason,r.retry_wait_at,r.peer_wait_deadline_at
+            r.wait_reason,r.retry_wait_at,r.peer_wait_deadline_at,r.paused_at
         ) ORDER BY r.id),'[]'::jsonb)",
 		))
 		.from_as(Alias::new("task_runs"), Alias::new("r"))
@@ -204,6 +204,7 @@ struct Run(
 	Option<String>,
 	Option<Time>,
 	Option<Time>,
+	Option<Time>,
 );
 
 struct Task {
@@ -219,10 +220,13 @@ impl Task {
 	fn count(self, now: Time, units: &mut ActionableUnits) {
 		let mut queue = Vec::new();
 		let mut executing = 0;
-		for Run(phase, kind, since, lease, reason, retry, peer) in self.runs {
+		for Run(phase, kind, since, lease, reason, retry, peer, paused_at) in self.runs {
 			executing += usize::from(phase.is_executing());
 			if phase == RunPhase::Running && lease.is_some_and(|end| end > now) {
 				units.add(RunDemand::Active);
+				continue;
+			}
+			if paused_at.is_some() {
 				continue;
 			}
 			let eligible = match kind {

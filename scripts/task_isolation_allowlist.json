@@ -486,9 +486,9 @@
       "path": "server/src/bootstrap.rs",
       "site": "execute",
       "kind": "raw-spawn",
-      "count": 7,
+      "count": 8,
       "stage": "permanent",
-      "reason": "Top-level process supervises shutdown, probes, extensions, NATS, Egress and the isolated scaler service (ADR 0234)."
+      "reason": "Top-level process supervises shutdown, probes, extensions, NATS, Egress, the isolated scaler service and the Execution Pod release service (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap.rs",
@@ -889,6 +889,14 @@
       "count": 2,
       "stage": "permanent",
       "reason": "Spawns bounded per-connection relay and full-queue refusal tasks into JoinSet drained on gateway shutdown (ADR 0234)."
+    },
+    {
+      "path": "server/src/execution_pods.rs",
+      "site": "serve",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "The Execution Pod release loop owns one run_service root. Its wake, timer and shutdown select holds no database token (ADR 0234)."
     },
     {
       "path": "server/src/scaling.rs",

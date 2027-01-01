@@ -28,10 +28,15 @@ impl RunDemand {
 	/// `wait_resolved` says that what the Run waited for has arrived, whether or not a Worker has
 	/// taken note.
 	pub fn of(run: &TaskRun, wait_resolved: bool, now: DateTime<Utc>) -> Option<Self> {
+		if run.phase == RunPhase::Running && !run.lease_has_expired(now) {
+			return Some(Self::Active);
+		}
+		if run.paused_at.is_some() {
+			return None;
+		}
 		match run.phase {
 			RunPhase::Ready => Some(Self::Ready),
-			RunPhase::Running if run.lease_has_expired(now) => Some(Self::ExpiredLease),
-			RunPhase::Running => Some(Self::Active),
+			RunPhase::Running => Some(Self::ExpiredLease),
 			RunPhase::WaitingForHuman | RunPhase::WaitingForOperation => {
 				wait_resolved.then_some(Self::ReleasedWait)
 			}

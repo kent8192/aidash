@@ -92,7 +92,7 @@ async fn a_ticket_opens_exactly_what_the_dashboard_asked_for_and_only_once() {
 				let mut preview =
 					LivePreview::starting(id, ws, auth.run_id, port, Limits::default(), now)?;
 				preview.serving("10.0.0.9", now);
-				live::save(state, auth, &preview)
+				live::save(state, auth, &preview, None)
 			})
 			.await
 			.unwrap();

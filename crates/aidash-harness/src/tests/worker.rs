@@ -164,6 +164,7 @@ impl Fixture {
 			self.repo.clone(),
 			Arc::new(runtime),
 			self.storage.clone(),
+			Arc::new(crate::NoopExecutionPods),
 			settings,
 			self.drain.subscribe(),
 		);
@@ -615,6 +616,7 @@ fn a_worker_needs_a_name_and_a_lease_that_it_can_renew(
 		fx.repo.clone(),
 		fx.runtime.clone(),
 		fx.storage.clone(),
+		Arc::new(crate::NoopExecutionPods),
 		Settings {
 			worker_id: worker_id.into(),
 			lease,

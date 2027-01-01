@@ -292,6 +292,40 @@ impl WorkspaceState {
 		Ok(state.add_run(RunKind::Participant, agent, now))
 	}
 
+	/// Explicitly pause one Run: stop scheduling new Slots for it and interrupt any active holder
+	/// so it saves a checkpoint, yields, and releases its Execution Pod.
+	pub fn pause_run(
+		&mut self,
+		task: TaskId,
+		run: RunId,
+		person: IdentityId,
+		now: DateTime<Utc>,
+	) -> Result<bool> {
+		self.check_control(task, run, person)?;
+		let state = self.task_mut(task)?;
+		let target = state.runs.get_mut(&run).ok_or_else(|| missing("Run"))?;
+		let changed = target.pause(now).map_err(aidash_domain::Error::from)?;
+		if changed {
+			crate::egress::revoke_stale(&mut state.grants, target, now);
+		}
+		Ok(changed)
+	}
+
+	/// Resume a paused Run so it can take a Slot again when ready.
+	pub fn resume_run(
+		&mut self,
+		task: TaskId,
+		run: RunId,
+		person: IdentityId,
+		now: DateTime<Utc>,
+	) -> Result<bool> {
+		self.check_control(task, run, person)?;
+		let state = self.task_mut(task)?;
+		let target = state.runs.get_mut(&run).ok_or_else(|| missing("Run"))?;
+		let changed = target.unpause(now).map_err(aidash_domain::Error::from)?;
+		Ok(changed)
+	}
+
 	/// The person has seen the trouble that `run` is in. It stays out of the inbox until it begins
 	/// anew.
 	pub fn acknowledge_run_alert(

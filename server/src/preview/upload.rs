@@ -82,16 +82,21 @@ async fn admitted(
 	outside: &mut OutsideTx,
 	auth: RunAuthority,
 	operation: Uuid,
+	pod_generation: std::num::NonZeroU64,
 ) -> app::Result<PodLease> {
 	store
 		.read_workspace(outside, auth.workspace_id, |state, now| {
 			let run = state.participant(auth, now)?;
-			if !live::by_id(state, operation, now)?.is_some_and(|(owner, p)| {
+			if !live::by_id(state, operation, now)?.is_some_and(|(owner, p, _)| {
 				owner == auth && p.state() == aidash_domain::preview::live::State::Starting
 			}) {
 				return Err(denied().into());
 			}
-			Ok(live::lease(auth, run.lease_expires_at.ok_or_else(denied)?))
+			Ok(live::lease_for(
+				auth,
+				pod_generation,
+				run.lease_expires_at.ok_or_else(denied)?,
+			))
 		})
 		.await
 }
@@ -103,16 +108,40 @@ pub(super) async fn dispatch(
 	operation: Uuid,
 	runner: &Runner,
 	request: &PreviewStartRequest,
-) -> app::Result<PreviewTarget> {
-	let lease = admitted(store, outside, auth, operation).await?;
-	runner.ensure_pod(store, outside, &lease, 1).await?;
-	let root = crate::worker::volume(store, outside, auth).await?;
-	let names = outside
+) -> (Option<std::num::NonZeroU64>, app::Result<PreviewTarget>) {
+	let lease = match admitted(store, outside, auth, operation, std::num::NonZeroU64::MIN).await {
+		Ok(lease) => lease,
+		Err(error) => return (None, Err(error)),
+	};
+	let (ensured, _) = match runner.ensure_pod(store, outside, &lease, 1).await {
+		Ok(ensured) => ensured,
+		Err(error) => return (None, Err(error)),
+	};
+	let pod_generation = ensured.pod_generation;
+	// M2-3: Persist `pod_generation` before uploading files or calling `previews/start`
+	// so a Worker crash before the final commit still stops the right incarnation.
+	if let Err(error) =
+		live::record_pod_generation(store, outside, auth, operation, pod_generation).await
+	{
+		return (Some(pod_generation), Err(error));
+	}
+	let root = match crate::worker::volume(store, outside, auth).await {
+		Ok(root) => root,
+		Err(error) => return (Some(pod_generation), Err(error)),
+	};
+	let names = match outside
 		.exclusive(async || tokio::task::spawn_blocking(move || paths(&root)).await)
 		.await
-		.map_err(|e| app::Error::Port(Box::new(e)))??;
+	{
+		Ok(Ok(names)) => names,
+		Ok(Err(error)) => return (Some(pod_generation), Err(error.into())),
+		Err(error) => return (Some(pod_generation), Err(app::Error::Port(Box::new(error)))),
+	};
 	for path in names {
-		let bytes = crate::worker::read_private(store, outside, auth, &path).await?;
+		let bytes = match crate::worker::read_private(store, outside, auth, &path).await {
+			Ok(bytes) => bytes,
+			Err(error) => return (Some(pod_generation), Err(error)),
+		};
 		let mut offset = 0;
 		loop {
 			let end = (offset + 1024 * 1024).min(bytes.len());
@@ -125,10 +154,19 @@ pub(super) async fn dispatch(
 				final_chunk: end == bytes.len(),
 				mode: Some(0o644),
 			};
-			let lease = admitted(store, outside, auth, operation).await?;
-			let written = runner.http.pod(&lease).file_write(outside, &write).await?;
+			let lease = match admitted(store, outside, auth, operation, pod_generation).await {
+				Ok(lease) => lease,
+				Err(error) => return (Some(pod_generation), Err(error)),
+			};
+			let written = match runner.http.pod(&lease).file_write(outside, &write).await {
+				Ok(written) => written,
+				Err(error) => return (Some(pod_generation), Err(error)),
+			};
 			if written.size != end as u64 {
-				return Err(app::Error::Conflict("incomplete preview file".into()));
+				return (
+					Some(pod_generation),
+					Err(app::Error::Conflict("incomplete preview file".into())),
+				);
 			}
 			if write.final_chunk {
 				break;
@@ -136,10 +174,14 @@ pub(super) async fn dispatch(
 			offset = end;
 		}
 	}
-	let lease = admitted(store, outside, auth, operation).await?;
-	runner
+	let lease = match admitted(store, outside, auth, operation, pod_generation).await {
+		Ok(lease) => lease,
+		Err(error) => return (Some(pod_generation), Err(error)),
+	};
+	let result = runner
 		.http
 		.pod(&lease)
 		.preview_start(outside, request)
-		.await
+		.await;
+	(Some(pod_generation), result)
 }
