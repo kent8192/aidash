@@ -97,6 +97,7 @@ async fn ends_at(mut process: Child, signal: &str) {
 
 #[rstest]
 #[case::no_command(&[], "expected server, worker, preview-gateway")]
+#[case::obsolete_flag(&["serve","--issuer-only"],"unsupported serve option")]
 #[case::an_unknown_command(&["serv"], "expected server, worker, preview-gateway")]
 #[case::roles_without_a_superuser(&["setup-roles"], "superuser URL required")]
 #[case::roles_with_an_unknown_option(&["setup-roles", "--password"], "--password")]

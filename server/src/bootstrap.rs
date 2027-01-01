@@ -180,6 +180,13 @@ async fn execute() -> Result<()> {
 				.into(),
 		)),
 	}
+	if matches!(command.as_str(), "serve" | "server" | "issuer-only")
+		&& let Some(option) = args.first()
+	{
+		return Err(Error::Invalid(format!(
+			"unsupported {command} option {option}"
+		)));
+	}
 	// Wrong arguments are told before anything connects.
 	let lending = (command == configurator_model::NAME)
 		.then(|| configurator_model::Command::parse(&args))
@@ -192,7 +199,8 @@ async fn execute() -> Result<()> {
 	if command == "issuer-only" {
 		let _issuer =
 			issuer.ok_or_else(|| Error::Invalid("issuer-only requires issuer file".into()))?;
-		return Ok(tokio::signal::ctrl_c().await?);
+		stop(watch::channel(false).0).await;
+		return Ok(());
 	}
 	workload::wait_for_database(url, &issuer).await?;
 	if command == "preview-gateway" {
