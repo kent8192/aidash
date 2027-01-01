@@ -122,6 +122,9 @@ export const newTask = (
     max_judgment_attempts:
       Number(value("judgment_attempts")) || DEFAULT_JUDGMENT_ATTEMPTS,
     ...(title && { title }),
+    ...(value("base_image") && {
+      base_image: value("base_image") as NonNullable<NewTask["base_image"]>,
+    }),
     ...(agents.length > 0 && { agents }),
     ...(input_file_ids.length > 0 && { input_file_ids }),
   };

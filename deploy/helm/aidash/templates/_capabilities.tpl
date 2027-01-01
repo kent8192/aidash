@@ -28,6 +28,11 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- if not $blobJson -}}{{ fail "execution.runner requires capabilities.storage.type (gcs or s3) and capabilities.storage.bucket: Kubernetes deployments store capability objects in Object Storage (ADR 0276)" }}{{- end -}}
 {{- $maximum := int $e.limits.maximum_seconds -}}
 {{- $runner := dict "endpoint" (printf "https://runner.%s.workload.aidash.internal:8949" .Values.workloadCertificates.cell) "image" $e.sandboxImage "runtime_class" (include "aidash.runtimeClassName" .) "namespace" (include "aidash.sandboxNamespace" .) -}}
+{{- range $variant, $ref := $e.sandboxImages -}}
+{{- if not (has $variant (list "base" "office" "browser" "data-science")) -}}{{ fail "Unknown sandbox image variant" }}{{- end -}}
+{{- if not (regexMatch "^[^@[:space:]]+@sha256:[0-9a-f]{64}$" $ref) -}}{{ fail "execution.sandboxImages must contain digest-pinned references" }}{{- end -}}
+{{- end -}}
+{{- with $e.sandboxImages -}}{{- $_ := set $runner "images" . -}}{{- end -}}
 {{- with $e.runner.externalAgentJobs -}}
 {{- if .enabled -}}
 {{- $_ := set $runner "external_agent_jobs" true -}}

@@ -220,6 +220,7 @@ async fn execute() -> Result<()> {
 	};
 	store.receipt_keys = crate::tasks::ReceiptKeys::from_env()?;
 	if matches!(command.as_str(), "server" | "serve" | "worker") {
+		store.runner = crate::registry::Runner::configured().await?;
 		store.cache_salt = settings::cache_salt()?;
 	}
 	if command == "worker" && store.cache_salt.is_none() {

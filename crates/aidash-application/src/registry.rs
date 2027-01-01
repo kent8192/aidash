@@ -490,6 +490,7 @@ pub struct SkillDraft {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentDraft {
+	pub base_image: Option<aidash_domain::task::specialist::BaseImage>,
 	/// An existing Agent of this name gets a new version.
 	pub name: String,
 	#[serde(default)]
@@ -952,6 +953,7 @@ impl TenantState {
 			skills,
 			plugins,
 			connections,
+			..
 		} = &definition.uses;
 		for key in skills {
 			if !self.registry.skills.get(key).is_some_and(|s| s.enabled) {
@@ -1009,6 +1011,7 @@ impl TenantState {
 			},
 		};
 		let mut uses = WorkingSet {
+			base_image: draft.base_image,
 			plugins: draft.plugin_ids.iter().map(PluginId::to_string).collect(),
 			..WorkingSet::default()
 		};

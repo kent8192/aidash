@@ -153,23 +153,35 @@ fn executor(
 	runtime: Arc<Runtime>,
 	drain: watch::Receiver<bool>,
 ) -> Result<Arc<Worker<Store>>> {
+	let retry = match std::env::var("AIDASH_CHECKPOINT_RETRY_SECONDS") {
+		Ok(value) => Duration::from_secs(
+			value
+				.parse()
+				.map_err(|_| Error::Invalid("Invalid AIDASH_CHECKPOINT_RETRY_SECONDS".into()))?,
+		),
+		Err(std::env::VarError::NotPresent) => Duration::from_secs(300),
+		Err(error) => return Err(Error::Invalid(error.to_string())),
+	};
 	let steps_per_slot = std::env::var("AIDASH_WORKER_STEPS_PER_SLOT")
 		.ok()
 		.and_then(|s| s.parse().ok())
 		.unwrap_or_else(|| NonZeroU16::new(64).unwrap());
-	Ok(Arc::new(Worker::new(
-		// The harness publishes Run transitions through this repository. Runtime
-		// tools and Scratch Storage below keep their Work connections.
-		Arc::new(store.for_control()),
-		runtime,
-		Arc::new(store.clone()),
-		Settings {
-			worker_id: Uuid::new_v4().to_string(),
-			lease: configured_lease()?,
-			steps_per_slot,
-		},
-		drain,
-	)?))
+	Ok(Arc::new(
+		Worker::new(
+			// The harness publishes Run transitions through this repository. Runtime
+			// tools and Scratch Storage below keep their Work connections.
+			Arc::new(store.for_control()),
+			runtime,
+			Arc::new(store.clone()),
+			Settings {
+				worker_id: Uuid::new_v4().to_string(),
+				lease: configured_lease()?,
+				steps_per_slot,
+			},
+			drain,
+		)?
+		.with_checkpoint_retry(retry),
+	))
 }
 
 /// One Worker with one Slot, as [`run`] starts it.
@@ -1103,6 +1115,7 @@ mod tests {
 				state.save_agent(
 					person,
 					AgentDraft {
+						base_image: None,
 						name: "Peer".into(),
 						description: "Asks when a request is not clear.".into(),
 						instructions: "Clarify the request.".into(),

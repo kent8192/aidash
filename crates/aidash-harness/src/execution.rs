@@ -103,6 +103,7 @@ pub struct Settings {
 }
 
 pub struct Worker<R> {
+	checkpoint_retry: Duration,
 	repository: Arc<R>,
 	runtime: Arc<dyn Runtime>,
 	scratch: Arc<dyn ScratchStorage>,
@@ -127,6 +128,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			));
 		}
 		Ok(Self {
+			checkpoint_retry: Duration::from_secs(300),
 			repository,
 			runtime,
 			scratch,
@@ -134,6 +136,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			lease,
 			drain,
 		})
+	}
+
+	/// The supervisor keeps renewing the lease while Scratch storage recovers.
+	pub fn with_checkpoint_retry(mut self, window: Duration) -> Self {
+		self.checkpoint_retry = window;
+		self
 	}
 
 	/// Returns None after drain begins. A successful result names the durable
@@ -518,7 +526,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		let mut saving = Saving::Unasked;
 		let mut decided = self.next(outside, auth, &saving).await;
 		if let Ok((Action::Save(step), _)) = decided {
-			saving = match self.copy(outside, auth, step).await {
+			saving = match self.release_copy(outside, auth, step).await {
 				Some(copy) => Saving::Saved(copy, step),
 				None => Saving::Failed,
 			};
@@ -553,7 +561,11 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					other => other?,
 				};
 				// The answer can let go of the Run, so what the tool left commits with it.
-				let copy = self.copy(outside, auth, step).await;
+				let copy = match &outcome {
+					crate::ToolOutcome::WaitingForOperation(_)
+					| crate::ToolOutcome::WaitingForEvent(_) => self.release_copy(outside, auth, step).await,
+					_ => self.copy(outside, auth, step).await,
+				};
 				let is_saved = copy.is_some();
 				let done = self
 					.repository
@@ -670,6 +682,49 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		}
 	}
 
+	/// Only retry at a boundary where no further command can start. Keep the
+	/// previous committed copy on failure. Do not replay the tool itself.
+	async fn release_copy(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		step: u64,
+	) -> Option<Archive> {
+		let began = Instant::now();
+		let mut delay = Duration::from_secs(1);
+		loop {
+			let error = match self.scratch.checkpoint(outside, auth, step).await {
+				Ok(copy) => return Some(copy),
+				Err(error) => error,
+			};
+			let transient = match &error {
+				Error::Port(source) => source.downcast_ref::<std::io::Error>().is_some_and(|e| {
+					matches!(
+						e.kind(),
+						std::io::ErrorKind::Interrupted
+							| std::io::ErrorKind::TimedOut
+							| std::io::ErrorKind::WouldBlock
+							| std::io::ErrorKind::ConnectionReset
+							| std::io::ErrorKind::ConnectionAborted
+							| std::io::ErrorKind::BrokenPipe
+					)
+				}),
+				Error::TemporaryDatabase(_) | Error::Upstream(_) | Error::Unavailable(_) => true,
+				_ => false,
+			};
+			let remaining = self.checkpoint_retry.saturating_sub(began.elapsed());
+			if !transient || remaining.is_zero() {
+				tracing::warn!(run_id=%auth.run_id,step,%error,"Scratch release left unsaved changes");
+				return None;
+			}
+			tokio::time::sleep(delay.min(remaining)).await;
+			if began.elapsed() >= self.checkpoint_retry {
+				return None;
+			}
+			delay = (delay * 2).min(Duration::from_secs(30));
+		}
+	}
+
 	/// Save the Scratch Space through the last step while the Run goes on. `false` if that failed.
 	async fn save(&self, outside: &mut OutsideTx, auth: RunAuthority, step: u64) -> Result<bool> {
 		let Some(copy) = self.copy(outside, auth, step).await else {
@@ -686,7 +741,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		Ok(true)
 	}
 
-	/// Give the Slot back between two steps. The Run keeps it when its files cannot be saved.
+	/// Give the Slot back between two steps, even if the bounded retry window elapsed.
 	async fn yield_slot(
 		&self,
 		outside: &mut OutsideTx,
@@ -696,7 +751,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		let copy = if last.is_saved {
 			None
 		} else {
-			Some(self.scratch.checkpoint(outside, auth, last.step).await?)
+			self.release_copy(outside, auth, last.step).await
 		};
 		self.repository
 			.transact_task(

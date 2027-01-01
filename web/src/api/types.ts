@@ -261,7 +261,9 @@ export type ExternalAgentSignIn = {
 /** The page the browser ended on. Its one-time code belongs to one attempt. */
 export type ExternalAgentCallback = { callback_url: string };
 
+export type BaseImage = "base" | "office" | "browser" | "data-science";
 export type Agent = {
+  base_image?: BaseImage;
   id: string;
   version: string;
   name: string;
@@ -553,6 +555,7 @@ export type TaskDetail = Task & {
 /** One saved version of an Agent. */
 export type AgentRef = { agent_id: string; agent_version: string };
 export type NewTask = {
+  base_image?: BaseImage;
   /** Becomes Goal revision 1; work starts at once. */
   request: string;
   title?: string;
@@ -911,6 +914,7 @@ export type MonitoringUsageBucket = {
 };
 export type WorkspaceMonitoring = {
   scratch?: {
+    image?: string | null;
     run: MonitoringRunLink;
     saved_at: string | null;
     archive_bytes: number | null;

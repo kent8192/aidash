@@ -50,6 +50,8 @@ import { castOf } from "./graph/cast";
 import { Details } from "./graph/details";
 import { tell } from "./graph/story";
 import { useWords } from "./graph/words";
+import { BaseImageField } from "../agents/base-image";
+import { newTask } from "./model";
 import { RunsView } from "./runs";
 
 afterEach(() => {
@@ -527,3 +529,20 @@ test.each([
       );
   },
 );
+
+test("a task inherits its agents' images unless the creator selects an override", async () => {
+  await mount(
+    <form aria-label="Task">
+      <BaseImageField override />
+    </form>,
+  );
+  const form = screen.getByRole<HTMLFormElement>("form", { name: "Task" });
+  const request = () =>
+    newTask(new FormData(form), { input_file_ids: [], agents: [] });
+  expect(request()).not.toHaveProperty("base_image");
+  const picker = screen.getByRole("combobox");
+  fireEvent.change(picker, { target: { value: "office" } });
+  expect(request().base_image).toBe("office");
+  fireEvent.change(picker, { target: { value: "base" } });
+  expect(request().base_image).toBe("base");
+});

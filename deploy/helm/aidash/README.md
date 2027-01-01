@@ -495,6 +495,20 @@ their original helper. Only timed Background processes can
 defer an update, for at most 24 hours per Pod UID. Use
 `execution.pods.baseApplyImmediately` for urgent replacement.
 
+For internal model Runs, build the `base`, `office`, `browser` and
+`data-science` targets of `runner/Dockerfile` from the repository root.
+Set the corresponding keys of `execution.sandboxImages` to immutable
+registry references. The chart rejects unknown keys and mutable tags.
+Keep `execution.sandboxImage` configured for admission and trials. It
+also supplies Base when the map has no `base` entry. Make each configured
+digest available to the Runner's image source on all eligible nodes.
+
+A Task's `base_image` takes precedence over its Agents' defaults. A Run
+pins the resolved image with its first lease. Keep that digest available
+when deploying an updated map. A missing variant prevents admission.
+The ACP job image is configured separately under
+`execution.runner.externalAgentJobs.image`.
+
 Set **separate** `execution.runner.image`, `execution.guard.image` and
 `execution.installer.image` values. All three must be built from the trusted
 workflow ref, including for fork PR Environments. Never build their code, their

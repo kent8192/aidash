@@ -351,6 +351,7 @@ fn a_new_version_leaves_the_earlier_ones_as_they_were() {
 		.register_model(owner, "Local".into(), keyless_model(), None, NOW)
 		.unwrap();
 	let draft = |instructions: &str, skill: &TenantSkill| AgentDraft {
+		base_image: None,
 		name: "Reader".into(),
 		description: String::new(),
 		instructions: instructions.into(),

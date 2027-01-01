@@ -69,6 +69,7 @@ fn agent(a: &TenantAgent, skills: &BTreeMap<String, TenantSkill>) -> Value {
 		"model_id": model_id,
 		"skill_ids": skill_ids,
 		"plugin_ids": d.uses.plugins,
+		"base_image":d.uses.base_image.unwrap_or_default(),
 		"removed_default_tools": a.removed_default_tools,
 		"created_at": a.created_at,
 	})
@@ -85,6 +86,7 @@ struct SkillPatch {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentPatch {
+	base_image: Option<aidash_domain::task::specialist::BaseImage>,
 	name: Option<String>,
 	description: Option<String>,
 	instructions: Option<String>,
@@ -188,6 +190,9 @@ fn change_agent(
 	}
 	let change = |state: &mut TenantState| {
 		let mut uses: WorkingSet = former.definition.uses.clone();
+		if let Some(image) = patch.base_image {
+			uses.base_image = Some(image);
+		}
 		if let Some(skills) = patch.skill_ids {
 			uses.skills = skills
 				.into_iter()

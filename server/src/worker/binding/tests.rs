@@ -194,6 +194,7 @@ async fn an_agent_is_told_of_what_it_uses_until_that_is_turned_off() {
 			.await
 			.unwrap();
 		let uses = WorkingSet {
+			base_image: None,
 			skills: [skill_key].into(),
 			plugins: [plugin.id.to_string()].into(),
 			connections: [connection].into(),

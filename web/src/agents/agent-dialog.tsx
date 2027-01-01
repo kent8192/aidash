@@ -3,7 +3,8 @@ import { useState } from "react";
 import { DefaultTools, removedDefaults } from "../agent-bindings";
 import { api } from "../api/client";
 import { refreshRegistry, registry } from "../api/queries";
-import type { Agent, AgentEngine } from "../api/types";
+import { BaseImageField } from "./base-image";
+import type { Agent, AgentEngine, BaseImage } from "../api/types";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
 import {
   Check,
@@ -53,6 +54,9 @@ export const AgentDialog = ({
         description: value("description"),
         instructions: value("instructions"),
         engine: on,
+        ...(form.has("base_image") && {
+          base_image: value("base_image") as BaseImage,
+        }),
         skill_ids: form.getAll("skills").map(String),
         plugin_ids: form.getAll("plugins").map(String),
         removed_default_tools: removedDefaults(form),
@@ -89,6 +93,9 @@ export const AgentDialog = ({
           />
         </Field>
         <EngineFields draft={draft} setDraft={setDraft} />
+        {engine?.kind === "internal_model" && (
+          <BaseImageField value={agent?.base_image} />
+        )}
         <Field label={copy.description} hint={copy.descriptionHint}>
           <Input
             name="description"

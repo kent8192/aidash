@@ -616,6 +616,12 @@ impl Progress {
 		if let Some(gap) = progress.gap.take() {
 			progress.notice(Source::PodNotice, gap);
 		}
+		if let Some(at) = state
+			.task(auth.task_id)?
+			.scratch_save_failed_at(auth.run_id)?
+		{
+			progress.notice(Source::PodNotice,json!({"scratch_save_failed_at":at,"message":"Unsaved changes may be lost. Check the root .archiveignore syntax, remove unsupported files and reduce checkpoint size before waiting."}));
+		}
 		progress.history.append(&mut progress.responses);
 		if role != RunKind::Dreaming {
 			state.begin_notice_turn(auth, window, now)?;
