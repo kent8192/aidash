@@ -1,4 +1,5 @@
 //! UID-fenced execution and durable command receipts.
+mod acp;
 mod control;
 mod suspend;
 use crate::runtime::SandboxRuntime;
@@ -35,7 +36,8 @@ const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
 const BASE: &str = "/opt/aidash/aidash-pod-helper";
 /// What a helper must offer before its Pod runs work, one name for each family
 /// of operations the Runner calls.
-const HELPER_OPERATIONS: [&str; 17] = [
+const HELPER_OPERATIONS: [&str; 18] = [
+	"acp-control",
 	"bootstrap",
 	"checkpoint",
 	"files",
@@ -954,7 +956,7 @@ impl Controller {
 			field(r, "pod")?.to_owned(),
 			field(r, "operation_id")?.to_owned(),
 		);
-		if r["isolated_tests"] == true {
+		if r["isolated_tests"] == true || r["kind"] == "acp" {
 			// Never persist or forward streams, error text or a surviving process.
 			if !receipt["left_running"].is_null() {
 				return Err(fail("runner_protocol_mismatch"));
@@ -1291,6 +1293,87 @@ impl Controller {
 		Ok(())
 	}
 
+	async fn admit_operation(
+		&self,
+		name: &str,
+		allocation: &str,
+		run: &str,
+		kind: &str,
+		background: bool,
+	) -> Reply<(Value, String, u64)> {
+		let mut state = read(&self.space_file(name)).map_err(|_| fail("admission_unverified"))?;
+		let pod = self
+			.pod(name)
+			.await?
+			.ok_or_else(|| fail("pod_unavailable"))?;
+		let uid = pod.metadata.uid.ok_or_else(unavailable)?;
+		if state["pod_uid"] == uid
+			&& state["compatible"] == false
+			&& state["unconfirmed_stop"] != true
+			&& pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
+		{
+			return Err(fail("runner_protocol_mismatch"));
+		}
+		if state["pod_uid"] != uid
+			|| state["admitted"] != true
+			|| state["unconfirmed_stop"] == true
+			|| pod.status.and_then(|s| s.phase).as_deref() != Some("Running")
+		{
+			return Err(fail("admission_unverified"));
+		}
+		self.require_current_helper(name, &uid, &mut state).await?;
+		let fence = self.run_fence(allocation, run);
+		if fence.try_exists().map_err(|_| unavailable())?
+			&& (matches!(kind, "python_cell" | "python_session" | "mcp_session")
+				|| read(&fence).map_err(|_| unavailable())?["all_commands"] == true)
+		{
+			return Err(fail("command_refused"));
+		}
+		let room = self
+			.helper(name, &["room", &uid])
+			.await
+			.map_err(|_| fail("admission_unverified"))?;
+		if room["pod_uid"] != uid {
+			return Err(fail("admission_unverified"));
+		}
+		let busy = |resource: &str, used: u64, limit: u64| {
+			crate::refusal(
+				StatusCode::CONFLICT,
+				"queue_full".into(),
+				&format!("Scratch Space busy: {resource} {used}/{limit}"),
+			)
+		};
+		// The guard's ceiling was verified by the guest probe for this Pod UID.
+		// PID 1's own rlimit does not describe commands in the guest.
+		for (resource, ceiling) in [
+			("memory_bytes", &room["memory_limit"]),
+			("threads", &state["guard"]["guest_processes"]),
+		] {
+			let used = room[resource]
+				.as_u64()
+				.ok_or_else(|| fail("admission_unverified"))?;
+			let limit = ceiling
+				.as_u64()
+				.filter(|&n| n > 0)
+				.ok_or_else(|| fail("admission_unverified"))?;
+			if u128::from(used) * 5 >= u128::from(limit) * 4 {
+				return Err(busy(resource, used, limit));
+			}
+		}
+		let slots = state["command_slots"].as_u64().unwrap_or(8);
+		if !background {
+			let running = self
+				.records()?
+				.iter()
+				.filter(|r| r["pod_uid"] == uid && active(r) && r["background"] == false)
+				.count() as u64;
+			if running >= slots {
+				return Err(busy("commands", running, slots));
+			}
+		}
+		Ok((state, uid, slots))
+	}
+
 	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
 		self.require_running(self.placement.as_ref().ok_or_else(bad)?)?;
 		let Start {
@@ -1342,76 +1425,15 @@ impl Controller {
 		{
 			return Err(bad());
 		}
-		let mut state = read(&self.space_file(name)).map_err(|_| fail("admission_unverified"))?;
-		let pod = self
-			.pod(name)
-			.await?
-			.ok_or_else(|| fail("pod_unavailable"))?;
-		let uid = pod.metadata.uid.ok_or_else(unavailable)?;
-		if state["pod_uid"] == uid
-			&& state["compatible"] == false
-			&& state["unconfirmed_stop"] != true
-			&& pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
-		{
-			return Err(fail("runner_protocol_mismatch"));
-		}
-		if state["pod_uid"] != uid
-			|| state["admitted"] != true
-			|| state["unconfirmed_stop"] == true
-			|| pod.status.and_then(|s| s.phase).as_deref() != Some("Running")
-		{
-			return Err(fail("admission_unverified"));
-		}
-		self.require_current_helper(name, &uid, &mut state).await?;
-		let fence = self.run_fence(&req.scratch_space_id, &req.run_id);
-		if fence.try_exists().map_err(|_| unavailable())?
-			&& (matches!(kind, "python_cell" | "python_session" | "mcp_session")
-				|| read(&fence).map_err(|_| unavailable())?["all_commands"] == true)
-		{
-			return Err(fail("command_refused"));
-		}
-		let room = self
-			.helper(name, &["room", &uid])
-			.await
-			.map_err(|_| fail("admission_unverified"))?;
-		if room["pod_uid"] != uid {
-			return Err(fail("admission_unverified"));
-		}
-		let busy = |resource: &str, used: u64, limit: u64| {
-			crate::refusal(
-				StatusCode::CONFLICT,
-				"queue_full".into(),
-				&format!("Scratch Space busy: {resource} {used}/{limit}"),
+		let (state, uid, slots) = self
+			.admit_operation(
+				name,
+				&req.scratch_space_id,
+				&req.run_id,
+				kind,
+				req.background,
 			)
-		};
-		// The guard's ceiling was verified by the guest probe for this Pod UID.
-		// PID 1's own rlimit does not describe commands in the guest.
-		for (resource, ceiling) in [
-			("memory_bytes", &room["memory_limit"]),
-			("threads", &state["guard"]["guest_processes"]),
-		] {
-			let used = room[resource]
-				.as_u64()
-				.ok_or_else(|| fail("admission_unverified"))?;
-			let limit = ceiling
-				.as_u64()
-				.filter(|&n| n > 0)
-				.ok_or_else(|| fail("admission_unverified"))?;
-			if u128::from(used) * 5 >= u128::from(limit) * 4 {
-				return Err(busy(resource, used, limit));
-			}
-		}
-		let slots = state["command_slots"].as_u64().unwrap_or(8);
-		if !req.background {
-			let running = self
-				.records()?
-				.iter()
-				.filter(|r| r["pod_uid"] == uid && active(r) && r["background"] == false)
-				.count() as u64;
-			if running >= slots {
-				return Err(busy("commands", running, slots));
-			}
-		}
+			.await?;
 		let proof = token();
 		let docker = state["docker_enabled"] == true;
 		if isolated
@@ -2672,6 +2694,13 @@ fn policy(cfg: &Value) -> Reply<Value> {
 		}
 		egress.push(json!({"to":[peer("proxy_namespace","proxy_selector")?],"ports":[{"protocol":"TCP","port":address.port()}]}));
 	}
+	let acp = &cfg["external_agent_jobs"];
+	if acp["image"].is_string() {
+		egress.extend(crate::external_agent::turn_egress(
+			acp,
+			cfg["namespace"].as_str(),
+		)?);
+	}
 	if cfg["preview_port"].is_u64() {
 		let mut ports = vec![];
 		for k in ["preview_port", "handover_port"] {
@@ -2703,7 +2732,8 @@ fn manifest(
 		.as_str()
 		.or_else(|| cfg["helper_image"].as_str())
 		.ok_or_else(unavailable)?;
-	for i in [base, image] {
+	let acp_image = cfg["external_agent_jobs"]["image"].as_str();
+	for i in [base, image].into_iter().chain(acp_image) {
 		if !i.rsplit_once("@sha256:").is_some_and(|(repo, d)| {
 			!repo.is_empty()
 				&& d.len() == 64
@@ -2814,6 +2844,23 @@ fn manifest(
 	];
 	let mut volumes = vec![scratch_volume];
 	let mut mounts = vec![json!({"name":"scratch","mountPath":"/scratch-system"})];
+	if let Some(bundle) = acp_image {
+		volumes.push(
+			json!({"name":"acp-tools","image":{"reference":bundle,"pullPolicy":"IfNotPresent"}}),
+		);
+		mounts.push(json!({"name":"acp-tools","mountPath":"/opt/aidash-acp","readOnly":true}));
+		// Mount points in the read-only trusted image. Bootstrap binds the
+		// live Scratch tree over /work. Each turn mounts fresh guest state.
+		for (key, dir) in [
+			("acp-state", "/run/aidash-acp"),
+			("acp-work", "/work"),
+			("acp-guest", "/var/lib/aidash-acp"),
+			("acp-bridge", "/tmp/aidash-acp"),
+		] {
+			volumes.push(json!({"name":key,"emptyDir":{"medium":"Memory","sizeLimit":"1Mi"}}));
+			mounts.push(json!({"name":key,"mountPath":dir}));
+		}
+	}
 	for (key, dir, limit) in [
 		("helpers", "/.aidash-helpers", 67108864),
 		("operations", "/scratch-system/operations", 67108864),
@@ -2859,7 +2906,13 @@ fn manifest(
 	let mut sec = security.clone();
 	sec["capabilities"]["add"] = json!(caps);
 	sec["readOnlyRootFilesystem"] = json!(true);
-	let helpers = json!({"name":"helpers","image":base,"command":[BASE,"prepare"],"securityContext":security,"volumeMounts":[{"name":"helpers","mountPath":"/helpers"},{"name":"scratch","mountPath":"/scratch-system"}]});
+	let mut helpers = json!({"name":"helpers","image":base,"command":[BASE,"prepare"],"securityContext":security,"volumeMounts":[{"name":"helpers","mountPath":"/helpers"},{"name":"scratch","mountPath":"/scratch-system"}]});
+	if acp_image.is_some() {
+		helpers["volumeMounts"]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({"name":"acp-tools","mountPath":"/opt/aidash-acp","readOnly":true}));
+	}
 	let init = json!({"name":"image-root","image":image,"command":[HELPER,"image-environment"],"securityContext":security,"volumeMounts":[{"name":"helpers","mountPath":"/.aidash-helpers","readOnly":true},{"name":"image-env","mountPath":"/run/aidash-image"}]});
 	let execution = json!({"name":"execution","image":base,"command":[BASE,"bootstrap"],"readinessProbe":{"exec":{"command":[BASE,"ready"]},"periodSeconds":2,"timeoutSeconds":5},"securityContext":sec,"env":env,"volumeMounts":mounts});
 	labels["aidash-v2"] = json!("true");

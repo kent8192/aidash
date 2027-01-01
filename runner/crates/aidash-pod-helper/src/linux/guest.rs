@@ -103,6 +103,19 @@ fn drop_caps(docker: bool, investigation: bool) -> Result<()> {
 	check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })?;
 	Ok(())
 }
+fn package_environment(cmd: &mut Command) {
+	for (k, v) in [
+		("PIP_CACHE_DIR", "pip"),
+		("UV_CACHE_DIR", "uv"),
+		("npm_config_cache", "npm"),
+		("YARN_CACHE_FOLDER", "yarn"),
+		("npm_config_store_dir", "pnpm"),
+		("GOMODCACHE", "go-mod"),
+	] {
+		cmd.env(k, format!("/var/cache/aidash-packages/{v}"));
+	}
+	cmd.env("CARGO_HOME", "/var/lib/aidash-cargo");
+}
 fn environment(root: &Path, cmd: &mut Command) -> Result<()> {
 	let data = read(&root.parent().unwrap().join("environment.json"))?;
 	ensure!(data.len() <= 131072, "image environment too large");
@@ -138,17 +151,7 @@ fn environment(root: &Path, cmd: &mut Command) -> Result<()> {
 		cmd.env("NODE_USE_ENV_PROXY", "1");
 	}
 	if env::var_os("AIDASH_POD_PLACEMENT").is_some() {
-		for (k, v) in [
-			("PIP_CACHE_DIR", "pip"),
-			("UV_CACHE_DIR", "uv"),
-			("npm_config_cache", "npm"),
-			("YARN_CACHE_FOLDER", "yarn"),
-			("npm_config_store_dir", "pnpm"),
-			("GOMODCACHE", "go-mod"),
-		] {
-			cmd.env(k, format!("/var/cache/aidash-packages/{v}"));
-		}
-		cmd.env("CARGO_HOME", "/var/lib/aidash-cargo");
+		package_environment(cmd);
 	}
 	Ok(())
 }
@@ -244,7 +247,36 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 	}
 	let mut cmd = Command::new(prog);
 	cmd.args(argv);
-	environment(root, &mut cmd)?;
+	if prog.starts_with("/.aidash-acp/") {
+		// The supervisor already constructed a clean, gateway-only environment.
+		// Do not merge any image-provided startup variables or credentials.
+		cmd.env_clear();
+		package_environment(&mut cmd);
+		for name in [
+			"HOME",
+			"PATH",
+			"XDG_STATE_HOME",
+			"XDG_CACHE_HOME",
+			"HTTP_PROXY",
+			"HTTPS_PROXY",
+			"NO_PROXY",
+			"NODE_USE_ENV_PROXY",
+			"CODEX_CONFIG",
+			"ANTHROPIC_BASE_URL",
+			"ANTHROPIC_CUSTOM_HEADERS",
+			"OPENAI_BASE_URL",
+			"OPENAI_API_KEY",
+			"AGY_ACP_ENABLE_GATEWAY_AUTH",
+			"GOOGLE_GEMINI_BASE_URL",
+			"GEMINI_API_BASE_URL",
+		] {
+			if let Some(value) = env::var_os(name) {
+				cmd.env(name, value);
+			}
+		}
+	} else {
+		environment(root, &mut cmd)?;
+	}
 	ensure!(
 		!cwd.starts_with('/') && !cwd.split('/').any(|p| p == ".."),
 		"invalid cwd"

@@ -6,8 +6,8 @@ use aidash_runner_protocol::{
 	McpStartRequest, PreviewStartRequest, PythonStartRequest,
 	script::{ScriptRun, ScriptStop},
 	task::{
-		BackgroundEndedRequest, BrowserRequest, ChangeRequest, ClearThread, OperationRequest,
-		PackagesRequest, RefuseCommand, RunRequest, ScratchArchiveReadRequest,
+		AcpStart, BackgroundEndedRequest, BrowserRequest, ChangeRequest, ClearThread,
+		OperationRequest, PackagesRequest, RefuseCommand, RunRequest, ScratchArchiveReadRequest,
 		ScratchArchiveWriteRequest, ScratchFingerprintRequest, SpaceRequest, StopRun,
 		ViewerHeartbeat,
 	},
@@ -46,6 +46,7 @@ macro_rules! named {
 	};
 }
 named!(
+	AcpStart,
 	BackgroundEndedRequest,
 	BrowserStartRequest,
 	ChangeRequest,

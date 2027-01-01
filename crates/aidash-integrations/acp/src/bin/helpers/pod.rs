@@ -7,7 +7,7 @@ use tokio::signal::unix::{SignalKind, signal};
 /// Where the image and its volumes are.
 pub(crate) struct Directories {
 	pub(crate) adapters: PathBuf,
-	/// The harness's `HOME`, with the person's sign-in.
+	/// Ephemeral HOME, private to the turn or the sign-in job.
 	pub(crate) profile: PathBuf,
 	pub(crate) session: PathBuf,
 	/// The agent's Scratch Space.

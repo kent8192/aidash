@@ -1,7 +1,7 @@
 //! `aidash-acp control`: one job of an External Agent, driven by Aidash's internal
 //! control API and not by the Runner (ADR 0279).
 //!
-//! 1. Fetch the job and bring back the sign-in, the session and `/work`.
+//! 1. Fetch the manifest and restore the session. The Runner owns live Scratch.
 //! 2. Give a prompt's agent the Shared Task Context (ADR 0291).
 //! 3. Run the turn. Meanwhile its records stream to Aidash and its tool calls are
 //!    answered.
@@ -28,6 +28,9 @@ use aidash_acp::{
 	coordination::{Interrupt, Role},
 	process::{self, Harness, Host, Job, JobRequest, Mounts},
 	shared_context::{BridgeCommand, Plugin, SharedContext, Skill, Staged},
+};
+use aidash_runner_protocol::job::{
+	HARNESS_NOT_ISOLATED_CODE, HARNESS_NOT_ISOLATED_REASON, OAuthRefreshGrant,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -90,8 +93,7 @@ struct Manifest {
 	request: JobRequest,
 	#[serde(default)]
 	gateway: Option<GatewayConfig>,
-	/// The way to the hosts that the Workspace allows, with this Run's credential in it. Without
-	/// one the Pod uses the way to the vendors that its operator set up.
+	/// Optional credentialed Workspace proxy.
 	#[serde(default)]
 	proxy: Option<String>,
 	#[serde(flatten)]
@@ -110,17 +112,75 @@ struct TaskContext {
 	context_index: ContextIndex,
 }
 
-impl Manifest {
-	async fn fetch(control: &ControlClient, deadline: Instant) -> Result<Self, Box<dyn Error>> {
-		let patience = Patience::until(deadline, REQUEST_LIMIT);
-		let manifest: Option<Self> = control.get("manifest", patience).await?;
-		let manifest = manifest.ok_or("Aidash has no manifest for this job")?;
-		let signs_in = matches!(manifest.request, JobRequest::Authenticate);
-		match (&manifest.gateway, &manifest.archives.profile_archive_url) {
-			(Some(_), Some(_)) => Err("a job has a gateway or a sign-in, not both".into()),
-			(_, None) if signs_in => Err("Aidash named no place for the sign-in".into()),
-			_ => Ok(manifest),
+// Read the installed adapter, not a requested version or a value from the guest.
+fn adapter_version(bin: &Path, harness: Harness) -> Option<String> {
+	let modules = bin.parent()?;
+	let package = match harness {
+		Harness::ClaudeCode => "claude-agent-acp",
+		Harness::Codex => "codex-acp",
+		Harness::Antigravity => {
+			return std::fs::read_to_string(modules.parent()?.join("agy.version"))
+				.ok()
+				.map(|v| v.trim().to_owned());
 		}
+	};
+	let path = modules
+		.join("@agentclientprotocol")
+		.join(package)
+		.join("package.json");
+	let metadata: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+	metadata["version"].as_str().map(str::to_owned)
+}
+
+impl Manifest {
+	async fn fetch(
+		control: &mut ControlClient,
+		adapters: &Path,
+		deadline: Instant,
+	) -> Result<Option<Self>, Box<dyn Error>> {
+		let harness: Harness = serde_json::from_value(env::var("AIDASH_ACP_HARNESS")?.into())?;
+		let version = adapter_version(adapters, harness).filter(|v| !v.is_empty());
+		control.adapter = version
+			.as_ref()
+			.map(|v| format!("{}@{v}", harness.as_str()));
+		let patience = Patience::until(deadline, REQUEST_LIMIT);
+		let manifest: Self = match control.get("manifest", patience).await {
+			Err(Failure::Refused {
+				status: reqwest::StatusCode::CONFLICT,
+				code: Some(code),
+				..
+			}) if code == HARNESS_NOT_ISOLATED_CODE => {
+				let report = process::Report::failed(HARNESS_NOT_ISOLATED_REASON);
+				let complete = json!({"reply":report,"write_back_failed":[]});
+				control
+					.post(
+						"complete",
+						complete.to_string(),
+						Patience::once(REQUEST_LIMIT),
+					)
+					.await?;
+				return Ok(None);
+			}
+			result => result?.ok_or("Aidash has no manifest for this job")?,
+		};
+		if version.is_none() || manifest.harness != harness {
+			return Err("unverified ACP adapter".into());
+		}
+		let turn = matches!(
+			manifest.request,
+			JobRequest::Prompt { .. } | JobRequest::RecoverHistory { .. }
+		);
+		if turn != manifest.gateway.is_some()
+			|| (!turn && env::var_os("AIDASH_ACP_GUEST_EXEC").is_some())
+			|| (turn && env::var_os("AIDASH_ACP_AUTH_JOB").is_some())
+			|| (matches!(
+				manifest.request,
+				JobRequest::Authenticate | JobRequest::Renew
+			) && harness != Harness::ClaudeCode)
+		{
+			return Err("invalid ACP isolation mode".into());
+		}
+		Ok(Some(manifest))
 	}
 }
 
@@ -163,16 +223,24 @@ impl Participation {
 
 pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	let started = Instant::now();
-	// A process that conceals its memory may not find its own program.
 	let program = env::current_exe()?;
-	let control = ControlClient::from_env()?;
 	pod::conceal_memory()?;
+	let mut control = ControlClient::from_env()?;
 	let mut stopped = pin!(pod::termination()?);
 	let directories = Directories::from_env()?;
-	let vendors = pod::proxy()?;
-
+	let manifest = tokio::select! {
+		result = Manifest::fetch(&mut control, &directories.adapters, started + MANIFEST_FETCH_BUDGET) => result?,
+		() = &mut stopped => return Err("stopped during manifest fetch".into()),
+	};
+	let Some(manifest) = manifest else {
+		return Ok(());
+	};
+	let proxy = if manifest.gateway.is_some() {
+		env::var("AIDASH_ACP_RUN_PROXY").ok().or(manifest.proxy)
+	} else {
+		pod::proxy()?
+	};
 	let preparation = async {
-		let manifest = Manifest::fetch(&control, started + MANIFEST_FETCH_BUDGET).await?;
 		let storage = Storage {
 			control: &control,
 			directories: &directories,
@@ -192,9 +260,19 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 			gateway: manifest.gateway,
 			permission_wait_seconds: None,
 		};
-		Ok::<_, Box<dyn Error>>((storage, job, participation, manifest.proxy))
+		let refresh = if matches!(job.request, JobRequest::Renew) {
+			Some(
+				control
+					.get::<OAuthRefreshGrant>("auth/refresh", Patience::once(REQUEST_LIMIT))
+					.await?
+					.ok_or("no refresh grant")?,
+			)
+		} else {
+			None
+		};
+		Ok::<_, Box<dyn Error>>((storage, job, participation, refresh))
 	};
-	let (storage, job, mut participation, proxy) = tokio::select! {
+	let (storage, job, mut participation, refresh) = tokio::select! {
 		prepared = preparation => prepared?,
 		() = &mut stopped => return Err("the Pod was stopped before the turn began".into()),
 	};
@@ -212,13 +290,14 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		work: &directories.work,
 		session: Some(&directories.session),
 		authentication_challenge_file: challenge_file.as_deref(),
-		proxy: proxy.as_deref().or(vendors.as_deref()),
+		proxy: proxy.as_deref(),
 	};
 
 	let cancel = CancellationToken::new();
 	let (outbox, inbox) = mpsc::unbounded_channel();
 	let records = Recorder::default();
 	let mut host = Host {
+		refresh,
 		records: records.clone(),
 		..Host::default()
 	};

@@ -1,4 +1,6 @@
 //! Exercise the public listener and the production controller with only Kubernetes replaced.
+#[path = "control/acp.rs"]
+mod acp;
 #[path = "control/kube.rs"]
 mod cluster;
 #[path = "control/external.rs"]
@@ -394,7 +396,16 @@ async fn server_requests_through_tcp() {
 			continue;
 		}
 		let mut want = wire(&reference);
-		let mut actual = server.call(path, Some(&case["body"])).await;
+		let mut body = case["body"].clone();
+		if scenario == "external_agent_job" && body["job"]["request"]["operation"] == "prompt" {
+			// Pre-S4 clients must fail closed. The same envelope remains
+			// valid for authentication, with the recorded acknowledgement.
+			let (status, reply) = server.exchange(path, Some(&body)).await;
+			assert_eq!(status, 400);
+			assert_eq!(reply["code"], "invalid_request");
+			body["job"]["request"] = json!({"operation":"inspect_authentication"});
+		}
+		let mut actual = server.call(path, Some(&body)).await;
 		if path.ends_with("/python/start") {
 			Uuid::parse_str(actual["operation_id"].as_str().unwrap()).unwrap();
 			assert!(
@@ -736,7 +747,8 @@ async fn isolated_profiles_and_external_jobs() {
 	assert_eq!(rendered_stdout["state"], "unsupported");
 	let jobs = "/v3/external-agent-jobs";
 	assert_eq!(server.call(jobs, None).await["verified"], true);
-	let submission = &request("external_agent_job")["body"];
+	let submission = &mut request("external_agent_job")["body"];
+	submission["job"]["request"] = json!({"operation":"inspect_authentication"});
 	let accepted = server.call(jobs, Some(submission)).await;
 	assert_eq!(accepted["status"], "accepted");
 	let id = accepted["operation_id"].as_str().unwrap();

@@ -147,6 +147,7 @@ pub struct Cluster {
 	/// What a supervised command has printed to its stdout, by its operation ID.
 	pub printed: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
+	pub acp_inputs: Arc<Mutex<Vec<String>>>,
 	/// How long each command run by `exec` may take, in the order they ran.
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
@@ -1095,6 +1096,12 @@ impl KubeTransport for Cluster {
 			return failed();
 		}
 		let fenced = unfence(&mut r.command);
+		if r.container == "acp" || r.command.get(3).is_some_and(|s| s == "acp") {
+			self.acp_inputs
+				.lock()
+				.unwrap()
+				.push(String::from_utf8(r.input.clone()).unwrap());
+		}
 		if matches!(
 			r.command.get(1).map(String::as_str),
 			Some("scratch-fingerprint" | "scratch-restore" | "packages")
@@ -1355,7 +1362,7 @@ impl KubeTransport for Cluster {
 				.lock()
 				.unwrap()
 				.clone()
-				.unwrap_or_else(|| json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","packages","scratch-archive","scratch-fingerprint","scratch-restore","prepare","probe","rebind-task","terminate-all","stop","stop-command","supervise"]}))
+				.unwrap_or_else(|| json!({"protocol_version":"2.1.0","capabilities":["acp-control","bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","packages","scratch-archive","scratch-fingerprint","scratch-restore","prepare","probe","rebind-task","terminate-all","stop","stop-command","supervise"]}))
 		} else if cmd.contains("prune-layer") {
 			json!(true)
 		} else if cmd.contains("usage-layer") {

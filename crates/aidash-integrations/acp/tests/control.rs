@@ -17,7 +17,7 @@ use std::{
 
 use aidash_acp::shared_context::SOCKET_VARIABLE;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use flate2::read::GzDecoder;
 use http_body_util::{BodyExt, Full};
 use hyper::{
 	Request, Response, body::Incoming, header::AUTHORIZATION, server::conn::http1,
@@ -36,7 +36,7 @@ use tokio_util::bytes::Bytes;
 
 const TOKEN: &str = "acp.v1.for-one-operation";
 const JOB: &str = "/internal/acp/v1/jobs/op-1/";
-const ARCHIVES: [&str; 3] = ["profile", "session", "work"];
+const ARCHIVES: [&str; 2] = ["session", "work"];
 const FILE: &str = "0190a5c0-0000-7000-8000-0000000000f1";
 const ARTIFACT: &str = "0190a5c0-0000-7000-8000-0000000000e1";
 
@@ -46,6 +46,7 @@ type Respond = dyn Fn(&Aidash, &str, &Value) -> Answer + Send + Sync;
 /// Aidash's side of one job.
 struct Aidash {
 	manifest: Mutex<Value>,
+	adapters: Mutex<Vec<String>>,
 	/// What `GET` finds and `PUT` leaves.
 	archives: Mutex<HashMap<String, Vec<u8>>>,
 	/// Answers everything but the manifest and what is in `archives`.
@@ -65,7 +66,7 @@ impl Aidash {
 			"harness": "antigravity",
 			"timeout_seconds": 60,
 			"request": request,
-			"gateway": null,
+			"gateway": {"base_url":"http://192.0.2.60:8950/v3","headers":{"x-aidash-external-agent-gateway":"gateway-token"}},
 			"role_kind": "participant",
 			"skills": [],
 			"plugins": [],
@@ -76,13 +77,11 @@ impl Aidash {
 			},
 			"session_archive_url": "session",
 			"work_archive_url": "work",
-			"profile_archive_url": "profile",
-			"profile_writable": true,
 		});
-		let archives = [("profile".to_owned(), archive(&[("creds.json", "v1")]))];
 		Arc::new(Self {
 			manifest: Mutex::new(manifest),
-			archives: Mutex::new(archives.into()),
+			archives: Mutex::default(),
+			adapters: Mutex::default(),
 			respond: Box::new(respond),
 			requests: Mutex::default(),
 			received: Mutex::default(),
@@ -131,7 +130,21 @@ impl Aidash {
 		let (status, body) = if head.headers[AUTHORIZATION] != format!("Bearer {TOKEN}") {
 			(401, Vec::new())
 		} else if head.method == "GET" && path == "manifest" {
-			(200, self.manifest.lock().unwrap().to_string().into())
+			self.adapters.lock().unwrap().push(
+				head.headers["x-aidash-acp-adapter"]
+					.to_str()
+					.unwrap()
+					.to_owned(),
+			);
+			let manifest = self.manifest.lock().unwrap();
+			(
+				if manifest.get("code").is_some() {
+					409
+				} else {
+					200
+				},
+				manifest.to_string().into(),
+			)
 		} else if head.method == "GET" && is_archive {
 			stored.map_or((204, Vec::new()), |archive| (200, archive))
 		} else {
@@ -188,19 +201,6 @@ impl Aidash {
 	}
 }
 
-fn archive(files: &[(&str, &str)]) -> Vec<u8> {
-	let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-	for (path, content) in files {
-		let mut header = tar::Header::new_gnu();
-		header.set_size(content.len() as u64);
-		header.set_mode(0o600);
-		builder
-			.append_data(&mut header, path, content.as_bytes())
-			.unwrap();
-	}
-	builder.into_inner().unwrap().finish().unwrap()
-}
-
 fn done(data: Value) -> Answer {
 	let result = json!({"status": "done", "data": data});
 	(
@@ -219,10 +219,21 @@ struct Pod(TempDir);
 impl Pod {
 	fn new(script: &str) -> Self {
 		let pod = tempfile::tempdir().unwrap();
-		let adapters = pod.path().join("adapters");
-		fs::create_dir(&adapters).unwrap();
+		let modules = pod.path().join("adapters/node_modules");
+		let adapters = modules.join(".bin");
+		fs::create_dir_all(&adapters).unwrap();
+		fs::write(pod.path().join("adapters/agy.version"), "1.5.2\n").unwrap();
+		for (name, version) in [("claude-agent-acp", "2.0.3"), ("codex-acp", "3.0.4")] {
+			let dir = modules.join("@agentclientprotocol").join(name);
+			fs::create_dir_all(&dir).unwrap();
+			fs::write(
+				dir.join("package.json"),
+				json!({"version":version}).to_string(),
+			)
+			.unwrap();
+		}
 		fs::write(adapters.join("agent.py"), include_str!("fixtures/agent.py")).unwrap();
-		for harness in ["agy", "codex-acp"] {
+		for harness in ["agy", "codex-acp", "claude-agent-acp"] {
 			let program = adapters.join(harness);
 			fs::write(
 				&program,
@@ -240,9 +251,12 @@ impl Pod {
 			.arg(subcommand)
 			.env("AIDASH_ACP_CONTROL_URL", url)
 			.env("AIDASH_ACP_CONTROL_TOKEN", TOKEN)
+			.env("AIDASH_ACP_HARNESS", "antigravity")
+			.env("CLAUDE_CODE_OAUTH_TOKEN", "oauth-canary")
+			.env("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "refresh-canary")
 			.kill_on_drop(true);
 		for (variable, directory) in [
-			("ADAPTERS", "adapters"),
+			("ADAPTERS", "adapters/node_modules/.bin"),
 			("PROFILE", "profile"),
 			("SESSION", "session"),
 			("WORK", "work"),
@@ -339,7 +353,9 @@ async fn an_agent_shares_its_task_while_its_turn_runs() {
 		r#"
 servers, prompt = begin()
 assert [server["name"] for server in servers] == ["aidash_coordination", "ledger"]
-assert "acp.v1" not in json.dumps([servers, dict(os.environ)])
+for secret in ("acp.v1", "oauth-canary", "refresh-canary"):
+    assert secret not in json.dumps([servers, dict(os.environ)])
+    assert not any(secret.encode() in p.read_bytes() for p in HOME.rglob("*") if p.is_file())
 for root in (".agents", ".claude"):
     for skill in ("shared-task-coordination", "cite-sources", "audit"):
         text = Path(root, "skills", skill, "SKILL.md").read_text()
@@ -477,13 +493,11 @@ end(prompt)
 	let requests: BTreeSet<_> = requests.iter().map(String::as_str).collect();
 	let expected = [
 		"GET manifest",
-		"GET profile",
 		"GET session",
 		"GET work",
 		"POST complete",
 		"POST events",
 		"POST tools",
-		"PUT profile",
 		"PUT session",
 		"PUT work",
 	];
@@ -498,7 +512,7 @@ async fn the_next_pod_goes_on_where_the_last_one_stopped() {
 	let first = Pod::new(
 		r#"
 _, prompt = begin()
-assert (HOME / "creds.json").read_text() == "v1"
+assert not (HOME / "creds.json").exists()
 (HOME / "creds.json").write_text("v2")
 Path("notes").mkdir()
 Path("notes/draft.md").write_text("half")
@@ -510,9 +524,13 @@ end(prompt)
 "#,
 	);
 	first.run(&url).await;
-	assert_eq!(
-		aidash.saved("profile"),
-		HashMap::from([("creds.json".to_owned(), "v2".to_owned())])
+	assert!(
+		aidash
+			.archives
+			.lock()
+			.unwrap()
+			.keys()
+			.all(|k| ARCHIVES.contains(&k.as_str()))
 	);
 	assert_eq!(
 		aidash.saved("work"),
@@ -525,7 +543,7 @@ end(prompt)
 		r#"
 servers, prompt = begin("session/resume")
 assert servers[0]["name"] == "aidash_coordination"
-assert (HOME / "creds.json").read_text() == "v2"
+assert not (HOME / "creds.json").exists()
 assert Path("notes/draft.md").read_text() == "half"
 assert Path(".agents/skills/cite/SKILL.md").is_file()
 assert Path(os.environ["XDG_STATE_HOME"], "state.json").read_text() == "state"
@@ -649,21 +667,13 @@ end(prompt, "cancelled")
 
 #[tokio::test]
 async fn a_failed_write_back_keeps_the_answer() {
-	let stale = json!({"error": "PROFILE_GENERATION_STALE"});
-	for (refused, answer, lost) in [
-		(
-			&ARCHIVES[..],
-			json!({}),
-			json!(["session", "work", "profile"]),
-		),
-		(&["work"], json!({}), json!(["work"])),
-		(&["profile"], json!({"error": "OTHER"}), json!(["profile"])),
-		// Another job has a newer sign-in, which stays.
-		(&["profile"], stale, json!([])),
+	for (refused, lost) in [
+		(&ARCHIVES[..], json!(["session", "work"])),
+		(&["work"], json!(["work"])),
 	] {
 		let aidash = Aidash::new(prompt(None), move |_, path, _| {
 			if refused.contains(&path) {
-				(409, answer.clone())
+				(409, json!({}))
 			} else {
 				(200, json!({}))
 			}
@@ -695,9 +705,89 @@ end(prompt)
 }
 
 #[tokio::test]
-async fn a_sign_in_is_relayed_and_saved() {
-	let request = json!({"operation": "authenticate"});
-	let aidash = Aidash::new(request, |aidash, path, _| {
+async fn control_starts_only_the_adapter_in_the_guest_and_keeps_live_scratch() {
+	let aidash = Aidash::new(prompt(None), nothing_more);
+	let pod = Pod::new("raise AssertionError('direct launch')");
+	let helper = pod.0.path().join("guest-exec");
+	fs::write(&helper,r#"#!/usr/bin/env python3
+import json,os,sys
+from pathlib import Path
+assert sys.argv[1:] == ["guest-exec","normal","/scratch-system/image-root/rootfs",".",
+                        "/.aidash-acp/opt/aidash/adapters/node_modules/.bin/agy","acp"]
+assert os.environ["HOME"] == "/var/lib/aidash-acp/home"
+assert os.environ["XDG_STATE_HOME"] == "/var/lib/aidash-acp/session/state"
+assert os.environ["XDG_CACHE_HOME"] == "/var/lib/aidash-acp/session/cache"
+assert os.environ["PATH"].startswith("/.aidash-acp/")
+assert "AIDASH_ACP_CONTROL_URL" not in os.environ
+assert "AIDASH_ACP_GUEST_EXEC" not in os.environ
+assert not any(t in json.dumps(dict(os.environ)) for t in ("acp.v1","oauth-canary","refresh-canary"))
+def answer(method,result):
+    req=json.loads(input())
+    assert req["method"] == method
+    print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}),flush=True)
+    return req["params"]
+answer("initialize",{"protocolVersion":1})
+assert answer("authenticate",{})["methodId"]=="gateway"
+modes=[{"id":"mode","name":"Mode","type":"select","currentValue":"default","options":[]}]
+params=answer("session/new",{"sessionId":"guest","configOptions":modes})
+assert params["cwd"]=="/work"
+private=Path("../private/antigravity-cli/brain")
+private.mkdir(parents=True)
+(private/"access").write_text("private-canary")
+Path("../profile/.gemini").symlink_to(Path("../private").resolve())
+Path("live").write_text("yes")
+answer("session/prompt",{"stopReason":"end_turn"})
+"#).unwrap();
+	fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+	let output = pod
+		.command("control", &aidash.serve().await)
+		.env("AIDASH_ACP_GUEST_EXEC", &helper)
+		.output()
+		.await
+		.unwrap();
+	pod.check(&output);
+	assert_eq!(aidash.completion()["reply"]["reason"], "end_turn");
+	assert_eq!(aidash.completion()["write_back_failed"], json!([]));
+	assert!(pod.0.path().join("work/live").exists());
+	assert!(
+		!aidash
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|req| req.ends_with("work"))
+	);
+	assert!(
+		!aidash
+			.saved("session")
+			.values()
+			.any(|v| v == "private-canary")
+	);
+}
+
+#[tokio::test]
+async fn a_transient_failure_does_not_replay_a_refresh_grant() {
+	let aidash = Aidash::new(json!({"operation":"renew"}), |_, _, _| (503, json!({})));
+	aidash.set("harness", json!("claude_code"));
+	aidash.set("gateway", Value::Null);
+	let pod = Pod::new("raise AssertionError()");
+	let output = pod
+		.command("control", &aidash.serve().await)
+		.env("AIDASH_ACP_HARNESS", "claude_code")
+		.output()
+		.await
+		.unwrap();
+	assert!(!output.status.success());
+	assert_eq!(
+		*aidash.requests.lock().unwrap(),
+		["GET manifest", "GET auth/refresh"]
+	);
+	assert!(!pod.0.path().join("agent-started").exists());
+}
+
+#[tokio::test]
+async fn a_sign_in_is_relayed_and_uploads_only_the_oauth_fields() {
+	let aidash = Aidash::new(json!({"operation":"authenticate"}), |aidash, path, _| {
 		if path != "auth/callback" {
 			return (200, json!({}));
 		}
@@ -705,18 +795,15 @@ async fn a_sign_in_is_relayed_and_saved() {
 		let url = format!("http://localhost:{port}/cb?state=s&code=c");
 		(200, json!({"callback_url": url}))
 	});
-	aidash.set("harness", json!("codex"));
-	aidash.archives.lock().unwrap().clear();
-	let pod = Pod::new(
+	run_login(
+		&aidash,
 		r#"
 import socket
-methods = [{"id": "chat-gpt", "name": "ChatGPT"}]
-reply(receive("initialize"), {"protocolVersion": 1, "authMethods": methods})
-request = receive("authenticate")
+assert "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in os.environ
 listener = socket.create_server(("127.0.0.1", 0))
 Path(os.environ["AIDASH_ACP_AUTH_CHALLENGE_FILE"]).write_text(json.dumps({
-    "flow": "loopback_redirect", "harness": "codex", "state": "s",
-    "authorization_url": "https://auth.openai.com/",
+    "flow": "loopback_redirect", "harness": "claude_code", "state": "s",
+    "authorization_url": "https://claude.ai/",
     "callback_host": "localhost", "callback_port": listener.getsockname()[1],
     "callback_path": "/cb",
 }))
@@ -724,32 +811,158 @@ connection, _ = listener.accept()
 line = connection.makefile().readline()
 assert line.startswith("GET /cb?state=s&code=c "), line
 connection.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-(HOME / "auth.json").write_text("signed in")
-reply(request, {})
-sys.stdin.read()
 "#,
-	);
-	pod.run(&aidash.serve().await).await;
-	let completion = aidash.completion();
-	assert_eq!(completion["reply"]["status"], "authenticated");
+	)
+	.await;
 	let challenge = &aidash.received("auth/challenge")[0];
-	assert_eq!(challenge["authorization_url"], "https://auth.openai.com/");
+	assert_eq!(challenge["authorization_url"], "https://claude.ai/");
 	assert_eq!(challenge.get("state"), None, "the state is a secret");
-	assert_eq!(aidash.saved("profile")["auth.json"], "signed in");
 	assert!(aidash.received("events").is_empty());
+}
+
+async fn run_login(aidash: &Arc<Aidash>, script: &str) {
+	aidash.set("harness", json!("claude_code"));
+	aidash.set("gateway", Value::Null);
+	let pod = Pod::new(
+		&[
+			r#"
+assert sys.argv[1:] == ["--cli", "auth", "login", "--claudeai"]
+assert "acp.v1" not in json.dumps(dict(os.environ))
+assert os.environ["HTTPS_PROXY"] == "http://192.0.2.20:3128"
+"#,
+			script,
+			r#"
+(HOME / ".claude").mkdir(exist_ok=True)
+(HOME / ".claude/.credentials.json").write_text(json.dumps({
+    "claudeAiOauth": {"accessToken":"fresh-access","refreshToken":"fresh-refresh",
+                      "expiresAt":1940000000000,"scopes":["user:inference"],"extra":"private"},
+    "unrelated":"private"
+}))
+"#,
+		]
+		.concat(),
+	);
+	let mut child = pod
+		.command("control", &aidash.serve().await)
+		.env("AIDASH_ACP_HARNESS", "claude_code")
+		.env("AIDASH_ACP_AUTH_JOB", "1")
+		.env("AIDASH_ACP_HTTPS_PROXY", "http://192.0.2.20:3128")
+		.env_remove("AIDASH_ACP_CONTROL_TOKEN")
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	child
+		.stdin
+		.take()
+		.unwrap()
+		.write_all(format!("{TOKEN}\nignore\n").as_bytes())
+		.await
+		.unwrap();
+	let output = child.wait_with_output().await.unwrap();
+	pod.check(&output);
+	assert_eq!(aidash.completion()["reply"]["status"], "authenticated");
+	assert_eq!(*aidash.adapters.lock().unwrap(), ["claude_code@2.0.3"]);
+	assert_eq!(
+		aidash.received("auth/credential"),
+		[
+			json!({"access_token":"fresh-access","refresh_token":"fresh-refresh","expires_at_ms":1940000000000_i64,"scopes":["user:inference"]})
+		]
+	);
 	let requests = aidash.requests.lock().unwrap();
-	assert!(!requests.iter().any(|request| request.ends_with("work")));
+	assert!(
+		requests.ends_with(&["PUT auth/credential".into(), "POST complete".into()]),
+		"{requests:?}"
+	);
+	assert!(
+		!requests
+			.iter()
+			.any(|p| ARCHIVES.iter().any(|archive| p.ends_with(archive)) || p.contains("profile"))
+	);
+	for secret in [TOKEN, "old-refresh", "fresh-access", "fresh-refresh"] {
+		assert!(!format!("{output:?}{}", aidash.completion()).contains(secret));
+	}
 }
 
 #[tokio::test]
-async fn an_agent_goes_out_through_the_proxy_of_its_run_or_else_the_operators() {
+async fn renewal_exchanges_a_single_grant_for_new_credentials() {
+	let aidash = Aidash::new(json!({"operation":"renew"}), |_, path, _| {
+		if path == "auth/refresh" {
+			(
+				200,
+				json!({"refresh_token":"old-refresh","scopes":["user:inference","user:profile"]}),
+			)
+		} else {
+			(200, json!({}))
+		}
+	});
+	run_login(
+		&aidash,
+		r#"
+assert os.environ["CLAUDE_CODE_OAUTH_REFRESH_TOKEN"] == "old-refresh"
+assert os.environ["CLAUDE_CODE_OAUTH_SCOPES"] == "user:inference user:profile"
+assert "AIDASH_ACP_AUTH_CHALLENGE_FILE" not in os.environ
+"#,
+	)
+	.await;
+	assert_eq!(
+		*aidash.requests.lock().unwrap(),
+		[
+			"GET manifest",
+			"GET auth/refresh",
+			"PUT auth/credential",
+			"POST complete"
+		]
+	);
+}
+
+#[tokio::test]
+async fn an_unverified_adapter_completes_without_launching_or_fetching_archives() {
+	for (harness, header) in [
+		("codex", "codex@3.0.4"),
+		("antigravity", "antigravity@1.5.2"),
+	] {
+		let aidash = Aidash::new(prompt(None), nothing_more);
+		aidash.set("code", json!("HARNESS_NOT_ISOLATED"));
+		let pod = Pod::new("raise AssertionError()");
+		let mut child = pod
+			.command("control", &aidash.serve().await)
+			.env("AIDASH_ACP_HARNESS", harness)
+			.env("AIDASH_ACP_CONTROL_TOKEN", "wrong")
+			.env("AIDASH_ACP_CONTROL_TOKEN_STDIN", "1")
+			.stdin(Stdio::piped())
+			.spawn()
+			.unwrap();
+		child
+			.stdin
+			.take()
+			.unwrap()
+			.write_all(format!("{TOKEN}\n").as_bytes())
+			.await
+			.unwrap();
+		pod.check(&child.wait_with_output().await.unwrap());
+		assert_eq!(*aidash.adapters.lock().unwrap(), [header]);
+		assert_eq!(
+			*aidash.requests.lock().unwrap(),
+			["GET manifest", "POST complete"]
+		);
+		let reply = &aidash.completion()["reply"];
+		assert_eq!(reply["status"], "failed");
+		assert_eq!(reply["reason"], "harness_not_isolated");
+		assert!(!pod.0.path().join("agent-started").exists());
+	}
+}
+
+#[tokio::test]
+async fn a_turn_never_falls_back_to_the_vendor_proxy() {
 	let own = "http://aidash:run-credential@192.0.2.9:8950";
 	let vendors = "http://192.0.2.20:3128";
-	for (proxy, expected) in [(json!(own), own), (Value::Null, vendors)] {
+	for (proxy, expected) in [(json!(own), json!(own)), (Value::Null, Value::Null)] {
 		let aidash = Aidash::new(prompt(None), nothing_more);
 		aidash.set("proxy", proxy);
 		let pod = Pod::new(&format!(
-			"assert os.environ['HTTPS_PROXY'] == '{expected}'\nassert os.environ['HTTP_PROXY'] == '{expected}'\n"
+			"assert json.dumps(os.environ.get('HTTPS_PROXY')) == '{expected}'\nassert json.dumps(os.environ.get('HTTP_PROXY')) == '{expected}'\n"
 		));
 		let url = aidash.serve().await;
 		let mut command = pod.command("control", &url);
@@ -761,10 +974,9 @@ async fn an_agent_goes_out_through_the_proxy_of_its_run_or_else_the_operators() 
 
 #[tokio::test]
 async fn a_job_that_cannot_begin_never_starts_its_agent() {
-	let gateway = json!({"base_url": "http://10.0.0.1/v3", "headers": {"x": "y"}});
 	for (field, value) in [
 		("request", prompt(Some("session-1"))),
-		("gateway", gateway),
+		("gateway", Value::Null),
 		("skills", json!([{"slug": "../escape", "instructions": ""}])),
 		("work_archive_url", json!("manifest")),
 	] {
@@ -779,7 +991,7 @@ async fn a_job_that_cannot_begin_never_starts_its_agent() {
 		assert!(!String::from_utf8_lossy(&output.stderr).contains(TOKEN));
 	}
 	let aidash = Aidash::new(json!({"operation": "authenticate"}), nothing_more);
-	aidash.set("profile_archive_url", Value::Null);
+	aidash.set("gateway", Value::Null);
 	let pod = Pod::new("begin()\n");
 	let url = aidash.serve().await;
 	let output = pod.command("control", &url).output().await.unwrap();

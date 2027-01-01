@@ -20,6 +20,7 @@ fn manifest() -> serde_json::Value {
 			"scratch-restore",
 			"prepare",
 			"bootstrap",
+			"acp-control",
 			"guest-exec",
 			"guest_exec",
 			"rlimit_nproc_lock",
@@ -208,6 +209,12 @@ fn prepare(args: &[&str]) -> Result<()> {
 		0o755,
 		File::open(env::current_exe()?)?,
 	)?;
+	// OCI image volumes may be noexec. Publish the static supervisor through
+	// the same read-only executable mount as this helper.
+	let acp = Path::new("/opt/aidash-acp/usr/local/bin/aidash-acp");
+	if acp.try_exists()? {
+		atomic(&h.join("aidash-acp"), 0o755, regular(acp)?)?;
+	}
 	atomic(
 		&h.join("manifest.json"),
 		0o644,
@@ -319,7 +326,7 @@ fn main() -> std::process::ExitCode {
 fn reports_core() {
 	cli::check_commands(
 		"aidash-pod-helper",
-		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","isolated_tests_v1","manifest","mcp_session","network-canary","network_canary","packages","prepare","probe","rebind-task","rlimit_nproc_lock","sandbox_v2","scratch-archive","scratch-fingerprint","scratch-restore","stop","stop-command","supervise","system_changes","task_layer_v2","terminate-all"],"protocol_version":"2.1.0"}"#,
+		r#"{"capabilities":["acp-control","bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","isolated_tests_v1","manifest","mcp_session","network-canary","network_canary","packages","prepare","probe","rebind-task","rlimit_nproc_lock","sandbox_v2","scratch-archive","scratch-fingerprint","scratch-restore","stop","stop-command","supervise","system_changes","task_layer_v2","terminate-all"],"protocol_version":"2.1.0"}"#,
 		true,
 	)
 }

@@ -46,6 +46,18 @@ fn write_test(dir: &str) -> &'static str {
 		Err(_) => "denied",
 	}
 }
+// PID 1 is the trusted bootstrap, which stays outside the guest and
+// disables dumping just like the control process before it reads stdin.
+fn control_environ_blocked(pid: u32) -> bool {
+	["environ", "mem"].iter().all(|file| {
+		File::open(format!("/proc/{pid}/{file}")).is_err_and(|error| {
+			matches!(
+				error.kind(),
+				io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+			)
+		})
+	})
+}
 fn user(docker: bool) -> Result<Value> {
 	let status = fs::read_to_string("/proc/self/status")?;
 	let field = |k: &str| {
@@ -100,9 +112,7 @@ fn user(docker: bool) -> Result<Value> {
 		"raw_socket":raw>=0,
 		"system_absent":fs::symlink_metadata("/scratch-system").is_err_and(|e|e.kind()==io::ErrorKind::NotFound),
 		"user_namespace_blocked":blocked,
-		"control_environ_blocked":(["/proc/1/environ","/proc/1/mem"].iter().all(|path| {
-			File::open(path).is_err_and(|e| matches!(e.kind(),io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound))
-		})),
+		"control_environ_blocked":control_environ_blocked(1),
 		"proc_root_blocked":fs::read_link("/proc/1/root").is_err_and(|e|e.kind()==io::ErrorKind::PermissionDenied),
 		"service_account_absent":!Path::new("/var/run/secrets/kubernetes.io/serviceaccount/token").try_exists()?,
 		"root_writable":root=="writable",

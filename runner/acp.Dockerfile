@@ -1,13 +1,16 @@
 # syntax=docker/dockerfile:1
-# Unprivileged External Agent job image. The supervisor mounts a person's
-# account profile and a separate workspace containing the selected materials.
+# The same pinned bundle runs sign-in jobs and supplies Execution Pod adapters.
+# The trusted Execution Pod container has a scratch root, so control must be static.
 FROM rust:1.96-bookworm AS acp
 COPY crates/aidash-runner-protocol/ /build/crates/aidash-runner-protocol/
 WORKDIR /build/crates/aidash-integrations/acp
 COPY crates/aidash-integrations/acp/ ./
 ARG CARGO_BUILD_JOBS=4
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --locked --release --features process --bin aidash-acp
+    apt-get update && apt-get install -y --no-install-recommends musl-tools cmake && \
+    target="$(uname -m)-unknown-linux-musl" && rustup target add "$target" && \
+    env "CC_$(echo "$target" | tr - _)=musl-gcc" cargo build --target "$target" --locked --release --features process --bin aidash-acp && \
+    install -s "target/$target/release/aidash-acp" /aidash-acp
 
 FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS adapters
 WORKDIR /opt/aidash/adapters
@@ -32,18 +35,19 @@ RUN set -eux; \
     curl -fsSLo /tmp/agy.tar.gz "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_RELEASE}/linux-${platform}/${archive}"; \
     printf '%s  %s\n' "${digest}" /tmp/agy.tar.gz | sha512sum --check; \
     tar -xOzf /tmp/agy.tar.gz antigravity > /tmp/agy; \
-    install -D -m 0755 /tmp/agy /out/agy
+    install -D -m 0755 /tmp/agy /out/agy; \
+    printf '%s\n' "$AGY_RELEASE" > /out/agy.version
 
 FROM adapters AS job
 # `python3` runs the stdio MCP servers of Agent Plugins on its standard library,
 # of which `python3-minimal` lacks even `json`.
-# There is no pip: a Pod installs no dependency (ADR 0073).
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates git python3 && \
     rm -rf /var/lib/apt/lists/* && \
     install -d -o 10000 -g 10000 -m 0700 /profile /session /work /context
-COPY --from=acp /build/crates/aidash-integrations/acp/target/release/aidash-acp /usr/local/bin/aidash-acp
+COPY --from=antigravity /out/agy.version /opt/aidash/adapters/agy.version
+COPY --from=acp /aidash-acp /usr/local/bin/aidash-acp
 COPY --from=antigravity /out/agy /opt/aidash/adapters/node_modules/.bin/agy
 COPY --chmod=0755 runner/acp/open-login-browser.cjs /opt/aidash/adapters/node_modules/.bin/login/xdg-open
 USER 10000:10000

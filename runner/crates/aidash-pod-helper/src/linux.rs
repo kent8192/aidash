@@ -5,7 +5,7 @@ use std::{
 	sync::atomic::{AtomicBool, Ordering},
 };
 pub(crate) mod guest;
-mod layer;
+pub(crate) mod layer;
 mod observer;
 mod probe;
 const V: &str = "/scratch-system";

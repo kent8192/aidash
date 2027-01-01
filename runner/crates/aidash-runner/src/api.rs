@@ -19,9 +19,9 @@ use aidash_runner_protocol::{
 	},
 	script::{ScriptReceipt, ScriptRun, ScriptStop, ScriptTest},
 	task::{
-		Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, BrowserRequest,
-		Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus, ClearThread, Cleared,
-		Deleted, EnsurePod, ExpandRequest, ExpandResponse, LayerRelease,
+		AcpStart, Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest,
+		BrowserRequest, Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus,
+		ClearThread, Cleared, Deleted, EnsurePod, ExpandRequest, ExpandResponse, LayerRelease,
 		MAX_ARCHIVE_FACTS_HEADER_BYTES, McpReply, ObservationPoll, OperationRequest,
 		PackageInventoryResponse, PackagesRequest, PodEnded, PodLifecycle, PodRenewed,
 		PodSuspended, PodsRetired, PoolRequest, PoolResponse, Prune, PruneChunk, Quiesce,
@@ -113,6 +113,17 @@ pub trait TaskLayerControl: Send + Sync {
 /// recorded.
 #[async_trait::async_trait]
 pub trait ExecutionPodControl: Send + Sync {
+	async fn acp_start(&self, task: Uuid, call: TaskRequest<AcpStart>) -> Reply<JobResponse>;
+	async fn acp_status(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<JobResponse>;
+	async fn acp_cancel(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<JobResponse>;
 	async fn submit(&self, task: Uuid, call: TaskRequest<CommandRequest>) -> Reply<CommandResult>;
 	async fn result(&self, task: Uuid, call: TaskRequest<OperationRequest>)
 	-> Reply<CommandResult>;
@@ -619,6 +630,18 @@ async fn refuse_system_reset(body: Bytes) -> Response {
 
 pub(crate) fn execution_pods(plane: ExecutionPods) -> Router<Plane> {
 	Router::new()
+		.route(
+			"/v3/tasks/{task}/acp/start",
+			task_call!(ExecutionPods, acp_start),
+		)
+		.route(
+			"/v3/tasks/{task}/acp/status",
+			task_call!(ExecutionPods, acp_status),
+		)
+		.route(
+			"/v3/tasks/{task}/acp/cancel",
+			task_call!(ExecutionPods, acp_cancel),
+		)
 		.route(
 			"/v3/tasks/{task}/commands/submit",
 			task_call!(ExecutionPods, submit),

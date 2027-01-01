@@ -11,6 +11,7 @@ use std::{
 	time::Duration,
 };
 
+use aidash_runner_protocol::job::OAuthRefreshGrant;
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, time::Instant};
 
@@ -59,6 +60,7 @@ impl Job {
 pub enum JobRequest {
 	InspectAuthentication,
 	Authenticate,
+	Renew,
 	Prompt {
 		session: Option<String>,
 		text: String,
@@ -70,12 +72,10 @@ pub enum JobRequest {
 }
 
 impl JobRequest {
-	fn into_request(self, harness: Harness) -> Request {
+	fn into_request(self) -> Request {
 		match self {
 			Self::InspectAuthentication => Request::InspectAuthentication,
-			Self::Authenticate => Request::Authenticate {
-				method: harness.account_method().into(),
-			},
+			Self::Authenticate | Self::Renew => unreachable!("login is a separate CLI operation"),
 			JobRequest::Prompt {
 				session,
 				text,
@@ -132,6 +132,16 @@ pub enum JobOutcome {
 		#[serde(skip_serializing_if = "Option::is_none")]
 		retry_after_secs: Option<u64>,
 	},
+}
+
+impl Report {
+	pub fn failed(reason: &str) -> Self {
+		Progress::default().report(JobOutcome::Failed {
+			reason: reason.into(),
+			resets_at_unix: None,
+			retry_after_secs: None,
+		})
+	}
 }
 
 impl From<Result<Outcome, TurnError>> for JobOutcome {
@@ -212,10 +222,10 @@ impl Progress {
 		}
 	}
 
-	fn report(&mut self, result: Result<Outcome, TurnError>) -> Report {
+	fn report(&mut self, outcome: JobOutcome) -> Report {
 		let progress = std::mem::take(self);
 		Report {
-			outcome: result.into(),
+			outcome,
 			session: progress.session,
 			agent_name: progress.agent_name,
 			agent_version: progress.agent_version,
@@ -227,10 +237,8 @@ impl Progress {
 	}
 }
 
-/// Paths come from the supervisor. The profile belongs to the requesting
-/// person and one harness. Work contains only this job's authorized materials.
-/// During sign-in, the supervisor supplies a private file path where the
-/// `$BROWSER` hook records the vendor's OAuth authorization challenge.
+/// The supervisor provisions a fresh HOME and the live workspace for a turn.
+/// A separate sign-in Pod supplies the browser challenge file.
 #[derive(Clone, Copy)]
 pub struct Mounts<'a> {
 	pub adapters: &'a Path,
@@ -238,11 +246,6 @@ pub struct Mounts<'a> {
 	pub work: &'a Path,
 	/// Optional job-scoped directory for XDG state and cache. May be disjoint
 	/// from `work` or a dedicated subdirectory inside `work`.
-	///
-	/// This does not separate ACP sessions from credentials. `HOME` stays on
-	/// the profile, and a harness that keeps its sessions under `HOME` ignores
-	/// the XDG variables. The Runner therefore never sets this directory and
-	/// does not advertise profile snapshots.
 	pub session: Option<&'a Path>,
 	pub authentication_challenge_file: Option<&'a Path>,
 	/// The address of the CONNECT proxy, with any credential it takes. It comes from the
@@ -265,6 +268,8 @@ pub enum ProcessError {
 /// What the host adds to a job.
 #[derive(Default)]
 pub struct Host {
+	/// Consumed only by the login CLI in a renewal Pod.
+	pub refresh: Option<OAuthRefreshGrant>,
 	/// Answers permission requests. Without a broker every one is rejected.
 	pub permissions: Option<Arc<dyn PermissionBroker>>,
 	pub mcp_servers: Vec<McpServer>,
@@ -336,6 +341,14 @@ pub async fn run_streaming(
 	if !matches!(job.timeout_seconds, 1..=3_600) {
 		return Err(ProcessError::InvalidDeadline);
 	}
+	let turn = matches!(
+		job.request,
+		JobRequest::Prompt { .. } | JobRequest::RecoverHistory { .. }
+	);
+	let guest = std::env::var_os("AIDASH_ACP_GUEST_EXEC").is_some();
+	if (turn && job.gateway.is_none()) || (guest && !turn) {
+		return Err(ProcessError::InvalidGateway);
+	}
 	let gateway_host = job
 		.gateway
 		.as_ref()
@@ -361,35 +374,19 @@ pub async fn run_streaming(
 	let progress = Arc::new(Mutex::new(progress));
 	let timeout = Duration::from_secs(job.timeout_seconds);
 	let deadline = Instant::now() + timeout;
-	// The gateway replaces the person's account, so there is nothing to sign in to.
-	let gateway_rejected = job.gateway.is_some() && matches!(job.request, JobRequest::Authenticate);
-	let requires_login = !cancel.is_cancelled()
-		&& !gateway_rejected
-		&& job.gateway.is_none()
-		&& job.harness == Harness::ClaudeCode
-		&& matches!(job.request, JobRequest::Prompt { .. })
-		&& claude_login_required(
-			&adapters,
-			&profile,
-			mounts.proxy,
-			(timeout / 4).min(Duration::from_secs(3)),
-			&cancel,
-		)
-		.await;
+	let login = matches!(job.request, JobRequest::Authenticate | JobRequest::Renew);
 	let result = if cancel.is_cancelled() {
 		Err(TurnError::CancelledBeforePrompt)
-	} else if gateway_rejected {
-		Err(TurnError::AuthenticationUnavailable)
-	} else if requires_login {
-		Err(TurnError::AuthenticationRequired)
-	} else if job.harness == Harness::ClaudeCode && matches!(job.request, JobRequest::Authenticate)
+	} else if login
+		&& (job.gateway.is_some()
+			|| job.harness != Harness::ClaudeCode
+			|| matches!(job.request, JobRequest::Renew) != host.refresh.is_some())
 	{
+		Err(TurnError::AuthenticationUnavailable)
+	} else if login {
 		claude_account_login(
-			&adapters,
-			&profile,
-			&work,
-			mounts.authentication_challenge_file,
-			mounts.proxy,
+			mounts,
+			host.refresh,
 			deadline.saturating_duration_since(Instant::now()),
 			&cancel,
 		)
@@ -406,19 +403,13 @@ pub async fn run_streaming(
 					.iter()
 					.flat_map(|gateway| job.harness.gateway_environment(gateway)),
 			);
-		let auth = match job.request {
-			JobRequest::Authenticate => mounts
-				.authentication_challenge_file
-				.map(|file| (job.harness, file)),
-			_ => None,
-		};
 		let mut child = command(
 			&adapters,
 			&profile,
 			&work,
 			session_dir.as_deref(),
 			program,
-			auth,
+			None,
 			mounts.proxy,
 			gateway_host.as_deref(),
 		)
@@ -434,7 +425,7 @@ pub async fn run_streaming(
 		let stdout = child.stdout.take().expect("piped adapter stdout");
 		let observed = Arc::clone(&progress);
 		let provisions = Provisions {
-			cwd: work,
+			cwd: if guest { "/work".into() } else { work },
 			gateway: job.gateway,
 			mode: asks.then(|| job.harness.asking_mode()),
 			permissions: host.permissions,
@@ -445,7 +436,7 @@ pub async fn run_streaming(
 		let result = exchange_with(
 			stdin,
 			stdout,
-			job.request.into_request(job.harness),
+			job.request.into_request(),
 			provisions,
 			deadline.saturating_duration_since(Instant::now()),
 			cancel,
@@ -462,73 +453,48 @@ pub async fn run_streaming(
 		result
 	};
 	let mut progress = progress.lock().expect("ACP job progress");
-	Ok(progress.report(result))
+	Ok(progress.report(result.into()))
 }
 
-/// The Claude adapter can accept session/new before discovering that it
-/// needs authentication. Check the native profile before submitting work.
-async fn claude_login_required(
-	adapters: &Path,
-	profile: &Path,
-	proxy: Option<&str>,
-	timeout: Duration,
-	cancel: &CancellationToken,
-) -> bool {
-	#[derive(Deserialize)]
-	struct AuthStatus {
-		#[serde(rename = "loggedIn")]
-		logged_in: bool,
-	}
-
-	let (program, _) = Harness::ClaudeCode.command(false);
-	let mut status = command(adapters, profile, profile, None, program, None, proxy, None);
-	status
-		.args(["--cli", "auth", "status", "--json"])
-		.stdin(Stdio::null())
-		.stderr(Stdio::null())
-		.kill_on_drop(true);
-	let output = tokio::select! {
-		result = tokio::time::timeout(timeout, status.output()) => result.ok().and_then(Result::ok),
-		_ = cancel.cancelled() => None,
-	};
-	output
-		.and_then(|output| serde_json::from_slice::<AuthStatus>(&output.stdout).ok())
-		.is_some_and(|status| !status.logged_in)
-}
-
-/// Run Claude Code's documented subscription OAuth loopback flow without a
-/// terminal or stdin input; the `$BROWSER` hook captures the authorization URL
-/// and the supervisor delivers the single-use loopback HTTP callback.
+/// The only process allowed to receive a refresh token is the renewal CLI.
 async fn claude_account_login(
-	adapters: &Path,
-	profile: &Path,
-	work: &Path,
-	challenge_file: Option<&Path>,
-	proxy: Option<&str>,
+	mounts: Mounts<'_>,
+	refresh: Option<OAuthRefreshGrant>,
 	timeout: Duration,
 	cancel: &CancellationToken,
 ) -> Result<Result<Outcome, TurnError>, ProcessError> {
-	let Some(challenge_file) = challenge_file else {
-		return Ok(Err(TurnError::InteractiveAuthenticationRequired));
+	let challenge = if refresh.is_none() {
+		let Some(file) = mounts.authentication_challenge_file else {
+			return Ok(Err(TurnError::InteractiveAuthenticationRequired));
+		};
+		Some(file)
+	} else {
+		None
 	};
 	let (program, _) = Harness::ClaudeCode.command(false);
-	let mut child = command(
-		adapters,
-		profile,
-		work,
+	let mut login = command(
+		mounts.adapters,
+		mounts.profile,
+		mounts.work,
 		None,
 		program,
-		Some((Harness::ClaudeCode, challenge_file)),
-		proxy,
+		challenge,
+		mounts.proxy,
 		None,
-	)
-	.args(["--cli", "auth", "login", "--claudeai"])
-	.stdin(Stdio::null())
-	.stdout(Stdio::null())
-	.stderr(Stdio::null())
-	.kill_on_drop(true)
-	.spawn()
-	.map_err(ProcessError::Launch)?;
+	);
+	if let Some(grant) = refresh {
+		login
+			.env("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", grant.refresh_token)
+			.env("CLAUDE_CODE_OAUTH_SCOPES", grant.scopes.join(" "));
+	}
+	let mut child = login
+		.args(["--cli", "auth", "login", "--claudeai"])
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.kill_on_drop(true)
+		.spawn()
+		.map_err(ProcessError::Launch)?;
 	let outcome = tokio::select! {
 		status = tokio::time::timeout(timeout, child.wait()) => match status {
 			Ok(Ok(status)) if status.success() => Ok(Outcome::Authenticated),
@@ -552,11 +518,32 @@ fn command(
 	work: &Path,
 	session: Option<&Path>,
 	program: &str,
-	auth: Option<(Harness, &Path)>,
+	auth: Option<&Path>,
 	proxy: Option<&str>,
 	gateway_host: Option<&str>,
 ) -> Command {
-	let mut command = Command::new(adapters.join(program));
+	let helper = std::env::var_os("AIDASH_ACP_GUEST_EXEC");
+	let mut command = if let Some(helper) = &helper {
+		let mut cmd = Command::new(helper);
+		cmd.args([
+			"guest-exec",
+			"normal",
+			"/scratch-system/image-root/rootfs",
+			".",
+		])
+		.arg(Path::new("/.aidash-acp/opt/aidash/adapters/node_modules/.bin").join(program));
+		cmd
+	} else {
+		Command::new(adapters.join(program))
+	};
+	let (profile, session) = if helper.is_some() {
+		(
+			Path::new("/var/lib/aidash-acp/home"),
+			Some(Path::new("/var/lib/aidash-acp/session")),
+		)
+	} else {
+		(profile, session)
+	};
 	command.env_clear().env("HOME", profile).current_dir(work);
 	if let Some(session) = session {
 		command
@@ -581,21 +568,20 @@ fn command(
 		command.env("NO_PROXY", &no_proxy);
 	}
 	let mut path = OsString::new();
-	if let Some((harness, challenge_file)) = auth {
+	if let Some(challenge_file) = auth {
 		let browser = adapters.join("login");
 		path.push(browser.as_os_str());
 		path.push(":");
 		command
 			.env("BROWSER", browser.join("xdg-open"))
 			.env("AIDASH_ACP_AUTH_CHALLENGE_FILE", challenge_file)
-			.env("AIDASH_ACP_AUTH_HARNESS", harness.as_str());
-		if harness == Harness::Antigravity {
-			// Antigravity checks for a display variable before invoking xdg-open;
-			// no X server runs because the hook captures the OAuth URL directly.
-			command.env("DISPLAY", ":99");
-		}
+			.env("AIDASH_ACP_AUTH_HARNESS", Harness::ClaudeCode.as_str());
 	}
-	path.push(adapters.as_os_str());
+	if helper.is_some() {
+		path.push("/.aidash-acp/opt/aidash/adapters/node_modules/.bin:/.aidash-acp/usr/local/bin");
+	} else {
+		path.push(adapters.as_os_str());
+	}
 	path.push(":");
 	path.push(SYSTEM_PATH);
 	command.env("PATH", path);

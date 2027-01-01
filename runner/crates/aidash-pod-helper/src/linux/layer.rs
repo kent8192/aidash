@@ -143,8 +143,85 @@ pub fn runtime(root: &Path) -> Result<()> {
 		}
 		mount(src, &dirs(root, dst)?, None)?
 	}
+	if Path::new("/opt/aidash-acp").try_exists()? {
+		let tools = dirs(root, ".aidash-acp")?;
+		mount("/opt/aidash-acp", &tools, None)?;
+		read_only(&tools)?;
+		// Anchor the guest targets before it can replace directories with links.
+		for dir in ["var/lib/aidash-acp", "tmp/aidash-acp"] {
+			let dest = dirs(root, dir)?;
+			mount(&format!("/{dir}"), &dest, None)?;
+			read_only(&dest)?;
+		}
+		mount("/scratch-system/scratch", Path::new("/work"), None)?;
+	}
 	Ok(())
 }
+fn set(
+	source: &Path,
+	target: &Path,
+	kind: &std::ffi::CStr,
+	flags: libc::c_ulong,
+	options: &std::ffi::CStr,
+) -> Result<()> {
+	let source = CString::new(source.as_os_str().as_encoded_bytes())?;
+	let at = CString::new(target.as_os_str().as_encoded_bytes())?;
+	check(unsafe {
+		libc::mount(
+			source.as_ptr(),
+			at.as_ptr(),
+			kind.as_ptr(),
+			flags,
+			options.as_ptr().cast(),
+		)
+	})
+	.with_context(|| format!("private mount {}", target.display()))
+}
+
+fn private_mounts() -> Result<()> {
+	check(unsafe { libc::unshare(libc::CLONE_NEWNS) })?;
+	set(
+		Path::new("none"),
+		Path::new("/"),
+		c"",
+		libc::MS_REC | libc::MS_PRIVATE,
+		c"",
+	)
+}
+
+/// Only the harness's HOME, session and bridge cross the chroot. Each turn
+/// gets fresh mounts, even when another operation is still using the Pod.
+pub(crate) fn acp_turn() -> Result<()> {
+	private_mounts()?;
+	for dir in ["var/lib/aidash-acp", "tmp/aidash-acp"] {
+		let trusted = Path::new("/").join(dir);
+		let guest = Path::new(ROOT).join(dir);
+		directory(&guest)?;
+		set(
+			Path::new("tmpfs"),
+			&trusted,
+			c"tmpfs",
+			libc::MS_NOSUID | libc::MS_NODEV,
+			c"mode=0700",
+		)?;
+		mount(trusted.to_str().unwrap(), &guest, None)?;
+		if dir == "tmp/aidash-acp" {
+			read_only(&guest)?;
+		}
+	}
+	Ok(())
+}
+
+fn read_only(target: &Path) -> Result<()> {
+	set(
+		Path::new("none"),
+		target,
+		c"",
+		libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+		c"",
+	)
+}
+
 /// Leaves this process and its children no file that another command reads, now
 /// or later: the guest is read-only, and what stays writable is an empty folder
 /// in memory that goes with the last of them. Only `stage`, the folder of this
@@ -155,31 +232,8 @@ pub fn private_files(root: &Path, stage: &Path) -> Result<()> {
 		"invalid stage folder"
 	);
 	directory(stage)?;
-	check(unsafe { libc::unshare(libc::CLONE_NEWNS) })?;
-	let set =
-		|source: &Path, target: &Path, kind: &std::ffi::CStr, flags, options: &std::ffi::CStr| {
-			let source = CString::new(source.as_os_str().as_encoded_bytes())?;
-			let at = CString::new(target.as_os_str().as_encoded_bytes())?;
-			check(unsafe {
-				libc::mount(
-					source.as_ptr(),
-					at.as_ptr(),
-					kind.as_ptr(),
-					flags,
-					options.as_ptr().cast(),
-				)
-			})
-			.with_context(|| format!("private mount {}", target.display()))
-		};
+	private_mounts()?;
 	let none = Path::new("none");
-	// Nothing mounted from here on is seen outside.
-	set(
-		none,
-		Path::new("/"),
-		c"",
-		libc::MS_REC | libc::MS_PRIVATE,
-		c"",
-	)?;
 	set(root, root, c"", libc::MS_BIND | libc::MS_REC, c"")?;
 	let read_only = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY;
 	set(none, root, c"", read_only, c"")?;

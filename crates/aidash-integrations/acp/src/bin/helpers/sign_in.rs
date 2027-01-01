@@ -208,6 +208,7 @@ async fn launch(dir: &Path, job: &Value) -> Option<&'static str> {
 			"/profile",
 			"/work",
 		])
+		.env_clear()
 		.env("AIDASH_ACP_AUTH_CHALLENGE_FILE", dir.join("challenge.json"))
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())

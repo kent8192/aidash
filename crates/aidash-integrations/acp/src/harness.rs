@@ -20,19 +20,11 @@ pub enum Harness {
 }
 
 impl Harness {
-	pub(crate) fn as_str(self) -> &'static str {
+	pub fn as_str(self) -> &'static str {
 		match self {
 			Self::ClaudeCode => "claude_code",
 			Self::Codex => "codex",
 			Self::Antigravity => "antigravity",
-		}
-	}
-
-	pub(crate) fn account_method(self) -> &'static str {
-		match self {
-			Self::ClaudeCode => "claude-ai-login",
-			Self::Codex => "chat-gpt",
-			Self::Antigravity => "oauth-personal",
 		}
 	}
 

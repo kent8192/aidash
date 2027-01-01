@@ -222,6 +222,9 @@ macro_rules! task_calls {
 	};
 }
 task_calls!(ExecutionPodControl {
+	acp_start(AcpStart) -> JobResponse = {"operation_id":Uuid::nil(),"status":"running"};
+	acp_status(OperationRequest) -> JobResponse = {"operation_id":Uuid::nil(),"status":"running"};
+	acp_cancel(OperationRequest) -> JobResponse = {"operation_id":Uuid::nil(),"status":"cancelled"};
 	submit(CommandRequest) -> CommandResult = {"operation_id":"submit","status":"running"};
 	result(OperationRequest) -> CommandResult = {"operation_id":"result","status":"running"};
 	stop_command(OperationRequest) -> CommandResult = {"operation_id":"stop","status":"cancelled"};
@@ -1022,7 +1025,9 @@ async fn the_routes_of_a_space_answer_its_state_and_refuse_its_reset() {
 #[tokio::test]
 async fn external_agent_routes_take_their_own_requests_only() {
 	let (addr, _) = start(Auth::Loopback).await;
-	let submit = sent("external_agent_job").to_string();
+	let mut submission = sent("external_agent_job");
+	submission["job"]["request"] = serde_json::json!({"operation":"inspect_authentication"});
+	let submit = submission.to_string();
 	let answer = r#"{"answer":"allow_once"}"#;
 	let callback = r#"{"callback_url":"http://localhost/"}"#;
 	let jobs = "/v3/external-agent-jobs";

@@ -7,6 +7,8 @@ use crate::{
 };
 use aidash_runner_protocol::{
 	BackgroundProcesses, CommandRefusal, ExecutionPodErrorCode, LogChunk, LogRequest,
+	job::JobResponse,
+	task::AcpStart,
 	task::{
 		Active, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, Cancelled, ChangeLog,
 		ChangeRequest, OperationRequest, RefuseCommand, RunRequest, SpaceRequest, StopRun,
@@ -91,6 +93,26 @@ impl Bound {
 
 #[async_trait::async_trait]
 impl ExecutionPodControl for Controller {
+	async fn acp_start(&self, task: Uuid, call: TaskRequest<AcpStart>) -> Reply<JobResponse> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		at.start_acp(request).await
+	}
+	async fn acp_status(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<JobResponse> {
+		let (at, request) = self.bind(task, call, Gate::Journal).await?;
+		at.acp_operation(&request.operation_id, false).await
+	}
+	async fn acp_cancel(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<JobResponse> {
+		let (at, request) = self.bind(task, call, Gate::Supervision).await?;
+		at.acp_operation(&request.operation_id, true).await
+	}
 	async fn submit(&self, task: Uuid, call: TaskRequest<CommandRequest>) -> Reply<CommandResult> {
 		// A replay is answered also while admission is closed.
 		let (at, request) = self.bind(task, call, Gate::Placement).await?;

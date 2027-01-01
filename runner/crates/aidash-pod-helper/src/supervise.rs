@@ -234,7 +234,49 @@ impl Request<'_> {
 		self.sign(v);
 		atomic(&path(id, "json"), 0o600, v.to_string().as_bytes())
 	}
+	fn acp_control(&self) -> Result<Command> {
+		ensure!(
+			self.mode == "normal" && self.proof.is_some() && self.private_files.is_none(),
+			"invalid ACP supervisor"
+		);
+		let (harness, url): (String, String) = serde_json::from_str(self.code)?;
+		let state = Path::new("/run/aidash-acp").join(self.id);
+		fs::create_dir(&state)?;
+		#[cfg(target_os = "linux")]
+		linux::layer::acp_turn()?;
+		let mut cmd = Command::new("/.aidash-helpers/aidash-acp");
+		cmd.arg("control")
+			.env_clear()
+			.current_dir(&state)
+			.env("TMPDIR", &state)
+			.env("AIDASH_ACP_HARNESS", harness)
+			.env("AIDASH_ACP_CONTROL_URL", url)
+			.env("AIDASH_ACP_CONTROL_TOKEN_STDIN", "1")
+			.env(
+				"AIDASH_ACP_GUEST_EXEC",
+				"/.aidash-helpers/aidash-pod-helper",
+			)
+			.env(
+				"AIDASH_ACP_ADAPTERS_DIR",
+				"/opt/aidash-acp/opt/aidash/adapters/node_modules/.bin",
+			)
+			.env("AIDASH_ACP_PROFILE_DIR", "/var/lib/aidash-acp/home")
+			.env("AIDASH_ACP_SESSION_DIR", "/var/lib/aidash-acp/session")
+			.env("AIDASH_ACP_TEMP_DIR", "/tmp/aidash-acp")
+			.env("AIDASH_ACP_CONTEXT_DIR", "/tmp/aidash-acp/context")
+			.stdin(Stdio::piped())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.process_group(0);
+		if let Some(proxy) = &self.proxy {
+			cmd.env("AIDASH_ACP_RUN_PROXY", proxy);
+		}
+		Ok(cmd)
+	}
 	fn command(&self) -> Result<Command> {
+		if self.kind == "acp" {
+			return self.acp_control();
+		}
 		let mut cmd = Command::new(env::current_exe()?);
 		cmd.arg("guest-exec");
 		if let Some(stage) = self.private_files {
@@ -328,11 +370,19 @@ impl Request<'_> {
 			None
 		};
 		let _ = mkdir(&base().join("operation-output"));
+		let control = (self.kind == "acp").then(|| secret(4096)).transpose()?;
 		let mut child = match self.command()?.spawn() {
 			Ok(c) => c,
 			Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => return refusal(),
 			Err(e) => return Err(e.into()),
 		};
+		if let Some(token) = control {
+			// A closed pipe means control already exited. Reap it below.
+			let _ = writeln!(
+				child.stdin.take().context("missing control stdin")?,
+				"{token}"
+			);
+		}
 		let mut output = match Output::new(self, &mut child) {
 			Ok(o) => o,
 			Err(e) => {
@@ -375,6 +425,12 @@ impl Request<'_> {
 						evidence = s
 					}
 				}
+			}
+			// The control process has committed its result. Reap detached
+			// harness children without waiting for the rest of the turn timeout.
+			if self.kind == "acp" && exited.is_some() && !stopped && !command_only {
+				command_only = true;
+				reason = "completed";
 			}
 			// Both end with the command: what it leaves running has no limit.
 			command_only &= !(self.adopt() && exited.is_some());
@@ -529,7 +585,7 @@ fn key() -> Result<String> {
 pub fn run(args: &[&str]) -> Result<()> {
 	let [
 		mode @ ("normal" | "docker" | "investigation"),
-		kind @ ("command" | "session" | "background"),
+		kind @ ("command" | "session" | "background" | "acp"),
 		id,
 		run,
 		cwd,
