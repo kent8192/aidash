@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	projection::{PromptCache, PromptCacheTtl},
 	provider::cache::{CacheResolution, ResolvedCacheTtl},
+	provider_credentials::Provider,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -18,13 +19,13 @@ pub const AUTOMATIC_COMPACTION_THRESHOLD: usize = 400_000;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
-	/// `openrouter` for a Provider Credential, `chatgpt` for a Plan Connection,
-	/// or `openai_compatible` for a Keyless endpoint, which receives only Chat
+	/// `openrouter`, `anthropic`, `google` or `openai` for a Provider Credential,
+	/// `chatgpt` for a Plan Connection, or `openai_compatible` for a Keyless endpoint, which receives only Chat
 	/// Completions fields and nothing that only OpenRouter understands (#1169).
 	pub provider: String,
 	pub model_id: String,
 	pub endpoint: String,
-	/// The Provider Catalog entry whose Tenant Provider Credential authenticates
+	/// The Provider Catalog entry whose Workspace Provider Credential authenticates
 	/// calls (ADR 0006). Without it the endpoint is called without a key; model
 	/// configurations never name an environment key.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,15 +292,15 @@ enum ResponsesParity {
 }
 
 /// Families whose live probe found the Responses API at parity with Chat
-/// Completions for cache reads, writes and cost, Tenant Cache Salt separation,
+/// Completions for cache reads, writes and cost, Workspace Cache Salt separation,
 /// tool calls, replayed reasoning, structured output, images and usage. The
 /// first matching prefix decides, so a model that missed a criterion comes
 /// before its family. Every other family keeps `chat` until it is probed.
 ///
 /// Evidence: `docs/operations/evidence/2026-12-22-openrouter-responses-probes`.
 const RESPONSES_FAMILIES: &[ResponsesFamily] = &[
-	// Tenant Cache Salt not established: the model refused every call that
-	// would have shown it (README, "Tenant Cache Salt").
+	// Workspace Cache Salt not established: the model refused every call that
+	// would have shown it (README, "Workspace Cache Salt").
 	ResponsesFamily {
 		prefix: "anthropic/claude-sonnet-5.6",
 		parity: ResponsesParity::NotEstablished,
@@ -321,7 +322,7 @@ const RESPONSES_FAMILIES: &[ResponsesFamily] = &[
 		prefix: "openai/gpt-6",
 		parity: ResponsesParity::WithoutAudio,
 	},
-	// Tenant Cache Salt not established: even the repeated body read nothing,
+	// Workspace Cache Salt not established: even the repeated body read nothing,
 	// so a miss under another salt proves nothing (same section).
 	ResponsesFamily {
 		prefix: "google/gemini-3.1-flash-lite",
@@ -469,7 +470,7 @@ impl ModelConfig {
 
 	/// An OpenRouter model ID names one exact model. Variant suffixes change
 	/// routing or add behavior: `:online` runs web search, a Provider tool that
-	/// needs its own Catalog Approval and Data Protection Level, and sort
+	/// needs an explicit binding and Data Protection Level, and sort
 	/// shortcuts such as `:nitro` contradict a Provider Route. Only `:free`
 	/// names a model of its own in OpenRouter's catalogs. Keyless endpoints
 	/// elsewhere keep their own ID syntax, such as `llama3:8b`.
@@ -539,6 +540,36 @@ impl ModelConfig {
 	/// `reasoning`). A Keyless endpoint never receives them (#1169).
 	pub fn is_openrouter(&self) -> bool {
 		self.provider == "openrouter"
+	}
+
+	/// The maker of the model, when calls go to its own API with the Tenant's
+	/// key rather than through OpenRouter.
+	pub fn direct_provider(&self) -> Option<Provider> {
+		let provider = Provider::parse(self.provider_credential.as_deref()?).ok()?;
+		(provider.is_direct() && provider.id() == self.provider).then_some(provider)
+	}
+
+	/// What the adapters of the direct providers can send: text, on a stream.
+	pub fn validate_direct_usage(&self) -> Result<()> {
+		if self.direct_provider().is_none() {
+			return Ok(());
+		}
+		let invalid = |reason: &str| {
+			Err(Error::Invalid(format!(
+				"model {} is called at its own maker, so {reason}",
+				self.model_id
+			)))
+		};
+		if self.streaming == Some(false) {
+			return invalid("it must stream");
+		}
+		if self.modalities.iter().any(|modality| modality != "text") {
+			return invalid("it accepts text only");
+		}
+		if !self.media_routes.is_empty() || self.provider_route.is_some() {
+			return invalid("it has no OpenRouter routes");
+		}
+		Ok(())
 	}
 
 	/// The provider names its grant: `chatgpt` for a Plan Connection,
@@ -699,6 +730,10 @@ impl ModelConfig {
 	/// Responses API. Only an OpenRouter route does; a Keyless endpoint never
 	/// receives them (#1169).
 	pub fn accepts_cache_breakpoints(&self) -> bool {
+		// Anthropic's own API takes the markers on every model.
+		if self.direct_provider() == Some(Provider::Anthropic) {
+			return self.cache_mode != Some(CacheMode::None);
+		}
 		self.is_openrouter()
 			&& self.cache_mode == Some(CacheMode::Explicit)
 			&& EXPLICIT_CACHE_PREFIXES
@@ -710,9 +745,10 @@ impl ModelConfig {
 	/// (ADR 0267). Only OpenRouter `anthropic/` explicit-cache routes do.
 	pub fn supports_extended_cache_ttl(&self) -> bool {
 		self.accepts_cache_breakpoints()
-			&& EXTENDED_CACHE_TTL_PREFIXES
-				.iter()
-				.any(|prefix| self.model_id.starts_with(prefix))
+			&& (self.direct_provider().is_some()
+				|| EXTENDED_CACHE_TTL_PREFIXES
+					.iter()
+					.any(|prefix| self.model_id.starts_with(prefix)))
 	}
 
 	/// Whether this route needs `prompt_cache_options: {mode: "explicit"}`. Its
@@ -753,9 +789,12 @@ impl ModelConfig {
 			.filter(|parity| *parity != ResponsesParity::NotEstablished)
 	}
 
-	/// A bounded `family` label for the token counters. A model ID is Tenant
+	/// A bounded `family` label for the token counters. A model ID is Workspace
 	/// input, so it never becomes a metric label itself.
 	pub fn metric_family(&self) -> &'static str {
+		if let Some(provider) = self.direct_provider() {
+			return provider.id();
+		}
 		match self.model_id.split('/').next() {
 			Some("anthropic") => "anthropic",
 			Some("openai") => "openai",
@@ -787,6 +826,9 @@ impl ModelConfig {
 	pub fn model_family(&self) -> Option<ModelFamily> {
 		if self.uses_plan_connection() || self.provider == "chatgpt" {
 			return Some(ModelFamily("openai".into()));
+		}
+		if let Some(provider) = self.direct_provider() {
+			return ModelFamily::parse(provider.id()).ok();
 		}
 		if self.is_openrouter() {
 			let prefix = self.model_id.split_once('/')?.0.trim().to_ascii_lowercase();
@@ -825,8 +867,16 @@ impl ModelConfig {
 		if self.accepts_cache_breakpoints() {
 			return CacheResolution::Markers;
 		}
-		if self.uses_plan_connection() || self.cache_mode == Some(CacheMode::Automatic) {
+		if self.uses_plan_connection()
+			|| self.cache_mode == Some(CacheMode::Automatic)
+			|| matches!(
+				self.direct_provider(),
+				Some(Provider::Google | Provider::Openai)
+			) {
 			return CacheResolution::ProviderAutomatic;
+		}
+		if self.direct_provider().is_some() {
+			return CacheResolution::Off;
 		}
 		let on = |prefixes: &[&str]| {
 			self.is_openrouter()
@@ -878,7 +928,7 @@ impl ModelConfig {
 
 	/// Resolve the effective explicit prompt-cache TTL for a standalone `Model Call`
 	/// (Goal judgment, compaction summary, auxiliary inference, MCP sampling,
-	/// memory calls). Standalone calls never sleep across Stints and always use
+	/// memory calls). Standalone calls never sleep across Runs and always use
 	/// `5m` when explicit breakpoints are active (ADR 0267).
 	pub fn resolve_standalone_prompt_cache_ttl(
 		&self,
@@ -1154,9 +1204,11 @@ pub fn validate_provider_grant(
 				"a Keyless {kind} (provider openai_compatible) names neither provider_credential nor plan_connection"
 			)))
 		}
-		"openrouter" if !provider_credential => Err(Error::Invalid(format!(
-			"an openrouter {kind} requires provider_credential; a Keyless endpoint names provider openai_compatible"
-		))),
+		"openrouter" | "anthropic" | "google" | "openai" if !provider_credential => {
+			Err(Error::Invalid(format!(
+				"a {provider} {kind} requires provider_credential; a Keyless endpoint names provider openai_compatible"
+			)))
+		}
 		_ => Ok(()),
 	}
 }

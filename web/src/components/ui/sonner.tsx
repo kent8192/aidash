@@ -1,7 +1,7 @@
 import type { CSSProperties } from "react";
 import { Toaster as Sonner, type ToasterProps } from "sonner";
 
-export function Toaster(props: ToasterProps) {
+export const Toaster = (props: ToasterProps) => {
   return (
     <Sonner
       className="toaster group"
@@ -15,4 +15,4 @@ export function Toaster(props: ToasterProps) {
       {...props}
     />
   );
-}
+};

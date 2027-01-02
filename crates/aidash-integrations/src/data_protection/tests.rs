@@ -1,5 +1,6 @@
 //! The production model adapters reload policy and pin a currently ZDR-capable route.
 use super::*;
+use aidash_application::provider_access::Operation;
 use aidash_application::{OutsideTx, ports::NoProgress, provider_access::Access};
 use aidash_domain::{
 	data_protection::{DataProtection, Level},
@@ -43,11 +44,10 @@ impl ProviderAccess for Current {
 				.unwrap()
 				.push(context.data_protection.requirement());
 		}
-		Ok(Access {
-			endpoint: self.endpoint.clone(),
-			bearer: "fixture".to_owned().into(),
-			keyless: None,
-		})
+		Ok(Access::direct(
+			self.endpoint.clone(),
+			"fixture".to_owned().into(),
+		))
 	}
 	async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
 		Ok(())
@@ -85,13 +85,13 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 	});
 	let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","provider_credential":"openrouter","endpoint":"https://openrouter.ai/api/v1","model_id":"vendor/model","context_window":8192,"provider_max_output_tokens":256,"modalities":["text"],"cost":{},"streaming":false})).unwrap();
 	config.wire_api = wire_api;
-	let tenant = format!("current-policy-{wire_api:?}");
+	let tenant_id = uuid::Uuid::new_v4().into();
 	let provider = crate::inference::provider(
-		crate::semantic::clients().unwrap(),
+		crate::clients().unwrap(),
 		config.clone(),
 		access.clone(),
 		Context {
-			tenant: tenant.clone(),
+			tenant_id,
 			..Default::default()
 		},
 	)
@@ -172,11 +172,11 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 	let mut kept_only = config.clone();
 	kept_only.model_id = "vendor/kept-only".into();
 	let provider = crate::inference::provider(
-		crate::semantic::clients().unwrap(),
+		crate::clients().unwrap(),
 		kept_only,
 		access.clone(),
 		Context {
-			tenant: tenant.clone(),
+			tenant_id,
 			..Default::default()
 		},
 	)
@@ -202,11 +202,11 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 	let mut absent = config;
 	absent.model_id = "vendor/not-zdr".into();
 	let provider = crate::inference::provider(
-		crate::semantic::clients().unwrap(),
+		crate::clients().unwrap(),
 		absent,
 		access,
 		Context {
-			tenant: tenant.clone(),
+			tenant_id,
 			..Default::default()
 		},
 	)
@@ -267,14 +267,10 @@ async fn provider_tools_reload_current_policy_and_refuse_every_level_above_no_re
 	let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","provider_credential":"openrouter","endpoint":"https://openrouter.ai/api/v1","model_id":"vendor/model","context_window":8192,"provider_max_output_tokens":256,"modalities":["text"],"cost":{},"streaming":false})).unwrap();
 	config.wire_api = wire_api;
 	let provider = crate::inference::provider(
-		crate::semantic::clients().unwrap(),
+		crate::clients().unwrap(),
 		config,
 		access.clone(),
-		Context {
-			tenant: format!("provider-policy-{wire_api:?}"),
-			run: Some(uuid::Uuid::now_v7()),
-			..Default::default()
-		},
+		crate::inference::tests::run_context(uuid::Uuid::new_v4().into(), "vendor/model"),
 	)
 	.unwrap();
 	let tool = aidash_domain::tool::provider_tools::declaration("openrouter:datetime").unwrap();

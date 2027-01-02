@@ -8,8 +8,8 @@ fn now() -> DateTime<Utc> {
 fn preview() -> LivePreview {
 	LivePreview::starting(
 		Uuid::nil(),
-		"acme",
-		Uuid::now_v7(),
+		Uuid::from_u128(1).into(),
+		Uuid::from_u128(2).into(),
 		3000,
 		Limits::default(),
 		now(),
@@ -39,7 +39,7 @@ fn limits_reject_zero_reversed_and_absurd_values() {
 }
 
 #[test]
-fn a_tenant_may_only_lower_the_deployment_ceilings() {
+fn a_workspace_may_only_lower_the_deployment_ceilings() {
 	let ceiling = Limits::new(1800, 7200).unwrap();
 	let lowered = Limits::new(900, 3600)
 		.unwrap()
@@ -56,12 +56,22 @@ fn a_tenant_may_only_lower_the_deployment_ceilings() {
 }
 
 #[test]
+fn a_lowered_absolute_limit_shortens_idle_with_it() {
+	let ceiling = Limits::new(900, 1200).unwrap();
+	let workspace = Limits::new(600, 900).unwrap();
+	assert_eq!(
+		workspace.lower_than(&ceiling).unwrap(),
+		Limits::new(600, 900).unwrap()
+	);
+}
+
+#[test]
 fn a_preview_must_declare_a_non_privileged_port() {
 	assert!(
 		LivePreview::starting(
 			Uuid::nil(),
-			"acme",
-			Uuid::nil(),
+			Uuid::from_u128(1).into(),
+			Uuid::from_u128(2).into(),
 			80,
 			Limits::default(),
 			now()
@@ -71,8 +81,8 @@ fn a_preview_must_declare_a_non_privileged_port() {
 	assert!(
 		LivePreview::starting(
 			Uuid::nil(),
-			"acme",
-			Uuid::nil(),
+			Uuid::from_u128(1).into(),
+			Uuid::from_u128(2).into(),
 			1024,
 			Limits::default(),
 			now()
@@ -135,8 +145,7 @@ fn a_stop_reason_round_trips_through_its_persisted_name() {
 		StopReason::Replaced,
 		StopReason::RunCancelled,
 		StopReason::RunAuthorityRevoked,
-		StopReason::TenantDeleted,
-		StopReason::AreaCleanedUp,
+		StopReason::WorkspaceDeleted,
 		StopReason::Idle,
 		StopReason::Absolute,
 		StopReason::StartFailed,
@@ -144,7 +153,7 @@ fn a_stop_reason_round_trips_through_its_persisted_name() {
 		assert_eq!(StopReason::parse(reason.as_str()).unwrap(), reason);
 	}
 	assert!(StopReason::parse("finished").is_err());
-	assert_eq!(State::parse("stale").unwrap(), State::Stale);
+	assert!(State::parse("stale").is_err());
 	assert_eq!(State::parse("starting").unwrap(), State::Starting);
 	assert!(State::parse("frozen").is_err());
 }
@@ -158,27 +167,20 @@ fn a_startup_log_tail_is_bounded_and_valid_utf8() {
 	assert_eq!(startup_tail("short"), "short");
 }
 
-#[rstest::rstest]
-fn an_unanswered_node_is_its_own_stop_reason() {
-	let reason = StopReason::NodeUnreachable;
-	assert_eq!(StopReason::parse(reason.as_str()).unwrap(), reason);
-	assert_ne!(reason, StopReason::RunAuthorityRevoked);
-}
-
 #[test]
 fn stopped_pairs_and_late_dispatch_keep_the_first_stop() {
-	for state in [State::Starting, State::Running, State::Stale] {
-		assert!(Lifecycle::restore(state, Some(StopReason::TenantDeleted)).is_err());
+	for state in [State::Starting, State::Running] {
+		assert!(Lifecycle::restore(state, Some(StopReason::WorkspaceDeleted)).is_err());
 	}
 	assert!(Lifecycle::restore(State::Stopped, None).is_err());
 	let mut p = preview();
-	p.stopping(StopReason::TenantDeleted);
+	p.stopping(StopReason::WorkspaceDeleted);
 	p.confirm_termination();
 	p.stopping(StopReason::RunCancelled);
 	assert!(!p.needs_termination());
 	p.serving("late", now());
 	assert!(p.needs_termination());
-	assert_eq!(p.stop_reason(), Some(StopReason::TenantDeleted));
+	assert_eq!(p.stop_reason(), Some(StopReason::WorkspaceDeleted));
 	assert!(!p.admits(now()));
 }
 #[test]

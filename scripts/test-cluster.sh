@@ -1,19 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-distribution="${1:?Usage: scripts/test-cluster.sh kubernetes [platform|transactions|remote-memory] [coordinator|participant|lifecycle]}"
-case "$distribution" in kubernetes) ;; *) exit 2 ;; esac
-profile="${2:-platform}"
-case "$profile" in platform|transactions|remote-memory) ;; *) exit 2 ;; esac
-partition="${3:-}"
-if [[ -n "$partition" ]]; then
-  case "$profile" in
-    transactions) case "$partition" in coordinator|participant|lifecycle) ;; *) exit 2 ;; esac ;;
-    *) exit 2 ;;
-  esac
+distribution="${1:?Usage: scripts/test-cluster.sh kubernetes [platform|run-environments]}"
+suite="${2:-platform}"
+if [[ "$distribution" != kubernetes || ( "$suite" != platform && "$suite" != run-environments ) || $# -gt 2 ]]; then
+  exit 2
 fi
 cluster="aidash-ci-$(date +%s)-$$"
-# Parallel profiles must never replace a running, code-signed tool binary or
+# Parallel runs must never replace a running, code-signed tool binary or
 # share partially downloaded archives and diagnostic files.
 tools_dir="$PWD/private/platform/$cluster-tools"
 mkdir -p "$tools_dir"
@@ -53,8 +47,6 @@ import hashlib, pathlib, sys
 assert hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() == pathlib.Path(sys.argv[2]).read_text().split()[0]
 PY
 chmod +x "$tools_dir/kind"
-created=true
-kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 --wait 180s
 helm lint deploy/helm/aidash --set deployment.id=aidash://acceptance --set existingSecret=acceptance
 export AIDASH_CLUSTER_SOURCE_MANIFEST="$PWD/private/platform/$cluster-source.json"
 python3 - <<'SOURCE_MANIFEST'
@@ -66,28 +58,47 @@ manifest['source_digest']=hashlib.sha256(json.dumps(files,sort_keys=True).encode
 pathlib.Path(os.environ['AIDASH_CLUSTER_SOURCE_MANIFEST']).write_text(json.dumps(manifest,indent=2)+'\n')
 SOURCE_MANIFEST
 backend_image="${AIDASH_CLUSTER_IMAGE:-aidash:cluster-acceptance}"
-images=("$backend_image")
-if [[ "$profile" == transactions || "$profile" == remote-memory ]]; then
-  docker build --build-arg CARGO_PROFILE=dev --target dev-backend -t "$backend_image" .
-else
-  docker build --build-arg CARGO_PROFILE=dev -t "$backend_image" .
-  docker build --build-arg CARGO_PROFILE=dev --target frontend -t aidash-frontend:cluster-acceptance .
-  images+=(aidash-frontend:cluster-acceptance)
-fi
+docker build --build-arg CARGO_PROFILE=dev -t "$backend_image" .
+docker build --build-arg CARGO_PROFILE=dev --target frontend -t aidash-frontend:cluster-acceptance .
 postgres_image="${AIDASH_CLUSTER_POSTGRES_IMAGE:-aidash-postgres:17-pgvector-0.8.7}"
 docker build -f deploy/postgres/Dockerfile -t "$postgres_image" .
 docker build -f deploy/nats/Dockerfile -t aidash-nats:2.12.15 .
-images+=(aidash-nats:2.12.15)
-kind load docker-image "${images[@]}" --name "$cluster"
-kind load docker-image "$postgres_image" --name "$cluster"
-if [[ "$profile" == remote-memory ]]; then
-  docker run --rm --network none --entrypoint manage "$backend_image" diagnostics remote-memory > "$tools_dir/remote-memory-queries.json"
-  python3 scripts/remote_memory_cluster_acceptance.py --kubeconfig "$KUBECONFIG" --distribution "$distribution" --image "$backend_image" --postgres-image "$postgres_image" --queries "$tools_dir/remote-memory-queries.json"
-elif [[ "$profile" == transactions ]]; then
-  docker run --rm --network none --entrypoint manage "$backend_image" diagnostics acceptance > "$tools_dir/transaction-queries.json"
-  selection=()
-  if [[ -n "$partition" ]]; then selection+=(--partition "$partition"); fi
-  python3 scripts/transaction_cluster_acceptance.py --kubeconfig "$KUBECONFIG" --distribution "$distribution" --image "$backend_image" --postgres-image "$postgres_image" --queries "$tools_dir/transaction-queries.json" "${selection[@]}"
+
+if [[ "$suite" == platform ]]; then
+  # The cluster starts after the builds: a Docker machine of 16 GB holds only one of the two.
+  created=true
+  kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 --wait 180s
+  # The disposable cluster needs the ScaledObject CRD and an active metrics adapter.
+  helm install keda keda --repo https://kedacore.github.io/charts --version 2.18.2 \
+    --kubeconfig "$KUBECONFIG" --namespace keda --create-namespace --wait --timeout 5m
+  kind load docker-image "$backend_image" aidash-frontend:cluster-acceptance aidash-nats:2.12.15 "$postgres_image" --name "$cluster"
+  python3 scripts/cluster_acceptance.py --kubeconfig "$KUBECONFIG" --image "$backend_image" --frontend-image aidash-frontend:cluster-acceptance --postgres-image "$postgres_image"
 else
-  python3 scripts/cluster_acceptance.py --kubeconfig "$KUBECONFIG" --distribution "$distribution" --image "$backend_image" --frontend-image aidash-frontend:cluster-acceptance --postgres-image "$postgres_image" --dashboard
+  # ADR 0295 S7 scripted run-environments suite on a 3-node kind cluster (1 control-plane + 2 sandbox workers).
+  state="$PWD/private/run-environment/$cluster"
+  mkdir -p "$state"
+  runner_image="docker.io/library/aidash-control:$cluster"
+  docker buildx build --load --provenance=false --metadata-file "$state/control.json" \
+    --target control --tag "$runner_image" --file runner/control.Dockerfile .
+  created=true
+  python3 scripts/setup-capability-runtime.py \
+    --name "$cluster" \
+    --directory "$state/private" \
+    --workers 2 \
+    --images browser,base,office,data-science \
+    --acp-image-target acceptance \
+    --prepare-execution-pod-cache
+  export KUBECONFIG="$state/private/kubeconfig"
+  export AIDASH_KIND_METADATA_SERVER_ABSENT="${AIDASH_KIND_METADATA_SERVER_ABSENT:-true}"
+  scripts/setup-capability-test-pods.sh "$cluster" "$state"
+  helm install keda keda --repo https://kedacore.github.io/charts --version 2.18.2 \
+    --kubeconfig "$KUBECONFIG" --namespace keda --create-namespace --wait --timeout 5m
+  kind load docker-image "$backend_image" aidash-frontend:cluster-acceptance aidash-nats:2.12.15 "$postgres_image" "$runner_image" --name "$cluster"
+  python3 scripts/run_environment_acceptance.py scripted \
+    --kubeconfig "$KUBECONFIG" \
+    --image "$backend_image" \
+    --frontend-image aidash-frontend:cluster-acceptance \
+    --postgres-image "$postgres_image" \
+    --runner-image "$runner_image" \
+    --profile "$state/private"
 fi

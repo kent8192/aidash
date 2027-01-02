@@ -3,7 +3,7 @@ use aidash_application::Result;
 use std::{future::Future, pin::pin, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
-/// Jitter is included in this cap, as in worker activation.
+/// Cap retries including jitter, without speeding up less frequent jobs.
 const MAX_DELAY: Duration = Duration::from_secs(5);
 const FAILURE_LOG_EVERY: Duration = Duration::from_secs(60);
 const SLOW_PASS_LOG_EVERY: Duration = Duration::from_secs(300);
@@ -124,7 +124,7 @@ impl Passes {
 					backoff: interval,
 				});
 				failing.passes += 1;
-				failing.backoff = (failing.backoff * 2).min(MAX_DELAY);
+				failing.backoff = failing.backoff.saturating_mul(2).min(MAX_DELAY);
 				if failing.passes == 1 {
 					tracing::warn!(service = self.service, %error, "background service pass failed; retrying");
 				} else if now.duration_since(failing.logged) >= FAILURE_LOG_EVERY {
@@ -146,7 +146,9 @@ impl Passes {
 			None => self.interval,
 			Some(failing) => {
 				let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % 101;
-				(failing.backoff + Duration::from_millis(jitter)).min(MAX_DELAY)
+				(failing.backoff + Duration::from_millis(jitter))
+					.min(MAX_DELAY)
+					.max(self.interval)
 			}
 		}
 	}

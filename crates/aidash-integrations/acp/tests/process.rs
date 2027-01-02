@@ -23,8 +23,13 @@ fn run(root: &Path, harness: &str) -> Value {
 	)
 }
 
+fn gateway_for(request: &Value) -> Option<Value> {
+	matches!(request["operation"].as_str(),Some("prompt"|"recover_history")).then(||json!({"base_url":"http://127.0.0.1:8950/v3","headers":{"x-aidash-external-agent-gateway":"scoped-gateway"}}))
+}
+
 fn run_job(root: &Path, harness: &str, request: Value) -> Value {
-	run_job_with_gateway(root, harness, request, None)
+	let gateway = gateway_for(&request);
+	run_job_with_gateway(root, harness, request, gateway)
 }
 
 fn run_job_with_gateway(
@@ -41,7 +46,8 @@ fn run_job_with_gateway(
 }
 
 fn spawn_job(root: &Path, harness: &str, request: Value, stream: bool) -> Child {
-	spawn_job_with_gateway(root, harness, request, None, stream)
+	let gateway = gateway_for(&request);
+	spawn_job_with_gateway(root, harness, request, gateway, stream)
 }
 
 fn spawn_job_with_gateway(
@@ -86,12 +92,12 @@ fn spawn_job_with_gateway(
 }
 
 #[test]
-fn supervised_process_receives_only_its_profile_and_returns_scoped_history() {
+fn supervised_process_receives_an_empty_home_and_returns_scoped_history() {
 	let root = tempfile::tempdir().unwrap();
 	for dir in ["adapters", "profile", "work"] {
 		fs::create_dir(root.path().join(dir)).unwrap();
 	}
-	fs::write(root.path().join("profile/signed-in"), "").unwrap();
+
 	fixture(
 		&root.path().join("adapters/agy"),
 		r#"#!/usr/bin/env python3
@@ -100,7 +106,7 @@ from pathlib import Path
 
 assert sys.argv[1:] == ["acp"]
 assert Path.cwd().name == "work"
-assert Path(os.environ["HOME"], "signed-in").is_file()
+assert not Path(os.environ["HOME"], "signed-in").exists()
 assert "AIDASH_FIXTURE_SECRET" not in os.environ
 assert "AIDASH_ACP_AUTH_CHALLENGE_FILE" not in os.environ
 assert "AIDASH_ACP_AUTH_HARNESS" not in os.environ
@@ -126,9 +132,11 @@ reply(receive("initialize"), {
     "protocolVersion": 1,
     "agentInfo": {"name": "fixture", "version": "1.2.3"},
 })
+reply(receive("authenticate"), {})
 session = receive("session/new")
 assert Path(session["params"]["cwd"]).resolve() == Path.cwd()
-reply(session, {"sessionId": "slides"})
+mode = {"id": "mode", "name": "Mode", "type": "select", "currentValue": "default", "options": []}
+reply(session, {"sessionId": "slides", "configOptions": [mode]})
 prompt = receive("session/prompt")
 assert prompt["params"]["prompt"] == [{"type": "text", "text": "Draft slides"}]
 send({"method": "session/update", "params": {
@@ -200,6 +208,9 @@ assert initialize["method"] == "initialize"
 send({"id": initialize["id"], "result": {
     "protocolVersion": 1, "agentCapabilities": {"loadSession": True}
 }})
+auth = json.loads(input())
+assert auth["method"] == "authenticate"
+send({"id":auth["id"],"result":{}})
 load = json.loads(input())
 assert load["method"] == "session/load"
 assert load["params"]["sessionId"] == "prior"
@@ -242,6 +253,9 @@ import json
 request = json.loads(input())
 assert request["method"] == "initialize"
 print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": 1}}), flush=True)
+auth = json.loads(input())
+assert auth["method"] == "authenticate"
+print(json.dumps({"jsonrpc":"2.0","id":auth["id"],"result":{}}),flush=True)
 request = json.loads(input())
 assert request["method"] == "session/new"
 print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "Authentication required"}}), flush=True)
@@ -255,51 +269,26 @@ print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -3200
 }
 
 #[test]
-fn claude_checks_the_native_profile_before_queuing_a_prompt() {
+fn even_a_signed_in_home_cannot_run_a_turn_without_a_gateway() {
 	let root = tempfile::tempdir().unwrap();
 	for dir in ["adapters", "profile", "work"] {
 		fs::create_dir(root.path().join(dir)).unwrap();
 	}
+	fs::write(root.path().join("profile/signed-in"), "").unwrap();
 	fixture(
 		&root.path().join("adapters/claude-agent-acp"),
-		r#"#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
-assert "AIDASH_FIXTURE_SECRET" not in os.environ
-signed_in = Path(os.environ["HOME"], "signed-in").is_file()
-if sys.argv[1:]:
-    assert sys.argv[1:] == ["--cli", "auth", "status", "--json"]
-    assert Path.cwd().name == "profile"
-    print(json.dumps({"loggedIn": signed_in, "account": "sensitive"}))
-    sys.exit(0 if signed_in else 1)
-
-assert signed_in and Path.cwd().name == "work"
-for method, result in [
-    ("initialize", {"protocolVersion": 1}),
-    ("session/new", {"sessionId": "slides"}),
-    ("session/prompt", {"stopReason": "end_turn"}),
-]:
-    request = json.loads(input())
-    assert request["method"] == method
-    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
-sys.stdin.read()
-"#,
+		"#!/bin/sh\ntouch launched\n",
 	);
-	let result = run(root.path(), "claude_code");
-	assert_eq!(result["status"], "failed");
-	assert_eq!(result["reason"], "authentication_required");
-	assert_eq!(result["prompt_queued"], false);
-	assert_eq!(result["records"], json!([]));
-	assert!(!result.to_string().contains("sensitive"));
-
-	fs::write(root.path().join("profile/signed-in"), "").unwrap();
-	let result = run(root.path(), "claude_code");
-	assert_eq!(result["status"], "stopped");
-	assert_eq!(result["reason"], "end_turn");
-	assert_eq!(result["prompt_queued"], true);
-	assert_eq!(result["records"].as_array().unwrap().len(), 2);
-	assert!(!result.to_string().contains("sensitive"));
+	for request in [
+		json!({"operation":"prompt","text":"x"}),
+		json!({"operation":"recover_history","session":"prior"}),
+	] {
+		let output = spawn_job_with_gateway(root.path(), "claude_code", request, None, false)
+			.wait_with_output()
+			.unwrap();
+		assert!(!output.status.success());
+		assert!(!root.path().join("work/launched").exists());
+	}
 }
 
 #[test]
@@ -326,21 +315,6 @@ options = [
 print(json.dumps({"jsonrpc": "2.0", "id": initial["id"], "result": {
     "protocolVersion": 1, "authMethods": options,
 }}), flush=True)
-for line in sys.stdin:
-    assert method in ("chat-gpt", "oauth-personal")
-    browser = Path(os.environ["BROWSER"])
-    assert browser.parts[-3:] == ("adapters", "login", "xdg-open")
-    assert os.environ["PATH"].split(os.pathsep)[0] == str(browser.parent)
-    assert os.environ["AIDASH_ACP_AUTH_CHALLENGE_FILE"].endswith("/challenge.json")
-    assert os.environ["AIDASH_ACP_AUTH_HARNESS"] == ("codex" if method == "chat-gpt" else "antigravity")
-    if method == "oauth-personal":
-        assert os.environ["DISPLAY"] == ":99"
-    else:
-        assert "DISPLAY" not in os.environ
-    request = json.loads(line)
-    assert request["method"] == "authenticate"
-    assert request["params"] == {"methodId": method}
-    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {}}), flush=True)
 "#;
 	fs::write(root.path().join("adapters/vendor.py"), agent).unwrap();
 	for (program, method) in [
@@ -380,94 +354,120 @@ for line in sys.stdin:
 		fs::read_to_string(root.path().join("profile/signed-in")).unwrap(),
 		"fixture"
 	);
-	for harness in ["codex", "antigravity"] {
-		let result = run_job(root.path(), harness, json!({"operation":"authenticate"}));
-		assert_eq!(result["status"], "authenticated");
-		assert_eq!(result["records"], json!([]));
-		assert_eq!(result["prompt_queued"], false);
-	}
+	let codex = run_job(root.path(), "codex", json!({"operation":"authenticate"}));
+	assert_eq!(codex["status"], "failed");
+	assert_eq!(codex["reason"], "authentication_unavailable");
+	assert_eq!(codex["records"], json!([]));
+	assert_eq!(codex["prompt_queued"], false);
 }
 
 #[test]
-fn claude_gateway_mode_hides_auth_authenticates_and_redacts_headers() {
-	let root = tempfile::tempdir().unwrap();
-	for dir in ["adapters", "profile", "work"] {
-		fs::create_dir(root.path().join(dir)).unwrap();
-	}
-	fixture(
-		&root.path().join("adapters/claude-agent-acp"),
-		r#"#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
+fn every_harness_reaches_its_model_through_the_gateway() {
+	let token = "secret-gateway-token";
+	for (harness, program, provider, checks) in [
+		(
+			"claude_code",
+			"claude-agent-acp",
+			"anthropic/op-123",
+			r#"
+mode = "default"
 assert sys.argv[1:] == ["--hide-claude-auth"]
-assert Path.cwd().name == "work"
+assert os.environ["ANTHROPIC_BASE_URL"] == base
+assert os.environ["ANTHROPIC_CUSTOM_HEADERS"] == f"x-aidash-external-agent-gateway: {token}"
+"#,
+		),
+		(
+			"codex",
+			"codex-acp",
+			"openai/op-123/v1",
+			r#"
+mode = "workspace-write"
+assert sys.argv[1:] == []
+assert os.environ["OPENAI_BASE_URL"] == base
+assert os.environ["OPENAI_API_KEY"] == token
+"#,
+		),
+		(
+			"antigravity",
+			"agy",
+			"google/op-123",
+			r#"
+mode = "default"
+assert sys.argv[1:] == ["acp"]
+assert os.environ["AGY_ACP_ENABLE_GATEWAY_AUTH"] == "1"
+assert os.environ["GOOGLE_GEMINI_BASE_URL"] == base
+assert os.environ["GEMINI_API_BASE_URL"] == base
+assert "GEMINI_API_KEY" not in os.environ
+"#,
+		),
+	] {
+		let root = tempfile::tempdir().unwrap();
+		for dir in ["adapters", "profile", "work"] {
+			fs::create_dir(root.path().join(dir)).unwrap();
+		}
+		let base = format!("http://10.96.0.90:8950/v3/external-agent-gateway/{provider}");
+		fixture(
+			&root.path().join("adapters").join(program),
+			&format!(
+				r#"#!/usr/bin/env python3
+import json, os, sys
+
+base, token = "{base}", "{token}"
+{checks}
 assert os.environ["NO_PROXY"] == "localhost,127.0.0.1,::1,10.96.0.90"
 
-initialize = json.loads(input())
-assert initialize["method"] == "initialize"
-assert initialize["params"]["clientCapabilities"]["auth"]["_meta"] == {"gateway": True}
-print(json.dumps({"jsonrpc": "2.0", "id": initialize["id"], "result": {"protocolVersion": 1}}), flush=True)
+def answer(method, result):
+    request = json.loads(input())
+    assert request["method"] == method, request
+    print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "result": result}}), flush=True)
+    return request["params"]
 
-auth = json.loads(input())
-assert auth["method"] == "authenticate"
-assert auth["params"] == {
-    "methodId": "gateway",
-    "_meta": {
-        "gateway": {
-            "baseUrl": "http://10.96.0.90:8950/v3/external-agent-gateway/op-123",
-            "headers": {"x-aidash-external-agent-gateway": "secret-gateway-token"},
-        }
-    },
-}
-print(json.dumps({"jsonrpc": "2.0", "id": auth["id"], "result": {}}), flush=True)
+initialize = answer("initialize", {{"protocolVersion": 1}})
+assert initialize["clientCapabilities"]["auth"]["_meta"] == {{"gateway": True}}
+headers = {{"x-aidash-external-agent-gateway": token}}
+assert answer("authenticate", {{}}) == {{
+    "methodId": "gateway", "_meta": {{"gateway": {{"baseUrl": base, "headers": headers}}}},
+}}
+def options(current):
+    choices = [{{"value": value, "name": value}} for value in ("auto", mode)]
+    return [{{"id": "mode", "name": "Mode", "type": "select", "currentValue": current, "options": choices}}]
 
-session = json.loads(input())
-assert session["method"] == "session/new"
-print(json.dumps({"jsonrpc": "2.0", "id": session["id"], "result": {"sessionId": "gw-session"}}), flush=True)
-
-prompt = json.loads(input())
-assert prompt["method"] == "session/prompt"
-print(json.dumps({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn"}}), flush=True)
+answer("session/new", {{"sessionId": "gw-session", "configOptions": options("auto")}})
+chosen = answer("session/set_config_option", {{"configOptions": options(mode)}})
+assert (chosen["configId"], chosen["value"]) == ("mode", mode), chosen
+answer("session/prompt", {{"stopReason": "end_turn"}})
 sys.stdin.read()
-"#,
-	);
-	let gateway = json!({
-		"base_url": "http://10.96.0.90:8950/v3/external-agent-gateway/op-123",
-		"headers": {"x-aidash-external-agent-gateway": "secret-gateway-token"},
-	});
-	let result = run_job_with_gateway(
-		root.path(),
-		"claude_code",
-		json!({"operation": "prompt", "text": "Draft slides"}),
-		Some(gateway.clone()),
-	);
-	assert_eq!(result["status"], "stopped");
-	assert_eq!(result["reason"], "end_turn");
-	assert_eq!(result["session"], "gw-session");
-	assert_eq!(result["prompt_queued"], true);
-	assert_eq!(result["records"].as_array().unwrap().len(), 2);
-	let serialized = result.to_string();
-	assert!(!serialized.contains("secret-gateway-token"));
-	assert!(!serialized.contains("x-aidash-external-agent-gateway"));
+"#
+			),
+		);
+		let gateway = json!({
+			"base_url": base,
+			"headers": {"x-aidash-external-agent-gateway": token},
+		});
+		let result = run_job_with_gateway(
+			root.path(),
+			harness,
+			json!({"operation": "prompt", "text": "Draft slides"}),
+			Some(gateway.clone()),
+		);
+		assert_eq!(result["reason"], "end_turn", "{harness}");
+		assert_eq!(result["session"], "gw-session");
+		assert_eq!(result["prompt_queued"], true);
+		assert_eq!(result["records"].as_array().unwrap().len(), 2);
+		let serialized = result.to_string();
+		assert!(!serialized.contains(token));
+		assert!(!serialized.contains("x-aidash-external-agent-gateway"));
 
-	let auth_rejected = run_job_with_gateway(
-		root.path(),
-		"claude_code",
-		json!({"operation": "authenticate"}),
-		Some(gateway.clone()),
-	);
-	assert_eq!(auth_rejected["status"], "failed");
-	assert_eq!(auth_rejected["reason"], "authentication_unavailable");
-
-	let wrong_harness = run_job_with_gateway(
-		root.path(),
-		"codex",
-		json!({"operation": "prompt", "text": "Draft slides"}),
-		Some(gateway),
-	);
-	assert_eq!(wrong_harness["status"], "failed");
-	assert_eq!(wrong_harness["reason"], "authentication_unavailable");
+		// The gateway replaces the person's account, so there is no sign-in.
+		let sign_in = run_job_with_gateway(
+			root.path(),
+			harness,
+			json!({"operation": "authenticate"}),
+			Some(gateway),
+		);
+		assert_eq!(sign_in["status"], "failed", "{harness}");
+		assert_eq!(sign_in["reason"], "authentication_unavailable");
+	}
 }
 
 #[test]
@@ -507,8 +507,12 @@ assert not (Path(os.environ["HOME"]) / "state").exists()
 
 init = json.loads(input())
 print(json.dumps({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}}), flush=True)
+auth = json.loads(input())
+assert auth["method"] == "authenticate"
+print(json.dumps({"jsonrpc":"2.0","id":auth["id"],"result":{}}),flush=True)
 sess = json.loads(input())
-print(json.dumps({"jsonrpc": "2.0", "id": sess["id"], "result": {"sessionId": "s1"}}), flush=True)
+mode = {"id": "mode", "name": "Mode", "type": "select", "currentValue": "workspace-write", "options": []}
+print(json.dumps({"jsonrpc": "2.0", "id": sess["id"], "result": {"sessionId": "s1", "configOptions": [mode]}}), flush=True)
 prompt = json.loads(input())
 error_data = json.loads(Path(sess["params"]["cwd"], "error.json").read_text())
 print(json.dumps({"jsonrpc": "2.0", "id": prompt["id"], "error": error_data}), flush=True)
@@ -540,6 +544,7 @@ input()
 				&json!({
 					"harness": "codex",
 					"timeout_seconds": 5,
+					"gateway": gateway_for(&json!({"operation":"prompt"})),
 					"request": {"operation": "prompt", "text": "Hello"}
 				}),
 			)

@@ -543,7 +543,7 @@ fn plan_and_keyless_routes_resolve_without_breakpoints() {
 #[case("openai/gpt-6.1-terra", "openai")]
 #[case("google/gemini-3.8-flash", "google")]
 #[case("deepseek/deepseek-v4.1-flash-1017", "deepseek")]
-#[case("tenant-chosen/anything", "other")]
+#[case("workspace-chosen/anything", "other")]
 #[case("no-slash", "other")]
 fn metric_family_stays_bounded(#[case] model_id: &str, #[case] family: &str) {
 	assert_eq!(cached_model(model_id, None).metric_family(), family);
@@ -597,6 +597,72 @@ fn the_provider_names_its_grant(
 				.to_string()
 				.contains(reason)
 		),
+	}
+}
+
+fn direct_model(provider: &str, extra: serde_json::Value) -> ModelConfig {
+	let entry = Provider::parse(provider).unwrap();
+	let mut value = json!({
+		"provider": provider,
+		"model_id": "fixture",
+		"endpoint": entry.base_url(),
+		"provider_credential": provider,
+		"context_window": 32768,
+		"provider_max_output_tokens": 1024,
+		"modalities": ["text"],
+		"cost": {},
+	});
+	for (key, field) in extra.as_object().unwrap() {
+		value[key] = field.clone();
+	}
+	serde_json::from_value(value).unwrap()
+}
+
+#[rstest::rstest]
+#[case("anthropic", CacheResolution::Off, false)]
+#[case("google", CacheResolution::ProviderAutomatic, false)]
+#[case("openai", CacheResolution::ProviderAutomatic, true)]
+fn a_direct_model_is_called_as_its_maker_wants(
+	#[case] provider: &str,
+	#[case] unmarked: CacheResolution,
+	#[case] responses: bool,
+) {
+	let model = direct_model(provider, json!({}));
+	model.validate_provider_grant().unwrap();
+	model.validate_direct_usage().unwrap();
+	assert_eq!(model.direct_provider().unwrap().id(), provider);
+	assert_eq!(model.metric_family(), provider);
+	assert_eq!(model.model_family().unwrap().0, provider);
+	assert_eq!(
+		crate::provider::InputFormat::for_model(&model) == crate::provider::InputFormat::Responses,
+		responses
+	);
+	// Anthropic caches what Aidash marks; the others cache by themselves.
+	assert_eq!(model.accepts_cache_breakpoints(), provider == "anthropic");
+	assert_eq!(model.supports_extended_cache_ttl(), provider == "anthropic");
+	let plain = direct_model(provider, json!({"cache_mode": "none"}));
+	assert!(!plain.accepts_cache_breakpoints());
+	assert_eq!(plain.resolve_prompt_cache(None), unmarked);
+
+	let mut keyless = model.clone();
+	keyless.provider_credential = None;
+	assert!(keyless.direct_provider().is_none());
+	assert!(
+		keyless
+			.validate_provider_grant()
+			.unwrap_err()
+			.to_string()
+			.contains("requires provider_credential")
+	);
+	for refused in [
+		json!({"streaming": false}),
+		json!({"modalities": ["text", "image"]}),
+	] {
+		assert!(
+			direct_model(provider, refused)
+				.validate_direct_usage()
+				.is_err()
+		);
 	}
 }
 
@@ -1081,4 +1147,87 @@ fn prompt_cache_ttl_resolves_per_role_and_clamps_non_anthropic_routes(
 		model.resolve_standalone_prompt_cache_ttl(agent_cache),
 		expected_standalone
 	);
+}
+
+#[test]
+fn a_model_family_is_a_short_lowercase_name() {
+	let family = ModelFamily::parse("acme-labs").unwrap();
+	assert_eq!(
+		(family.as_str(), family.as_ref(), &*family),
+		("acme-labs", "acme-labs", "acme-labs")
+	);
+	assert_eq!(family.to_string(), "acme-labs");
+	assert_eq!(String::from(family.clone()), "acme-labs");
+	assert_eq!(
+		ModelFamily::try_from("acme-labs".to_owned()).unwrap(),
+		family
+	);
+	for name in ["", " acme", "Acme", "acme labs", &"a".repeat(65)] {
+		assert!(ModelFamily::try_from(name.to_owned()).is_err(), "{name:?}");
+	}
+}
+
+#[test]
+fn time_limits_have_defaults_and_refuse_zero() {
+	let model = openrouter_model(None);
+	assert_eq!(model.request_timeout().unwrap(), Duration::from_secs(900));
+	assert_eq!(
+		model.stream_stall_timeout().unwrap(),
+		Duration::from_secs(120)
+	);
+	let with = |field: &str, seconds: u32| {
+		let mut value = serde_json::to_value(&model).unwrap();
+		value[field] = json!(seconds);
+		serde_json::from_value::<ModelConfig>(value).unwrap()
+	};
+	assert!(with("request_timeout_secs", 0).request_timeout().is_err());
+	assert_eq!(
+		with("request_timeout_secs", 3600)
+			.request_timeout()
+			.unwrap(),
+		Duration::from_secs(3600)
+	);
+	let refused = with("request_timeout_secs", 3601).request_timeout();
+	assert!(refused.unwrap_err().to_string().contains("at most 3600"));
+	// A Keyless endpoint may be as slow as its owner wants.
+	let mut keyless = grant_model("openai_compatible", false, None);
+	keyless.request_timeout_secs = Some(3601);
+	assert_eq!(
+		keyless.request_timeout().unwrap(),
+		Duration::from_secs(3601)
+	);
+	assert!(
+		with("stream_stall_timeout_secs", 0)
+			.stream_stall_timeout()
+			.is_err()
+	);
+}
+
+#[test]
+fn a_recipient_must_accept_every_selected_medium() {
+	let refused = |model: &ModelConfig, media: &[&str]| {
+		model
+			.require_media_types(media.iter().copied())
+			.unwrap_err()
+			.to_string()
+	};
+	let plan = plan_model(&["text", "image"]);
+	plan.require_media_types(["text/plain", "application/pdf"])
+		.unwrap();
+	plan.require_media_types(["image/png", "image/webp"])
+		.unwrap();
+	assert!(refused(&plan, &["audio/wav"]).contains("does not support audio"));
+	assert!(refused(&plan, &["image/svg+xml"]).contains("unsupported model media type"));
+
+	let mut routed = openrouter_model(None);
+	routed.modalities = vec!["text".into(), "image".into()];
+	assert!(refused(&routed, &["image/png"]).contains("no current media route"));
+	routed.media_routes = vec![media_route(&["image/png"], None)];
+	let now = chrono::Utc::now();
+	routed.media_routes[0].verified_at = now - chrono::Duration::minutes(1);
+	routed.media_routes[0].expires_at = now + chrono::Duration::hours(1);
+	routed.require_media_types(["image/png"]).unwrap();
+	// One route must take every format of the request.
+	assert!(refused(&routed, &["image/png", "image/gif"]).contains("every selected format"));
+	assert!(routed.has_current_media_route_for_parts(&[]));
 }

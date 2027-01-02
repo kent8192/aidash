@@ -35,7 +35,7 @@ spec:
   selector: { aidash.run/workload-issuer: {{ .Release.Name | quote }} }
   ports:
     - { name: enrolment, port: 8443, targetPort: 8443 }
-{{- if .Values.backendIngress.podSelectors }}
+{{- if include "aidash.restrictBackendIngress" . }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -62,12 +62,12 @@ data:
     {{- range $role, $sa := dict "worker" (printf "%s-worker" $name) "runner" (printf "%s-execution-runner" $.Release.Name) "preview-gateway" (printf "%s-preview-gateway" $name) "egress-gateway" (printf "%s-egress-gateway" $name) }}
     {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s" $.Release.Namespace $sa) (dict "workload" $role "cell" $cell) }}
     {{- end }}
+    {{- if and $.Values.execution.inspection.enabled (eq $.Values.execution.inspection.provider "bundled") }}
+    {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s-inspector" $.Release.Namespace $.Release.Name) (dict "workload" "inspector" "cell" $cell) }}
+    {{- end }}
     {{- $prefix := .Release.Name }}
     {{- with $settings.environmentRelease }}
     {{- $prefix = printf "%s-environment" . }}
-    {{- range $job := list "backup" "prune" }}
-    {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s-memory-%s" $.Release.Namespace $name $job) (dict "workload" "memory-recovery" "cell" $cell) }}
-    {{- end }}
     {{- end }}
     {{- $aliases := dict }}
     {{- $deps := list "nats" }}

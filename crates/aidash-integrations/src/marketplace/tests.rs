@@ -4,6 +4,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rstest::rstest;
 use serde_json::json;
 
+mod sources;
+
 fn artifact(manifest_version: Option<&str>) -> Artifact {
 	let mut manifest =
 		json!({"$schema":aidash_domain::agent_plugin::PLUGIN_SCHEMA,"name":"example"});
@@ -45,6 +47,8 @@ async fn only_authorized_exact_artifacts_reach_import(
 	#[case] accepted: bool,
 ) {
 	let mut value = artifact(manifest_version);
+	let tenant_id = Uuid::new_v4().into();
+	let by = aidash_application::test_support::tenant_owner(tenant_id);
 	if bad_digest {
 		value.digest = format!("sha256:{}", "0".repeat(64));
 	}
@@ -61,6 +65,9 @@ async fn only_authorized_exact_artifacts_reach_import(
 				let value = value.clone();
 				async move {
 					assert_eq!(headers["authorization"], "Bearer connection-secret");
+					assert_eq!(body["owner_workspace_id"], tenant_id.to_string());
+					assert_eq!(body["plugin_id"], Uuid::from_u128(1).to_string());
+					assert_eq!(body["version"], "1.0.0");
 					assert_eq!(
 						body["owner_account_id"],
 						uuid::Uuid::from_u128(10).to_string()
@@ -80,17 +87,26 @@ async fn only_authorized_exact_artifacts_reach_import(
 		Connection {
 			connection_id: uuid::Uuid::from_u128(9),
 			owner_account_id: uuid::Uuid::from_u128(10),
-			owner_tenant_id: None,
+			tenant_id,
+			personal_owner: None,
 			secret_file: secret.path().to_owned(),
 		},
 	)
 	.unwrap();
-	let result = client
-		.fetch(PluginImportRequest {
-			url: "marketplace://00000000-0000-0000-0000-000000000001/1.0.0".into(),
-			plugin_path: None,
-		})
-		.await;
+	let source = PluginSource::Marketplace {
+		plugin_id: Uuid::from_u128(1),
+		version: "1.0.0".into(),
+	};
+	let result =
+		OutsideTx::test_root(async |outside| client.download(outside, by, &source).await).await;
 	assert_eq!(result.is_ok(), accepted, "{result:?}");
+	let elsewhere = aidash_application::test_support::tenant_owner(Uuid::new_v4().into());
+	let refused =
+		OutsideTx::test_root(async |outside| client.download(outside, elsewhere, &source).await)
+			.await;
+	assert!(
+		matches!(refused, Err(Error::ForbiddenBecause(_))),
+		"{refused:?}"
+	);
 	task.abort();
 }

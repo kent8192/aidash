@@ -17,14 +17,14 @@ BEGIN
     ELSE
       -- Managed PostgreSQL (e.g. Cloud SQL cloudsqlsuperuser) rejects
       -- NOSUPERUSER/NOREPLICATION/NOBYPASSRLS in ALTER ROLE even when false.
-      IF EXISTS (
-        SELECT FROM pg_roles
-        WHERE rolname = r AND (rolsuper OR rolreplication OR rolbypassrls)
-      ) THEN
-        RAISE EXCEPTION 'managed role bootstrap refused: existing role % holds forbidden privileged attributes', r;
-      END IF;
       EXECUTE format('ALTER ROLE %I %s NOCREATEDB NOCREATEROLE INHERIT PASSWORD NULL',
                      r, is_login);
+    END IF;
+    IF EXISTS (
+      SELECT FROM pg_roles
+      WHERE rolname = r AND (rolsuper OR rolreplication OR rolbypassrls)
+    ) THEN
+      RAISE EXCEPTION 'role bootstrap refused: % must be NOSUPERUSER NOREPLICATION NOBYPASSRLS', r;
     END IF;
   END LOOP;
   IF NOT is_super AND NOT pg_has_role(current_user, 'aidash_owner', 'MEMBER') THEN
@@ -37,15 +37,15 @@ BEGIN
   ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner REVOKE USAGE, SELECT ON SEQUENCES FROM aidash_server;
   GRANT aidash_dml TO aidash_worker, aidash_server;
   ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT USAGE, SELECT ON SEQUENCES TO aidash_dml;
-  -- Remove retained table-wide privileges before any new placement column
-  -- can be added. A later migration failure must leave the boundary closed.
+  -- Remove retained table-wide privileges on global non-RLS tables. A later
+  -- migration failure must leave the boundary closed.
   FOR r IN
     SELECT format('REVOKE ALL ON TABLE %s FROM %s', c.oid::regclass,
                   CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END)
     FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
     WHERE c.relnamespace = 'public'::regnamespace
       AND a.grantee IN (0, 'aidash_dml'::regrole, 'aidash_worker'::regrole, 'aidash_preview'::regrole, 'aidash_egress'::regrole, 'aidash_runner'::regrole, 'aidash_memory_recovery'::regrole)
-      AND c.relname IN ('tenants', 'node_names', 'cell_directory_cells', 'cell_node_copies', 'cell_home_revisions', 'deployment_administrator_tokens')
+      AND c.relname IN ('identities', 'oidc_exchanges', 'credential_store_keys', 'mcp_client_sessions', 'mcp_protocol_sessions')
     GROUP BY c.oid, a.grantee
   LOOP EXECUTE r; END LOOP;
   EXECUTE format('ALTER DATABASE %I OWNER TO aidash_owner', current_database());

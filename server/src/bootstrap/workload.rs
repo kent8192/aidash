@@ -1,6 +1,6 @@
 //! The HTTPS issuer owns no database connection. Provisioning binds the authenticated
 //! ServiceAccount or Compose start key to the only identity it may request.
-pub(super) mod attachment;
+
 mod certificates;
 mod listener;
 
@@ -338,29 +338,23 @@ pub(crate) async fn prepare_migration(settings: &ProjectSettings) -> Result<Opti
 	}))))
 }
 
-pub(crate) async fn wait_for_database(
-	settings: &ProjectSettings,
-	issuer: &Option<Server>,
-) -> Result<()> {
-	if issuer.is_none() {
-		return super::require_migrated(settings).await;
+/// Wait until PostgreSQL has every migration of this release, and refuse the database of
+/// another installation. Without an issuer nothing depends on this process, so it ends instead.
+pub(crate) async fn wait_for_database(url: &str, issuer: &Option<Server>) -> Result<()> {
+	let roots = super::roots();
+	// PostgreSQL starts only after this issuer has given it a certificate.
+	while issuer.is_some() && !crate::database::workload::reachable(url).await? {
+		tracing::warn!("Workload issuer is serving while PostgreSQL starts");
+		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	}
-	let config = crate::config::Config::from_settings(settings)?;
-	let roots = super::build::current().migration_roots(&settings.core.base_dir);
-	let cells = super::compatibility::cell_databases(settings, config.database_url)?;
-	wait_for_ledger(|| async {
-		for (alias, url) in &cells {
-			let status = super::migrations::ledger_status(url, &roots).await?;
-			if !matches!(status, super::migrations::LedgerStatus::Current) {
-				tracing::warn!(database = alias, ?status, "waiting for Cell database");
-				return Ok(status);
-			}
-		}
-		Ok(super::migrations::LedgerStatus::Current)
-	})
-	.await
+	crate::database::verify_clean_or_compatible_database(url).await?;
+	if issuer.is_none() {
+		return super::migrations::ledger_status(url, &roots)
+			.await?
+			.require_current();
+	}
+	wait_for_ledger(|| super::migrations::ledger_status(url, &roots)).await
 }
-
 async fn wait_for_ledger<F: Future<Output = Result<super::migrations::LedgerStatus>>>(
 	mut inspect: impl FnMut() -> F,
 ) -> Result<()> {
@@ -375,15 +369,8 @@ async fn wait_for_ledger<F: Future<Output = Result<super::migrations::LedgerStat
 	}
 }
 
-pub(crate) async fn issuer_only(settings: &ProjectSettings) -> Result<()> {
-	let config = crate::config::Config::from_settings(settings)?;
-	crate::database::workload::verified_url(&config.database_url)?;
-	let _issuer = start(settings)
-		.await?
-		.ok_or_else(|| invalid("issuer-only requires workload.issuer_file"))?;
-	reinhardt::server::server::shutdown::shutdown_signal().await;
-	Ok(())
-}
+#[cfg(test)]
+mod start_tests;
 
 #[cfg(test)]
 mod tests {
@@ -403,6 +390,27 @@ mod tests {
 			.await
 			.unwrap();
 		assert!(reports.next().is_none());
+	}
+
+	/// PostgreSQL gets its certificate from the server's issuer. A server that ended
+	/// before PostgreSQL answers would keep both of them down.
+	#[tokio::test]
+	async fn only_a_server_with_an_issuer_waits_for_postgresql_to_start() {
+		let closed = std::net::TcpListener::bind("127.0.0.1:0")
+			.unwrap()
+			.local_addr()
+			.unwrap();
+		let database = aidash_test_infra::postgres::shared_fast_postgres_url().await;
+		let mut url = reqwest::Url::parse(&database).unwrap();
+		url.set_port(Some(closed.port())).unwrap();
+		let issuer = Some(Server(tokio::spawn(std::future::pending())));
+		let second = std::time::Duration::from_secs(1);
+		assert!(
+			tokio::time::timeout(second, wait_for_database(url.as_str(), &issuer))
+				.await
+				.is_err()
+		);
+		assert!(wait_for_database(url.as_str(), &None).await.is_err());
 	}
 
 	#[tokio::test]

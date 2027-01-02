@@ -11,8 +11,6 @@ use uuid::Uuid;
 
 /// The longest path, in bytes, that a message carries.
 const MAX_PATH_DETAIL_BYTES: usize = 1024;
-/// The longest policy action name a message carries.
-const MAX_ACTION_NAME_BYTES: usize = 128;
 
 /// Text fixed when the program is compiled. An associated constant cannot hold a value made at
 /// run time, not even a leaked one. [`statement!`](crate::statement),
@@ -133,8 +131,6 @@ pub enum Detail {
 	Path(PathDetail),
 	Tool(ToolName),
 	Field(FieldName),
-	/// The kind of permission a refusal asks for.
-	Action(ActionName),
 }
 
 impl fmt::Display for Detail {
@@ -145,7 +141,6 @@ impl fmt::Display for Detail {
 			Self::Path(path) => f.write_str(&path.0),
 			Self::Tool(tool) => f.write_str(&tool.0),
 			Self::Field(field) => f.write_str(field.0),
-			Self::Action(action) => f.write_str(&action.0),
 		}
 	}
 }
@@ -159,6 +154,12 @@ impl From<Uuid> for Detail {
 /// The type of an integer literal that names none.
 impl From<i32> for Detail {
 	fn from(number: i32) -> Self {
+		Self::Number(number.into())
+	}
+}
+
+impl From<u16> for Detail {
+	fn from(number: u16) -> Self {
 		Self::Number(number.into())
 	}
 }
@@ -202,30 +203,6 @@ impl From<ToolName> for Detail {
 impl From<FieldName> for Detail {
 	fn from(field: FieldName) -> Self {
 		Self::Field(field)
-	}
-}
-
-impl From<ActionName> for Detail {
-	fn from(action: ActionName) -> Self {
-		Self::Action(action)
-	}
-}
-
-/// A policy action such as `task.delegate`: two or more dot-separated words of lowercase
-/// letters, digits and `_`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActionName(String);
-
-impl ActionName {
-	pub fn parse(action: &str) -> Option<Self> {
-		let word = |word: &str| {
-			!word.is_empty()
-				&& word
-					.bytes()
-					.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-		};
-		let fits = action.len() <= MAX_ACTION_NAME_BYTES && action.contains('.');
-		(fits && action.split('.').all(word)).then(|| Self(action.to_owned()))
 	}
 }
 

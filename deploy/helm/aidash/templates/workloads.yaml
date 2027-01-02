@@ -2,12 +2,9 @@
 {{- $backend := printf "%s-backend" .Release.Name -}}
 {{- $frontend := printf "%s-frontend" .Release.Name -}}
 {{- $nginxConfig := $.Files.Get "files/default.conf" | replace "http://aidash-backend:8080" (printf "http://%s:8080" $backend) -}}
-{{- $id := required "deployment.id must be a stable aidash:// identity" .Values.deployment.id -}}
+{{- $id := include "aidash.deploymentId" . -}}
 {{- if gt (len .Release.Name) 49 -}}
 {{- fail "release name must be at most 49 characters" -}}
-{{- end -}}
-{{- if not (regexMatch "^aidash://[A-Za-z0-9-]{1,100}$" $id) -}}
-{{- fail "deployment.id is not a valid Deployment id" -}}
 {{- end -}}
 {{- if lt (int .Values.terminationGracePeriodSeconds) 25 -}}
 {{- fail "terminationGracePeriodSeconds must allow the 20-second application drain" -}}
@@ -71,18 +68,16 @@ stages them under the temp directory, and the migration Job copies this template
 {{- $volumes = append $volumes (dict "name" $setting.name "configMap" (dict "name" (printf "%s-%s" $name $setting.name))) -}}
 {{- end -}}
 {{- end -}}
-{{- if .Values.worker.autoscaling.enabled -}}
-{{- if not (or .Values.worker.autoscaling.metricsPipelineManagedExternally (and .Values.otelCollector.enabled .Values.otelCollector.exporters.prometheus.enabled)) -}}
-{{- fail "worker.autoscaling needs aidash_work_queue_runnable_items in Prometheus: enable otelCollector with its prometheus exporter, or set worker.autoscaling.metricsPipelineManagedExternally when the Deployment's own pipeline exports it" -}}
+{{- $scaling := .Values.worker.autoscaling -}}
+{{- if $scaling.enabled -}}
+{{- if lt (int .Values.server.replicas) 1 -}}
+{{- fail "worker.autoscaling requires an always-on server to publish durable demand" -}}
 {{- end -}}
-{{- if lt (int .Values.worker.autoscaling.minReplicas) 1 -}}
-{{- fail "worker.autoscaling.minReplicas must be at least 1" -}}
+{{- if lt (int $scaling.maxReplicaCount) (int $scaling.minReplicaCount) -}}
+{{- fail "worker.autoscaling.maxReplicaCount must be at least minReplicaCount" -}}
 {{- end -}}
-{{- if lt (int .Values.worker.autoscaling.maxReplicas) (int .Values.worker.autoscaling.minReplicas) -}}
-{{- fail "worker.autoscaling.maxReplicas must be at least worker.autoscaling.minReplicas" -}}
-{{- end -}}
-{{- if lt (int .Values.worker.autoscaling.targetRunnableItemsPerPod) 1 -}}
-{{- fail "worker.autoscaling.targetRunnableItemsPerPod must be at least 1" -}}
+{{- if or (has (int $scaling.grpcPort) (list 8080 8081 8443 8444)) (and .Values.preview.enabled .Values.preview.inProcess (eq (int $scaling.grpcPort) (int .Values.preview.port))) -}}
+{{- fail "worker.autoscaling.grpcPort must differ from the server API, probe, enrolment, attachment and in-process preview ports" -}}
 {{- end -}}
 {{- end -}}
 {{- range $role := list "server" "worker" }}
@@ -123,8 +118,6 @@ Closing Extraction, the server for WAV renditions made while admitting a Run mes
 {{- end }}
 {{- end }}
 {{- $secret := required (printf "%s.existingSecret or existingSecret is required" $role) ($settings.existingSecret | default $.Values.existingSecret) }}
-{{- /* Autoscaled workers export every 15 s unless telemetry.metricExportIntervalMs says otherwise, so the HPA sees backlog changes quickly. */}}
-{{- $exportInterval := $.Values.telemetry.metricExportIntervalMs | default (ternary 15000 "" (and (eq $role "worker") $.Values.worker.autoscaling.enabled)) }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -139,7 +132,7 @@ metadata:
     aidash.run/source-sha: {{ . | quote }}
   {{- end }}
 spec:
-  {{- if not (and (eq $role "worker") $.Values.worker.autoscaling.enabled) }}
+  {{- if not (and (eq $role "worker") $scaling.enabled) }}
   replicas: {{ $settings.replicas }}
   {{- end }}
   revisionHistoryLimit: 3
@@ -198,8 +191,14 @@ spec:
           {{- if eq $role "worker" }}
           command: {{ include "aidash.enrolCommand" (dict "root" $ "role" $role) }}
           args: [aidash, worker]
+          lifecycle:
+            preStop:
+              exec:
+                # The enrolment supervisor forwards TERM once and waits for the Worker.
+                command: ["python3", "-I", "-c", "import os, signal; os.kill(1, signal.SIGTERM)"]
           {{- else }}
           args: [server]
+          lifecycle: { {{ include "aidash.outlastService" $ }} }
           {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -209,14 +208,31 @@ spec:
             - secretRef: { name: {{ $secret | quote }} }
           env:
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ $id | quote }} }
+            - { name: AIDASH_CELL, value: {{ $.Values.workloadCertificates.cell | quote }} }
             - { name: NATS_URL, value: {{ include "aidash.workloadNatsURL" $ | quote }} }
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" (printf "aidash_%s" $role)) | quote }} }
             {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" (printf "aidash_%s" $role)) | nindent 12 }}
             - { name: AIDASH_SHARED_TASK_PODS_ALLOWED, value: {{ $.Values.execution.pods.allowSharedTaskPods | quote }} }
-            {{- if $.Values.memoryRecovery.protection.required }}
-            - { name: AIDASH_MEMORY_RECOVERY_REQUIRED, value: "true" }
-            - { name: AIDASH_MEMORY_RECOVERY_HISTORY_BUCKET, value: {{ $.Values.memoryRecovery.protection.historyBucket | quote }} }
-            {{- end }}
+            {{- $idleSeconds := 300 }}
+            {{- if and (hasKey $.Values.execution.pods "idleSeconds") (not (kindIs "invalid" $.Values.execution.pods.idleSeconds)) }}{{- $idleSeconds = int64 $.Values.execution.pods.idleSeconds }}{{- end }}
+            - { name: AIDASH_EXECUTION_POD_IDLE_SECONDS, value: {{ $idleSeconds | toString | quote }} }
+            {{- $checkpoints := $.Values.execution.checkpoints | default dict }}
+            {{- $checkpointInterval := 60 }}
+            {{- if and (hasKey $checkpoints "intervalSeconds") (not (kindIs "invalid" $checkpoints.intervalSeconds)) }}{{- $checkpointInterval = int64 $checkpoints.intervalSeconds }}{{- end }}
+            {{- $checkpointRetry := 300 }}
+            {{- if and (hasKey $checkpoints "retrySeconds") (not (kindIs "invalid" $checkpoints.retrySeconds)) }}{{- $checkpointRetry = int64 $checkpoints.retrySeconds }}{{- end }}
+            {{- $checkpointQuota := 1073741824 }}
+            {{- if and (hasKey $checkpoints "quotaBytes") (not (kindIs "invalid" $checkpoints.quotaBytes)) }}{{- $checkpointQuota = int64 $checkpoints.quotaBytes }}{{- end }}
+            - { name: AIDASH_CHECKPOINT_INTERVAL_SECONDS, value: {{ $checkpointInterval | toString | quote }} }
+            - { name: AIDASH_CHECKPOINT_RETRY_SECONDS, value: {{ $checkpointRetry | toString | quote }} }
+            - { name: AIDASH_CHECKPOINT_QUOTA_BYTES, value: {{ $checkpointQuota | toString | quote }} }
+            {{- $packageCache := ($.Values.execution.egress | default dict).packageCache | default dict }}
+            {{- $packageCacheBytes := 10737418240 }}
+            {{- if and (hasKey $packageCache "bytesPerTenant") (not (kindIs "invalid" $packageCache.bytesPerTenant)) }}{{- $packageCacheBytes = int64 $packageCache.bytesPerTenant }}{{- end }}
+            {{- $packageCacheIdleDays := 30 }}
+            {{- if and (hasKey $packageCache "idleDays") (not (kindIs "invalid" $packageCache.idleDays)) }}{{- $packageCacheIdleDays = int64 $packageCache.idleDays }}{{- end }}
+            - { name: AIDASH_PACKAGE_CACHE_BYTES_PER_TENANT, value: {{ $packageCacheBytes | toString | quote }} }
+            - { name: AIDASH_PACKAGE_CACHE_IDLE_DAYS, value: {{ $packageCacheIdleDays | toString | quote }} }
             {{- with (include "aidash.memoryRecoveryEnv" $) }}
             {{- . | nindent 12 }}
             {{- end }}
@@ -226,7 +242,7 @@ spec:
             - { name: AIDASH_ACTIVATION_BOOTSTRAP, value: "false" }
             - { name: AIDASH_ACTIVATION_NAMESPACE, value: {{ $.Values.activation.namespace | quote }} }
             - { name: AIDASH_ACTIVATION_REPLICAS, value: {{ $.Values.activation.replicas | int64 | toString | quote }} }
-            - { name: AIDASH_WORKER_SLOTS, value: {{ $.Values.worker.slots | int64 | toString | quote }} }
+            - { name: AIDASH_WORKER_SLOTS, value: {{ $.Values.worker.slotsPerPod | int64 | toString | quote }} }
             {{- if $workerSpool }}
             - { name: AIDASH_WORKER_SPOOL_DIR, value: {{ $spool.path | quote }} }
             - { name: AIDASH_WORKER_SPOOL_MAX_BYTES, value: {{ $spoolBytes | quote }} }
@@ -235,6 +251,12 @@ spec:
             - { name: AIDASH_KEYLESS_PRIVATE_ORIGINS, value: {{ join "," . | quote }} }
             {{- end }}
             {{- if eq $role "server" }}
+            {{- /* The Slots of the whole Worker pool, where the demand for KEDA stops. The connection
+                 budget above is only what this process may open. */}}
+            - { name: AIDASH_WORKER_MAX_SLOTS, value: {{ mul $.Values.worker.slotsPerPod (include "aidash.workerMaxReplicas" $) | toString | quote }} }
+            {{- if $scaling.enabled }}
+            - { name: AIDASH_SCALING_GRPC_LISTEN, value: {{ printf "0.0.0.0:%d" (int $scaling.grpcPort) | quote }} }
+            {{- end }}
             - { name: AIDASH_SSE_RECONCILE_INTERVAL_MS, value: {{ $.Values.sse.reconcileIntervalMs | int64 | toString | quote }} }
             - { name: AIDASH_SSE_BACKPRESSURE_TIMEOUT_SECONDS, value: {{ $.Values.sse.backpressureTimeoutSeconds | int64 | toString | quote }} }
             {{- with $.Values.trustedProxy.cidrs }}
@@ -253,6 +275,17 @@ spec:
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
             {{- if $runner.enabled }}
             - { name: AIDASH_RUNNER_CONNECT_HOST, value: {{ $.Release.Name }}-execution-runner }
+            {{- end }}
+            {{- if and (eq $role "server") $.Values.execution.inspection.enabled }}
+            {{- if eq $.Values.execution.inspection.provider "bundled" }}
+            - { name: AIDASH_INSPECTOR_CONNECT_HOST, value: {{ printf "%s-inspector" $.Release.Name | quote }} }
+            {{- else if $.Values.execution.inspection.tokenSecret }}
+            - name: AIDASH_INSPECTION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.execution.inspection.tokenSecret | quote }}
+                  key: AIDASH_INSPECTION_TOKEN
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- if $providerCredentials }}
@@ -274,7 +307,7 @@ spec:
             - { name: AIDASH_ARCHIVE_SPOOL_BYTES, value: {{ include "aidash.quantityBytes" (dict "name" (printf "%s.archiveSpool.sizeLimit" $role) "value" $settings.archiveSpool.sizeLimit) | float64 | int64 | quote }} }
             - { name: AIDASH_LISTEN, value: "0.0.0.0:8080" }
             - { name: AIDASH_PROBE_LISTEN, value: "0.0.0.0:8081" }
-            {{- include "aidash.telemetryEnv" (dict "root" $ "service" (printf "aidash-%s" $role) "metricExportIntervalMs" $exportInterval) | nindent 12 }}
+            {{- include "aidash.telemetryEnv" (dict "root" $ "service" (printf "aidash-%s" $role) "metricExportIntervalMs" $.Values.telemetry.metricExportIntervalMs) | nindent 12 }}
             {{- if eq $role "server" }}
             - { name: AIDASH_WORKLOAD_ISSUER_FILE, value: /run/aidash/issuer/issuer.json }
             - name: AIDASH_KUBERNETES_NAMESPACE
@@ -285,6 +318,9 @@ spec:
             - { name: probes, containerPort: 8081 }
             {{- if eq $role "server" }}
             - { name: http, containerPort: 8080 }
+            {{- if $scaling.enabled }}
+            - { name: keda-grpc, containerPort: {{ $scaling.grpcPort | int }} }
+            {{- end }}
             {{- end }}
           startupProbe:
             {{- if eq $role "server" }}
@@ -315,17 +351,10 @@ spec:
       volumes: {{ toYaml . | nindent 8 }}
       {{- end }}
 {{- end }}
-{{- if .Values.worker.autoscaling.enabled }}
+{{- if $scaling.enabled }}
 ---
-{{- /*
-Opt-in HorizontalPodAutoscaler for worker Pods (ADR 0193, ADR 0276, #1428).
-The Pods metric comes from a Prometheus Adapter reading the OpenTelemetry
-Collector's Prometheus exporter; see worker.autoscaling in values.yaml.
-Because standing workloads mount no shared ReadWriteOnce claims, worker Pods
-scale horizontally across Cluster Nodes.
-*/}}
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
 metadata:
   name: {{ $name }}-worker
   labels:
@@ -337,16 +366,22 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: {{ $name }}-worker
-  minReplicas: {{ .Values.worker.autoscaling.minReplicas | int }}
-  maxReplicas: {{ .Values.worker.autoscaling.maxReplicas | int }}
-  metrics:
-    - type: Pods
-      pods:
-        metric:
-          name: aidash_work_queue_runnable_items
-        target:
-          type: AverageValue
-          averageValue: {{ .Values.worker.autoscaling.targetRunnableItemsPerPod | int | quote }}
+  minReplicaCount: {{ $scaling.minReplicaCount | int }}
+  maxReplicaCount: {{ $scaling.maxReplicaCount | int }}
+  pollingInterval: {{ $scaling.pollingInterval | int }}
+  cooldownPeriod: {{ $scaling.cooldownPeriod | int }}
+  # Workers at work stay while the server gives no demand. `replicas` must not be 0: KEDA then takes
+  # a failed read for no demand and removes every Worker. A pool at zero stays there either way.
+  fallback:
+    failureThreshold: 3
+    replicas: 1
+    behavior: currentReplicasIfHigher
+  triggers:
+    - type: external-push
+      metricType: AverageValue
+      metadata:
+        scalerAddress: {{ printf "%s.%s.svc:%d" $backend .Release.Namespace (int $scaling.grpcPort) | quote }}
+        targetSlotsPerWorker: {{ .Values.worker.slotsPerPod | int | quote }}
 {{- end }}
 ---
 apiVersion: v1
@@ -363,9 +398,11 @@ spec:
       port: 8080
       targetPort: http
     - { name: attachment, port: 8444, targetPort: 8444 }
-{{- if or .Values.backendIngress.podSelectors $.Values.execution.egress.enabled (and .Values.execution.runner.enabled .Values.execution.runner.externalAgentJobs.enabled) }}
+    {{- if $scaling.enabled }}
+    - { name: keda-grpc, port: {{ $scaling.grpcPort | int }}, targetPort: keda-grpc }
+    {{- end }}
+{{- if include "aidash.restrictBackendIngress" . }}
 ---
-# Only the listed same-namespace Pods, this release's frontend, Egress gateway, and trusted ACP Pods (ADR 0279) reach the API.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -377,7 +414,19 @@ spec:
       app.kubernetes.io/component: server
   policyTypes: [Ingress]
   ingress:
+    {{- if $scaling.enabled }}
     - from:
+        - &kedaOperator
+          namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ $scaling.operatorNamespace | quote }} }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: {{ $scaling.operatorName | quote }} }
+      ports: [{ protocol: TCP, port: {{ $scaling.grpcPort | int }} }]
+    {{- end }}
+    - from:
+        {{- if $scaling.enabled }}
+        - *kedaOperator
+        {{- end }}
         {{- range .Values.backendIngress.podSelectors }}
         - podSelector: { matchLabels: {{ toJson . }} }
         {{- end }}
@@ -390,11 +439,19 @@ spec:
               kubernetes.io/metadata.name: {{ include "aidash.sandboxNamespace" $ | quote }}
           podSelector:
             matchLabels: { aidash-external-agent: "true" }
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "aidash.sandboxNamespace" $ | quote }}
+          podSelector:
+            matchLabels: { aidash-sandbox: "true" }
         {{- end }}
         {{- if $.Values.execution.egress.enabled }}
         - podSelector: { matchLabels: {{ include "aidash.egressSelector" $ }} }
         {{- end }}
       ports: [{ protocol: TCP, port: 8080 }]
+    {{- if and .Values.preview.enabled .Values.preview.inProcess }}
+    - ports: [{ protocol: TCP, port: {{ .Values.preview.port | int }} }]
+    {{- end }}
 {{- end }}
 {{- range $setting := list (dict "name" "capability-profile" "file" "profile.json" "content" $profile) (dict "name" "provider-credentials" "file" "settings.json" "content" $providerCredentials) (dict "name" "gcip" "file" "settings.json" "content" $gcip) (dict "name" "deployment-settings" "file" "settings.json" "content" $deploymentSettings) }}
 {{- if $setting.content }}
@@ -470,6 +527,7 @@ spec:
         - name: frontend
           image: {{ printf "%s:%s" .Values.frontend.image.repository .Values.frontend.image.tag | quote }}
           imagePullPolicy: {{ .Values.frontend.image.pullPolicy }}
+          lifecycle: { {{ include "aidash.outlastService" . }} }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

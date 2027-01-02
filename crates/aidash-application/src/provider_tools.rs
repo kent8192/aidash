@@ -6,7 +6,7 @@ use aidash_domain::{
 	tool::provider_tools::PinnedTool,
 };
 
-/// Evaluate the current Tenant/delegation policy supplied by the send adapter.
+/// Evaluate the current Workspace policy supplied by the send adapter.
 pub fn admit_data_protection(policy: DataProtection) -> Result<()> {
 	policy.permits(Destination::ProviderTool)?;
 	Ok(())
@@ -16,7 +16,7 @@ pub fn admit_request(model: &ModelConfig, context: &Context, tools: &[PinnedTool
 	if tools.is_empty() {
 		return Ok(());
 	}
-	if context.run.is_none() || context.maintenance.is_some() || context.observation.is_some() {
+	if context.run.is_none() || context.maintenance.is_some() {
 		return Err(Error::Invalid(
 			"Provider tools require Run inference".into(),
 		));
@@ -48,10 +48,16 @@ mod tests {
 			binding: declaration.defaults(),
 		}];
 		let mut context = Context {
-			tenant: "acme".into(),
-			run: Some(uuid::Uuid::new_v4()),
+			workspace_id: Some(uuid::Uuid::new_v4().into()),
+			run: None,
 			..Default::default()
 		};
+		context.run = Some(aidash_domain::RunAuthority {
+			workspace_id: context.workspace_id.unwrap(),
+			task_id: uuid::Uuid::new_v4().into(),
+			run_id: uuid::Uuid::new_v4().into(),
+			generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
+		});
 		context.data_protection.level = Level::NoRestriction;
 		assert!(admit_request(&model, &context, &tools).is_err());
 		model.wire_api = Some(WireApi::Responses);

@@ -1,17 +1,6 @@
-//! Router and Watcher scripts of a Duty (#1011, ADR 0142): deterministic
-//! Python or shell a Duty runs without a model, so cheap filtering never wakes
-//! one. A Router decides what an event does; a Watcher polls an outside
-//! service on its own interval and reports events.
-//!
-//! A script needs no approval of its own. It runs as a Run of the Duty's Agent
-//! for its Requester, so Egress, External services, cancel and purge apply as
-//! for any Run, but the harness makes the Run's tool calls itself (see
-//! [`plan`]) through the bound `shell` or `code_interpreter` tool, which the
-//! Catalog must approve for the Duty's Node.
-//!
-//! A Duty may instead name an exact Script tool version for either part
-//! (#1657 d3), which the Catalog must approve for the Duty's Node.
-use super::{MAX_INTERVAL_SECONDS, NoTrigger, TITLE_MAX};
+//! Workspace Script SDK contracts for model-free Duty filters and polls.
+use super::{Duty, DutyEvent, EventInput, schedule::MAX_INTERVAL_SECONDS};
+use crate::ids::DutyEventId;
 pub use crate::tool::script::ScriptLanguage;
 use crate::{Error, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -22,17 +11,11 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-/// The largest script source, in bytes.
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
-/// The shortest gap between two runs of a Watcher. A run is a Pod command and
-/// a Task, and Budgets count only model spend, so a floor keeps a typo from
-/// running one every second.
+/// Keep polls at least a minute apart.
 pub const MIN_WATCHER_SECONDS: i64 = 60;
-/// The most events one Watcher run reports; the rest are dropped with a
-/// recorded reason.
+/// Refuse oversized batches without advancing over unrecorded events.
 pub const MAX_WATCHER_EVENTS: usize = 32;
-/// The longest description or input a Router hands on, in characters.
-pub const MAX_ROUTED_TEXT: usize = 16_000;
 /// The ids of the calls a script Run makes start with this, so its pending
 /// state tells a script response from a model's.
 pub const CALL_PREFIX: &str = "duty-script:";
@@ -54,59 +37,12 @@ const MERGE_LIMIT: usize = 60 * 1024;
 /// The variables the TypeScript SDK reads (`runner/sdk/ts/aidash/client.ts`)
 /// and the proxy settings Deno reads. `runner/script_exec.py` allows the same.
 const DENO_ENV: &str =
-	"HTTP_PROXY,NO_PROXY,AIDASH_API_URL,AIDASH_APP_TOKEN,AIDASH_NODE,AIDASH_SDK_MOCK_MODELS";
+	"HTTP_PROXY,NO_PROXY,AIDASH_API_URL,AIDASH_WORKSPACE_ID,AIDASH_OPERATION_ID,AIDASH_RUN_ID";
 /// The stderr a failed script shows, in bytes.
 const STDERR_TAIL: usize = 2_000;
 
-/// The language a script is written in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Language {
-	Python,
-	Shell,
-	#[serde(rename = "typescript")]
-	TypeScript,
-}
-
-impl From<ScriptLanguage> for Language {
-	fn from(language: ScriptLanguage) -> Self {
-		match language {
-			ScriptLanguage::Python => Self::Python,
-			ScriptLanguage::Shell => Self::Shell,
-			ScriptLanguage::TypeScript => Self::TypeScript,
-		}
-	}
-}
-
-impl From<Language> for ScriptLanguage {
-	fn from(language: Language) -> Self {
-		match language {
-			Language::Python => Self::Python,
-			Language::Shell => Self::Shell,
-			Language::TypeScript => Self::TypeScript,
-		}
-	}
-}
-
-impl Language {
-	pub fn as_str(self) -> &'static str {
-		match self {
-			Self::Python => "python",
-			Self::Shell => "shell",
-			Self::TypeScript => "typescript",
-		}
-	}
-
-	pub fn parse(value: &str) -> Result<Self> {
-		match value {
-			"python" => Ok(Self::Python),
-			"shell" => Ok(Self::Shell),
-			"typescript" => Ok(Self::TypeScript),
-			other => Err(Error::Invalid(format!("unknown script language {other}"))),
-		}
-	}
-
-	/// The core operation that runs it, bound to the Duty's Agent.
+impl ScriptLanguage {
+	/// The execution tool for this script.
 	pub fn operation(self) -> &'static str {
 		match self {
 			Self::Python => "code_interpreter",
@@ -169,7 +105,7 @@ pub fn script_tool(raw: &str) -> Result<crate::registry::EntityRef> {
 	})
 }
 
-/// Validate a Duty's `allowed_script_tools` list: exact version pins, no duplicates.
+/// Check the versions of Script tools available to the Duty.
 pub fn validate_allowed_script_tools(refs: &[String]) -> Result<()> {
 	let mut seen = BTreeSet::new();
 	for reference in refs {
@@ -183,46 +119,9 @@ pub fn validate_allowed_script_tools(refs: &[String]) -> Result<()> {
 	Ok(())
 }
 
-/// What a Duty runs as its Router or its Watcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Program<'a> {
-	/// Code kept in the Duty itself.
-	Inline(&'a Script),
-	/// An exact Script tool version, `<id>@<semver>`.
-	Tool(&'a str),
-}
-
-/// A Router's or Watcher's code.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Script {
-	pub language: Language,
-	/// At most 64 KiB, without NUL.
-	pub source: String,
-}
-
-impl Script {
-	pub fn validate(&self) -> Result<()> {
-		if self.source.trim().is_empty() {
-			return Err(Error::Invalid("a Duty script needs source code".into()));
-		}
-		if self.source.len() > MAX_SOURCE_BYTES || self.source.contains('\0') {
-			return Err(Error::Invalid(format!(
-				"a Duty script may have at most {MAX_SOURCE_BYTES} bytes and no NUL"
-			)));
-		}
-		Ok(())
-	}
-}
-
-/// A script that polls an outside service on its own interval, independent of
-/// the Duty's time trigger. Its output is a JSON array of events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Watcher {
-	/// Its code. None when the Duty's `watcher_tool` names a Script tool.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub script: Option<Script>,
 	/// Seconds between two runs: one minute to one year. With `cron`, the
 	/// shortest gap between two runs.
 	pub every_seconds: i64,
@@ -230,10 +129,6 @@ pub struct Watcher {
 	/// the next of them that is at least `every_seconds` later.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cron: Option<WatcherCron>,
-	/// What the Duty does with Watcher events that arrive while a Run of the
-	/// Duty is open (#1656). Only `skip` and `all` are allowed on a Watcher.
-	#[serde(default)]
-	pub while_busy: super::events::WhileBusy,
 }
 
 /// Clock times of a [`Watcher`].
@@ -256,6 +151,7 @@ impl WatcherCron {
 impl Watcher {
 	/// When it runs next after a run that started at `now`.
 	pub fn next_after(&self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+		self.validate()?;
 		let earliest = now + Duration::seconds(self.every_seconds);
 		match &self.cron {
 			// A clock time exactly at the end of the gap still counts.
@@ -265,9 +161,6 @@ impl Watcher {
 	}
 
 	pub fn validate(&self) -> Result<()> {
-		if let Some(script) = &self.script {
-			script.validate()?;
-		}
 		if let Some(cron) = &self.cron
 			&& cron.next_after(DateTime::UNIX_EPOCH)?.is_none()
 		{
@@ -281,176 +174,16 @@ impl Watcher {
 				"a Watcher runs every {MIN_WATCHER_SECONDS} seconds to one year"
 			)));
 		}
-		if matches!(self.while_busy, super::events::WhileBusy::LatestPerKey) {
-			return Err(Error::Invalid(
-				"while_busy = latest_per_key is only supported on topic triggers".into(),
-			));
-		}
 		Ok(())
 	}
-}
-
-/// A new Router, or `{"kind": "none"}` to remove it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum ScriptChoice {
-	Set(Script),
-	Remove(NoTrigger),
-}
-
-/// A new Watcher, or `{"kind": "none"}` to remove it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum WatcherChoice {
-	Set(Watcher),
-	Remove(NoTrigger),
-}
-
-/// The exact Script tool version to run as a Router or Watcher, such as
-/// `normalize-invoice@1.2.0`, or `{"kind": "none"}` to remove it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum ToolChoice {
-	Set(String),
-	Remove(NoTrigger),
-}
-
-/// Which script of a Duty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-	Router,
-	Watcher,
-}
-
-impl Role {
-	pub fn as_str(self) -> &'static str {
-		match self {
-			Self::Router => "router",
-			Self::Watcher => "watcher",
-		}
-	}
-
-	pub fn parse(value: &str) -> Result<Self> {
-		match value {
-			"router" => Ok(Self::Router),
-			"watcher" => Ok(Self::Watcher),
-			other => Err(Error::Invalid(format!("unknown Duty script role {other}"))),
-		}
-	}
-}
-
-/// One saved version of a Duty's script: who saved it and when (#1011).
-/// Holds the code, or the Script tool version it named. Only shown, never read
-/// back: its flattened [`Script`] refuses unknown fields, which `flatten`
-/// cannot deserialize.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct Version {
-	pub id: Uuid,
-	pub duty_id: Uuid,
-	pub role: Role,
-	#[serde(flatten)]
-	pub script: Option<Script>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub tool: Option<String>,
-	/// The Watcher's interval when this version was saved.
-	pub every_seconds: Option<i64>,
-	pub author: String,
-	pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// What one script Run executes: the frozen script and what it reads on stdin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invocation {
-	pub language: Language,
+	pub language: ScriptLanguage,
 	pub source: String,
 	pub stdin: String,
-}
-
-/// What a Run's Task runs in place of a model turn.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum TaskScript {
-	/// An ordinary Task: its Run asks a model.
-	#[default]
-	Model,
-	/// A Task a Duty started to run this script.
-	Script(Invocation),
-	/// A Task made to run one Script tool call: the ID of its invocation (#1657).
-	Tool(Uuid),
-	/// A Task a Duty started to run a script that went with its Duty. Its
-	/// Run fails rather than fall through to a model turn.
-	Gone,
-}
-
-impl TaskScript {
-	/// Why a Run whose script is gone cannot go on.
-	pub const GONE: &'static str =
-		"the Duty script this Task runs is gone with its Duty, so it is not run";
-}
-
-/// An open Task of the Duty, as a Router sees it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct OpenTask {
-	pub task_id: Uuid,
-	pub title: String,
-}
-
-/// What a Router reads: on stdin when inline, as its input when a Script tool.
-pub fn router_input(event: &Value, trigger: (Uuid, &str), open_tasks: &[OpenTask]) -> Value {
-	serde_json::json!({
-		"event": event,
-		"trigger": {"id": trigger.0, "kind": trigger.1},
-		"open_tasks": open_tasks,
-	})
-}
-
-/// Work a Router hands to the Conductor instead of the Duty's own target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ConductorWork {
-	/// What the Conductor has to reach. It is an instruction, so what the event
-	/// says belongs in the Task's description, which the Conductor reads as data.
-	pub goal: String,
-}
-
-/// What a Router decided about one event.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum RouterAction {
-	/// Nothing more happens. (Struct variants, so `deny_unknown_fields`
-	/// refuses extra fields beside the tag.)
-	Drop {},
-	/// The script did the work itself.
-	Act {},
-	/// Open a new Card for the model Task. The Task keeps the Duty's
-	/// own title; the Router's title and description reach the Agent only
-	/// as data, beside the event they were computed from.
-	Task {
-		title: String,
-		#[serde(default)]
-		description: String,
-		/// What the Task is about, at most 256 bytes. While a Task started under
-		/// a key is open, an event with that key goes to it and starts no second
-		/// one, and an unchanged event does not wake it (#1659).
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		key: Option<String>,
-		/// Hand this Task to the Conductor, whatever carries the Duty out.
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		conductor: Option<ConductorWork>,
-	},
-	/// Hand the input to an open Task of the Duty and wake it.
-	Deliver { task_id: Uuid, input: String },
-}
-
-impl RouterAction {
-	pub fn as_str(&self) -> &'static str {
-		match self {
-			Self::Drop {} => "drop",
-			Self::Act {} => "act",
-			Self::Task { .. } => "task",
-			Self::Deliver { .. } => "deliver",
-		}
-	}
 }
 
 /// Cuts `text` to at most `limit` characters for a recorded reason.
@@ -471,129 +204,6 @@ fn ending(text: &str, limit: usize) -> String {
 	}
 }
 
-/// Reads a Router's stdout: exactly one JSON object naming its action.
-/// Anything else is refused with a short reason the event records.
-pub fn parse_router(stdout: &str) -> std::result::Result<RouterAction, String> {
-	let text = stdout.trim();
-	if text.is_empty() {
-		return Err("the Router printed nothing; it must print one JSON object".into());
-	}
-	let mut action: RouterAction = serde_json::from_str(text).map_err(|error| {
-		format!(
-			"the Router's output is not a valid action: {}",
-			short(&error.to_string(), 200)
-		)
-	})?;
-	match &mut action {
-		RouterAction::Drop {} | RouterAction::Act {} => {}
-		RouterAction::Task {
-			title,
-			description,
-			key,
-			conductor,
-		} => {
-			*key = super::events::normalize_event_key(key.as_deref())
-				.map_err(|error| error.to_string())?;
-			if let Some(work) = conductor
-				&& (work.goal.trim().is_empty()
-					|| work.goal.chars().count() > MAX_ROUTED_TEXT
-					|| work.goal.contains('\0'))
-			{
-				return Err(format!(
-					"a Router hands work to the Conductor with a Goal of 1 to {MAX_ROUTED_TEXT} characters without NUL"
-				));
-			}
-			let title = title.trim();
-			if title.is_empty()
-				|| title.chars().count() > TITLE_MAX
-				|| title.chars().any(char::is_control)
-			{
-				return Err(format!(
-					"a Router's Task title needs 1 to {TITLE_MAX} characters without control characters"
-				));
-			}
-			if description.chars().count() > MAX_ROUTED_TEXT || description.contains('\0') {
-				return Err(format!(
-					"a Router's Task description may have at most {MAX_ROUTED_TEXT} characters and no NUL"
-				));
-			}
-		}
-		RouterAction::Deliver { input, .. } => {
-			if input.trim().is_empty()
-				|| input.chars().count() > MAX_ROUTED_TEXT
-				|| input.contains('\0')
-			{
-				return Err(format!(
-					"a Router's input needs 1 to {MAX_ROUTED_TEXT} characters without NUL"
-				));
-			}
-		}
-	}
-	Ok(action)
-}
-
-/// The events one Watcher run reported, and why any were dropped.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WatcherOutput {
-	pub events: Vec<Value>,
-	/// Why entries were dropped, if any were.
-	pub dropped: Option<String>,
-}
-
-/// Reads a Watcher's stdout: a JSON array of event objects. Nothing printed
-/// means no events. At most [`MAX_WATCHER_EVENTS`] are kept, each at most
-/// [`super::events::MAX_EVENT_BYTES`] serialized.
-pub fn parse_watcher(stdout: &str) -> std::result::Result<WatcherOutput, String> {
-	let text = stdout.trim();
-	if text.is_empty() {
-		return Ok(WatcherOutput {
-			events: vec![],
-			dropped: None,
-		});
-	}
-	let entries: Vec<Value> = serde_json::from_str(text).map_err(|error| {
-		format!(
-			"the Watcher's output is not a JSON array: {}",
-			short(&error.to_string(), 200)
-		)
-	})?;
-	let (mut past_limit, mut oversized, mut not_objects) = (0_usize, 0_usize, 0_usize);
-	let mut events = Vec::new();
-	for entry in entries {
-		if !entry.is_object() {
-			not_objects += 1;
-		} else if serde_json::to_string(&entry).map_or(usize::MAX, |text| text.len())
-			> super::events::MAX_EVENT_BYTES
-		{
-			oversized += 1;
-		} else if events.len() >= MAX_WATCHER_EVENTS {
-			past_limit += 1;
-		} else {
-			events.push(entry);
-		}
-	}
-	let mut reasons = Vec::new();
-	if past_limit > 0 {
-		reasons.push(format!(
-			"{past_limit} past the {MAX_WATCHER_EVENTS}-event limit"
-		));
-	}
-	if oversized > 0 {
-		reasons.push(format!(
-			"{oversized} over {} bytes",
-			super::events::MAX_EVENT_BYTES
-		));
-	}
-	if not_objects > 0 {
-		reasons.push(format!("{not_objects} not JSON objects"));
-	}
-	Ok(WatcherOutput {
-		events,
-		dropped: (!reasons.is_empty())
-			.then(|| format!("Watcher entries dropped: {}", reasons.join(", "))),
-	})
-}
-
 /// The idempotency key of a script Run's `index`th call, stable across retries.
 pub fn call_key(run: Uuid, index: usize) -> Uuid {
 	use sha2::{Digest, Sha256};
@@ -603,18 +213,22 @@ pub fn call_key(run: Uuid, index: usize) -> Uuid {
 	uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
 
-/// The Scratch Space directory a script Run writes its files in.
-pub fn directory(task: Uuid) -> String {
-	format!(".aidash/duty-scripts/{task}")
-}
-
 /// The commands a script Run makes, in order, through the tool that runs its
 /// language. The Runner takes at most 64 KiB per command, and the source alone
 /// may be that long, so the script and its stdin are first written into the
 /// Scratch Space as base64 chunks; the last command runs the script with that
 /// stdin, prints [`OUTPUT_MARK`] before its stdout and removes the files.
 /// Commands are merged while they fit one call.
-pub fn plan(invocation: &Invocation, directory: &str) -> Vec<String> {
+pub fn plan(invocation: &Invocation, run_id: crate::ids::RunId) -> Result<Vec<String>> {
+	if invocation.source.trim().is_empty()
+		|| invocation.source.len() > MAX_SOURCE_BYTES
+		|| invocation.source.contains('\0')
+	{
+		return Err(Error::Invalid(format!(
+			"a Duty Script requires source code of at most {MAX_SOURCE_BYTES} bytes without NUL"
+		)));
+	}
+	let directory = &format!(".aidash/duty-scripts/{run_id}");
 	let language = invocation.language;
 	let mut commands = vec![prepare(language, directory)];
 	for (name, content) in [
@@ -646,32 +260,40 @@ pub fn plan(invocation: &Invocation, directory: &str) -> Vec<String> {
 			_ => merged.push(command),
 		}
 	}
-	merged
+	Ok(merged)
 }
 
-fn prepare(language: Language, directory: &str) -> String {
+fn prepare(language: ScriptLanguage, directory: &str) -> String {
 	match language {
-		Language::Shell | Language::TypeScript => format!("set -e\nmkdir -p '{directory}'"),
-		Language::Python => format!("import os\nos.makedirs(\"{directory}\", exist_ok=True)"),
+		ScriptLanguage::Shell | ScriptLanguage::TypeScript => {
+			format!("set -e\nmkdir -p '{directory}'")
+		}
+		ScriptLanguage::Python => format!("import os\nos.makedirs(\"{directory}\", exist_ok=True)"),
 	}
 }
 
-fn write(language: Language, directory: &str, name: &str, chunk: &str, first: bool) -> String {
+fn write(
+	language: ScriptLanguage,
+	directory: &str,
+	name: &str,
+	chunk: &str,
+	first: bool,
+) -> String {
 	match language {
-		Language::Shell | Language::TypeScript => format!(
+		ScriptLanguage::Shell | ScriptLanguage::TypeScript => format!(
 			"printf '%s' '{chunk}' | base64 -d {} '{directory}/{name}'",
 			if first { ">" } else { ">>" }
 		),
-		Language::Python => format!(
+		ScriptLanguage::Python => format!(
 			"import base64\nwith open(\"{directory}/{name}\", \"{}\") as _aidash_file:\n    _aidash_file.write(base64.b64decode(\"{chunk}\"))",
 			if first { "wb" } else { "ab" }
 		),
 	}
 }
 
-fn run(language: Language, directory: &str) -> String {
+fn run(language: ScriptLanguage, directory: &str) -> String {
 	match language {
-		Language::Shell => format!(
+		ScriptLanguage::Shell => format!(
 			"set +e\n\
 			 _aidash_dir='{directory}'\n\
 			 printf '\\036aidash-duty-script-output\\n'\n\
@@ -684,9 +306,9 @@ fn run(language: Language, directory: &str) -> String {
 			 exit \"$_aidash_code\""
 		),
 		// Nothing is downloaded, as in runner/script_exec.py (#1657 d5). Like
-		// the other languages, an inline script reaches what the Egress gateway
+		// the other languages, a script reaches what the Egress gateway
 		// lets the Run reach: a Watcher polls outside services.
-		Language::TypeScript => format!(
+		ScriptLanguage::TypeScript => format!(
 			"set +e\n\
 			 _aidash_dir='{directory}'\n\
 			 printf '\\036aidash-duty-script-output\\n'\n\
@@ -700,7 +322,7 @@ fn run(language: Language, directory: &str) -> String {
 			 rm -rf \"$_aidash_dir\"\n\
 			 exit \"$_aidash_code\""
 		),
-		Language::Python => format!(
+		ScriptLanguage::Python => format!(
 			"import shutil, subprocess, sys\n\
 			 _aidash_dir = \"{directory}\"\n\
 			 try:\n\
@@ -721,6 +343,11 @@ fn run(language: Language, directory: &str) -> String {
 /// The script's own stdout in the last call's output, or why it failed: it
 /// exited unsuccessfully (its exit code and stderr tail), or it never ran.
 pub fn script_output(output: &str) -> std::result::Result<String, String> {
+	if output.len() > MAX_OUTPUT_BYTES {
+		return Err(format!(
+			"the Duty Script output exceeds {MAX_OUTPUT_BYTES} bytes"
+		));
+	}
 	let Some(start) = output.find(OUTPUT_MARK) else {
 		return Err(format!("the script did not run: {}", short(output, 500)));
 	};
@@ -741,6 +368,89 @@ pub fn script_output(output: &str) -> std::result::Result<String, String> {
 			})
 		}
 		None => Ok(body.to_owned()),
+	}
+}
+
+/// Send the previous cursor on stdin. Only advance it alongside a valid batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Poll {
+	pub script_tool_id: Uuid,
+	pub input: Value,
+	pub next_due_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PollOutput {
+	pub events: Vec<EventInput>,
+	pub cursor: Value,
+}
+
+impl PollOutput {
+	pub fn parse(output: Value) -> Result<Self> {
+		let batch: Self = serde_json::from_value(output)?;
+		if batch.events.len() > MAX_WATCHER_EVENTS {
+			return Err(Error::Invalid(format!(
+				"a poll reports at most {MAX_WATCHER_EVENTS} events"
+			)));
+		}
+		for event in &batch.events {
+			event.validate()?;
+		}
+		Ok(batch)
+	}
+}
+
+/// A delayed decision on one event cannot apply to its successor.
+#[derive(Debug)]
+pub struct Filter {
+	pub script_tool_id: Uuid,
+	pub input: EventInput,
+	event_id: DutyEventId,
+	attempts: i32,
+	enabled_at: Option<DateTime<Utc>>,
+}
+
+impl Filter {
+	pub(super) fn new(script_tool_id: Uuid, event: &DutyEvent, duty: &Duty) -> Self {
+		Self {
+			script_tool_id,
+			input: EventInput {
+				external_event_key: event.external_event_key.clone(),
+				payload: event.payload.clone(),
+			},
+			event_id: event.id,
+			attempts: event.attempts,
+			enabled_at: duty.enabled_at,
+		}
+	}
+
+	pub fn result(self, output: Value) -> Result<FilterResult> {
+		Ok(FilterResult {
+			event_id: self.event_id,
+			attempts: self.attempts,
+			script_tool_id: self.script_tool_id,
+			enabled_at: self.enabled_at,
+			accepted: serde_json::from_value(output)?,
+		})
+	}
+}
+
+#[derive(Debug)]
+pub struct FilterResult {
+	event_id: DutyEventId,
+	attempts: i32,
+	script_tool_id: Uuid,
+	enabled_at: Option<DateTime<Utc>>,
+	pub(super) accepted: bool,
+}
+
+impl FilterResult {
+	pub(super) fn matches(&self, script: Uuid, event: &DutyEvent, duty: &Duty) -> bool {
+		self.event_id == event.id
+			&& self.attempts == event.attempts
+			&& self.script_tool_id == script
+			&& self.enabled_at == duty.enabled_at
 	}
 }
 

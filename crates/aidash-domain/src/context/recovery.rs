@@ -10,24 +10,10 @@ use serde::{Deserialize, Serialize};
 #[schemars(rename = "ContextRecoveryFailure")]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
-	#[error("The source selection Decider is unavailable")]
-	SourceSelectionUnavailable,
-	#[error("Source candidate disclosure is forbidden")]
-	SourceSelectionForbidden,
-	#[error("The exact source selection Decider is not approved")]
-	SourceSelectionUnapproved,
-	#[error("The source selection Decider call allowance is exhausted")]
-	SourceSelectionCallsExhausted,
 	#[error(
 		"The provider rejected the minimum request. Reduce instructions, tools or pinned context."
 	)]
 	ContextUnreducible,
-	#[error("The Decider is not approved")]
-	DeciderUnapproved,
-	#[error("The Decider call allowance is exhausted")]
-	DeciderCallsExhausted,
-	#[error("The Decider is unavailable")]
-	DeciderUnavailable,
 	#[error("The context Summary Stage is unavailable or not approved for this Run")]
 	SummaryUnavailable,
 	#[error("The Summary Allowance is exhausted")]
@@ -42,8 +28,6 @@ pub enum Failure {
 	ContextRetryExhausted,
 	#[error("The model reached its context window while generating. No tool calls were executed.")]
 	ModelContextWindowExceeded,
-	#[error("Required source data exceeds the source delivery byte limit")]
-	SourceTooLarge,
 	#[error("The provider truncated its output; no tool call from it was dispatched")]
 	OutputTruncated,
 	#[error("The provider refused the request")]
@@ -55,21 +39,13 @@ impl Failure {
 	/// Stable event and metric label.
 	pub fn label(self) -> &'static str {
 		match self {
-			Self::SourceSelectionUnavailable => "source_selection_unavailable",
-			Self::SourceSelectionForbidden => "source_selection_forbidden",
-			Self::SourceSelectionUnapproved => "source_selection_unapproved",
-			Self::SourceSelectionCallsExhausted => "source_selection_calls_exhausted",
 			Self::ContextUnreducible => "context_unreducible",
-			Self::DeciderUnapproved => "decider_unapproved",
-			Self::DeciderCallsExhausted => "decider_calls_exhausted",
-			Self::DeciderUnavailable => "decider_unavailable",
 			Self::SummaryUnavailable => "summary_unavailable",
 			Self::SummaryAllowanceExhausted => "summary_allowance_exhausted",
 			Self::SummaryInvalid => "summary_invalid",
 			Self::OverflowRetriesExhausted => "overflow_retries_exhausted",
 			Self::ContextRetryExhausted => "context_retry_exhausted",
 			Self::ModelContextWindowExceeded => "model_context_window_exceeded",
-			Self::SourceTooLarge => "source_too_large",
 			Self::OutputTruncated => "output_truncated",
 			Self::Refused => "refused",
 		}
@@ -233,10 +209,9 @@ impl InputShape {
 		}
 	}
 }
-/// Earlier workers stored a window multiplier here. Ignore it on upgrade.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "ContextRecoveryState")]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RecoveryState {
 	pub input_seq: i64,
 	pub retry_limit: u8,
@@ -382,15 +357,6 @@ mod tests {
 	}
 
 	#[test]
-	fn legacy_recovery_does_not_shrink_later_requests() {
-		let state: RecoveryState = serde_json::from_str(
-			r#"{"window_permille":562,"overflow_attempts":2,"overflow_request_tokens":900}"#,
-		)
-		.unwrap();
-		assert!(state.is_initial());
-	}
-
-	#[test]
 	fn a_shorter_human_prefix_is_a_reduction_but_the_same_prefix_is_not() {
 		let previous = InputShape {
 			projection: "both".into(),
@@ -478,6 +444,146 @@ mod tests {
 				cause != InputRejection::BrokerRequestBodyTooLarge,
 				"{cause:?}"
 			);
+		}
+	}
+
+	#[test]
+	fn a_manual_summary_grant_applies_to_one_exact_pause_and_never_renews_a_run_limit() {
+		let allowance = SummaryAllowance {
+			scope: SummaryScope::UntilAccepted,
+			limit: 2,
+		};
+		let grant = SummaryExhaustion {
+			pause_id: uuid::Uuid::from_u128(1),
+			scope: allowance.scope,
+			limit: 2,
+			used: 2,
+			last_reduction_tokens: Some(120),
+			needed_tokens: 500,
+		};
+		assert!(allowance.permits(1, None));
+		assert!(!allowance.permits(2, None));
+		assert!(allowance.permits(2, Some(grant)));
+		assert!(!allowance.permits(3, Some(grant)));
+		assert!(!allowance.permits(2, Some(SummaryExhaustion { limit: 3, ..grant })));
+		let run = SummaryAllowance {
+			scope: SummaryScope::Run,
+			limit: 2,
+		};
+		let run_grant = SummaryExhaustion {
+			scope: SummaryScope::Run,
+			..grant
+		};
+		assert!(!allowance.permits(2, Some(run_grant)));
+		assert!(!run.permits(2, Some(run_grant)));
+	}
+
+	#[test]
+	fn a_recovered_episode_skips_identical_requests_and_reserves_a_mandatory_only_attempt() {
+		let original = InputShape {
+			projection: "original".into(),
+			text_bytes: 2000,
+			selected: 8,
+			..Default::default()
+		};
+		let mut episode = RecoveryState {
+			input_seq: 10,
+			retry_limit: 3,
+			..Default::default()
+		};
+		assert_eq!(episode.prefix(8, false), 8);
+		assert!(episode.permits(&original));
+		let rejection = |shape| RejectedInput {
+			cause: InputRejection::ContextOverflow,
+			shape,
+		};
+		episode.rejected.push(rejection(original.clone()));
+		assert_eq!(episode.retries_left(), 3);
+		assert_eq!(episode.prefix(8, true), 8);
+		assert_eq!(episode.prefix(8, false), 4);
+
+		let compacted = InputShape {
+			projection: "small".into(),
+			text_bytes: 1200,
+			compactions: 1,
+			..original.clone()
+		};
+		assert!(episode.permits(&compacted));
+		episode.rejected.push(rejection(compacted.clone()));
+		let persisted = serde_json::to_string(&episode).unwrap();
+		let mut restored: RecoveryState = serde_json::from_str(&persisted).unwrap();
+		assert_eq!(restored.retries_left(), 2);
+		assert_eq!(restored.prefix(8, false), 1);
+		let repeated = InputShape {
+			text_bytes: 900,
+			compactions: 2,
+			..original.clone()
+		};
+		assert!(!restored.permits(&repeated));
+		let one = InputShape {
+			selected: 1,
+			..compacted.clone()
+		};
+		assert!(restored.permits(&one));
+		restored.rejected.push(rejection(one));
+		assert_eq!(restored.prefix(8, false), 0);
+		let mandatory = InputShape {
+			selected: 0,
+			..compacted
+		};
+		assert!(restored.permits(&mandatory));
+		restored.rejected.push(rejection(mandatory));
+		assert_eq!(restored.retries_left(), 0);
+		assert_eq!(restored.prefix(8, false), 0);
+		restored.inference_accepted();
+		assert!(restored.is_initial());
+		assert!(restored.permits(&original));
+		assert_eq!(restored.input_seq, 0);
+	}
+
+	#[test]
+	fn a_payload_retry_must_reduce_bytes_and_keeps_the_human_prefix_policy_separate() {
+		let prior = InputShape {
+			selected: 3,
+			human_through: Some(8),
+			media_bytes: 200,
+			text_bytes: 400,
+			..Default::default()
+		};
+		for (cause, label) in [
+			(InputRejection::ContextOverflow, "context_overflow"),
+			(
+				InputRejection::BrokerRequestBodyTooLarge,
+				"broker_request_body_too_large",
+			),
+			(
+				InputRejection::ProviderInputTooLarge,
+				"provider_input_too_large",
+			),
+		] {
+			let rejected = RejectedInput {
+				cause,
+				shape: prior.clone(),
+			};
+			assert_eq!(rejected.rejection_class(), label);
+			let episode = RecoveryState {
+				retry_limit: 2,
+				rejected: vec![rejected],
+				..Default::default()
+			};
+			assert_eq!(episode.prefix(6, false), 3);
+			let reduced = InputShape {
+				selected: 2,
+				..prior.clone()
+			};
+			assert_eq!(
+				episode.permits(&reduced),
+				cause == InputRejection::ContextOverflow
+			);
+			assert!(episode.permits(&InputShape {
+				media_bytes: 100,
+				..reduced
+			}));
 		}
 	}
 }

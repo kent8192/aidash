@@ -44,7 +44,7 @@ spec:
           env:
             - { name: AIDASH_CELL, value: {{ $settings.cell | quote }} }
             - { name: AIDASH_ISSUER_HOST, value: {{ printf "%s-workload-issuer" .Release.Name | quote }} }
-            - { name: AIDASH_DEPLOYMENT_ID, value: {{ .Values.deployment.id | quote }} }
+            - { name: AIDASH_DEPLOYMENT_ID, value: {{ include "aidash.deploymentId" . | quote }} }
             - { name: AIDASH_ACTIVATION_NAMESPACE, value: {{ .Values.activation.namespace | quote }} }
             - { name: POSTGRES_USER, value: aidash }
             - { name: POSTGRES_DB, value: {{ $settings.databaseName | quote }} }
@@ -56,9 +56,9 @@ spec:
           volumeMounts:
             {{- include "aidash.materialMounts" . | nindent 12 }}
             - {{ include "aidash.enrolmentMount" . | nindent 14 | trim }}
-            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: workspace-data, mountPath: /var/lib/postgresql/data }
   volumeClaimTemplates:
-    - metadata: { name: data }
+    - metadata: { name: workspace-data }
       spec:
         accessModes: [ReadWriteOnce]
         resources: { requests: { storage: {{ $settings.postgresSize | quote }} } }
@@ -124,7 +124,7 @@ spec:
           env:
             - { name: AIDASH_CELL, value: {{ $settings.cell | quote }} }
             - { name: AIDASH_ISSUER_HOST, value: {{ printf "%s-workload-issuer" .Release.Name | quote }} }
-            - { name: AIDASH_DEPLOYMENT_ID, value: {{ .Values.deployment.id | quote }} }
+            - { name: AIDASH_DEPLOYMENT_ID, value: {{ include "aidash.deploymentId" . | quote }} }
             - { name: AIDASH_ACTIVATION_NAMESPACE, value: {{ .Values.activation.namespace | quote }} }
             {{- if gt $replicas 1 }}
             - name: AIDASH_NATS_SERVER_NAME
@@ -173,17 +173,13 @@ spec:
           image: {{ ternary (printf "%s@%s" .Values.image.repository .Values.image.digest) (printf "%s:%s" .Values.image.repository .Values.image.tag) (ne .Values.image.digest "") | quote }}
           command: [sh, -ec]
           args:
-            - >-
-              aidash migrate && aidash activation-provision
-              {{- if .Values.memoryRecovery.bucket }}
-              && aidash memory-recovery init-if-missing
-              {{- end }}
+            - aidash migrate
           envFrom: [{ secretRef: { name: {{ .Values.server.existingSecret | default .Values.existingSecret | quote }} } }]
           env:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" . "role" "aidash_owner") | quote }} }
             {{- include "aidash.databaseAuthEnv" (dict "root" . "role" "aidash_owner") | nindent 12 }}
             - { name: NATS_URL, value: {{ include "aidash.workloadNatsURL" . | quote }} }
-            - { name: AIDASH_DEPLOYMENT_ID, value: {{ .Values.deployment.id | quote }} }
+            - { name: AIDASH_DEPLOYMENT_ID, value: {{ include "aidash.deploymentId" . | quote }} }
             - { name: AIDASH_ACTIVATION_NAMESPACE, value: {{ .Values.activation.namespace | quote }} }
             - { name: AIDASH_ACTIVATION_REPLICAS, value: {{ .Values.activation.replicas | int64 | toString | quote }} }
             - { name: AIDASH_WORKLOAD_ISSUER_FILE, value: /run/aidash/issuer/issuer.json }

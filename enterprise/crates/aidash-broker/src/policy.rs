@@ -159,11 +159,8 @@ fn media(part: &Value) -> Result<ContentPart, Failure> {
 	ContentPart::from_media(mime, bytes).map_err(|_| Failure::ClaimViolation)
 }
 
-/// The longest Image Description an embedding request may carry with its
-/// image, in bytes: `MAX_IMAGE_DESCRIPTION_CHARS` characters of up to four
-/// bytes each.
-const MAX_EMBEDDING_TEXT_BYTES: usize =
-	aidash_domain::semantic::indexing::MAX_IMAGE_DESCRIPTION_CHARS * 4;
+/// Up to 2,000 characters at four bytes each.
+const MAX_EMBEDDING_TEXT_BYTES: usize = 2_000 * 4;
 
 /// The embedding adapter sends one image as a single inline media part,
 /// optionally after one text part holding its Image Description (#622).
@@ -511,58 +508,6 @@ fn routing_fields(value: &Value) -> Result<(), Failure> {
 	if value
 		.get("prompt_cache_options")
 		.is_some_and(|options| options != &json!({"mode": "explicit"}))
-	{
-		return Err(Failure::ClaimViolation);
-	}
-	Ok(())
-}
-
-/// A decision body may carry only the decision itself and its routing. `trace`,
-/// `user` and `session_id` reach OpenRouter's observability destinations, and
-/// any other `provider` preference could widen routing. A System One body routes
-/// only by zero data retention, with a token that names no hosts; a Decisions
-/// API body names exactly the hosts its token signs from the Decider Route, and
-/// OpenRouter may move only between those (ADR 0066).
-pub(crate) fn decision_input(
-	value: &Value,
-	decisions: bool,
-	hosts: &[String],
-	requirement: aidash_domain::data_protection::Requirement,
-) -> Result<(), Failure> {
-	let fields = value.as_object().ok_or(Failure::ClaimViolation)?;
-	let provider = fields.get("provider");
-	let mut expected = requirement.provider();
-	if decisions {
-		expected["only"] = json!(hosts);
-		expected["allow_fallbacks"] = json!(true);
-	}
-	// A strict zero data retention System One body also lists the routes
-	// it may use; the broker checks them against the ZDR catalog.
-	let mut provider = provider.cloned();
-	if !decisions
-		&& requirement == aidash_domain::data_protection::Requirement::Zdr
-		&& let Some(Value::Object(fields)) = provider.as_mut()
-		&& fields
-			.get("only")
-			.and_then(Value::as_array)
-			.is_some_and(|only| !only.is_empty() && only.iter().all(Value::is_string))
-	{
-		fields.remove("only");
-	}
-	let routed = (if decisions {
-		!hosts.is_empty()
-	} else {
-		hosts.is_empty()
-	}) && provider.as_ref() == Some(&expected);
-	if fields
-		.keys()
-		.any(|key| !matches!(key.as_str(), "model" | "state" | "questions" | "provider"))
-		|| !fields.contains_key("state")
-		|| fields
-			.get("questions")
-			.and_then(Value::as_object)
-			.is_none_or(|questions| questions.is_empty())
-		|| !routed
 	{
 		return Err(Failure::ClaimViolation);
 	}

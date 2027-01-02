@@ -1,0 +1,12 @@
+DROP TRIGGER task_runs_revoke_egress ON public.task_runs;
+DROP FUNCTION public.aidash_revoke_egress_grants();
+DROP TRIGGER egress_grants_stay_revoked ON public.egress_grants;
+DROP TRIGGER egress_grants_follow_the_lease ON public.egress_grants;
+DROP FUNCTION public.aidash_admit_egress_grant();
+DROP TRIGGER inference_attempts_settle_once ON public.inference_attempts;
+DROP TRIGGER external_operations_leave_only_when_reserved ON public.external_operations;
+DROP TRIGGER external_operations_settle_on_evidence ON public.external_operations;
+DROP TRIGGER external_operations_keep_what_was_sent ON public.external_operations;
+DROP TRIGGER external_operations_keep_their_intent ON public.external_operations;
+DROP TRIGGER tool_consents_keep_their_answer ON public.tool_consents;
+DROP TRIGGER tool_consents_keep_their_call ON public.tool_consents;

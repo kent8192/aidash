@@ -7,54 +7,6 @@ use serde::Deserialize;
 const TICKET_PATH: &str = "/__aidash/ticket";
 const MAX_AVAILABILITY_BYTES: usize = 64 * 1024;
 
-#[derive(Deserialize)]
-struct RemoteTicket {
-	url: String,
-	preview_domain: String,
-}
-
-/// The native side gets both the ticket and H's domain from V's authenticated
-/// API. Renderer-supplied URLs or domains never widen the browser opener.
-pub async fn remote_ticket(
-	client: &reqwest::Client,
-	origin: &str,
-	token: &str,
-	run: &str,
-	target: &serde_json::Value,
-) -> Result<Url, String> {
-	let run = uuid::Uuid::parse_str(run).map_err(|_| "Invalid Run identifier")?;
-	let mut response = client
-		.post(format!("{origin}/api/executions/{run}/preview-tickets"))
-		.bearer_auth(token)
-		.json(target)
-		.send()
-		.await
-		.map_err(|_| "Cannot reach Aidash. Check the connection and retry.".to_string())?;
-	if response.status() == StatusCode::UNAUTHORIZED {
-		return Err("Your saved Aidash session has expired or was revoked. Sign in again.".into());
-	}
-	if !response.status().is_success() {
-		return Err(format!(
-			"Aidash rejected the remote Preview ticket request ({})",
-			response.status().as_u16()
-		));
-	}
-	let mut bytes = Vec::new();
-	while let Some(chunk) = response
-		.chunk()
-		.await
-		.map_err(|_| "Incomplete Aidash response; retry the operation".to_string())?
-	{
-		if bytes.len() + chunk.len() > MAX_AVAILABILITY_BYTES {
-			return Err("Aidash Preview ticket response is too large".into());
-		}
-		bytes.extend_from_slice(&chunk);
-	}
-	let issued: RemoteTicket = serde_json::from_slice(&bytes)
-		.map_err(|_| "Aidash returned an incompatible Preview ticket")?;
-	validate(&issued.url, &issued.preview_domain)
-}
-
 /// The Deployment's trusted Preview configuration. The renderer never supplies
 /// or widens this value.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -74,13 +26,15 @@ pub async fn availability(
 		.bearer_auth(token)
 		.send()
 		.await
-		.map_err(|_| "Cannot reach Aidash. Check the connection and retry.".to_string())?;
+		.map_err(|_| {
+			"Unable to reach the Aidash server. Check your network and try again.".to_string()
+		})?;
 	if response.status() == StatusCode::UNAUTHORIZED {
-		return Err("Your saved Aidash session has expired or was revoked. Sign in again.".into());
+		return Err("Your Aidash session expired or was revoked. Please sign in again.".into());
 	}
 	if !response.status().is_success() {
 		return Err(format!(
-			"Aidash rejected the preview availability request ({})",
+			"Server rejected preview availability check ({}).",
 			response.status().as_u16()
 		));
 	}
@@ -88,29 +42,29 @@ pub async fn availability(
 	while let Some(chunk) = response
 		.chunk()
 		.await
-		.map_err(|_| "Incomplete Aidash response; retry the operation".to_string())?
+		.map_err(|_| "Server response ended prematurely. Please retry.".to_string())?
 	{
 		if bytes.len() + chunk.len() > MAX_AVAILABILITY_BYTES {
-			return Err("Aidash preview availability response is too large".into());
+			return Err("Preview availability payload exceeded the size limit.".into());
 		}
 		bytes.extend_from_slice(&chunk);
 	}
 	serde_json::from_slice(&bytes).map_err(|_| {
-		"Aidash returned incompatible preview availability. Upgrade the server.".into()
+		"Server returned an incompatible preview configuration. Upgrade Aidash Server.".into()
 	})
 }
 
 /// The trusted domain, or an error when this Deployment has no Preview domain.
 pub fn trusted_domain(availability: &Availability) -> Result<&str, String> {
 	if !availability.available {
-		return Err("This Deployment has no preview domain".into());
+		return Err("This server doesn't have a preview domain configured.".into());
 	}
 	availability
 		.preview_domain
 		.as_deref()
 		.map(str::trim)
 		.filter(|domain| !domain.is_empty())
-		.ok_or_else(|| "This Deployment has no preview domain".into())
+		.ok_or_else(|| "This server doesn't have a preview domain configured.".into())
 }
 
 /// Validates a renderer-supplied ticket URL against trusted availability.
@@ -126,26 +80,26 @@ pub fn validate(url: &str, preview_domain: &str) -> Result<Url, String> {
 		.trim_end_matches('.')
 		.to_ascii_lowercase();
 	if domain.is_empty() {
-		return Err("This Deployment has no preview domain".into());
+		return Err("This server doesn't have a preview domain configured.".into());
 	}
-	let url = Url::parse(url).map_err(|_| "Invalid preview URL")?;
+	let url = Url::parse(url).map_err(|_| "Malformed preview URL.")?;
 	if url.scheme() != "https" {
-		return Err("Preview URLs must use HTTPS".into());
+		return Err("Preview URLs require HTTPS.".into());
 	}
 	if !url.username().is_empty() || url.password().is_some() {
-		return Err("Preview URLs must not carry credentials".into());
+		return Err("Preview URLs cannot contain embedded credentials.".into());
 	}
-	let host = url.host_str().ok_or("Preview URL has no host")?;
+	let host = url.host_str().ok_or("Preview URL is missing a hostname.")?;
 	let host = host.to_ascii_lowercase();
 	let on_domain = host == domain
 		|| host
 			.strip_suffix(&domain)
 			.is_some_and(|prefix| prefix.ends_with('.'));
 	if !on_domain {
-		return Err("Preview URL is not on the configured preview domain".into());
+		return Err("Preview URL doesn't match this server's configured preview domain.".into());
 	}
 	if url.path() != TICKET_PATH || url.query().is_none() || url.fragment().is_some() {
-		return Err("Preview URL is not a ticket".into());
+		return Err("Preview URL doesn't contain a valid ticket.".into());
 	}
 	Ok(url)
 }

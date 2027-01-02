@@ -49,13 +49,13 @@ client need no changes. Derived desktop sessions retain the browser's original
 pausing admitted work. GCIP tokens never enter desktop credentials or storage.
 
 GCIP second factors need no desktop code. The system browser loads the same
-`/sign-in` page the web app uses, so a Tenant with an `enabled` or `mandatory`
-MFA Requirement shows its TOTP challenge (or the enrollment step for a user with
-no factor) there, before the page returns to the consent step. The desktop
+`/sign-in` page the web app uses, so an organization with an `enabled` or
+`mandatory` MFA Requirement shows its TOTP challenge (or the enrollment step for
+a user with no factor) there, before the page returns to the consent step. The desktop
 process only receives the loopback code after the browser finishes, and it never
-sees GCIP tokens or second-factor claims. The web account menu's "Set up
-two-step verification" entry is hidden inside the desktop window; sign in once
-through the browser on a `mandatory` Tenant, or use the web app, to enroll.
+sees GCIP tokens or second-factor claims. Inside the desktop window the account
+menu says "Two-step verification: set up in the browser" and shows the address of
+the server and the steps to take there.
 
 Configure the self-hosted backend's existing Google client, client secret and registered
 `/auth/callback` URI as described in the root README. No new Google client secret
@@ -99,32 +99,63 @@ Default backend policy, independent of Web session settings:
 | `AIDASH_DESKTOP_ABSOLUTE_SECONDS` | `7776000` | Session absolute limit (90 days)       |
 
 Idle and absolute limits accept 60–31536000 seconds, with idle <= absolute.
-Only user activity extends the idle timestamp; background refresh/SSE traffic
-does not. Absolute expiry requires another browser sign-in. Current-device
+Only user activity extends the idle timestamp; background refresh and polling
+do not. Absolute expiry requires another browser sign-in. Current-device
 logout revokes that profile's session, while all-device logout revokes both Web
 and desktop sessions for the identity. Removing a profile revokes its credential
 first. Logout/removal requires the server and OS store to be available; failure
 preserves the profile for retry. Google's account-level revocation limitations
-are unchanged from the Web edition. Local identity, mapping, grant, policy and
-session revocations remain authoritative at protected HTTP/SSE boundaries.
+are unchanged from the Web edition. A lost Workspace membership or a revoked
+session takes effect at every protected HTTP boundary.
 For a loopback HTTP profile, logout and removal clear local access without sending
 a refresh credential; the client-discarded server-side refresh family expires under
 the same idle and absolute limits.
 
+## Servers, invitations and notifications
+
+The account menu holds the servers: it connects to another saved one, connects to
+the open one again, and opens the list that adds and removes them. Before sign-in
+the same list is behind "Change". Looking at the list changes nothing.
+
+The app has no address bar, so "Paste an invitation link" in the account menu
+opens an invitation. A link of another server is named as such and not opened.
+
+When the Inbox gains something, the app shows a notification of the operating
+system with what it is and the title of its Task, and the app's icon carries the
+number of waiting things where the desktop supports one. What already waited when
+the app started is no news. The operating system decides whether notifications
+appear. A refused one changes nothing else, and the Inbox shows the same things.
+The page can only call the fixed `show_waiting` command. It has no permission for
+the notification plugin itself.
+
+Errors of the native side are English texts. The page translates them, and
+`web/desktop-tests/errors.spec.mjs` fails when one has no translation.
+
+## Sign-in to an External Agent
+
+In a Personal Tenant a person can sign in to Claude Code, Codex or Antigravity with
+their own subscription. The app opens the vendor's page in the system browser and
+listens on the loopback port that the page returns to. It passes the callback
+address to the server and keeps no token. When the port is taken, the browser does
+not open or the command fails, the page shows the address to open and a field for
+the address the browser ended on, as the web app does. A Shared Tenant offers no
+such sign-in. Its Connections pay for Agents of every kind.
+
 ## Personal ChatGPT plan authorization
 
 On a Self-hosted Deployment that opts into [Plan Connections](../docs/plan-connections.md),
-personal ChatGPT plan settings use the system browser and a separate temporary
-`127.0.0.1` listener. The server holds the pending authorization, PKCE verifier
+the ChatGPT Plan of a Personal Tenant is connected through the system browser
+and a separate temporary `127.0.0.1` listener. A Shared Tenant never uses a
+Member's plan. The server holds the pending authorization, PKCE verifier
 and nonce and alone exchanges the returned code. The Desktop client relays
 only the callback URL over its authenticated Aidash session; it never receives
 or stores Plan Tokens.
 
 The listener validates OpenAI's authorization destination and the exact
 loopback callback port/path before opening the browser. It accepts a callback
-once. Switching the Aidash connection, Tenant, Mapping or session, logging out
-or cancelling the flow releases it and prevents a late result from attaching
-to a different subject. Waiting for OpenAI does not block the native operation
+once. Switching the Aidash connection, opening another Tenant, logging out or
+cancelling the flow releases it and prevents a late result from attaching
+to a different person. Waiting for OpenAI does not block the native operation
 mutex used by Aidash session refresh.
 
 The existing Aidash sign-in handoff remains separate. Browser-only users can
@@ -139,16 +170,17 @@ Web cookie/CSRF authentication remains intact. Desktop CORS permits exactly
 `tauri://localhost`, `http://tauri.localhost` and the fixed development origin
 `http://127.0.0.1:1420`, without credentialed cookies. Deployments do not need
 wildcard origins. The shared transport cancels in-flight requests and checks the
-connection/authority generation through body consumption. Switching profiles
-clears query caches, selection, authority and SSE cursors. Reconnection within a
-single authority continues to send `Last-Event-ID`.
+connection generation through body consumption. The screens ask for news by
+polling. Switching profiles ends the requests of the previous server and clears
+the query cache, so that nothing asks that server again and none of its answers
+appear under the next one.
 
 Only the bundled main window can invoke the fixed application commands. There
 are no generic HTTP, filesystem, shell, secret-read or opener IPC permissions.
 Native HTTP operations target fixed `/auth` endpoints on the selected profile.
 The external opener accepts the selected server's validated Aidash authorization
-URL or the separately validated OpenAI authorization URL for an active personal
-Plan Connection listener.
+URL, the separately validated OpenAI authorization URL for an active personal
+Plan Connection listener, or the validated page of an External Agent's vendor.
 Remote navigation and new windows are denied. CSP forbids remote scripts,
 frames and forms; remote API data receives no native capabilities.
 
@@ -156,25 +188,26 @@ frames and forms; remote API data receives no native capabilities.
 
 ```sh
 npm run build --prefix web
-npm run test:graph --prefix web
-npm run test:collaboration --prefix web
+npm run test:unit --prefix web
 npm run test:ui --prefix web
 npm run test:desktop --prefix web
 # Real Chromium submits the production consent page to the exact callback port:
 bash scripts/test-desktop-browser.sh
 RUSTC_WRAPPER= cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
-# Uses the existing disposable Testcontainers PostgreSQL/NATS fixture:
+# The server's side of the sign-in, against a disposable PostgreSQL:
 RUSTC_WRAPPER= RUST_MIN_STACK=8388608 \
-  cargo test --locked --test desktop_auth --test dashboard_oidc
+  cargo test --locked -p aidash-server --lib identity::tests
 # Real packaged Tauri + WebKitGTK + Secret Service, in a disposable Linux container:
 bash desktop/tests/linux.sh
 ```
 
 `web/desktop-tests` checks the configured desktop CSP with actual HTTP requests
 through the shared transport for both accepted HTTP loopback hosts, as well as
-stale JSON/headers, authority transitions, CSRF, credential destinations,
-401 refresh, uncertain mutation outcomes and SSE cursor
-reconnection. The consent regression starts the production Axum router with a
+CSRF, credential destinations, stale answers after a connection or session ends,
+401 refresh and uncertain mutation outcomes. It also opens the dashboard with a
+native side in memory (`web/tests/native-side.ts`): servers, invitations,
+notifications and the sign-in to an External Agent. Two more tests compare the
+command allowlists and the error translations with the Rust sources. The consent regression starts the production Axum router with a
 disposable PostgreSQL/NATS fixture and an existing browser session. Real
 Chromium renders and submits the consent page, follows its redirect to each of
 two ephemeral callback ports, and confirms that other loopback ports are blocked.
@@ -185,7 +218,9 @@ so the form POST retains its Origin for CSRF validation; no referrer is sent to
 the callback. The Linux native smoke uses actual IPC, HTTP, WebKitGTK, OS
 secret-store cleanup and process restarts. It exercises browser handoff against a deterministic
 broker fixture, not Google's live service. `desktop/artifacts/` contains its JSON
-report and a Kanban screenshot. The native suites share the Node and Card fixture.
+report and a screenshot of the Board. Both native suites open the shared Task that
+the Web UI tests use: `desktop/tests/scene.mjs` takes it from the server in memory
+of `web/tests/workspace-server.ts`.
 The container disables WebKit's sandbox only for the root/Xvfb test environment;
 the application does not disable it in production.
 
@@ -200,7 +235,7 @@ The Desktop workflow runs the same WebdriverIO + `@wdio/tauri-service` acceptanc
 suite on standard `ubuntu-24.04`, `windows-2022` and `macos-15` runners. Linux and
 macOS use the [embedded WebDriver provider](https://v2.tauri.app/develop/tests/webdriver/);
 Windows uses the service's external `tauri-driver` provider with a matching Edge
-WebDriver. All exercise real WebKitGTK, WebView2 or WKWebView, IPC, HTTP/SSE and the
+WebDriver. All exercise real WebKitGTK, WebView2 or WKWebView, IPC, HTTP and the
 interactive-only credential policy for loopback HTTP. No paid driver subscription is needed. The service can install
 the Windows drivers automatically; CI installs a pinned `tauri-driver` first.
 
@@ -229,10 +264,13 @@ unlock an existing personal store. macOS CI uses a disposable test keychain.
 Local runs use the real OS store with a separate `dev.aidash.desktop.e2e`
 credential namespace and random profile IDs, then remove their test credentials.
 
-The tests cover startup, unsafe-origin rejection, fixture broker handoff, Kanban
-columns and Card navigation, connection changes, SSE resume/reset, cookie omission, denied
-navigation/opener IPC, and the absence of refresh/revoke requests across profile
-changes and restarts. Three sequential WDIO launchers start distinct native
+The tests cover startup, unsafe-origin rejection, fixture broker handoff, opening a
+Workspace of a Shared Tenant and its Task, sending a message, every kind of entry on
+the Board, the `show_waiting` command,
+connection changes, cookie omission, denied navigation/opener IPC, and the absence of
+refresh/revoke requests across profile changes and restarts. After a connection
+change they check that the previous server receives no further request and that no
+credential reaches a server that did not issue it. Three sequential WDIO launchers start distinct native
 processes, verified by a fresh UUID for each launch, while retaining the same
 profile metadata. PIDs are retained for cleanup and diagnostics because an OS
 may reuse a PID after a process exits. Each phase

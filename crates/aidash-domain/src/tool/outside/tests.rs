@@ -1,4 +1,3 @@
-use super::external_agent::{self, Admission, Job};
 use super::mcp::McpFailure;
 use super::outbound::{self, Outbound};
 use super::{Ended, OutsideRefusal};
@@ -47,19 +46,9 @@ fn words() -> String {
 	"A header configured for the tool's server is not a valid HTTP header. Nothing was sent."
 )]
 #[case(
-	OutsideRefusal::NativeToolUnknown,
-	"native_tool_unknown",
-	"The tool's configuration names a native operation that Aidash does not have."
-)]
-#[case(
-	OutsideRefusal::NativeProviderUnavailable,
-	"native_provider_unavailable",
-	"This Node does not offer the provider this tool uses."
-)]
-#[case(
 	OutsideRefusal::NoLongerReadOnly,
 	"tool_no_longer_read_only",
-	"The preinstalled MCP tool no longer declares a read-only operation, so it was not called."
+	"The MCP tool no longer declares a read-only operation, so it was not called."
 )]
 #[case(
 	OutsideRefusal::OutboundPolicy,
@@ -68,6 +57,11 @@ fn words() -> String {
 )]
 #[case(OutsideRefusal::ConnectionRequired { resource: None }, "connection_required",
 	"The call needs a connection that is not in place. A person can make it.")]
+#[case(
+	OutsideRefusal::ConnectionAmbiguous,
+	"connection_ambiguous",
+	"Several Connections of this Workspace cover the call, and the tool names none of them. A person can name one."
+)]
 #[case(OutsideRefusal::OauthConnectionUnusable { resource: words() }, "oauth_connection_unusable",
 	"The OAuth Connection this tool uses cannot be used, and nothing was sent. A person can reconnect it.")]
 #[case(
@@ -79,16 +73,6 @@ fn words() -> String {
 	"The secret this call needs is missing, deleted or not permitted to reach the tool's host. Nothing was sent.")]
 #[case(OutsideRefusal::ConnectionUnavailable { resource: None }, "connection_unavailable",
 	"The connection for this call could not be read, so nothing was sent.")]
-#[case(
-	OutsideRefusal::RemoteConnectionRefused,
-	"connection_remote_refused",
-	"The MCP server asked for input during the call, which a call through another Node's connection cannot answer. The call did not complete."
-)]
-#[case(
-	OutsideRefusal::RemoteConnectionFailed,
-	"connection_remote_failed",
-	"The call through another Node's connection failed there. No detail crosses Nodes."
-)]
 #[case(OutsideRefusal::ListingFailed { cause: words() }, "tool_listing_failed",
 	"The server's tools could not be listed.")]
 #[case(OutsideRefusal::ServiceStatus { status: 404, body: None, change_may_have_started: false },
@@ -103,14 +87,9 @@ fn words() -> String {
 	"The response was larger than 256 KB, so it was not read."
 )]
 #[case(
-	OutsideRefusal::StdioNotApproved,
-	"mcp_stdio_not_approved",
-	"The Tenant does not approve the mcp_stdio group, so the call was not sent."
-)]
-#[case(
 	OutsideRefusal::StdioGroupNotCallable,
 	"mcp_stdio_group_not_callable",
-	"mcp_stdio only carries the Tenant's approval and has no call of its own. Each stdio server's tools are called by their own names."
+	"mcp_stdio has no call of its own. Each stdio server's tools are called by their own names."
 )]
 #[case(OutsideRefusal::CapabilityChanged { tool: words() }, "mcp_capability_changed",
 	"The MCP server no longer offers this tool as the Run pinned it, so it was not called.")]
@@ -149,12 +128,7 @@ fn words() -> String {
 #[case(
 	OutsideRefusal::WebStorageExceeded,
 	"web_request_storage_exceeded",
-	"The response exceeds the Tenant's remaining storage, so it was not kept. The request was sent."
-)]
-#[case(
-	OutsideRefusal::WebOutputAreaChanged,
-	"web_request_output_area_changed",
-	"The Run's output area changed during the request, so the response was not kept. The request was sent."
+	"The response exceeds the Workspace's remaining storage, so it was not kept. The request was sent."
 )]
 #[case(
 	OutsideRefusal::WebResponseNotKept { words: words() },
@@ -170,11 +144,6 @@ fn words() -> String {
 	OutsideRefusal::OutboundOriginDenied,
 	"outbound_origin_denied",
 	"The URL's origin is not one that outbound access is configured for. Nothing was sent."
-)]
-#[case(
-	OutsideRefusal::ExternalAgent(Admission::DirectionRequired),
-	"external_agent_direction_required",
-	"External Agent delegation needs an explicit direction from the requester or an Agent Instruction for the selected harness. No job was started."
 )]
 #[case(OutsideRefusal::ScriptNotStarted { words: words() }, "script_not_started",
 	"The script did not start; the reason is quoted here.")]
@@ -322,7 +291,7 @@ fn a_refusal_raised_as_an_error_is_found_again() {
 	McpFailure::SamplingExpired,
 	"MCP_SAMPLING_EXPIRED",
 	"mcp_sampling_expired",
-	"The approval for the MCP server's sampling request expired."
+	"Nobody answered the MCP server's sampling request in time."
 )]
 #[case(
 	McpFailure::SamplingRefused,
@@ -385,159 +354,23 @@ fn an_mcp_failure_keeps_its_wire_name_code_and_text(
 }
 
 #[rstest]
-#[case(
-	Admission::DirectionRequired,
-	"external_agent_direction_required",
-	"External Agent delegation needs an explicit direction from the requester or an Agent Instruction for the selected harness. No job was started."
-)]
-#[case(
-	Admission::ArgumentsInvalid,
-	"external_agent_arguments_invalid",
-	"The delegation arguments could not be read. No job was started."
-)]
-#[case(
-	Admission::PromptRequired,
-	"external_agent_prompt_required",
-	"The delegation has no prompt. No job was started."
-)]
-#[case(
-	Admission::MaterialKind,
-	"external_agent_material_kind",
-	"External Agent materials are of kind file or scratch. No job was started."
-)]
-#[case(
-	Admission::MaterialLimits,
-	"external_agent_material_limits",
-	"The selected materials exceed the workspace limits or repeat a file. No job was started."
-)]
-#[case(
-	Admission::JobTooLarge,
-	"external_agent_job_too_large",
-	"The job exceeds the Runner's size limit. No job was started."
-)]
-#[case(
-	Admission::ContinuedMaterialChanged,
-	"external_agent_continued_material_changed",
-	"A material of the continued exchange has changed since it was sent. No job was started."
-)]
-#[case(
-	Admission::RunnerUnavailable,
-	"external_agent_runner_unavailable",
-	"The Runner does not run External Agent jobs. No job was started."
-)]
-fn a_delegation_refused_before_a_job_keeps_its_code_and_text(
-	#[case] value: Admission,
-	#[case] code: &str,
-	#[case] message: &str,
-) {
-	let explanation = value.explain();
-	assert_eq!(explanation.code().as_str(), code);
-	assert_eq!(explanation.message().as_str(), message);
-}
-
-#[rstest]
-#[case::cancelled(json!({"status":"cancelled"}), AgentStatus::Failed, "external_agent_cancelled")]
-#[case::failed(json!({"status":"failed"}), AgentStatus::Failed, "external_agent_failed")]
-#[case::material_changed(
-	json!({"status":"failed", "cause": external_agent::MATERIAL_CHANGED}),
-	AgentStatus::Rejected,
-	"external_agent_material_changed"
-)]
-#[case::uncertain(json!({"status":"uncertain"}), AgentStatus::Uncertain, "external_agent_outcome_unknown")]
-#[case::never_done(json!({"status":"something_new"}), AgentStatus::Uncertain, "external_agent_unknown_status")]
-#[case::no_status(json!({}), AgentStatus::Uncertain, "external_agent_unknown_status")]
-#[case::rate_limited_before_the_prompt(
-	json!({"status":"rate_limited", "prompt_queued": false}),
-	AgentStatus::Failed,
-	"external_agent_rate_limited"
-)]
-#[case::rate_limited_after_the_prompt(
-	json!({"status":"rate_limited"}),
-	AgentStatus::Uncertain,
-	"external_agent_rate_limited"
-)]
-#[case::signed_in_before_the_prompt(
-	json!({"status":"authenticated", "prompt_queued": false, "sign_in_completed": true}),
-	AgentStatus::Failed,
-	"external_agent_signed_in"
-)]
-#[case::signed_in_after_the_prompt(
-	json!({"status":"authenticated", "prompt_queued": true, "sign_in_completed": true}),
-	AgentStatus::Uncertain,
-	"external_agent_signed_in"
-)]
-#[case::sign_in_not_completed(
-	json!({
-		"status":"authentication_required", "prompt_queued": false,
-		"sign_in_completed": false, "retry_after_sign_in": false
-	}),
-	AgentStatus::Failed,
-	"external_agent_authentication_required"
-)]
-#[case::another_job_signed_in(
-	json!({"status":"authentication_required", "prompt_queued": false, "retry_after_sign_in": true}),
-	AgentStatus::Failed,
-	"external_agent_signed_in_again"
-)]
-#[case::withdrawn_before_it_ran(
-	json!({"status":"withdrawn", "error":"AUTHORITY_WITHDRAWN", "effects_may_have_occurred": false}),
-	AgentStatus::Failed,
-	"external_agent_authority_withdrawn"
-)]
-#[case::withdrawn_while_it_ran(
-	json!({"status":"withdrawn", "error":"AUTHORITY_WITHDRAWN", "effects_may_have_occurred": true}),
-	AgentStatus::Uncertain,
-	"external_agent_authority_withdrawn"
-)]
-#[case::withdrawn_during_a_sign_in(
-	json!({"status":"authentication_required", "error":"AUTHORITY_WITHDRAWN"}),
-	AgentStatus::Uncertain,
-	"external_agent_authority_withdrawn"
-)]
-#[case::no_api_key(
-	json!({"status":"anthropic_api_key_required", "prompt_queued": false}),
-	AgentStatus::Rejected,
-	"external_agent_api_key_required"
-)]
-fn a_job_receipt_that_did_not_complete_says_how(
-	#[case] receipt: Value,
-	#[case] status: AgentStatus,
-	#[case] code: &str,
-) {
-	let result = external_agent::result(receipt);
-
-	assert_eq!(result.status(), status);
-	assert_eq!(result.explanation().unwrap().code().as_str(), code);
-}
-
-#[rstest]
-#[case("prepared")]
-#[case("submitted")]
 #[case("running")]
-#[case("cancelling")]
 #[case("completed")]
-fn a_job_that_runs_or_completed_is_done(#[case] status: &str) {
+fn an_outbound_read_that_runs_or_completed_is_done(#[case] status: &str) {
 	let receipt = json!({"status": status, "operation_id": "o"});
 
 	assert_eq!(
-		external_agent::result(receipt.clone()),
+		outbound::result(receipt.clone()),
 		AgentResult::Done { data: receipt }
 	);
 }
 
 #[rstest]
-#[case::denied(json!({"status":"blocked","approval_state":"denied"}), AgentStatus::Rejected, "outbound_denied")]
-#[case::expired(json!({"status":"blocked","approval_state":"expired"}), AgentStatus::Rejected, "outbound_approval_expired")]
-#[case::home_declined(
-	json!({"status":"blocked","error":outbound::code::HOME_DECLINED}),
-	AgentStatus::Rejected,
-	"outbound_home_declined"
-)]
 #[case::refused(json!({"status":"blocked","error":"no"}), AgentStatus::Rejected, "outbound_refused")]
 #[case::attempted(
-	json!({"status":"blocked","approval_state":"revoked","effects_may_have_occurred":true}),
+	json!({"status":"blocked","error":"no","effects_may_have_occurred":true}),
 	AgentStatus::Uncertain,
-	"outbound_approval_revoked"
+	"outbound_refused"
 )]
 #[case::too_large(
 	json!({"status":"uncertain","error":{"code":outbound::code::RESPONSE_LIMIT}}),
@@ -562,117 +395,6 @@ fn an_outbound_record_that_fetched_nothing_says_why(
 }
 
 #[rstest]
-#[case(
-	Job::Cancelled,
-	"external_agent_cancelled",
-	"The External Agent's turn was cancelled."
-)]
-#[case(
-	Job::Failed,
-	"external_agent_failed",
-	"The External Agent's job failed."
-)]
-#[case(
-	Job::Withdrawn,
-	"external_agent_authority_withdrawn",
-	"The authority for the External Agent's job was withdrawn before it finished."
-)]
-#[case(
-	Job::MaterialChanged,
-	"external_agent_material_changed",
-	"A material changed while it was sent, so the job was not started."
-)]
-#[case(
-	Job::Uncertain,
-	"external_agent_outcome_unknown",
-	"Whether the External Agent's work took place is unknown."
-)]
-#[case(
-	Job::AuthenticationRequired,
-	"external_agent_authentication_required",
-	"The External Agent's account is not signed in."
-)]
-#[case(
-	Job::SignedIn,
-	"external_agent_signed_in",
-	"The sign-in this job waited for is complete. The job itself did not complete."
-)]
-#[case(
-	Job::SignedInAgain,
-	"external_agent_signed_in_again",
-	"The account signed in again after this work started."
-)]
-#[case(
-	Job::SignInBusy,
-	"external_agent_sign_in_busy",
-	"Another task is already asking for this sign-in."
-)]
-#[case(
-	Job::AllowanceExhausted,
-	"external_agent_allowance_exhausted",
-	"The External Agent's account has no allowance left."
-)]
-#[case(
-	Job::RateLimited,
-	"external_agent_rate_limited",
-	"The External Agent's service limited the rate of requests."
-)]
-#[case(
-	Job::ApiKeyRejected,
-	"external_agent_api_key_rejected",
-	"The External Agent's service rejected the API key."
-)]
-#[case(
-	Job::ApiKeyRequired,
-	"external_agent_api_key_required",
-	"The External Agent needs an active secret named 'anthropic_api_key' that permits api.anthropic.com, and none is in place. No job was started."
-)]
-#[case(
-	Job::Unknown,
-	"external_agent_unknown_status",
-	"The job's status is not one Aidash knows; its record is quoted here."
-)]
-fn an_unfinished_job_keeps_its_code_and_text(
-	#[case] value: Job,
-	#[case] code: &str,
-	#[case] message: &str,
-) {
-	let explanation = value.explain();
-	assert_eq!(explanation.code().as_str(), code);
-	assert_eq!(explanation.message().as_str(), message);
-}
-
-#[rstest]
-#[case(
-	Outbound::Denied,
-	"outbound_denied",
-	"The approval for this outbound read was denied. Nothing was fetched."
-)]
-#[case(
-	Outbound::ApprovalExpired,
-	"outbound_approval_expired",
-	"The approval for this outbound read expired. Nothing was fetched."
-)]
-#[case(
-	Outbound::ApprovalRevoked,
-	"outbound_approval_revoked",
-	"The approval for this outbound read was revoked. Nothing was fetched."
-)]
-#[case(
-	Outbound::Blocked,
-	"outbound_blocked",
-	"This outbound read was blocked and nothing was fetched."
-)]
-#[case(
-	Outbound::HomeDeclined,
-	"outbound_home_declined",
-	"The Home's person declined this outbound read. Nothing was fetched."
-)]
-#[case(
-	Outbound::HomeExpired,
-	"outbound_home_expired",
-	"The Home's person did not answer this outbound read in time. Nothing was fetched."
-)]
 #[case(
 	Outbound::Refused,
 	"outbound_refused",
@@ -711,23 +433,4 @@ fn an_unfetched_outbound_read_keeps_its_code_and_text(
 	let explanation = value.explain();
 	assert_eq!(explanation.code().as_str(), code);
 	assert_eq!(explanation.message().as_str(), message);
-}
-
-/// The Agent reads why a waiting job was resumed although the result carries no data.
-#[test]
-fn an_unfinished_job_keeps_what_aidash_recorded_about_it() {
-	let receipt = json!({
-		"status": "allowance_exhausted",
-		"allowance_resume_reason": "reported_reset",
-		"allowance_wait_ms": 10
-	});
-
-	let result = external_agent::result(receipt.clone());
-
-	let quotes = result.explanation().unwrap().quotes();
-	assert_eq!(quotes.len(), 1);
-	assert_eq!(
-		serde_json::from_str::<Value>(quotes[0].text()).unwrap(),
-		receipt
-	);
 }

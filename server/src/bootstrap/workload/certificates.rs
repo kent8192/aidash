@@ -186,7 +186,7 @@ impl Authority {
 				"refused names in a Workload CSR"
 			);
 			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
+				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
 		self.sign(identity, &request.public_key, now)

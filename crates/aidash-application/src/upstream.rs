@@ -2,7 +2,7 @@
 //!
 //! A failure keeps the service, the operation and the original error, so logs
 //! can tell an MCP timeout from a Secret Store refusal without parsing text.
-//! Its `Display` is the source's own text: what a Tenant or an Agent reads does
+//! Its `Display` is the source's own text: what a Workspace or an Agent reads does
 //! not change.
 
 /// The outside service a call went to.
@@ -18,8 +18,6 @@ pub enum Service {
 	OAuth,
 	/// An OpenID Connect provider, including its key set.
 	Oidc,
-	/// Another Deployment or Node over Federation.
-	Federation,
 	/// The NATS message broker.
 	Nats,
 	/// The Runner, for calls that are not Task Pod refusals.
@@ -34,9 +32,9 @@ pub enum Service {
 	Marketplace,
 	/// The Kubernetes API.
 	Kubernetes,
-	/// The Secret Store that holds Tenant Secrets and credentials.
+	/// The Secret Store that holds Workspace Secrets and credentials.
 	SecretStore,
-	/// The Tenant Secret broker.
+	/// The Workspace Secret broker.
 	Broker,
 	/// An external identity platform (for example Google Cloud Identity Platform).
 	IdentityPlatform,
@@ -62,7 +60,6 @@ impl std::fmt::Display for Service {
 			Self::Plugin => "plugin",
 			Self::OAuth => "oauth",
 			Self::Oidc => "oidc",
-			Self::Federation => "federation",
 			Self::Nats => "nats",
 			Self::Runner => "runner",
 			Self::Egress => "egress",

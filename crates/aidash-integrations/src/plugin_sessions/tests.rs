@@ -18,7 +18,13 @@ enum Mode {
 	#[default]
 	Normal,
 	Modern,
+	/// A modern server that answers `tools/call` with this result.
+	Answers(&'static str),
 	Callbacks,
+	/// During `tools/call` the server makes this request of its own.
+	Asks(&'static str),
+	/// `tools/call` is answered only once `released` is notified.
+	HoldCall,
 	UnsupportedRevision,
 	/// Every page lists one tool and offers another page.
 	Endless {
@@ -30,6 +36,10 @@ enum Mode {
 	BreakInitialize,
 	/// `tools/list` answers with something that is not MCP.
 	GarbageList,
+	/// `tools/list` answers with a JSON-RPC error.
+	RejectList,
+	/// The connection ends without an answer to `tools/list`.
+	DropList,
 	/// `tools/call` fails after the server received it.
 	BreakCall,
 	RateCall,
@@ -63,6 +73,8 @@ struct Fake {
 	lost_calls: AtomicUsize,
 	input_replies: Mutex<Vec<Value>>,
 	input_reply: tokio::sync::Notify,
+	held: tokio::sync::Notify,
+	released: tokio::sync::Notify,
 	seen: Mutex<Vec<Seen>>,
 	deleted: Mutex<Vec<String>>,
 	tools: Mutex<Vec<Value>>,
@@ -219,7 +231,7 @@ async fn rpc(
 	}
 	let modern = matches!(
 		*fake.mode.lock().unwrap(),
-		Mode::Modern | Mode::UnsupportedRevision
+		Mode::Modern | Mode::Answers(_) | Mode::UnsupportedRevision
 	);
 	if method == "server/discover" && modern {
 		let version = if matches!(*fake.mode.lock().unwrap(), Mode::UnsupportedRevision) {
@@ -242,6 +254,9 @@ async fn rpc(
 			return reply(id.unwrap(), json!({"tools":[alpha(), beta()]}));
 		}
 		if method == "tools/call" {
+			if let Mode::Answers(result) = *fake.mode.lock().unwrap() {
+				return reply(id.unwrap(), serde_json::from_str(result).unwrap());
+			}
 			if body["params"].get("requestState").is_none() {
 				return reply(
 					id.unwrap(),
@@ -276,15 +291,25 @@ async fn rpc(
 	let Some(id) = id else {
 		return StatusCode::ACCEPTED.into_response();
 	};
-	if method == "tools/call" && matches!(*fake.mode.lock().unwrap(), Mode::Callbacks) {
+	let asked: Vec<Value> = match *fake.mode.lock().unwrap() {
+		Mode::Callbacks => vec![
+			json!({"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"sample"}}],"maxTokens":32}});
+			2
+		],
+		Mode::Asks(request) => vec![serde_json::from_str(request).unwrap()],
+		_ => Vec::new(),
+	};
+	if method == "tools/call" && !asked.is_empty() {
 		let bytes = async_stream::stream! {
-			for id in ["ask-0", "ask-1"] {
-				let message = json!({"jsonrpc":"2.0","id":id,"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"sample"}}],"maxTokens":32}});
+			let expected = asked.len();
+			for (n, mut message) in asked.into_iter().enumerate() {
+				message["jsonrpc"] = json!("2.0");
+				message["id"] = json!(format!("ask-{n}"));
 				yield Ok::<_, std::io::Error>(format!("data: {message}\n\n"));
 			}
 			loop {
 				let notified = fake.input_reply.notified();
-				if fake.input_replies.lock().unwrap().len() == 2 { break; }
+				if fake.input_replies.lock().unwrap().len() == expected { break; }
 				notified.await;
 			}
 			let message = json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"outer call continued"}]}});
@@ -297,7 +322,25 @@ async fn rpc(
 			.into_response();
 	}
 
+	let hold = matches!(*fake.mode.lock().unwrap(), Mode::HoldCall);
+	if method == "tools/call" && hold {
+		fake.held.notify_one();
+		fake.released.notified().await;
+		return reply(
+			id,
+			json!({"content":[{"type":"text","text":"held call ended"}]}),
+		);
+	}
+
 	match method.as_str() {
+		"tools/list" if matches!(*fake.mode.lock().unwrap(), Mode::RejectList) => {
+			Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"list rejected"}}))
+				.into_response()
+		}
+		// Ends the task of this connection, without a panic message.
+		"tools/list" if matches!(*fake.mode.lock().unwrap(), Mode::DropList) => {
+			std::panic::resume_unwind(Box::new("connection dropped"))
+		}
 		"tools/list" if matches!(*fake.mode.lock().unwrap(), Mode::GarbageList) => {
 			([("content-type", "text/plain")], "not MCP").into_response()
 		}
@@ -398,6 +441,9 @@ fn remote(origin: &str, headers: &[(&str, &str)]) -> RemoteServer {
 	}
 }
 
+const TENANT: TenantId = TenantId::new(Uuid::from_u128(9));
+const WORKSPACE: WorkspaceId = WorkspaceId::new(Uuid::from_u128(1));
+
 async fn bind() -> (tokio::net::TcpListener, String) {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -410,7 +456,7 @@ fn sessions(permitted: &[&str], idle: Duration) -> McpPluginSessions {
 		ToolClients::new().unwrap(),
 		idle,
 	)
-	.scoped("fixture")
+	.scoped(TENANT, WORKSPACE)
 }
 
 /// A fake MCP server at a permitted loopback origin, and the sessions that reach it.
@@ -706,7 +752,7 @@ async fn a_call_that_failed_after_the_server_got_it_is_not_sent_again() {
 			.contains("may have started")
 	);
 	assert_eq!(fixture.fake.count("tools/call"), 1);
-	let retryable =
+	let idempotent =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
 			async |outside| {
@@ -728,7 +774,16 @@ async fn a_call_that_failed_after_the_server_got_it_is_not_sent_again() {
 			},
 		))
 		.await;
-	assert!(matches!(retryable, Err(Error::ToolNotDelivered { .. })));
+	// Idempotency cannot turn a lost result into proof of non-delivery.
+	let receipt = idempotent.unwrap();
+	assert_eq!(receipt["error"]["status"], 500);
+	assert!(
+		receipt["error"]["message"]
+			.as_str()
+			.unwrap()
+			.contains("may have started")
+	);
+	assert_eq!(fixture.fake.count("tools/call"), 2);
 }
 
 #[tokio::test]
@@ -822,9 +877,9 @@ async fn the_servers_headers_accompany_every_request() {
 	}
 }
 
-fn pasted(value: &str, attach: aidash_capability::tenant_secret::Attach) -> CallSecret {
+fn pasted(value: &str, attach: aidash_capability::workspace_secret::Attach) -> CallSecret {
 	CallSecret::Value {
-		record: aidash_application::tenant_secrets::SecretRecord {
+		record: aidash_application::workspace_secrets::SecretRecord {
 			id: Uuid::new_v4(),
 			version: "1".into(),
 			host: "127.0.0.1".into(),
@@ -836,23 +891,23 @@ fn pasted(value: &str, attach: aidash_capability::tenant_secret::Attach) -> Call
 
 #[rstest::rstest]
 #[case::authorization_carries_bearer(
-	aidash_capability::tenant_secret::Attach::Bearer,
+	aidash_capability::workspace_secret::Attach::Bearer,
 	"authorization",
 	"Bearer s3cret"
 )]
 #[case::another_header_carries_the_raw_value(
-	aidash_capability::tenant_secret::Attach::Header { name: "X-Api-Key".into() },
+	aidash_capability::workspace_secret::Attach::Header { name: "X-Api-Key".into() },
 	"x-api-key",
 	"s3cret"
 )]
 #[case::raw_authorization(
-	aidash_capability::tenant_secret::Attach::Header { name: "Authorization".into() },
+	aidash_capability::workspace_secret::Attach::Header { name: "Authorization".into() },
 	"authorization",
 	"s3cret"
 )]
 #[tokio::test]
 async fn a_pasted_secret_accompanies_every_request_in_its_header(
-	#[case] attach: aidash_capability::tenant_secret::Attach,
+	#[case] attach: aidash_capability::workspace_secret::Attach,
 	#[case] header: &str,
 	#[case] value: &str,
 ) {
@@ -909,9 +964,9 @@ async fn a_pasted_secret_accompanies_every_request_in_its_header(
 }
 
 #[tokio::test]
-async fn a_session_opened_with_one_secret_version_is_not_reused_with_another() {
+async fn a_session_requires_the_same_secret_version_and_attachment() {
 	let fixture = Fixture::start().await;
-	let first = pasted("first", aidash_capability::tenant_secret::Attach::Bearer);
+	let first = pasted("first", aidash_capability::workspace_secret::Attach::Bearer);
 	let CallSecret::Value { record, .. } = &first else {
 		unreachable!()
 	};
@@ -920,10 +975,17 @@ async fn a_session_opened_with_one_secret_version_is_not_reused_with_another() {
 	let rotated = CallSecret::Value {
 		record: rotated_record,
 		value: secrecy::SecretString::from("second".to_owned()),
-		attach: aidash_capability::tenant_secret::Attach::Bearer,
+		attach: aidash_capability::workspace_secret::Attach::Bearer,
 	};
 
-	for secret in [&first, &rotated] {
+	let changed_header = CallSecret::Value {
+		record: record.clone(),
+		value: secrecy::SecretString::from("first".to_owned()),
+		attach: aidash_capability::workspace_secret::Attach::Header {
+			name: "X-Api-Key".into(),
+		},
+	};
+	for secret in [&first, &changed_header, &rotated] {
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
 			async |outside| {
@@ -945,8 +1007,14 @@ async fn a_session_opened_with_one_secret_version_is_not_reused_with_another() {
 
 	let seen = fixture.fake.seen.lock().unwrap();
 	let last = seen.last().unwrap();
+	assert!(seen.iter().any(|request| {
+		request
+			.headers
+			.get("x-api-key")
+			.is_some_and(|value| value == "first")
+	}));
 	assert_eq!(last.headers["authorization"], "Bearer second");
-	assert_eq!(fixture.fake.issued.load(SeqCst), 2);
+	assert_eq!(fixture.fake.issued.load(SeqCst), 3);
 }
 
 /// The Credential Broker's route for one call: every request goes to `base` with `token`.
@@ -956,9 +1024,13 @@ struct StubRoute {
 }
 
 #[async_trait::async_trait]
-impl aidash_application::tenant_secrets::SecretRouteSource for StubRoute {
-	async fn route(&self) -> Result<aidash_application::tenant_secrets::SecretRoute> {
-		Ok(aidash_application::tenant_secrets::SecretRoute {
+impl aidash_application::workspace_secrets::SecretRouteSource for StubRoute {
+	fn tenant_id(&self) -> TenantId {
+		TENANT
+	}
+	async fn route(&self) -> Result<aidash_application::workspace_secrets::SecretRoute> {
+		Ok(aidash_application::workspace_secrets::SecretRoute {
+			tenant_id: self.tenant_id(),
 			base: self.base.clone(),
 			token: secrecy::SecretString::from(self.token.to_owned()),
 		})
@@ -972,50 +1044,54 @@ async fn a_brokered_secret_sends_every_request_to_the_broker_with_its_token_and_
 	let broker = fixture.config.url.clone();
 	let sessions = sessions(&[], IDLE_LIMIT);
 	let config = remote("https://docs.example.com", &[]);
-	let secret = CallSecret::Brokered {
-		record: aidash_application::tenant_secrets::SecretRecord {
-			id: Uuid::new_v4(),
-			version: "1".into(),
-			host: "docs.example.com".into(),
-		},
-		source: Arc::new(StubRoute {
-			base: broker,
-			token: "capability-token",
-		}),
-		rest: String::new(),
+	let record = aidash_application::workspace_secrets::SecretRecord {
+		id: Uuid::new_v4(),
+		version: "1".into(),
+		host: "docs.example.com".into(),
 	};
-
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
+	aidash_application::OutsideTx::test_root(async |outside| {
+		let other = sessions.scoped(TenantId::new(Uuid::from_u128(2)), WORKSPACE);
+		let server = server("demo");
+		for token in ["capability-token", "another-call"] {
+			let secret = CallSecret::Brokered {
+				record: record.clone(),
+				source: Arc::new(StubRoute {
+					base: broker.clone(),
+					token,
+				}),
+				rest: String::new(),
+			};
+			let before = fixture.fake.seen.lock().unwrap().len();
+			assert!(matches!(
+				other
+					.list(outside, fixture.run, &server, &config, Some(&secret))
+					.await,
+				Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+			));
+			assert_eq!(fixture.fake.seen.lock().unwrap().len(), before);
 			sessions
-				.list(
-					outside,
-					Uuid::new_v4(),
-					&server("demo"),
-					&config,
-					Some(&secret),
-				)
+				.list(outside, fixture.run, &server, &config, Some(&secret))
 				.await
-		},
-	))
-	.await
-	.unwrap();
-
-	let seen = fixture.fake.seen.lock().unwrap();
-	assert!(!seen.is_empty());
-	for seen in seen.iter() {
-		assert_eq!(
-			seen.headers["x-aidash-secret-call"], "capability-token",
-			"{}",
-			seen.method
-		);
-		assert!(
-			!seen.headers.contains_key("authorization"),
-			"{}",
-			seen.method
-		);
-	}
+				.unwrap();
+			let seen = fixture.fake.seen.lock().unwrap();
+			assert!(seen.len() > before);
+			for request in &seen[before..] {
+				assert_eq!(
+					request.headers["x-aidash-secret-call"], token,
+					"{}",
+					request.method
+				);
+				assert!(
+					!request.headers.contains_key("authorization"),
+					"{}",
+					request.method
+				);
+			}
+		}
+		sessions.close(outside, fixture.run).await;
+	})
+	.await;
+	assert_eq!(fixture.fake.count("initialize"), 2);
 }
 
 #[rstest::rstest]
@@ -1027,7 +1103,7 @@ async fn a_server_that_refuses_a_pasted_secret_answers_secret_rejected_not_a_con
 ) {
 	let fixture = Fixture::start().await;
 	fixture.fake.set_mode(Mode::RejectCredential { scope });
-	let secret = pasted("wrong", aidash_capability::tenant_secret::Attach::Bearer);
+	let secret = pasted("wrong", aidash_capability::workspace_secret::Attach::Bearer);
 
 	let listed =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -1113,7 +1189,7 @@ async fn a_secret_that_cannot_be_a_header_value_is_refused_before_any_request() 
 	let fixture = Fixture::start().await;
 	let secret = pasted(
 		"line\nbreak",
-		aidash_capability::tenant_secret::Attach::Header {
+		aidash_capability::workspace_secret::Attach::Header {
 			name: "X-Api-Key".into(),
 		},
 	);
@@ -1181,7 +1257,7 @@ async fn an_origin_the_deployment_did_not_permit_is_refused_before_any_connectio
 	assert!(matches!(
 		listed,
 		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied
+			aidash_domain::ForbiddenReason::NotGranted
 		))
 	));
 	assert_eq!(called.unwrap()["error"]["kind"], "outbound_policy");
@@ -1206,10 +1282,8 @@ async fn a_server_that_rejects_initialization_is_reported_as_initialize_failed()
 			failure(listed.unwrap_err()),
 			Some(ListFailure::InitializeFailed)
 		);
-		match mode {
-			Mode::BreakInitialize => assert_eq!(called.unwrap()["error"]["status"], 500),
-			_ => assert!(matches!(called, Err(Error::ToolNotDelivered { .. }))),
-		}
+		assert!(matches!(called, Err(Error::ToolNotDelivered { .. })));
+		assert_eq!(fixture.fake.count("tools/call"), 0);
 	}
 }
 
@@ -1308,7 +1382,7 @@ async fn a_session_idle_for_too_long_is_closed_and_opened_again() {
 }
 
 #[tokio::test]
-async fn memory_shortage_refuses_only_new_sessions_for_an_over_share_tenant() {
+async fn memory_shortage_refuses_only_new_sessions_for_an_over_share_workspace() {
 	use std::sync::atomic::{AtomicBool, Ordering};
 	struct Pressure(AtomicBool);
 	impl McpMemoryShortage for Pressure {
@@ -1322,7 +1396,9 @@ async fn memory_shortage_refuses_only_new_sessions_for_an_over_share_tenant() {
 		.sessions
 		.clone()
 		.with_memory_shortage(pressure.clone());
-	let light = fixture.sessions.scoped("light");
+	let light = fixture
+		.sessions
+		.scoped(TENANT, WorkspaceId::new(Uuid::from_u128(2)));
 	let identity = server("demo");
 	for run in [fixture.run, Uuid::new_v4(), Uuid::new_v4()] {
 		fixture.list_for(run).await.unwrap();
@@ -1638,4 +1714,55 @@ fn changed_capability(result: &aidash_application::Result<Value>, name: &str) ->
 				Some(OutsideRefusal::CapabilityChanged { tool }) if tool == name
 			)
 	)
+}
+
+mod refusals;
+mod trial;
+
+#[tokio::test]
+async fn a_close_from_an_old_generation_cannot_cancel_its_successor_or_another_workspace() {
+	use aidash_domain::{ExecutionGeneration, RunAuthority};
+
+	let fixture = Fixture::start().await;
+	let original = RunAuthority {
+		workspace_id: Uuid::new_v4().into(),
+		task_id: Uuid::new_v4().into(),
+		run_id: fixture.run.into(),
+		generation: ExecutionGeneration::FIRST.next().unwrap(),
+	};
+	let previous = fixture.sessions.bind(TENANT, original);
+	let current = fixture.sessions.bind(
+		TENANT,
+		RunAuthority {
+			generation: original.generation.next().unwrap(),
+			..original
+		},
+	);
+	let other = fixture.sessions.bind(
+		TENANT,
+		RunAuthority {
+			workspace_id: Uuid::new_v4().into(),
+			..original
+		},
+	);
+	aidash_application::OutsideTx::test_root(async |outside| {
+		let identity = server("demo");
+		for view in [&previous, &current, &other] {
+			view.list(outside, fixture.run, &identity, &fixture.config, None)
+				.await
+				.unwrap();
+		}
+		assert_eq!(fixture.fake.count("initialize"), 3);
+		previous.close(outside, fixture.run).await;
+		assert_eq!(fixture.fake.deleted(), ["s1"]);
+		for view in [&current, &other] {
+			view.list(outside, fixture.run, &identity, &fixture.config, None)
+				.await
+				.unwrap();
+			view.close(outside, fixture.run).await;
+		}
+		assert_eq!(fixture.fake.count("initialize"), 3);
+		assert_eq!(fixture.fake.deleted(), ["s1", "s2", "s3"]);
+	})
+	.await;
 }

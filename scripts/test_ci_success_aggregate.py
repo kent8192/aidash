@@ -25,11 +25,8 @@ _SCOPE_SPEC.loader.exec_module(ci_scope)
 
 # Tests of local rigs and one-off tools. No workflow runs them; add new test files to ci.yml instead.
 LOCAL_ONLY_TESTS = {
-    "test_administrator_fixture.py",
-    "test_capability_exposure.py",
     "test_compose_workloads.py",
     "test_context_recovery_optimizer.py",
-    "test_home_ledger_drill.py",
     "test_migration_schema_test.py",
     "test_provider_tools_schema.py",
     "test_repair_build.py",
@@ -128,6 +125,13 @@ class WorkflowInvariantsTests(unittest.TestCase):
         success_needs = [item.strip() for item in needs_block.split(",") if item.strip()]
         expected = ["scope", "desktop", *ci_scope.ALL_FULL_JOBS]
         self.assertEqual(set(success_needs), set(expected))
+
+    def test_full_scope_partitions_have_matching_builds_and_archives(self):
+        scope = ci_scope.compute_scope(event_name="workflow_call", ref="refs/heads/develop/0.1.0")
+        selected = [name for group in json.loads(scope["rust_groups"]) for name in group["partitions"]]
+        group = (WORKFLOWS / "rust-group.yml").read_text()
+        # The shared action builds, names and uploads the archive of the partition it is given.
+        self.assertCountEqual(re.findall(r"^          partition: ([a-z-]+)$", group, re.MULTILINE), selected)
 
     def test_pr_workflows_schedule_base_edits_and_isolate_metadata_edits(self):
         for name, active_prefix, noop_prefix in (

@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod alias;
+pub mod check;
+pub mod data;
 mod expand;
 #[cfg(test)]
 pub(crate) mod fixtures;
@@ -15,12 +17,16 @@ mod manifest;
 mod mcp;
 mod paths;
 mod reference;
+mod saved;
 mod settings;
-mod skills;
+pub(crate) mod skills;
+mod source;
 pub mod stdio_session;
 mod tools;
 
 pub use alias::model_alias;
+pub use check::CheckReport;
+pub use data::{PluginData, PluginUse};
 pub use expand::expand;
 pub use manifest::{Author, Manifest, PluginName};
 pub use mcp::{
@@ -28,13 +34,15 @@ pub use mcp::{
 	secret_header_valid,
 };
 pub use paths::tree_digest;
-pub use reference::{AgentPluginRef, MAX_SOURCE_BYTES, MarketplaceSource, PinnedAgentPlugin};
+pub use reference::{AgentPluginRef, PinnedAgentPlugin};
+pub use saved::{PluginRefusal, TenantPlugin, require_enabled};
 pub(crate) use settings::validate as validate_settings;
 pub use settings::{
 	MAX_TOOL_NAME, PluginSettings, ReadOnlyTool, SECRET_HEADER, SecretForm, ServerSecret,
 	ServerSettings, server_secrets,
 };
 pub use skills::PluginSkill;
+pub use source::{MAX_SOURCE_BYTES, PluginSource, PromotedArtifact};
 pub use tools::{
 	ConnectionCause, ListedTool, Listing, PinnedServer, PinnedTool, PluginFinding, PluginTools,
 	STDIO_UNAVAILABLE, Skipped, pin, schema_digest,
@@ -94,7 +102,7 @@ impl Finding {
 	}
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Component {
 	Manifest,
@@ -132,8 +140,6 @@ pub enum Reason {
 	/// The Agent's allowlist names a tool the server did not list.
 	ToolNotListed,
 	ToolInvalid,
-	/// A historical finding from before tool count limits were removed.
-	ToolLimit,
 	/// The tool's alias is one the Run's Bindings or the reserved names already use.
 	ReservedAlias,
 	/// An earlier plugin tool of the Run has the tool's alias.

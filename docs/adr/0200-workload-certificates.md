@@ -33,7 +33,7 @@ For a seal, the controller closes admission and creates one observation Job. Tha
 
 The ordinary server starts its issuer before checking the database. It checks the schema every five seconds while PostgreSQL is unreachable or the ledger differs. The application remains unready during this phase.
 
-GKE keeps writers at zero through migration. A bounded Job runs the server image as the server ServiceAccount with `serve --issuer-only`. It serves enrolment without opening a database or broker connection. PostgreSQL, NATS and the Runner can enrol before migration. The migration Job self-issues from the root. Once the ordinary server is ready, the controller removes the bootstrap Job. The two replicas can overlap because each issuing key chains to the same root. The bootstrap Job is excluded from writer and activity counts and expires after one hour.
+GKE keeps writers at zero through migration. A bounded Job runs the server image as the server ServiceAccount with `issuer-only`. It serves enrolment without opening a database or broker connection. PostgreSQL, NATS and the Runner can enrol before migration. The migration Job self-issues from the root. Once the ordinary server is ready, the controller removes the bootstrap Job. The two replicas can overlap because each issuing key chains to the same root. The bootstrap Job is excluded from writer and activity counts and expires after one hour.
 
 ## Replacing the root
 

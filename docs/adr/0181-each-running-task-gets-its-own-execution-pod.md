@@ -2,9 +2,7 @@
 
 Amended by ADR 0195 (2026-12-09): a Space Base segment the Runner accepts counts as a Runner observation and extends the provisioning lease.
 
-Amended on 2026-12-29 (#2793): the server keeps the idle clock (ADR 0217). The Runner reports how long each Pod has run no command, and the server stops a Pod after 5 minutes, once its final checkpoint is saved ([ADR 0278](0278-ephemeral-task-layer-volumes-and-externalized-runner-journal.md)). A command, a time-limited Background process, a Live preview or a viewer keeps the Pod.
-
-Decided on 2026-12-02 for #1233 and #1239 (decisions 5–9 and 12). Amends [ADR 0111](0111-agents-work-in-a-shared-scratch-space-and-keep-only-what-they-register.md) and [ADR 0162](0162-each-node-has-a-shared-scratch-space.md).
+Decided on 2026-12-02 for #1233 and #1239 (decisions 5–9 and 12). Amends [ADR 0111](deprecated/0111-agents-work-in-a-shared-scratch-space-and-keep-only-what-they-register.md) and [ADR 0162](deprecated/0162-each-node-has-a-shared-scratch-space.md).
 
 A Scratch Space no longer has one Execution Pod. Each running Task gets its own gVisor Pod, 1 CPU and 2 GiB by default. The Space's capacity is the total for all of its Task Pods; beyond it, work queues. One Task's memory, process or disk runaway now ends in that Task's Pod.
 

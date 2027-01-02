@@ -1,15 +1,19 @@
 use super::*;
-use crate::{
-	ports::tools::ListFailure,
-	test_support::{
-		FakeSessions, Listed, http_tool, listed_tool, plugin_snapshot, plugin_snapshot_with,
-		stored_plugin, stored_plugin_with_servers,
+use crate::ports::tools::ListFailure;
+use aidash_domain::agent_plugin::{Component, ConnectionCause, Outcome, Reason};
+use aidash_domain::{
+	ExecutionGeneration,
+	agent_plugin::{AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, PluginSource},
+	registry::bindings::{
+		BINDING_SCHEMA, BindingOrigin, QualifiedRef, ResolvedBinding, ResolvedDefinition,
 	},
 };
-use aidash_domain::agent_plugin::{Component, ConnectionCause, Outcome, Reason};
 use serde_json::json;
 use std::time::Duration;
+use test_support::{FakeSessions, Listed, listed_tool};
 use tokio::time::Instant;
+
+const TENANT: TenantId = TenantId::new(Uuid::from_u128(1));
 
 fn servers(names: &[&str]) -> serde_json::Value {
 	names
@@ -24,7 +28,7 @@ fn servers(names: &[&str]) -> serde_json::Value {
 		.into()
 }
 
-fn plugin(name: &str, names: &[&str]) -> crate::ports::bindings::StoredAgentPlugin {
+fn plugin(name: &str, names: &[&str]) -> AgentPluginRef {
 	stored_plugin_with_servers(name, servers(names), &[])
 }
 
@@ -62,7 +66,17 @@ async fn pin_for_run(
 	let sessions: Arc<dyn PluginSessions> = sessions.clone();
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
-		async |outside| super::pin_for_run(outside, &sessions, run, snapshot).await,
+		async |outside| {
+			super::pin_for_run(
+				outside,
+				&sessions,
+				authority(snapshot, run),
+				snapshot,
+				TENANT,
+				&saved(snapshot),
+			)
+			.await
+		},
 	))
 	.await
 }
@@ -96,12 +110,7 @@ async fn an_invalid_listed_schema_is_excluded_from_the_runs_provider_tools() {
 	let pinned = pin_for_run(&sessions, Uuid::new_v4(), &snapshot)
 		.await
 		.unwrap();
-	let offered = crate::tools::agent_plugin::pinned_specifications(Some(&pinned));
-
-	assert_eq!(
-		offered.keys().map(String::as_str).collect::<Vec<_>>(),
-		["acme__docs__search"]
-	);
+	assert_eq!(aliases(&pinned), ["acme__docs__search"]);
 	assert_eq!(
 		findings(&pinned),
 		[(
@@ -149,11 +158,7 @@ async fn a_server_the_plugin_serves_over_stdio_is_not_listed() {
 #[case::initialize(Listed::Failed(ListFailure::InitializeFailed), "initialize_failed")]
 #[case::answer(Listed::Failed(ListFailure::InvalidResponse), "invalid_response")]
 #[case::invalid(Listed::Invalid, "invalid_response")]
-#[case::shared_secret_unavailable(Listed::SecretUnavailable(None), "secret_unavailable")]
-#[case::personal_secret_required(
-	Listed::SecretUnavailable(Some("docs-token")),
-	"secret_unavailable"
-)]
+#[case::shared_secret_unavailable(Listed::SecretUnavailable, "secret_unavailable")]
 #[case::secret_rejected(Listed::SecretRejected, "secret_rejected")]
 #[case::leaky(
 	Listed::Leaky("GET https://docs.example.com/mcp?token=hunter2 returned 500: <html>".into()),
@@ -181,7 +186,7 @@ async fn a_server_that_fails_is_left_out_with_a_typed_cause_and_nothing_else(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_server_that_never_answers_times_out_after_ten_seconds_and_the_others_still_pin() {
+async fn a_server_that_never_answers_times_out_after_fifteen_seconds_and_the_others_still_pin() {
 	let snapshot = plugin_snapshot(
 		vec![plugin("acme", &["docs", "slow", "wiki"])],
 		serde_json::Value::Null,
@@ -235,23 +240,20 @@ async fn all_remote_listings_start_concurrently() {
 
 #[tokio::test]
 async fn aliases_of_the_runs_bindings_are_taken() {
-	let colliding = http_tool(
-		crate::test_support::PLUGIN_NODE,
-		"taken",
-		"acme__docs__search",
-	);
-	let snapshot = plugin_snapshot_with(
-		vec![stored_plugin("acme", &[])],
-		serde_json::Value::Null,
-		vec![colliding],
-		|root| {
-			root.config["bindings"] = json!([crate::test_support::binding(
-				"tool",
-				crate::test_support::PLUGIN_NODE,
-				"taken"
-			)]);
-		},
-	);
+	let mut snapshot = plugin_snapshot(vec![stored_plugin("acme", &[])], serde_json::Value::Null);
+	let plugin = &snapshot.definitions[0];
+	snapshot.bindings.push(ResolvedBinding {
+		identity: plugin.identity.clone(),
+		definition: plugin.definition.clone(),
+		digest: plugin.digest.clone(),
+		origin: BindingOrigin::Explicit,
+		alias: Some("acme__docs__search".into()),
+		narrow: Default::default(),
+		installation: None,
+		provider_contract_digest: None,
+		provider_implementation: None,
+		excluded_reason: None,
+	});
 	let sessions = Arc::new(FakeSessions::default());
 	sessions.script(
 		"docs",
@@ -369,7 +371,16 @@ async fn consent_relists_only_the_missing_server_and_preserves_the_other_pins() 
 	let connected = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
 		async |outside| {
-			reconnect_for_run(outside, &dyn_sessions, run, &snapshot, &pinned, resource).await
+			reconnect_for_run(
+				outside,
+				&dyn_sessions,
+				authority(&snapshot, run),
+				&snapshot,
+				(TENANT, &saved(&snapshot)),
+				&pinned,
+				resource,
+			)
+			.await
 		},
 	))
 	.await
@@ -447,7 +458,7 @@ async fn an_attach_time_listing_returns_names_and_the_digests_the_run_start_pin_
 )]
 #[case::refused(Listed::Forbidden, "forbidden")]
 #[case::failed(Listed::Failed(ListFailure::Unreachable), "unreachable")]
-#[case::secret(Listed::SecretUnavailable(Some("docs-token")), "secret_unavailable")]
+#[case::secret(Listed::SecretUnavailable, "secret_unavailable")]
 #[case::rejected(Listed::SecretRejected, "secret_rejected")]
 #[tokio::test]
 async fn an_attach_time_listing_that_fails_says_why_and_lists_nothing(
@@ -479,11 +490,7 @@ async fn an_attach_time_listing_that_fails_says_why_and_lists_nothing(
 	"connection_required"
 )]
 #[case::shared_secret(
-	Error::Invalid(aidash_domain::tenant_secrets::UNAVAILABLE.into()),
-	"secret_unavailable"
-)]
-#[case::personal_secret(
-	crate::tenant_secrets::personal_required("docs-token"),
+	Error::Invalid(aidash_domain::workspace_secrets::UNAVAILABLE.into()),
 	"secret_unavailable"
 )]
 fn an_unresolved_credential_is_a_typed_reason(#[case] error: Error, #[case] reason: &str) {
@@ -495,23 +502,128 @@ fn an_unresolved_credential_is_a_typed_reason(#[case] error: Error, #[case] reas
 	);
 }
 
-#[test]
-fn agent_bindings_decodes_pre_0138_snapshot_with_retired_exposure_budgets() {
-	let mut snapshot = plugin_snapshot(vec![], serde_json::Value::Null);
-	let agent = snapshot
-		.definitions
-		.iter_mut()
-		.find(|d| d.identity == snapshot.agent)
-		.unwrap();
-	agent.definition.config["exposure"] = json!({
-		"version": "deferred@1",
-		"metadata_bytes": 4096,
-		"schema_bytes": 16384,
-		"skill_bytes": 32768
-	});
-	let bindings = agent_bindings(&snapshot).expect("stored pre-0138 snapshot must decode");
-	assert_eq!(
-		bindings.exposure_policy().unwrap(),
-		aidash_domain::exposure::ExposurePolicy::Deferred
-	);
+/// A plugin copy named `name` with a remote server, a skipped server and one Skill per
+/// `(directory, body)`.
+fn stored_plugin(name: &str, skills: &[(&str, &str)]) -> AgentPluginRef {
+	stored_plugin_with_servers(
+		name,
+		json!({
+			"docs": {"type": "streamable-http", "url": "https://docs.example.com/mcp"},
+			"legacy": {"type": "sse", "url": "https://legacy.example.com/sse"},
+		}),
+		skills,
+	)
+}
+
+/// A plugin copy named `name` whose `mcp.json` holds exactly `servers`.
+fn stored_plugin_with_servers(
+	name: &str,
+	servers: serde_json::Value,
+	skills: &[(&str, &str)],
+) -> AgentPluginRef {
+	let file = |path: String, content: String| PluginFile {
+		path,
+		bytes: content.into_bytes(),
+	};
+	let mut files = vec![
+		file(
+			"plugin.json".into(),
+			json!({"$schema": PLUGIN_SCHEMA, "name": name, "version": "1.0.0"}).to_string(),
+		),
+		file(
+			"mcp.json".into(),
+			json!({"$schema": MCP_SCHEMA, "mcpServers": servers}).to_string(),
+		),
+	];
+	for (directory, body) in skills {
+		files.push(file(
+			format!("skills/{directory}/SKILL.md"),
+			format!("---\nname: {directory}\ndescription: Does {directory}.\n---\n\n{body}\n"),
+		));
+	}
+	AgentPluginRef::of(
+		&agent_plugin::load(&files).unwrap(),
+		&PluginSource::Marketplace {
+			plugin_id: Uuid::new_v4(),
+			version: "1.0.0".into(),
+		},
+	)
+}
+
+fn plugin_snapshot(plugins: Vec<AgentPluginRef>, settings: serde_json::Value) -> BindingSnapshot {
+	let agent = QualifiedRef {
+		id: "acme".into(),
+		version: "1.0.0".into(),
+	};
+	let mut config = json!({"agent_plugins":plugins});
+	if !settings.is_null() {
+		config["agent_plugin_settings"] = settings;
+	}
+	let definition = serde_json::from_value(
+		json!({"id":"acme","version":"1.0.0","kind":"agent","name":{},"description":{},"config":config}),
+	)
+	.unwrap();
+	let root = ResolvedDefinition::new(agent.clone(), definition).unwrap();
+	BindingSnapshot {
+		workspace_id: Uuid::new_v4().into(),
+		schema_version: BINDING_SCHEMA,
+		agent,
+		bindings: vec![],
+		definitions: vec![root],
+		agent_plugins: vec![],
+	}
+}
+
+fn authority(snapshot: &BindingSnapshot, run: Uuid) -> RunAuthority {
+	RunAuthority {
+		workspace_id: snapshot.workspace_id,
+		run_id: run.into(),
+		task_id: Uuid::new_v4().into(),
+		generation: ExecutionGeneration::FIRST,
+	}
+}
+
+fn saved(snapshot: &BindingSnapshot) -> Vec<TenantPlugin> {
+	agent_bindings(snapshot)
+		.unwrap()
+		.agent_plugins
+		.into_iter()
+		.map(|package| TenantPlugin {
+			id: Uuid::new_v4().into(),
+			tenant_id: TENANT,
+			package,
+			saved_by: Some(Uuid::new_v4().into()),
+			enabled: true,
+			keeps_data: false,
+			last_check: None,
+			created_at: chrono::DateTime::UNIX_EPOCH,
+			updated_at: chrono::DateTime::UNIX_EPOCH,
+		})
+		.collect()
+}
+
+#[tokio::test]
+async fn a_snapshot_alone_never_enables_a_plugin() {
+	let snapshot = plugin_snapshot(vec![stored_plugin("acme", &[])], serde_json::Value::Null);
+	let sessions = Arc::new(FakeSessions::default());
+	let host: Arc<dyn PluginSessions> = sessions.clone();
+	let by = authority(&snapshot, Uuid::new_v4());
+	let mut plugins = saved(&snapshot);
+	plugins[0].enabled = false;
+	crate::OutsideTx::test_root(async |outside| {
+		assert!(
+			super::pin_for_run(outside, &host, by, &snapshot, TENANT, &plugins)
+				.await
+				.is_err()
+		);
+		plugins[0].enabled = true;
+		plugins[0].tenant_id = Uuid::new_v4().into();
+		assert!(
+			super::pin_for_run(outside, &host, by, &snapshot, TENANT, &plugins)
+				.await
+				.is_err()
+		);
+	})
+	.await;
+	assert!(sessions.listings().is_empty());
 }

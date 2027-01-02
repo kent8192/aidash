@@ -10,7 +10,6 @@ use crate::{
 	config::{Client, Config, Grpc},
 	service::{Authentication, digest, secret},
 };
-use aidash_application::{accounts::Service as Accounts, ports::accounts::Scope};
 use aidash_domain::accounts::*;
 use base64::{
 	Engine as _,
@@ -256,7 +255,7 @@ pub(super) async fn fixture(configure: impl FnOnce(&mut Authentication)) -> Fixt
 		database_url_file: owner_file,
 		schema: "aidash_auth".into(),
 		gcip_project: "fixture-project".into(),
-		gcip_tenants: vec!["shared".into()],
+		gcip_pools: vec!["shared".into()],
 		gcip_providers: BTreeMap::new(),
 		gcip_password_sign_up: false,
 		gcip_mfa_mandatory: vec![],
@@ -332,7 +331,7 @@ pub(super) async fn fixture(configure: impl FnOnce(&mut Authentication)) -> Fixt
 	let mut tx = auth.store.scope().await.unwrap();
 	tx.save_account(&account).await.unwrap();
 	tx.save_identity(&identity).await.unwrap();
-	Box::new(tx).commit().await.unwrap();
+	tx.commit().await.unwrap();
 	let sso = auth
 		.issue_session(identity.id, "sso", Utc::now())
 		.await
@@ -342,7 +341,7 @@ pub(super) async fn fixture(configure: impl FnOnce(&mut Authentication)) -> Fixt
 	tx.bind(format!("sso:{}", digest(&browser)), sso.id, "sso")
 		.await
 		.unwrap();
-	Box::new(tx).commit().await.unwrap();
+	tx.commit().await.unwrap();
 	let handler = crate::config::urls::handler(auth.clone());
 	#[cfg(feature = "browser-e2e")]
 	let handler = browser_e2e::BrowserUpstream(handler);
@@ -418,6 +417,85 @@ pub(super) async fn fixture(configure: impl FnOnce(&mut Authentication)) -> Fixt
 		tasks: vec![auth_task, marketplace_task],
 		_guards: vec![Box::new(_container), Box::new(temp)],
 	}
+}
+
+#[tokio::test]
+async fn account_links_consume_both_proofs_once_and_keep_the_original_source_on_unlink() {
+	let fixture = fixture(|_| {}).await;
+	let auth = &fixture.auth;
+	let account = fixture.account.id;
+	let source = fixture.identity.id;
+	let target = ExternalIdentity {
+		id: Uuid::new_v4(),
+		subject: "second-method".into(),
+		first_account: None,
+		linked: false,
+		..fixture.identity.clone()
+	};
+	let now = Utc::now();
+	let proof = |identity_id| FreshProof {
+		id: Uuid::new_v4(),
+		identity_id,
+		authenticated_at: now,
+		expires_at: now + chrono::Duration::minutes(5),
+	};
+	let expired = FreshProof {
+		authenticated_at: now - chrono::Duration::minutes(6),
+		expires_at: now - chrono::Duration::minutes(1),
+		..proof(target.id)
+	};
+	let first = proof(source);
+	let second = proof(target.id);
+	let other = proof(source);
+	let relink = proof(source);
+	let previous = proof(target.id);
+	let mut tx = auth.store.scope().await.unwrap();
+	tx.save_identity(&target).await.unwrap();
+	for item in [&first, &second, &expired, &other, &relink, &previous] {
+		tx.put_proof(item).await.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	assert!(matches!(
+		auth.link(account, first.id, expired.id).await,
+		Err(crate::Error::Account(AccountError::FreshProofRequired))
+	));
+	// Failure rolls back both consumptions, leaving the fresh proof available.
+	auth.link(account, first.id, second.id).await.unwrap();
+	for (a, b) in [(first.id, previous.id), (other.id, second.id)] {
+		assert!(matches!(
+			auth.link(account, a, b).await,
+			Err(crate::Error::Account(AccountError::FreshProofRequired))
+		));
+	}
+	let session = auth.issue_session(target.id, "cloud", now).await.unwrap();
+	assert!(matches!(
+		auth.unlink(account, source, other.id).await,
+		Err(crate::Error::Account(AccountError::LastLoginMethod))
+	));
+	auth.unlink(account, target.id, other.id).await.unwrap();
+	assert_eq!(
+		auth.check_session(session.id).await.unwrap().0,
+		Validity::Denied(Denial::SessionInvalid)
+	);
+	assert_eq!(
+		auth.check_origin(target.id, Some(account), Some(0), Some(0), false)
+			.await
+			.unwrap()
+			.0,
+		Validity::Active,
+		"unlinking a login method preserves durable work's original authority"
+	);
+	assert!(matches!(
+		auth.register(previous.id).await,
+		Err(crate::Error::Account(AccountError::AlreadyAssigned))
+	));
+	auth.link(account, relink.id, previous.id).await.unwrap();
+	assert_eq!(
+		auth.check_session(session.id).await.unwrap().0,
+		Validity::Denied(Denial::SessionInvalid),
+		"relinking cannot revive a revoked session"
+	);
 }
 
 #[tokio::test]
@@ -882,7 +960,7 @@ async fn oidc_issuer_and_marketplace_bff_preserve_real_session_and_refresh_bound
 	sibling.subject = "other-verified-upstream-subject".into();
 	let mut tx = auth.store.scope().await.unwrap();
 	tx.save_identity(&sibling).await.unwrap();
-	Box::new(tx).commit().await.unwrap();
+	tx.commit().await.unwrap();
 	let sibling_sso = auth
 		.issue_session(sibling.id, "sso", Utc::now())
 		.await
@@ -896,7 +974,7 @@ async fn oidc_issuer_and_marketplace_bff_preserve_real_session_and_refresh_bound
 	)
 	.await
 	.unwrap();
-	Box::new(tx).commit().await.unwrap();
+	tx.commit().await.unwrap();
 	let sibling_code = authorize(&client, &issuer, &callback, &sibling_browser, &secret()).await;
 	let sibling_tokens = exchange(&client, &issuer, &callback, &sibling_code).await;
 	let mut disabled = identity.clone();
@@ -906,7 +984,7 @@ async fn oidc_issuer_and_marketplace_bff_preserve_real_session_and_refresh_bound
 	tx.revoke_identity_sessions(identity.id, Utc::now())
 		.await
 		.unwrap();
-	Box::new(tx).commit().await.unwrap();
+	tx.commit().await.unwrap();
 	assert_eq!(
 		client
 			.get(format!("{marketplace_origin}/api/marketplace/library"))
@@ -927,8 +1005,7 @@ async fn oidc_issuer_and_marketplace_bff_preserve_real_session_and_refresh_bound
 
 	// A completed common Account stop blocks both products; restoration does not
 	// revive previously issued sessions or substitute another source identity.
-	Accounts::new(auth.store.clone())
-		.suspend(Administrator::Authentication, account.id, Utc::now())
+	auth.suspend(Administrator::Authentication, account.id)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -946,8 +1023,7 @@ async fn oidc_issuer_and_marketplace_bff_preserve_real_session_and_refresh_bound
 			.status(),
 		401
 	);
-	Accounts::new(auth.store.clone())
-		.restore(Administrator::Authentication, account.id, false)
+	auth.restore(Administrator::Authentication, account.id, false)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -997,16 +1073,17 @@ async fn oidc_issuer_and_marketplace_bff_preserve_real_session_and_refresh_bound
 	expired_browser.absolute_expires_at = Utc::now() - chrono::Duration::seconds(1);
 	let mut tx = auth.store.scope().await.unwrap();
 	tx.save_session(&expired_browser).await.unwrap();
-	Box::new(tx).commit().await.unwrap();
+	tx.commit().await.unwrap();
+	assert!(matches!(
+		auth.logout_all_authenticated(expired_browser.id).await,
+		Err(crate::Error::Account(AccountError::InvalidAuthentication))
+	));
 	assert_eq!(
 		auth.check_session(desktop.id).await.unwrap().0,
 		Validity::Active,
 		"browser expiry must not shorten the Desktop contract"
 	);
-	Accounts::new(auth.store.clone())
-		.logout(cloud_browser.id, Utc::now())
-		.await
-		.unwrap();
+	auth.logout(cloud_browser.id).await.unwrap();
 	assert_eq!(
 		auth.check_session(desktop.id).await.unwrap().0,
 		Validity::Active,
@@ -1032,10 +1109,7 @@ async fn oidc_issuer_and_marketplace_bff_preserve_real_session_and_refresh_bound
 			.is_err(),
 		"only an SSO browser session can be continued into a product session"
 	);
-	Accounts::new(auth.store.clone())
-		.logout_all_authenticated(current.id, Utc::now())
-		.await
-		.unwrap();
+	auth.logout_all_authenticated(current.id).await.unwrap();
 	assert_ne!(
 		auth.check_session(desktop.id).await.unwrap().0,
 		Validity::Active,

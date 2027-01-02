@@ -2,8 +2,9 @@
 //! once, when the version is registered (#1657 d5). Nothing is installed or
 //! executed here: the pin decides which bytes are accepted.
 use crate::{Error, Result, keyless, response};
-use aidash_application::ports::registry::{ScriptPackage, ScriptPackages};
+use aidash_application::script_tools::{ScriptPackage, ScriptPackages};
 use aidash_application::upstream::Service;
+use aidash_domain::package_download::{Artifact, Ecosystem, Verification};
 use aidash_domain::tool::script::ScriptDependency;
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -77,6 +78,8 @@ struct NpmVersion {
 #[derive(Deserialize)]
 struct NpmDist {
 	tarball: String,
+	#[serde(default)]
+	integrity: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -266,5 +269,119 @@ fn verify(dependency: &ScriptDependency, bytes: &[u8]) -> Result<()> {
 		Ok(())
 	} else {
 		Err(refused(dependency, "must pin a digest"))
+	}
+}
+
+/// Precomputed streaming digests of a downloaded package artifact (O(1) memory).
+#[derive(Clone, Debug)]
+pub(crate) struct ArtifactDigests {
+	pub sha256_hex: String,
+	pub sha256_b64: String,
+	pub sha384_b64: String,
+	pub sha512_b64: String,
+}
+
+impl ArtifactDigests {
+	pub(crate) fn matches_sri(&self, integrity: &str) -> bool {
+		let Some((algorithm, expected)) = integrity.trim().split_once('-') else {
+			return false;
+		};
+		match algorithm {
+			"sha256" => self.sha256_b64 == expected,
+			"sha384" => self.sha384_b64 == expected,
+			"sha512" => self.sha512_b64 == expected,
+			_ => false,
+		}
+	}
+}
+
+/// Verify an npm or PyPI artifact's streaming digests against the origin registry's own
+/// HTTPS metadata (ADR 0295 EG12). Any mismatch, missing metadata, or registry error
+/// returns [`Verification::Unverifiable`] so unverified bytes are never shared.
+pub(crate) async fn registry_integrity(
+	client: &Client,
+	artifact: &Artifact,
+	download_url: &Url,
+	digests: &ArtifactDigests,
+) -> Verification {
+	let Some(version) = artifact.version.as_deref() else {
+		return Verification::Unverifiable;
+	};
+	let registries = Registries::official();
+	match artifact.ecosystem {
+		Ecosystem::Npm => {
+			if !download_url
+				.host_str()
+				.is_some_and(|h| h.eq_ignore_ascii_case("registry.npmjs.org"))
+			{
+				return Verification::Unverifiable;
+			}
+			let Ok(url) = at(&registries.npm, &[artifact.name.as_str(), version]) else {
+				return Verification::Unverifiable;
+			};
+			let Ok(reply) = client.get(url).send().await else {
+				return Verification::Unverifiable;
+			};
+			if reply.status() != StatusCode::OK {
+				return Verification::Unverifiable;
+			}
+			let Ok(bytes) = response::bytes(reply, MAX_METADATA_BYTES).await else {
+				return Verification::Unverifiable;
+			};
+			let Ok(meta) = serde_json::from_slice::<NpmVersion>(&bytes) else {
+				return Verification::Unverifiable;
+			};
+			if let Some(integrity) = meta.dist.integrity
+				&& digests.matches_sri(&integrity)
+			{
+				return Verification::verified("npm_registry", integrity);
+			}
+			Verification::Unverifiable
+		}
+		Ecosystem::Pypi => {
+			if !download_url
+				.host_str()
+				.is_some_and(|h| h.eq_ignore_ascii_case("files.pythonhosted.org"))
+			{
+				return Verification::Unverifiable;
+			}
+			let Ok(url) = at(
+				&registries.pypi,
+				&["pypi", artifact.name.as_str(), version, "json"],
+			) else {
+				return Verification::Unverifiable;
+			};
+			let Ok(reply) = client.get(url).send().await else {
+				return Verification::Unverifiable;
+			};
+			if reply.status() != StatusCode::OK {
+				return Verification::Unverifiable;
+			}
+			let Ok(bytes) = response::bytes(reply, MAX_METADATA_BYTES).await else {
+				return Verification::Unverifiable;
+			};
+			let Ok(release) = serde_json::from_slice::<PypiRelease>(&bytes) else {
+				return Verification::Unverifiable;
+			};
+			let expected_path = download_url.path();
+			let matched = release.urls.into_iter().find(|file| {
+				Url::parse(&file.url).ok().is_some_and(|u| {
+					u.origin() == registries.pypi_files.origin() && u.path() == expected_path
+				})
+			});
+			if let Some(file) = matched
+				&& file
+					.digests
+					.sha256
+					.eq_ignore_ascii_case(&digests.sha256_hex)
+			{
+				return Verification::verified(
+					"pypi_json",
+					format!("sha256:{}", file.digests.sha256.to_ascii_lowercase()),
+				);
+			}
+			Verification::Unverifiable
+		}
+		Ecosystem::Deb | Ecosystem::File => Verification::Unverifiable,
 	}
 }

@@ -29,16 +29,18 @@ import {
   type UserCredential,
 } from "firebase/auth";
 import {
+  EMAIL_UNVERIFIED,
   ENROLLMENT_REQUIRED,
   SECOND_FACTOR_REQUIRED,
   SECOND_FACTOR_UNSUPPORTED,
-} from "./gcip-second-factor";
+} from "./gcip-errors";
 
 export type GcipClientConfig = {
   project_id: string;
   api_key: string;
   auth_domain: string;
-  tenant_id: string;
+  /** The pool that signs this person in. Firebase calls it a tenant. */
+  pool_id: string;
   providers: string[];
   password_sign_up: boolean;
   /** A hint only: GCIP enforces the MFA Requirement, Aidash never reads its claims. */
@@ -65,6 +67,10 @@ export interface GcipClient {
   redirect(id: string, loginHint?: string): Promise<never>;
   /** Null without network I/O unless this tab started a redirect. */
   redirectResult(): Promise<string | null>;
+  /**
+   * Also rejects with EMAIL_UNVERIFIED, because the server refuses the token of
+   * a password account whose address nobody confirmed.
+   */
   password(email: string, password: string): Promise<string>;
   /**
    * Answers a pending SECOND_FACTOR_REQUIRED challenge with a TOTP code. With
@@ -81,7 +87,7 @@ export interface GcipClient {
 }
 // Redirect sign-in resumes in a new page, so the app name must be stable.
 const APP_NAME = "aidash-gcip";
-function federatedProvider(id: string, loginHint?: string): AuthProvider {
+const federatedProvider = (id: string, loginHint?: string): AuthProvider => {
   const hint: Record<string, string> = loginHint
     ? { login_hint: loginHint }
     : {};
@@ -101,19 +107,19 @@ function federatedProvider(id: string, loginHint?: string): AuthProvider {
   )
     provider.setCustomParameters(hint);
   return provider;
-}
-function coded(code: string) {
+};
+const coded = (code: string) => {
   return Object.assign(new Error(code), { code });
-}
-function codeOf(error: unknown) {
+};
+const codeOf = (error: unknown) => {
   return typeof error === "object" && error !== null && "code" in error
     ? error.code
     : undefined;
-}
-export function createClient(
+};
+export const createClient = (
   config: GcipClientConfig,
   options: GcipClientOptions = {},
-): GcipClient {
+): GcipClient => {
   const app = initializeApp(
     {
       projectId: config.project_id,
@@ -123,14 +129,14 @@ export function createClient(
     APP_NAME,
   );
   const auth = initializeAuth(app, { persistence: inMemoryPersistence });
-  auth.tenantId = config.tenant_id;
+  auth.tenantId = config.pool_id;
   let closed = false;
   // The sign-in a second factor is still owed on; at most one is pending.
   let challenge: MultiFactorResolver | undefined;
   let enrolling: { user: User; secret?: TotpSecret } | undefined;
   const complete = async (user: User) => {
     // GCIP challenges every user who holds a factor, so a user with none is
-    // here only when the tenant is mandatory or settings asked to enroll.
+    // here only when the pool requires one or settings asked to enroll.
     if (
       multiFactor(user).enrolledFactors.length === 0 &&
       (config.mfa_mandatory || options.enroll)
@@ -173,7 +179,12 @@ export function createClient(
       return settle(getRedirectResult(auth, browserPopupRedirectResolver));
     },
     password(email: string, password: string) {
-      return settled(signInWithEmailAndPassword(auth, email, password));
+      return settled(
+        signInWithEmailAndPassword(auth, email, password).then((result) => {
+          if (!result.user.emailVerified) throw coded(EMAIL_UNVERIFIED);
+          return result;
+        }),
+      );
     },
     async resolveSecondFactor(code: string) {
       const hint = challenge?.hints.find(
@@ -255,4 +266,4 @@ export function createClient(
       }
     },
   };
-}
+};

@@ -11,7 +11,6 @@ use aes_gcm::{
 	Aes256Gcm, KeyInit, Nonce,
 	aead::{Aead, Payload},
 };
-use aidash_application::{accounts::Service as Accounts, ports::accounts::Scope};
 use aidash_domain::accounts::*;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -68,7 +67,7 @@ impl Http {
 				json!({"service":"aidash-auth-server"}),
 			));
 		}
-		request.set_trusted_proxies(reinhardt::http::TrustedProxies::new(
+		request.set_trusted_upstreams(reinhardt::http::TrustedUpstreams::new(
 			crate::config::settings::trusted_peer(
 				&self.auth.config.trusted_proxy_ips,
 				request.remote_addr,
@@ -84,7 +83,7 @@ impl Http {
 			"/oauth/introspect",
 			"/oauth/revoke",
 			"/login/context",
-			"/login/tenant",
+			"/login/pool",
 			"/login/verify",
 			"/login/choice",
 			"/account",
@@ -173,20 +172,17 @@ impl Http {
 				let flow = self.load_flow(&request, id, None).await?;
 				Ok(json_response(StatusCode::OK, self.context(id, &flow)))
 			}
-			(Method::POST, "/login/tenant") => {
-				let input: TenantInput = browser_json(&request, &self.auth)?;
+			(Method::POST, "/login/pool") => {
+				let input: PoolInput = browser_json(&request, &self.auth)?;
 				let mut flow = self
 					.load_flow(&request, input.flow, Some(&input.csrf))
 					.await?;
-				if !self.auth.config.gcip_tenants.contains(&input.tenant_id) {
+				if !self.auth.config.gcip_pools.contains(&input.pool_id) {
 					return Err(Error::Invalid);
 				}
-				flow.tenant = input.tenant_id;
+				flow.pool = input.pool_id;
 				flow.started_at = Utc::now();
-				let mut tx = self.auth.store.scope().await?;
-				tx.save_flow(input.flow, &browser_digest(&request, &self.auth)?, &flow)
-					.await?;
-				Box::new(tx).commit().await?;
+				self.save_flow(&request, input.flow, &flow).await?;
 				Ok(json_response(
 					StatusCode::OK,
 					self.context(input.flow, &flow),
@@ -271,7 +267,24 @@ impl Http {
 		} else {
 			"sign-in"
 		};
-		json!({"flow":id,"csrf":flow.csrf,"tenant_ids":self.auth.config.gcip_tenants,"selected_tenant_id":flow.tenant,"client_id":flow.client_id,"phase":phase,"relink_only":flow.account.is_some(),"providers":self.auth.config.gcip_providers.get(&flow.tenant).cloned().unwrap_or_else(||vec!["google.com".into(),"password".into()]),"password_sign_up":self.auth.config.gcip_password_sign_up,"mfa_mandatory":self.auth.config.gcip_mfa_mandatory.contains(&flow.tenant),"firebase":{"project_id":self.auth.config.gcip_project,"api_key":self.auth.config.gcip_browser_api_key,"auth_domain":self.auth.config.gcip_auth_domain}})
+		let config = &self.auth.config;
+		json!({
+			"flow": id,
+			"csrf": flow.csrf,
+			"pool_ids": config.gcip_pools,
+			"selected_pool_id": flow.pool,
+			"client_id": flow.client_id,
+			"phase": phase,
+			"relink_only": flow.account.is_some(),
+			"providers": config.providers(&flow.pool),
+			"password_sign_up": config.gcip_password_sign_up,
+			"mfa_mandatory": config.gcip_mfa_mandatory.contains(&flow.pool),
+			"firebase": {
+				"project_id": config.gcip_project,
+				"api_key": config.gcip_browser_api_key,
+				"auth_domain": config.gcip_auth_domain
+			}
+		})
 	}
 	async fn load_flow(&self, request: &Request, id: Uuid, csrf: Option<&str>) -> Result<Flow> {
 		let mut tx = self.auth.store.scope().await?;
@@ -280,6 +293,7 @@ impl Http {
 			.await?
 			.ok_or(Error::Unauthorized)?;
 		if flow.consumed
+			|| !self.auth.config.gcip_pools.contains(&flow.pool)
 			|| flow.expires_at <= Utc::now()
 			|| csrf.is_some_and(|csrf| !same_secret(csrf, &flow.csrf))
 		{
@@ -295,16 +309,9 @@ impl Http {
 		let (sign_in, provider) = self
 			.auth
 			.verifier
-			.verify(&input.id_token, &flow.tenant, flow.started_at)
+			.verify(&input.id_token, &flow.pool, flow.started_at)
 			.await?;
-		let allowed = self
-			.auth
-			.config
-			.gcip_providers
-			.get(&flow.tenant)
-			.cloned()
-			.unwrap_or_else(|| vec!["google.com".into(), "password".into()]);
-		if !allowed.contains(&provider) {
+		if !self.auth.config.providers(&flow.pool).contains(&provider) {
 			return Err(Error::Unauthorized);
 		}
 		let state = self
@@ -339,7 +346,7 @@ impl Http {
 			}
 			tx.revoke_identity_sessions(identity.id, Utc::now()).await?;
 			tx.save_identity(&identity).await?;
-			Box::new(tx).commit().await?;
+			tx.commit().await?;
 			return Err(Error::Unauthorized);
 		}
 		if identity.status == IdentityStatus::Disabled {
@@ -350,7 +357,7 @@ impl Http {
 		tx.observe_source(identity.id, state.valid_since).await?;
 		if aidash_domain::identity::dashboard::session_revoked(sign_in.auth_time, state.valid_since)
 		{
-			Box::new(tx).commit().await?;
+			tx.commit().await?;
 			return Err(Error::Unauthorized);
 		}
 		let proof = FreshProof {
@@ -361,15 +368,14 @@ impl Http {
 		};
 		tx.put_proof(&proof).await?;
 		tx.put_proof_profile(&proof, &sign_in).await?;
-		Box::new(tx).commit().await?;
+		tx.commit().await?;
 		if flow.purpose == "unlink" {
 			let account = flow.account.ok_or(Error::Unauthorized)?;
-			Accounts::new(self.auth.store.clone())
+			self.auth
 				.unlink(
 					account,
 					flow.unlink_identity.ok_or(Error::Invalid)?,
 					proof.id,
-					Utc::now(),
 				)
 				.await?;
 			flow.consumed = true;
@@ -381,12 +387,11 @@ impl Http {
 		}
 		if flow.purpose == "link" {
 			if let Some(current) = &flow.proof {
-				Accounts::new(self.auth.store.clone())
+				self.auth
 					.link(
 						flow.account.ok_or(Error::Unauthorized)?,
 						current.id,
 						proof.id,
-						Utc::now(),
 					)
 					.await?;
 				flow.consumed = true;
@@ -413,9 +418,7 @@ impl Http {
 				.first_account
 				.filter(|_| identity.linked)
 				.ok_or(Error::Unauthorized)?;
-			Accounts::new(self.auth.store.clone())
-				.link(account, proof.id, target.id, Utc::now())
-				.await?;
+			self.auth.link(account, proof.id, target.id).await?;
 			return self.finish_login(&request, input.flow, flow, target).await;
 		}
 		if identity.linked && identity.first_account.is_some() {
@@ -440,9 +443,7 @@ impl Http {
 		let proof = flow.proof.clone().ok_or(Error::Unauthorized)?;
 		match input.choice.as_str() {
 			"new" if flow.account.is_none() => {
-				Accounts::new(self.auth.store.clone())
-					.register(Uuid::new_v4(), proof.id, Utc::now())
-					.await?;
+				self.auth.register(proof.id).await?;
 				self.finish_login(&request, input.flow, flow, proof).await
 			}
 			"existing" => {
@@ -461,7 +462,7 @@ impl Http {
 		let mut tx = self.auth.store.scope().await?;
 		tx.save_flow(id, &browser_digest(request, &self.auth)?, flow)
 			.await?;
-		Box::new(tx).commit().await?;
+		tx.commit().await?;
 		Ok(())
 	}
 	async fn finish_login(
@@ -511,7 +512,7 @@ impl Http {
 		tx.bind(format!("sso:{}", digest(&browser)), sso.id, "sso")
 			.await?;
 		tx.save_flow(id, &digest(&browser), &flow).await?;
-		Box::new(tx).commit().await?;
+		tx.commit().await?;
 		Ok(json_response(
 			StatusCode::OK,
 			json!({"redirect_to":location}),
@@ -573,7 +574,7 @@ impl Http {
 			pending: String::new(),
 			client_id: "sso".into(),
 			csrf: secret(),
-			tenant: self.auth.config.gcip_tenants[0].clone(),
+			pool: self.auth.config.gcip_pools[0].clone(),
 			started_at: now,
 			expires_at: now + Duration::minutes(10),
 			proof: None,
@@ -604,13 +605,9 @@ impl Http {
 		self.account_csrf(&request, &input.csrf)?;
 		let (session, _) = self.sso(&request).await?;
 		if all {
-			Accounts::new(self.auth.store.clone())
-				.logout_all_authenticated(session.id, Utc::now())
-				.await?;
+			self.auth.logout_all_authenticated(session.id).await?;
 		} else {
-			Accounts::new(self.auth.store.clone())
-				.logout(session.id, Utc::now())
-				.await?;
+			self.auth.logout(session.id).await?;
 		}
 		let mut response = json_response(StatusCode::OK, json!({"completed":true}));
 		set_cookie(&mut response, "", self.auth.config.loopback_development, 0)?;
@@ -654,7 +651,7 @@ impl Http {
 				if let Some(refresh) = &response.refresh_token {
 					tx.bind(digest(refresh), session.id, "refresh").await?;
 				}
-				Box::new(tx).commit().await?;
+				tx.commit().await?;
 				Ok(json_response(
 					StatusCode::OK,
 					serde_json::to_value(response).map_err(|_| Error::Unavailable)?,
@@ -734,9 +731,7 @@ impl Http {
 				// A confirmed invalid/reused family never gets another browser
 				// session substituted. Scope the stop to this product/device.
 				if error == OidcError::InvalidGrant {
-					Accounts::new(self.auth.store.clone())
-						.logout(session, Utc::now())
-						.await?;
+					self.auth.logout(session).await?;
 				}
 				return Err(error.into());
 			}
@@ -750,7 +745,7 @@ impl Http {
 			tx.bind(digest(refresh), session, "refresh").await?;
 		}
 		tx.save_refresh_response(&token_digest, &cached).await?;
-		Box::new(tx).commit().await?;
+		tx.commit().await?;
 		lock.commit().await.map_err(crate::store::unavailable)?;
 		Ok(json_response(StatusCode::OK, wire))
 	}
@@ -856,9 +851,7 @@ impl Http {
 			&& session.client_id == client
 		{
 			drop(tx);
-			Accounts::new(self.auth.store.clone())
-				.logout(id, Utc::now())
-				.await?;
+			self.auth.logout(id).await?;
 		}
 		Ok(json_response(StatusCode::OK, json!({})))
 	}
@@ -934,7 +927,7 @@ impl OidcInteraction for Interaction {
 					let mut tx = self.0.store.scope().await?;
 					tx.copy_profile(sso.id, "session", &product).await?;
 					tx.bind(digest(&code), product.id, "code").await?;
-					Box::new(tx).commit().await?;
+					tx.commit().await?;
 					return redirect(&location);
 				}
 			}
@@ -958,7 +951,7 @@ impl OidcInteraction for Interaction {
 				pending: pending.id,
 				client_id: pending.request.client_id,
 				csrf: secret(),
-				tenant: self.0.config.gcip_tenants[0].clone(),
+				pool: self.0.config.gcip_pools[0].clone(),
 				started_at: now,
 				expires_at: now + Duration::minutes(10),
 				proof: None,
@@ -976,7 +969,7 @@ impl OidcInteraction for Interaction {
 				.clone();
 			let mut tx = self.0.store.scope().await?;
 			tx.save_flow(id, &digest(&browser), &flow).await?;
-			Box::new(tx).commit().await?;
+			tx.commit().await?;
 			redirect(&format!("/sign-in?flow={id}"))
 		}
 		.await;
@@ -1058,10 +1051,10 @@ impl CachedRefresh {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TenantInput {
+struct PoolInput {
 	flow: Uuid,
 	csrf: String,
-	tenant_id: String,
+	pool_id: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1256,17 +1249,12 @@ fn failure(error: Error) -> Response {
 	let temporary_database = matches!(
 		&error,
 		Error::Application(aidash_application::Error::TemporaryDatabase(_))
-			| Error::Accounts(aidash_application::accounts::Error::Store(
-				aidash_application::Error::TemporaryDatabase(_)
-			))
 	);
 	let (status, code) = match error {
-		Error::Accounts(aidash_application::accounts::Error::Rule(
-			aidash_domain::accounts::AccountError::LastLoginMethod,
-		)) => (StatusCode::CONFLICT, "last_login_method"),
-		Error::Accounts(aidash_application::accounts::Error::Rule(_)) => {
-			(StatusCode::FORBIDDEN, "access_denied")
+		Error::Account(AccountError::LastLoginMethod) => {
+			(StatusCode::CONFLICT, "last_login_method")
 		}
+		Error::Account(_) => (StatusCode::FORBIDDEN, "access_denied"),
 		Error::Application(aidash_application::Error::Unauthorized) => {
 			(StatusCode::UNAUTHORIZED, "invalid_token")
 		}
@@ -1322,14 +1310,6 @@ mod database_failure_tests {
 			aidash_application::Error::TemporaryDatabase(_)
 		));
 		let response = failure(Error::Application(timeout));
-		assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
-		assert_eq!(response.headers[header::RETRY_AFTER], "1");
-		let nested = aidash_application::Error::TemporaryDatabase(Box::new(std::io::Error::other(
-			"database unavailable",
-		)));
-		let response = failure(Error::Accounts(aidash_application::accounts::Error::Store(
-			nested,
-		)));
 		assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
 		assert_eq!(response.headers[header::RETRY_AFTER], "1");
 	}

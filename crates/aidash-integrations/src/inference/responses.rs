@@ -1,4 +1,5 @@
 //! Responses API transport for ChatGPT plans and OpenRouter Provider Credentials.
+//! OpenAI's own API reads its stream here as well (see [`super::direct`]).
 //!
 //! Plan usage requires `stream: true` and `store: false` and keeps no
 //! conversation state, so every request carries the whole projected context
@@ -9,9 +10,11 @@
 use super::{CacheSaltKeys, MAX_RESPONSE_BYTES, offer_text, safe_upstream_reason};
 use crate::{Error, Result};
 use aidash_application::ports::{InferenceProgressSink, ModelProvider};
-use aidash_application::provider_access::{Context, Inference, Operation, ProviderAccess, Source};
+use aidash_application::provider_access::{Context, ProviderAccess, Source};
 use aidash_application::upstream::Service;
-use aidash_domain::provider::responses::{self as input, TOOL_NAMESPACE};
+#[cfg(test)]
+use aidash_domain::provider::responses as input;
+use aidash_domain::provider::responses::TOOL_NAMESPACE;
 use aidash_domain::{
 	context::recovery::Failure as ContextFailure,
 	model::ModelConfig,
@@ -20,6 +23,7 @@ use aidash_domain::{
 		ContentPart, ModelRequest, ModelResponse, ToolCall,
 		progress::{InferenceProgress, MAX_PROGRESS_ITEM_BYTES},
 		usage::{ProviderCost, ReportedUsage},
+		wire::ResponsesRoute,
 	},
 };
 use async_trait::async_trait;
@@ -32,36 +36,16 @@ use std::sync::Arc;
 const STREAM_ENVELOPE_FACTOR: usize = 128;
 
 pub struct ResponsesProvider {
-	pub clients: crate::keyless::Clients,
-	pub config: ModelConfig,
-	pub access: Arc<dyn ProviderAccess>,
-	pub context: Context,
-	pub cache_salt: Option<CacheSaltKeys>,
+	pub(super) clients: crate::keyless::Clients,
+	pub(super) config: ModelConfig,
+	pub(super) access: Arc<dyn ProviderAccess>,
+	pub(super) context: Context,
+	pub(super) cache_salt: Option<CacheSaltKeys>,
 	/// Optional opener for streaming [`aidash_domain::media::MediaHandle`] parts (ADR 0246).
-	pub media_opener: Option<Arc<dyn aidash_application::ports::execution::media::MediaOpener>>,
+	pub(super) media_opener: Option<Arc<dyn super::MediaOpener>>,
 }
 
 impl ResponsesProvider {
-	fn call_context(
-		&self,
-		max_output_tokens: Option<u32>,
-		cache_breakpoints: bool,
-		extended_cache_ttl: bool,
-		provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
-	) -> Context {
-		let mut context = self.context.clone();
-		context.inference = Some(Inference {
-			provider_tools,
-			model: self.config.model_id.clone(),
-			operations: vec![Operation::Chat],
-			max_output_tokens,
-			cache_breakpoints,
-			extended_cache_ttl,
-			call: None,
-			hosts: vec![],
-		});
-		context
-	}
 	fn is_plan(&self) -> bool {
 		self.config.uses_plan_connection()
 	}
@@ -179,10 +163,11 @@ fn plan_unavailable() -> Error {
 }
 
 /// The model-visible Responses body is shared with request accounting. The
-/// adapter adds only route controls, model configuration, the Tenant salt and
+/// adapter adds only route controls, model configuration, the Workspace salt and
 /// the Run's Sticky-routing id, and moves the instructions to the front of
 /// `input` (see [`lead_with_instructions`]).
-pub(crate) fn request_body(
+#[cfg(test)]
+fn request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,
 	salt: Option<&str>,
@@ -232,7 +217,7 @@ pub(crate) fn request_body(
 /// From GPT-6.2 on, OpenAI appends top-level `instructions` after
 /// `input`, beyond every cache breakpoint, and bills them uncached on every
 /// request (OpenAI prompt caching guide). Left there, every request re-sent
-/// the whole instruction block at full price, and the Tenant Cache Salt no
+/// the whole instruction block at full price, and the Workspace Cache Salt no
 /// longer started the cached prefix (ADR 0016). As the first item they are
 /// part of every request's reusable prefix. Earlier models render
 /// `instructions` before `input` anyway, so for them only the message
@@ -275,7 +260,8 @@ pub(super) fn drop_unreplayable_reasoning(body: &mut Value) {
 /// sends conversation state or a previous response ID. A Run's opaque
 /// `session_id` keeps it on one provider, as on chat. Streaming
 /// is added by the caller only when the model streams.
-pub(super) fn openrouter_request_body(
+#[cfg(test)]
+fn openrouter_request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,
 	salt: Option<&str>,
@@ -335,9 +321,10 @@ impl ModelProvider for ResponsesProvider {
 		let until = retry.deadline().unwrap_or_else(|| now + timeout);
 		let deadline = until.saturating_duration_since(now);
 		if deadline.is_zero() {
-			return Err(Error::InferenceStalled);
+			return Err(Error::InferenceStalled.before_provider_dispatch());
 		}
 		let stall = self.config.stream_stall_timeout()?;
+		let dispatch = super::Dispatch::default();
 		outside
 			.deadline(deadline)
 			.run(async {
@@ -368,10 +355,18 @@ impl ModelProvider for ResponsesProvider {
 						&self.context,
 						&request.provider_tools,
 					)?;
-					self.infer_plan(outside, &mut request, progress, until, stall, retry)
-						.await
+					self.infer_plan(
+						outside,
+						&mut request,
+						progress,
+						&dispatch,
+						until,
+						stall,
+						retry,
+					)
+					.await
 				} else {
-					self.infer_openrouter(outside, &request, progress, deadline, stall)
+					self.infer_openrouter(outside, &request, progress, &dispatch, deadline, stall)
 						.await
 				}
 			})
@@ -382,18 +377,21 @@ impl ModelProvider for ResponsesProvider {
 					"call model provider",
 					"model inference timed out",
 				)
-			})?
-			.map_err(|error| super::name_input_too_large(error, &self.config))
+			})
+			.flatten()
+			.map_err(|error| dispatch.mark(super::name_input_too_large(error, &self.config)))
 	}
 }
 
 impl ResponsesProvider {
 	/// OpenAI's plan Responses API, with the Plan Connection refresh rules.
+	#[allow(clippy::too_many_arguments)]
 	async fn infer_plan(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		request: &mut ModelRequest,
 		progress: &dyn InferenceProgressSink,
+		dispatch: &super::Dispatch,
 		until: std::time::Instant,
 		stall: std::time::Duration,
 		retry: &mut aidash_application::model_calls::PlanRetry,
@@ -421,7 +419,7 @@ impl ResponsesProvider {
 				)));
 			}
 		}
-		let salt = salt_line(self, request)?;
+		let salt = salt_line(self.cache_salt.as_ref(), request)?;
 		// Plan usage keeps a Run's requests on the machine that holds its cache
 		// only when each one names the Run in a `session-id` header. A body
 		// `prompt_cache_key` alone changed nothing in the #1188 measurements;
@@ -429,69 +427,45 @@ impl ResponsesProvider {
 		// 1,024 tokens on 21 of 23 calls instead of none. The value is the
 		// opaque Sticky-routing id (ADR 0115).
 		let session = super::routing_session(self.cache_salt.as_ref(), request)?;
-		let controls_envelope = responses_controls_envelope(
-			&self.config,
-			request,
-			&request.provider_tools,
-			true,
-			None,
-			true,
-		);
-		let replayed = super::closing_replay_opt(
-			&self.config,
-			aidash_domain::model::WireApi::Responses,
-			&controls_envelope,
-			session.clone(),
-			progress,
-		)?;
-		let effective_session = replayed
-			.as_ref()
-			.map(|(_, s)| s.clone())
-			.unwrap_or_else(|| session.clone());
-		let context = self.call_context(
-			request.max_output_tokens,
-			false,
-			false,
-			request.provider_tools.clone(),
-		);
+		let context = crate::data_protection::context(
+			outside,
+			self.access.as_ref(),
+			&super::call_context(&self.context, &self.config, request)?,
+		)
+		.await?;
+		context
+			.data_protection
+			.permits(aidash_domain::data_protection::Destination::PlanConnection)?;
+		super::admit_plan(&context)?;
 		let source = self.source();
 		let in_history_exposure = request.in_history_exposure;
 		// OpenAI may reject an access token that has not expired; one
 		// forced refresh may follow before the owner is asked to reconnect.
 		// On retry, the caller re-enters with `retry` carrying the deadline
 		// and `ModelRequest` (ADR 0246 — no buffered body retained).
-		let (wire_body, parts_ref): (aidash_domain::provider::wire::WireBody, &[ContentPart]) =
-			match &replayed {
-				Some((body, _)) => (
-					aidash_domain::provider::wire::WireBody::from_json_value(body)?,
-					&[],
-				),
-				None => (
-					aidash_domain::provider::wire::build_responses_wire_body(
-						request,
-						&aidash_domain::provider::wire::ResponsesWireControls {
-							model: &self.config.model_id,
-							salt: salt.as_deref(),
-							is_plan: true,
-							provider_tools: &request.provider_tools,
-							reasoning_passback: self.config.reasoning_passback(),
-							reasoning_effort: self.config.reasoning_effort,
-							provider_preferences: None,
-							session_id: effective_session.as_deref(),
-							explicit_cache_only: false,
-							streaming: true,
-						},
-					)?,
-					&request.content_parts,
-				),
-			};
+		let wire_body = aidash_domain::provider::wire::build_responses_wire_body(
+			request,
+			&aidash_domain::provider::wire::ResponsesWireControls {
+				model: &self.config.model_id,
+				salt: salt.as_deref(),
+				route: ResponsesRoute::Plan,
+				provider_tools: &request.provider_tools,
+				reasoning_passback: self.config.reasoning_passback(),
+				reasoning_effort: self.config.reasoning_effort,
+				provider_preferences: None,
+				session_id: session.as_deref(),
+				explicit_cache_only: false,
+				streaming: true,
+			},
+		)?;
+		let parts_ref = &request.content_parts;
 		let content_length = wire_body.content_length(parts_ref)?;
 		super::cache::observe_wire_body(
 			&wire_body,
 			parts_ref,
 			request,
 			&self.config.provider,
-			effective_session.as_deref(),
+			session.as_deref(),
 			self.cache_salt.as_ref(),
 			progress,
 		)?;
@@ -504,13 +478,12 @@ impl ResponsesProvider {
 			self.media_opener.as_deref(),
 		)
 		.await?;
-		let capture_sink = if wire_body.is_text_only()
-			&& content_length <= aidash_domain::memory::closing::MAX_WIRE_REQUEST_BYTES as u64
+		let capture_sink = if wire_body.is_text_only() && content_length <= super::MAX_CAPTURE_BYTES
 		{
 			progress.begin_request_capture(
 				aidash_domain::model::WireApi::Responses,
 				&self.config.provider,
-				effective_session.as_deref(),
+				session.as_deref(),
 				content_length,
 			)
 		} else {
@@ -541,13 +514,14 @@ impl ResponsesProvider {
 			))
 			.timeout(remaining)
 			.bearer_auth(access.bearer.expose_secret());
-		if let Some(session) = &effective_session {
+		if let Some(session) = &session {
 			call = call.header("session-id", session);
 		}
 		let call = super::streaming_body::apply_streaming_body(call, content_length, body);
 		let started = std::time::Instant::now();
 		let outcome = outside
 			.exclusive(async || {
+				dispatch.begin();
 				let response = super::streaming_body::send_with_timeouts(
 					call,
 					upload_progress,
@@ -559,7 +533,13 @@ impl ResponsesProvider {
 				metrics::histogram!("aidash_model_response_headers_seconds")
 					.record(started.elapsed().as_secs_f64());
 				if response.status().is_success() {
-					return Ok(Ok(read_stream(response, progress, stall, false).await));
+					return Ok(Ok(read_stream(
+						response,
+						progress,
+						stall,
+						ResponsesRoute::Plan,
+					)
+					.await));
 				}
 				let status = response.status().as_u16();
 				let body = crate::response::json::<Value>(response, 16_384).await.ok();
@@ -630,6 +610,7 @@ impl ResponsesProvider {
 		outside: &mut aidash_application::OutsideTx,
 		request: &ModelRequest,
 		progress: &dyn InferenceProgressSink,
+		dispatch: &super::Dispatch,
 		deadline: std::time::Duration,
 		stall: std::time::Duration,
 	) -> Result<ModelResponse> {
@@ -653,14 +634,7 @@ impl ResponsesProvider {
 		let mut context = crate::data_protection::context(
 			outside,
 			self.access.as_ref(),
-			&self.call_context(
-				request.max_output_tokens,
-				request.cache_breakpoints,
-				request.cache_breakpoints
-					&& request.cache_ttl
-						== Some(aidash_domain::provider::cache::ResolvedCacheTtl::OneHour),
-				request.provider_tools.clone(),
-			),
+			&super::call_context(&self.context, &self.config, request)?,
 		)
 		.await?;
 		aidash_application::provider_tools::admit_request(
@@ -692,7 +666,7 @@ impl ResponsesProvider {
 			.as_mut()
 			.expect("inference context")
 			.provider_tools = provider_tools.clone();
-		let salt = salt_line(self, request)?;
+		let salt = salt_line(self.cache_salt.as_ref(), request)?;
 		let session = super::routing_session(self.cache_salt.as_ref(), request)?;
 		let media_routes = super::verified_routes(
 			outside,
@@ -713,56 +687,26 @@ impl ResponsesProvider {
 			&self.config,
 			request,
 			&provider_tools,
-			false,
-			Some(&preferences),
+			&preferences,
 			streaming,
 		);
 		super::validate_provider_tools_slice(&controls_envelope, &provider_tools)?;
-		let replayed = super::closing_replay_opt(
-			&self.config,
-			aidash_domain::model::WireApi::Responses,
-			&controls_envelope,
-			session.clone(),
-			progress,
+		let wire_body = aidash_domain::provider::wire::build_responses_wire_body(
+			request,
+			&aidash_domain::provider::wire::ResponsesWireControls {
+				model: &self.config.model_id,
+				salt: salt.as_deref(),
+				route: ResponsesRoute::OpenRouter,
+				provider_tools: &provider_tools,
+				reasoning_passback: false,
+				reasoning_effort: self.config.reasoning_effort,
+				provider_preferences: Some(&preferences),
+				session_id: session.as_deref(),
+				explicit_cache_only: self.config.explicit_cache_only(),
+				streaming,
+			},
 		)?;
-		let (wire_body, session, parts_ref): (
-			aidash_domain::provider::wire::WireBody,
-			Option<String>,
-			&[ContentPart],
-		) = match replayed {
-			Some((body, replay_session)) => {
-				// A captured prefix keeps the markers it was sent with, so
-				// this call needs the authority to send them again. It is only
-				// replayed when this model accepts them.
-				let inference = context.inference.as_mut().expect("inference context");
-				inference.cache_breakpoints |= input::has_breakpoints(&body);
-				inference.extended_cache_ttl |= input::has_extended_cache_ttl(&body);
-				(
-					aidash_domain::provider::wire::WireBody::from_json_value(&body)?,
-					replay_session,
-					&[],
-				)
-			}
-			None => (
-				aidash_domain::provider::wire::build_responses_wire_body(
-					request,
-					&aidash_domain::provider::wire::ResponsesWireControls {
-						model: &self.config.model_id,
-						salt: salt.as_deref(),
-						is_plan: false,
-						provider_tools: &provider_tools,
-						reasoning_passback: false,
-						reasoning_effort: self.config.reasoning_effort,
-						provider_preferences: Some(&preferences),
-						session_id: session.as_deref(),
-						explicit_cache_only: self.config.explicit_cache_only(),
-						streaming,
-					},
-				)?,
-				session,
-				&request.content_parts,
-			),
-		};
+		let parts_ref = &request.content_parts;
 		let content_length = wire_body.content_length(parts_ref)?;
 		super::cache::observe_wire_body(
 			&wire_body,
@@ -780,8 +724,7 @@ impl ResponsesProvider {
 			self.media_opener.as_deref(),
 		)
 		.await?;
-		let capture_sink = if wire_body.is_text_only()
-			&& content_length <= aidash_domain::memory::closing::MAX_WIRE_REQUEST_BYTES as u64
+		let capture_sink = if wire_body.is_text_only() && content_length <= super::MAX_CAPTURE_BYTES
 		{
 			progress.begin_request_capture(
 				aidash_domain::model::WireApi::Responses,
@@ -823,6 +766,7 @@ impl ResponsesProvider {
 		let started = std::time::Instant::now();
 		let result = outside
 			.exclusive(async || {
+				dispatch.begin();
 				let response = super::streaming_body::send_with_timeouts(
 					call,
 					upload_progress,
@@ -842,7 +786,7 @@ impl ResponsesProvider {
 					.await);
 				}
 				if streaming {
-					read_stream(response, progress, stall, true).await
+					read_stream(response, progress, stall, ResponsesRoute::OpenRouter).await
 				} else {
 					parse_response(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?)
 				}
@@ -853,14 +797,12 @@ impl ResponsesProvider {
 	}
 }
 
-/// Lightweight control-only JSON envelope for `provider_tools::authorize` and
-/// Closing Extraction compatibility checks (excludes input items and media bytes).
+/// OpenRouter tool authorization excludes input items and media bytes.
 fn responses_controls_envelope(
 	config: &ModelConfig,
 	request: &ModelRequest,
 	provider_tools: &[aidash_domain::tool::provider_tools::PinnedTool],
-	is_plan: bool,
-	preferences: Option<&Value>,
+	preferences: &Value,
 	streaming: bool,
 ) -> Value {
 	let mut body = json!({"model": config.model_id});
@@ -884,53 +826,40 @@ fn responses_controls_envelope(
 	if let Some(cap) = request.max_output_tokens {
 		body["max_output_tokens"] = json!(cap);
 	}
-	if is_plan {
-		body["store"] = json!(false);
+	body["truncation"] = json!("disabled");
+	body["plugins"] = aidash_domain::tool::provider_tools::compression_disabled();
+	body["provider"] = preferences.clone();
+	if let Some(effort) = config.reasoning_effort {
+		body["reasoning"] = if matches!(effort, aidash_domain::model::ReasoningEffort::None) {
+			json!({"enabled": false})
+		} else {
+			json!({"effort": effort})
+		};
+	}
+	if streaming {
 		body["stream"] = json!(true);
-		if config.reasoning_passback() {
-			body["include"] = json!(["reasoning.encrypted_content"]);
-		}
-		if let Some(effort) = config.reasoning_effort {
-			body["reasoning"] = json!({"effort": effort});
-		}
-	} else {
-		body["truncation"] = json!("disabled");
-		body["plugins"] = aidash_domain::tool::provider_tools::compression_disabled();
-		if let Some(prefs) = preferences {
-			body["provider"] = prefs.clone();
-		}
-		if let Some(effort) = config.reasoning_effort {
-			body["reasoning"] = if matches!(effort, aidash_domain::model::ReasoningEffort::None) {
-				json!({"enabled": false})
-			} else {
-				json!({"effort": effort})
-			};
-		}
-		if streaming {
-			body["stream"] = json!(true);
-		}
 	}
 	body
 }
 
-/// Resolve the Tenant Cache Salt line before any provider traffic: a node
+/// Resolve the Workspace Cache Salt line before any provider traffic: a deployment
 /// without the requested key version sends nothing rather than an unsalted
 /// request.
-fn salt_line(provider: &ResponsesProvider, request: &ModelRequest) -> Result<Option<String>> {
+pub(super) fn salt_line(
+	keys: Option<&CacheSaltKeys>,
+	request: &ModelRequest,
+) -> Result<Option<String>> {
 	request
 		.cache_scope
 		.as_ref()
 		.map(|scope| {
-			provider
-				.cache_salt
-				.as_ref()
-				.ok_or_else(|| {
-					Error::Invalid(format!(
-						"Cache Salt Key v{} is not configured on this node",
-						scope.key_version
-					))
-				})?
-				.line(scope)
+			keys.ok_or_else(|| {
+				Error::Invalid(format!(
+					"Cache Salt Key v{} is not configured on this deployment",
+					scope.key_version
+				))
+			})?
+			.line(scope)
 		})
 		.transpose()
 }
@@ -946,11 +875,11 @@ fn parse_response(body: &[u8]) -> Result<ModelResponse> {
 	let cost = super::provider_cost(body);
 	match value["status"].as_str() {
 		Some("incomplete") => incomplete(&value, cost, true),
-		Some("failed") => Err(openrouter_stream_failure(
+		Some("failed") => Err(key_stream_failure(
 			value.get("error"),
 			value.get("error_type"),
 		)),
-		_ if value.get("error").is_some_and(Value::is_object) => Err(openrouter_stream_failure(
+		_ if value.get("error").is_some_and(Value::is_object) => Err(key_stream_failure(
 			value.get("error"),
 			value.get("error_type"),
 		)),
@@ -960,7 +889,7 @@ fn parse_response(body: &[u8]) -> Result<ModelResponse> {
 
 /// Token metrics match the Chat Completions path: a billed response counts,
 /// a failure with no reported usage does not.
-fn record_token_metrics(result: &Result<ModelResponse>, family: &'static str) {
+pub(super) fn record_token_metrics(result: &Result<ModelResponse>, family: &'static str) {
 	if let Some(usage) = super::billed_usage(result) {
 		for (direction, tokens) in [
 			("input", usage.reported.input_tokens),
@@ -980,12 +909,13 @@ fn record_token_metrics(result: &Result<ModelResponse>, family: &'static str) {
 	}
 }
 
-async fn read_stream(
+pub(super) async fn read_stream(
 	mut response: reqwest::Response,
 	progress: &dyn InferenceProgressSink,
 	stall: std::time::Duration,
-	openrouter: bool,
+	route: ResponsesRoute,
 ) -> Result<ModelResponse> {
+	let openrouter = route == ResponsesRoute::OpenRouter;
 	let untyped = !response
 		.headers()
 		.contains_key(reqwest::header::CONTENT_TYPE);
@@ -1001,19 +931,15 @@ async fn read_stream(
 			return Err(Error::upstream(
 				Service::ModelProvider,
 				"call model provider",
-				if openrouter {
-					"Responses API answered without an event stream"
-				} else {
+				if route == ResponsesRoute::Plan {
 					"ChatGPT plan usage answered without an event stream"
+				} else {
+					"Responses API answered without an event stream"
 				},
 			));
 		}
 	}
-	let mut assembler = if openrouter {
-		Assembler::openrouter(progress, MAX_RESPONSE_BYTES)
-	} else {
-		Assembler::new(progress, MAX_RESPONSE_BYTES)
-	};
+	let mut assembler = Assembler::new(progress, MAX_RESPONSE_BYTES, route);
 	let mut last_data = tokio::time::Instant::now();
 	while !assembler.done() {
 		let chunk = tokio::time::timeout_at(last_data + stall, response.chunk())
@@ -1036,8 +962,8 @@ async fn read_stream(
 pub(crate) struct Assembler<'a> {
 	progress: &'a dyn InferenceProgressSink,
 	limit: usize,
-	/// OpenRouter reports usage cost and uses its own failure table.
-	openrouter: bool,
+	/// OpenRouter reports usage cost, and a plan has its own failure table.
+	route: ResponsesRoute,
 	line: Vec<u8>,
 	pending_cr: bool,
 	at_start: bool,
@@ -1050,19 +976,15 @@ pub(crate) struct Assembler<'a> {
 }
 
 impl<'a> Assembler<'a> {
-	pub(crate) fn new(progress: &'a dyn InferenceProgressSink, limit: usize) -> Self {
-		Self::with_mode(progress, limit, false)
-	}
-
-	pub(crate) fn openrouter(progress: &'a dyn InferenceProgressSink, limit: usize) -> Self {
-		Self::with_mode(progress, limit, true)
-	}
-
-	fn with_mode(progress: &'a dyn InferenceProgressSink, limit: usize, openrouter: bool) -> Self {
+	pub(crate) fn new(
+		progress: &'a dyn InferenceProgressSink,
+		limit: usize,
+		route: ResponsesRoute,
+	) -> Self {
 		Self {
 			progress,
 			limit,
-			openrouter,
+			route,
 			line: Vec::new(),
 			pending_cr: false,
 			at_start: true,
@@ -1187,9 +1109,10 @@ impl<'a> Assembler<'a> {
 			)
 		})?;
 		let kind = event["type"].as_str().unwrap_or_default();
+		let openrouter = self.route == ResponsesRoute::OpenRouter;
 		// OpenRouter also emits `response.content_part.delta` for text.
 		let text_delta = kind == "response.output_text.delta"
-			|| (self.openrouter && kind == "response.content_part.delta");
+			|| (openrouter && kind == "response.content_part.delta");
 		let output_delta = text_delta
 			|| kind == "response.function_call_arguments.delta"
 			|| (kind.starts_with("response.reasoning") && kind.ends_with(".delta"));
@@ -1246,49 +1169,42 @@ impl<'a> Assembler<'a> {
 			// OpenRouter names its terminal success event `response.done` in
 			// parts of its documentation; accept both spellings.
 			"response.completed" => {
-				let cost = self
-					.openrouter
+				let cost = openrouter
 					.then(|| super::response_provider_cost(data))
 					.flatten();
-				self.finished = Some(completed_with_cost(
-					&event["response"],
-					cost,
-					self.openrouter,
-				));
+				self.finished = Some(completed_with_cost(&event["response"], cost, openrouter));
 			}
-			"response.done" if self.openrouter => {
-				let cost = self
-					.openrouter
+			"response.done" if openrouter => {
+				let cost = openrouter
 					.then(|| super::response_provider_cost(data))
 					.flatten();
 				self.finished = Some(completed_with_cost(&event["response"], cost, true));
 			}
 			"response.incomplete" => {
 				let response = &event["response"];
-				let cost = self
-					.openrouter
+				let cost = openrouter
 					.then(|| super::response_provider_cost(data))
 					.flatten();
-				self.finished = Some(incomplete(response, cost, self.openrouter));
+				self.finished = Some(incomplete(response, cost, openrouter));
 			}
 			"response.failed" => {
 				let error = event.pointer("/response/error").cloned();
-				self.finished = Some(Err(if self.openrouter {
-					openrouter_stream_failure(error.as_ref(), event.pointer("/response/error_type"))
-				} else {
+				self.finished = Some(Err(if self.route == ResponsesRoute::Plan {
 					stream_failure(error.as_ref())
+				} else {
+					key_stream_failure(error.as_ref(), event.pointer("/response/error_type"))
 				}));
 			}
 			"error" => {
-				self.finished = Some(Err(if self.openrouter {
-					openrouter_stream_failure(event.get("error").or(Some(&event)), None)
-				} else {
+				self.finished = Some(Err(if self.route == ResponsesRoute::Plan {
 					stream_failure(
 						event
 							.get("error")
 							.filter(|error| error.is_object())
 							.or(Some(&event)),
 					)
+				} else {
+					key_stream_failure(event.get("error").or(Some(&event)), None)
 				}));
 			}
 			// Lifecycle, reasoning and other events are liveness only.
@@ -1367,10 +1283,10 @@ fn stream_failure(error: Option<&Value>) -> Error {
 	}
 }
 
-/// An OpenRouter failure that arrived after the stream opened. It is mapped
-/// like a rejected request, but nothing is replayed because progress was
-/// already shown.
-fn openrouter_stream_failure(error: Option<&Value>, error_type: Option<&Value>) -> Error {
+/// A failure that arrived after the stream of a call with an API key opened. It
+/// is mapped like a rejected request, but nothing is replayed because progress
+/// was already shown.
+fn key_stream_failure(error: Option<&Value>, error_type: Option<&Value>) -> Error {
 	let mut body = error.map(|error| json!({"error": error}));
 	// A failed Responses object carries OpenRouter's canonical `error_type`
 	// beside `error`. Move it where Chat places it so both wires classify alike.
@@ -1403,7 +1319,7 @@ fn openrouter_stream_failure(error: Option<&Value>, error_type: Option<&Value>) 
 				Some("context_length_exceeded") => 400,
 				Some("payload_too_large") => 413,
 				_ => match code.and_then(Value::as_str) {
-					Some("rate_limit_exceeded") => 429,
+					Some("rate_limit_exceeded" | "insufficient_quota") => 429,
 					Some(code) if code.ends_with("_unavailable") => 503,
 					_ if body.as_ref().is_some_and(super::context_overflow) => 400,
 					_ => 502,

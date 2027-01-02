@@ -46,3 +46,7 @@ ADR 0137: code in an Execution Pod reaches an External service as `http://servic
 ## Amendment (2026-12-19, #1657)
 
 [ADR 0266](0266-script-tools-and-the-script-sdk.md): registered Script tools, inline Routers and Watchers, App Servers and drafts under test may call Aidash's static App API through the Egress gateway at `http://api.aidash.internal/` using the Script SDK (`aidash`). The gateway attaches the Run and command identity (or the App Pod uses its Viewer Token), so the script holds no secret. Ad-hoc code an Agent writes on the spot remains unable to call Aidash; opening it waits for #1668.
+
+## Amendment (2027-01-02, ADR 0295)
+
+[ADR 0295](0295-rebuild-run-environments-from-scratch-checkpoints.md) adds an explicit plain-HTTP package route on the Egress gateway, `http://<origin>.packages.aidash.internal/<path>`, which the gateway terminates and forwards to `https://<origin>/<path>` over public DNS only after checking Workspace host rules and dependency policy. TLS is still never intercepted: clients opt into the package origin form explicitly, and when a Tenant requires download inspection before installation (`inspect_before_install`), opaque `CONNECT` tunnels from sandbox credentials (`aidash-run-v1`) are refused with `403 egress_inspection_required` while ACP harness credentials (`aidash-harness-v1`) retain `CONNECT` only to their own `vendor_hosts`.

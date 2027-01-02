@@ -1,4 +1,5 @@
-//! PostgreSQL fixtures with the same extensions and mTLS roles as production (ADR 0269).
+//! PostgreSQL 17 fixtures for the schema of Tenants and Workspaces and for the deployment's
+//! mTLS roles.
 pub use crate::workload_pki as pki;
 use reinhardt::test::testcontainers::{
 	ContainerAsync, GenericImage, ImageExt,
@@ -44,8 +45,25 @@ pub type PostgresInstance = (CertifiedPostgres, Arc<PgPool>, u16, String);
 pub type PostgresFuture =
 	std::pin::Pin<Box<dyn std::future::Future<Output = PostgresInstance> + Send>>;
 
-const WORKLOAD_ROLES_SQL: &str = include_str!("../../../deploy/postgres/workload-roles.sql");
-const GATEWAY_GRANTS_SQL: &str = include_str!("../../../deploy/postgres/gateway-grants.sql");
+const DATABASE: &str = "aidash_workspace";
+pub(crate) const WORKLOAD_ROLES_SQL: &str =
+	include_str!("../../../deploy/postgres/workload-roles.sql");
+
+// PostgreSQL default privileges are database-local. Repeat only the grants
+// from workload-roles.sql that a pristine template0 database needs. Replaying
+// ALTER ROLE here would change cluster-wide logins while other tests use them.
+pub(crate) const DEFAULT_PRIVILEGES_SQL: &str = "
+	ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner
+		GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server;
+	ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner
+		GRANT USAGE, SELECT ON SEQUENCES TO aidash_dml;";
+
+// Like the server's migrate command, undo the server's default write grants
+// on the ledger. Reinhardt migrations cannot express PostgreSQL privileges.
+pub(crate) const POST_MIGRATION_SQL: &str = concat!(
+	include_str!("../../../deploy/postgres/gateway-grants.sql"),
+	"\nREVOKE INSERT, UPDATE, DELETE ON TABLE public.reinhardt_migrations FROM aidash_server;",
+);
 
 fn restart_port() -> std::net::TcpListener {
 	// Preserve the restart mapping outside the ephemeral outbound connection range.
@@ -126,13 +144,13 @@ async fn start_inner(
 		"chown postgres /tmp/ca.pem /tmp/tls.crt /tmp/tls.key /tmp/hba /tmp/ident && \
 		 chmod 644 /tmp/ca.pem /tmp/tls.crt /tmp/hba /tmp/ident && \
 		 chmod 600 /tmp/tls.key && \
-		 exec aidash-postgres-entrypoint postgres \
+		 exec docker-entrypoint.sh postgres \
 		 -c max_connections=400 -c max_worker_processes=256 \
 		 -c ssl=on -c ssl_ca_file=/tmp/ca.pem -c ssl_cert_file=/tmp/tls.crt -c ssl_key_file=/tmp/tls.key \
 		 -c hba_file=/tmp/hba -c ident_file=/tmp/ident \
 		 -c log_lock_waits=on -c deadlock_timeout=1s{extra_flags}"
 	);
-	let mut image = GenericImage::new("aidash-orm-test-postgres", "17-pgvector-0.8.7")
+	let mut image = GenericImage::new("postgres", "17-alpine")
 		.with_exposed_port(5432.tcp())
 		.with_wait_for(WaitFor::message_on_stderr(
 			"listening on IPv4 address \"0.0.0.0\", port 5432",
@@ -140,7 +158,7 @@ async fn start_inner(
 		.with_entrypoint("/bin/sh")
 		.with_cmd(["-ec", cmd.as_str()])
 		.with_env_var("POSTGRES_USER", ADMIN)
-		.with_env_var("POSTGRES_DB", "aidash")
+		.with_env_var("POSTGRES_DB", DATABASE)
 		.with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
 		.with_copy_to("/tmp/hba", hba.as_bytes().to_vec())
 		.with_copy_to("/tmp/ident", ident.as_bytes().to_vec())
@@ -160,7 +178,7 @@ async fn start_inner(
 		.unwrap();
 	let port = container.get_host_port_ipv4(5432).await.unwrap();
 	let url = pki::database_url(
-		reqwest::Url::parse(&format!("postgres://127.0.0.1:{port}/aidash")).unwrap(),
+		reqwest::Url::parse(&format!("postgres://127.0.0.1:{port}/{DATABASE}")).unwrap(),
 		&pki_dir,
 		ADMIN,
 	);
@@ -263,8 +281,7 @@ pub fn validate_database_name(database: &str) {
 	);
 }
 
-/// Create a database owned by the owner role, with the administrator's
-/// extensions and the server role's default privileges, before any migration.
+/// Create an empty database with the deployment's default privileges (ADR 0284).
 pub async fn prepare_database(admin_url: &str, database: &str) -> FixtureDatabase {
 	validate_database_name(database);
 	let admin = sqlx::postgres::PgPoolOptions::new()
@@ -272,10 +289,13 @@ pub async fn prepare_database(admin_url: &str, database: &str) -> FixtureDatabas
 		.connect(admin_url)
 		.await
 		.unwrap();
-	sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER {OWNER}"))
-		.execute(&admin)
-		.await
-		.unwrap();
+	// CREATE DATABASE and default privileges are outside Reinhardt schema operations.
+	sqlx::raw_sql(&format!(
+		"CREATE DATABASE {database} OWNER {OWNER} TEMPLATE template0"
+	))
+	.execute(&admin)
+	.await
+	.unwrap();
 	admin.close().await;
 	let db_admin_url = database_admin_url(admin_url, database);
 	let admin = sqlx::postgres::PgPoolOptions::new()
@@ -283,16 +303,10 @@ pub async fn prepare_database(admin_url: &str, database: &str) -> FixtureDatabas
 		.connect(&db_admin_url)
 		.await
 		.unwrap();
-	// Group membership is cluster-wide; default ACLs must be set in each database.
-	sqlx::raw_sql(
-		"CREATE EXTENSION pg_trgm WITH SCHEMA public; \
-		 CREATE EXTENSION vector; \
-		 ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server; \
-		 ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT USAGE, SELECT ON SEQUENCES TO aidash_dml",
-	)
-	.execute(&admin)
-	.await
-	.unwrap();
+	sqlx::raw_sql(DEFAULT_PRIVILEGES_SQL)
+		.execute(&admin)
+		.await
+		.unwrap();
 	admin.close().await;
 	FixtureDatabase {
 		owner_url: with_login(&db_admin_url, OWNER),
@@ -321,7 +335,7 @@ async fn login_pool(pool: &PgPool, login: &str) -> PgPool {
 		.unwrap()
 }
 
-/// Apply native migrations to an isolated database and grant gateway privileges.
+/// Apply native migrations and runtime privileges before the database is used or cloned.
 pub async fn apply_migrations(
 	connection: reinhardt::db::backends::DatabaseConnection,
 	migrations: &[reinhardt::db::migrations::Migration],
@@ -333,7 +347,7 @@ pub async fn apply_migrations(
 		.unwrap_or_else(|error| {
 			panic!("apply native migrations to the isolated database: {error}")
 		});
-	sqlx::raw_sql(GATEWAY_GRANTS_SQL)
+	sqlx::raw_sql(POST_MIGRATION_SQL)
 		.execute(&pool)
 		.await
 		.unwrap();

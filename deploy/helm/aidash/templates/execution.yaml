@@ -341,38 +341,20 @@ metadata:
   name: {{ $name }}-profile
 data:
   profile.json: |-
-    {{- $runner := dict "namespace" $sandbox "image" $image "runtime_class" $runtime "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "/opt/aidash/aidash-node-guard")) }}
+    {{- $runner := dict "namespace" $sandbox "image" $image "runtime_class" $runtime "default_runtime" ($e.runtime | default "gvisor") "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "/opt/aidash/aidash-node-guard")) }}
     {{- if hasKey $e.runner "uncertainRetentionSeconds" }}{{- $_ := set $runner "uncertain_retention_seconds" $e.runner.uncertainRetentionSeconds }}{{- end }}
     {{- with $e.runner.externalAgentJobs }}
     {{- if .enabled }}
+    {{- if not $e.pods.enabled }}{{- fail "execution.runner.externalAgentJobs.enabled requires execution.pods.enabled because External Agent turns run inside Execution Pods (ADR 0295)" }}{{- end }}
     {{- $acpImage := required "execution.runner.externalAgentJobs.image must be digest pinned" .image }}
     {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $acpImage) }}{{- fail "execution.runner.externalAgentJobs.image must be digest pinned" }}{{- end }}
     {{- $proxyIP := required "execution.runner.externalAgentJobs.proxyIP is required" .proxyIP }}
     {{- $controlEndpoint := .controlEndpoint | default (printf "http://%s-backend.%s.svc:8080" $.Release.Name $.Release.Namespace) }}
     {{- $acp := dict "image" $acpImage "proxy_ip" $proxyIP "proxy_port" (int .proxyPort) "control_endpoint" $controlEndpoint "control_namespace" $.Release.Namespace "control_selector" (dict "app.kubernetes.io/instance" $.Release.Name "app.kubernetes.io/component" "server") }}
-    {{- $gatewayPort := int (.gatewayPort | default 0) }}
-    {{- if or $e.egress.enabled .gatewayIP (gt $gatewayPort 0) .gatewayOrigin }}
-    {{- $gatewayIP := .gatewayIP | default (ternary $e.egress.clusterIP "" $e.egress.enabled) }}
-    {{- if not $gatewayIP }}{{- fail "execution.runner.externalAgentJobs.gatewayIP is required when configuring external agent gateway without execution.egress.enabled" }}{{- end }}
-    {{- if eq $gatewayPort 0 }}
-      {{- if $e.egress.enabled }}
-        {{- $gatewayPort = int $e.egress.port }}
-      {{- else }}
-        {{- fail "execution.runner.externalAgentJobs.gatewayPort is required when gatewayIP is set without execution.egress.enabled" }}
-      {{- end }}
-    {{- end }}
-    {{- $gatewayOrigin := .gatewayOrigin }}
-    {{- if not $gatewayOrigin }}
-      {{- if contains ":" $gatewayIP }}
-        {{- $gatewayOrigin = printf "http://[%s]:%d" $gatewayIP $gatewayPort }}
-      {{- else }}
-        {{- $gatewayOrigin = printf "http://%s:%d" $gatewayIP $gatewayPort }}
-      {{- end }}
-    {{- end }}
-    {{- $_ := set $acp "gateway_ip" $gatewayIP }}
-    {{- $_ := set $acp "gateway_port" $gatewayPort }}
-    {{- $_ := set $acp "gateway_origin" $gatewayOrigin }}
-    {{- end }}
+    {{- $gw := include "aidash.externalAgentGateway" $ | fromJson }}
+    {{- $_ := set $acp "gateway_ip" $gw.gateway_ip }}
+    {{- $_ := set $acp "gateway_port" (int $gw.gateway_port) }}
+    {{- $_ := set $acp "gateway_origin" $gw.gateway_origin }}
     {{- if and $e.egress.enabled $e.egress.ipGroups }}
     {{- $extraGateways := list }}
     {{- range $groupName := (keys $e.egress.ipGroups | sortAlpha) }}
@@ -382,16 +364,8 @@ data:
     {{- end }}
     {{- $_ := set $acp "extra_gateways" $extraGateways }}
     {{- end }}
-    {{- if .snapshotHarnesses }}
-    {{- $_ := set $acp "snapshot_harnesses" .snapshotHarnesses }}
-    {{- end }}
     {{- $_ := set $runner "external_agent_jobs" $acp }}
     {{- end }}
-    {{- end }}
-    {{- with $e.runner.appPods.image }}
-    {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" .) }}{{- fail "execution.runner.appPods.image must be digest pinned" }}{{- end }}
-    {{- if not (and $e.pods.enabled $e.egress.enabled) }}{{- fail "execution.runner.appPods.image needs execution.pods.enabled and execution.egress.enabled: an app reaches the App API only through the Egress gateway" }}{{- end }}
-    {{- $_ := set $runner "app_pods" (dict "image" .) }}
     {{- end }}
     {{- $profile := dict "runner" $runner -}}
     {{- toJson (mergeOverwrite (deepCopy $e.limits) $profile) | nindent 4 }}
@@ -549,12 +523,9 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        # A migration Job runs the application image as `migration`. A Preview
-        # gateway apart from the server starts App Pods, and the Runner's
-        # listener refuses everything else it asks for.
         - podSelector:
             matchLabels: { app.kubernetes.io/instance: {{ .Release.Name | quote }} }
-            matchExpressions: [{ key: app.kubernetes.io/component, operator: In, values: {{ include "aidash.runnerCallers" . }} }]
+            matchExpressions: [{ key: app.kubernetes.io/component, operator: In, values: [server, worker, migration] }]
         {{- range $e.runner.ingress.podSelectors }}
         - podSelector: { matchLabels: {{ toJson . }} }
         {{- end }}

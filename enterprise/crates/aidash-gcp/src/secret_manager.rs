@@ -5,10 +5,12 @@
 //! Write-only Secret Manager REST adapter of the Secret Store.
 use aidash_application::{
 	Error, Result,
+	duties::DutyWebhook,
 	provider_credentials::{ClientBinding, Store},
 };
-use aidash_capability::tenant_secret::sealed;
 use aidash_capability::webhook;
+use aidash_capability::workspace_secret::sealed;
+use aidash_domain::{TenantId, ids::DutyId};
 use async_trait::async_trait;
 use base64::Engine;
 use secrecy::{ExposeSecret, SecretString};
@@ -17,13 +19,26 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
 
+/// The application stores a logical pin. Only the Cloud adapters translate it
+/// into a physical Secret Manager name, including for rotation and deletion.
+pub(crate) fn scoped_resource(tenant_id: TenantId, resource: &str) -> Option<String> {
+	(!tenant_id.get().is_nil()).then(|| format!("{resource}-{tenant_id}"))
+}
+
+fn version_parts(version: &str) -> Result<(&str, &str)> {
+	version
+		.rsplit_once("/versions/")
+		.filter(|(_, id)| aidash_capability::connection::version_valid(id))
+		.ok_or_else(|| Error::Invalid("Secret Store requires a numeric version pin".into()))
+}
+
 pub struct SecretManager {
 	client: reqwest::Client,
 	/// Metadata tokens carry Store authority and must never traverse an HTTP proxy.
 	metadata_client: reqwest::Client,
 	project: String,
 	environment: String,
-	/// Key Material and Plan Tokens (ADR 0002). Unchanged by Tenant Secrets.
+	/// Provider Key Material (ADR 0002).
 	prefix: String,
 	/// Tenant Secret payloads (ADR 0096), sealed with their hosts.
 	tenant_prefix: String,
@@ -76,6 +91,7 @@ impl SecretManager {
 				.timeout(Duration::from_secs(20))
 				.connect_timeout(Duration::from_secs(3))
 				.redirect(reqwest::redirect::Policy::none())
+				.retry(reqwest::retry::never())
 				.build()
 				.map_err(aidash_integrations::http_error)
 		};
@@ -85,7 +101,7 @@ impl SecretManager {
 			project,
 			prefix: format!("aidash-{environment}-cred-"),
 			tenant_prefix: format!("aidash-{environment}-tsec-"),
-            oauth_prefix: format!("aidash-{environment}-oauth-"),
+			oauth_prefix: format!("aidash-{environment}-oauth-"),
 			environment,
 			api: "https://secretmanager.googleapis.com/v1".into(),
 			metadata:
@@ -93,50 +109,66 @@ impl SecretManager {
 					.into(),
 		})
 	}
-	/// Accepts a resource in either namespace of this environment, so the
-	/// lifecycle operations serve Key Material and Tenant Secrets alike.
 	fn validate_resource(&self, resource: &str) -> Result<()> {
 		let credential = format!("projects/{}/secrets/{}", self.project, self.prefix);
-		let tenant = format!("projects/{}/secrets/{}", self.project, self.tenant_prefix);
+		let workspace = format!("projects/{}/secrets/{}", self.project, self.tenant_prefix);
 		let oauth = format!("projects/{}/secrets/{}", self.project, self.oauth_prefix);
-		let id = resource
-			.strip_prefix(&credential)
-			.or_else(|| {
-				resource.strip_prefix(&tenant).map(|suffix| {
-					suffix
-						.strip_prefix(webhook::SECRET_PREFIX)
-						.unwrap_or(suffix)
-				})
-			})
+		let duty = resource
+			.strip_prefix(&workspace)
+			.and_then(|suffix| suffix.strip_prefix(webhook::SECRET_PREFIX));
+		let id = duty
+			.or_else(|| resource.strip_prefix(&credential))
+			.or_else(|| resource.strip_prefix(&workspace))
 			.or_else(|| resource.strip_prefix(&oauth))
 			.ok_or_else(|| {
 				Error::Invalid("Secret Store resource is outside its environment".into())
 			})?;
 		let id = Uuid::parse_str(id)
 			.map_err(|_| Error::Invalid("invalid Secret Store resource".into()))?;
-		if id.get_version_num() != 7 {
-			return Err(Error::Invalid("Secret Store ID must be UUIDv7".into()));
+		if id.get_version_num() != 7 && !(duty.is_some() && id.get_version_num() == 4) {
+			return Err(Error::Invalid("invalid Secret Store UUID version".into()));
 		}
 		Ok(())
 	}
-	fn is_tenant_resource(&self, resource: &str) -> bool {
+	fn is_workspace_resource(&self, resource: &str) -> bool {
 		resource.starts_with(&format!(
 			"projects/{}/secrets/{}",
 			self.project, self.tenant_prefix
 		))
 	}
-	fn validate_version(&self, version: &str) -> Result<()> {
-		let (resource, id) = version
-			.rsplit_once("/versions/")
-			.ok_or_else(|| Error::Invalid("invalid Secret Store version".into()))?;
+	fn physical_resource(&self, tenant_id: TenantId, resource: &str) -> Result<String> {
 		self.validate_resource(resource)?;
-		if id.parse::<u64>().ok().filter(|n| *n > 0).is_none() {
+		scoped_resource(tenant_id, resource)
+			.ok_or_else(|| Error::Invalid("missing Secret Store Tenant".into()))
+	}
+
+	fn physical_version(&self, tenant_id: TenantId, version: &str) -> Result<String> {
+		let (resource, id) = version_parts(version)?;
+		let physical = self.physical_resource(tenant_id, resource)?;
+		Ok(format!("{physical}/versions/{id}"))
+	}
+
+	fn logical_version(&self, resource: &str, physical: &str, name: &str) -> Result<String> {
+		let (parent, id) = version_parts(name)?;
+		// GCP can canonicalize a project ID to its number, never the secret name.
+		let canonical = !self.project.bytes().all(|b| b.is_ascii_digit())
+			&& parent
+				.strip_prefix("projects/")
+				.and_then(|p| p.split_once('/'))
+				.is_some_and(|(number, path)| {
+					!number.is_empty()
+						&& number.bytes().all(|b| b.is_ascii_digit())
+						&& physical.strip_prefix(&format!("projects/{}/", self.project))
+							== Some(path)
+				});
+		if parent != physical && !canonical {
 			return Err(Error::Invalid(
-				"Secret Store requires a numeric version pin".into(),
+				"Secret Store returned a different resource".into(),
 			));
 		}
-		Ok(())
+		Ok(format!("{resource}/versions/{id}"))
 	}
+
 	async fn token(&self) -> Result<SecretString> {
 		#[derive(Deserialize)]
 		struct Token {
@@ -211,15 +243,20 @@ impl SecretManager {
 				})?,
 		)))
 	}
-	async fn create_resource(&self, resource: &str, labels: Value) -> Result<()> {
-		if self.try_create(resource, labels).await? {
+	async fn create_resource(
+		&self,
+		tenant_id: TenantId,
+		resource: &str,
+		labels: Value,
+	) -> Result<()> {
+		let physical = self.physical_resource(tenant_id, resource)?;
+		if self.try_create(&physical, labels).await? {
 			return Ok(());
 		}
 		Err(refused(reqwest::StatusCode::CONFLICT))
 	}
 	/// Creates an empty secret and reports `false` when its name is taken.
 	async fn try_create(&self, resource: &str, labels: Value) -> Result<bool> {
-		self.validate_resource(resource)?;
 		let secret = resource
 			.rsplit('/')
 			.next()
@@ -242,32 +279,43 @@ impl SecretManager {
 	}
 	/// Creates a secret that a retried write may continue. It keeps the
 	/// versions of one that is already there.
-	async fn ensure_resource(&self, resource: &str, labels: Value) -> Result<()> {
-		self.validate_resource(resource)?;
+	async fn ensure_resource(
+		&self,
+		tenant_id: TenantId,
+		resource: &str,
+		labels: Value,
+	) -> Result<()> {
+		let physical = self.physical_resource(tenant_id, resource)?;
 		if self
-			.call(reqwest::Method::GET, resource, None, true)
+			.call(reqwest::Method::GET, &physical, None, true)
 			.await?
 			.is_none()
 		{
-			self.try_create(resource, labels).await?;
+			self.try_create(&physical, labels).await?;
 		}
 		Ok(())
 	}
-	async fn create_oauth_resource(&self, id: Uuid) -> Result<()> {
+	async fn create_oauth_resource(&self, tenant_id: TenantId, id: Uuid) -> Result<()> {
 		self.ensure_resource(
+			tenant_id,
 			&self.connection_resource(id),
 			json!({"environment":self.environment,"oauth-id":id.to_string()}),
 		)
 		.await
 	}
 
-	async fn add_version_bytes(&self, resource: &str, bytes: &[u8]) -> Result<String> {
-		self.validate_resource(resource)?;
+	async fn add_version_bytes(
+		&self,
+		tenant_id: TenantId,
+		resource: &str,
+		bytes: &[u8],
+	) -> Result<String> {
+		let physical = self.physical_resource(tenant_id, resource)?;
 		let data = base64::engine::general_purpose::STANDARD.encode(bytes);
 		let response = self
 			.call(
 				reqwest::Method::POST,
-				&format!("{resource}:addVersion"),
+				&format!("{physical}:addVersion"),
 				Some(json!({"payload":{"data":data}})),
 				false,
 			)
@@ -286,15 +334,12 @@ impl SecretManager {
 				"Secret Store returned no version",
 			)
 		})?;
-		let id = name.rsplit('/').next().unwrap_or_default();
-		let version = format!("{resource}/versions/{id}");
-		self.validate_version(&version)?;
-		Ok(version)
+		self.logical_version(resource, &physical, name)
 	}
 
-	pub(crate) fn webhook_resource(&self, trigger: Uuid) -> String {
+	pub(crate) fn webhook_resource(&self, duty_id: DutyId) -> String {
 		format!(
-			"projects/{}/secrets/{}{}{trigger}",
+			"projects/{}/secrets/{}{}{duty_id}",
 			self.project,
 			self.tenant_prefix,
 			webhook::SECRET_PREFIX
@@ -303,19 +348,26 @@ impl SecretManager {
 
 	pub(crate) async fn add_webhook_version(
 		&self,
-		tenant: &str,
-		trigger: Uuid,
+		webhook: DutyWebhook,
 		secret: &SecretString,
 	) -> Result<String> {
-		let resource = self.webhook_resource(trigger);
+		let DutyWebhook {
+			tenant_id,
+			workspace_id,
+			duty_id,
+		} = webhook;
+		let resource = self.webhook_resource(duty_id);
 		self.ensure_resource(
+			tenant_id,
 			&resource,
-			json!({"environment": self.environment, "webhook-trigger-id": trigger.to_string()}),
+			json!({"environment": self.environment, "webhook-duty-id": duty_id.to_string()}),
 		)
 		.await?;
-		let payload = webhook::seal(tenant, trigger, secret)
+		let payload = webhook::seal(tenant_id, workspace_id.get(), duty_id.get(), secret)
 			.map_err(|_| Error::Invalid("invalid webhook signing secret".into()))?;
-		let version = self.add_version_bytes(&resource, &payload).await?;
+		let version = self
+			.add_version_bytes(tenant_id, &resource, &payload)
+			.await?;
 		Ok(version
 			.rsplit('/')
 			.next()
@@ -349,23 +401,23 @@ impl Store for SecretManager {
 	async fn create_connection(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		_tenant: &str,
+		tenant_id: TenantId,
 		id: Uuid,
 	) -> Result<()> {
-		self.create_oauth_resource(id).await
+		self.create_oauth_resource(tenant_id, id).await
 	}
 	async fn create_oauth_client(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		_tenant: &str,
+		tenant_id: TenantId,
 		id: Uuid,
 	) -> Result<()> {
-		self.create_oauth_resource(id).await
+		self.create_oauth_resource(tenant_id, id).await
 	}
 	async fn add_client_version(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		_tenant: &str,
+		tenant_id: TenantId,
 		resource: &str,
 		binding: ClientBinding,
 		secret: &SecretString,
@@ -403,32 +455,33 @@ impl Store for SecretManager {
 		};
 		let bytes = sealed::seal(payload)
 			.map_err(|_| Error::Invalid("invalid OAuth Client binding".into()))?;
-		self.add_version_bytes(resource, &bytes).await
+		self.add_version_bytes(tenant_id, resource, &bytes).await
 	}
 
 	async fn create(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		_tenant: &str,
+		tenant_id: TenantId,
 		id: Uuid,
 	) -> Result<()> {
 		let labels = json!({
 			"environment": self.environment,
 			"credential-id": id.to_string(),
 		});
-		self.create_resource(&self.resource(id), labels).await
+		self.create_resource(tenant_id, &self.resource(id), labels)
+			.await
 	}
 	async fn create_secret(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		_tenant: &str,
+		tenant_id: TenantId,
 		id: Uuid,
 	) -> Result<()> {
 		let labels = json!({
 			"environment": self.environment,
 			"tenant-secret-id": id.to_string(),
 		});
-		self.create_resource(&self.secret_resource(id), labels)
+		self.create_resource(tenant_id, &self.secret_resource(id), labels)
 			.await
 	}
 	fn seals_secret_hosts(&self) -> bool {
@@ -437,13 +490,13 @@ impl Store for SecretManager {
 	async fn add_version(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		_tenant: &str,
+		tenant_id: TenantId,
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String> {
 		// A Tenant Secret version must be sealed with its hosts; only
 		// `add_secret_version` may write one.
-		if self.is_tenant_resource(resource)
+		if self.is_workspace_resource(resource)
 			|| resource.starts_with(&format!(
 				"projects/{}/secrets/{}",
 				self.project, self.oauth_prefix
@@ -452,18 +505,18 @@ impl Store for SecretManager {
 				"a Tenant Secret version must carry its hosts".into(),
 			));
 		}
-		self.add_version_bytes(resource, key.expose_secret().as_bytes())
+		self.add_version_bytes(tenant_id, resource, key.expose_secret().as_bytes())
 			.await
 	}
 	async fn add_secret_version(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		_tenant: &str,
+		tenant_id: TenantId,
 		resource: &str,
 		hosts: &[String],
 		value: &SecretString,
 	) -> Result<String> {
-		if !self.is_tenant_resource(resource)
+		if !self.is_workspace_resource(resource)
 			|| resource.starts_with(&format!(
 				"projects/{}/secrets/{}{}",
 				self.project,
@@ -475,19 +528,19 @@ impl Store for SecretManager {
 		self.validate_resource(resource)?;
 		let payload = sealed::seal(hosts, value.expose_secret())
 			.map_err(|_| Error::Invalid("invalid Tenant Secret hosts".into()))?;
-		self.add_version_bytes(resource, &payload).await
+		self.add_version_bytes(tenant_id, resource, &payload).await
 	}
 	async fn versions(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		_tenant: &str,
+		tenant_id: TenantId,
 		resource: &str,
 	) -> Result<Vec<String>> {
-		self.validate_resource(resource)?;
+		let physical = self.physical_resource(tenant_id, resource)?;
 		let mut versions = Vec::new();
 		let mut page = String::new();
 		loop {
-			let mut path = format!("{resource}/versions?pageSize=100");
+			let mut path = format!("{physical}/versions?pageSize=100");
 			if !page.is_empty() {
 				path.push_str("&pageToken=");
 				path.push_str(
@@ -513,12 +566,7 @@ impl Store for SecretManager {
 							"Secret Store returned an invalid version",
 						)
 					})?;
-					let version = format!(
-						"{resource}/versions/{}",
-						name.rsplit('/').next().unwrap_or_default()
-					);
-					self.validate_version(&version)?;
-					versions.push(version);
+					versions.push(self.logical_version(resource, &physical, name)?);
 				}
 			}
 			page = value["nextPageToken"].as_str().unwrap_or_default().into();
@@ -538,11 +586,14 @@ impl Store for SecretManager {
 	async fn disable(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		_tenant: &str,
+		tenant_id: TenantId,
 		version: &str,
 	) -> Result<()> {
-		self.validate_version(version)?;
-		let Some(metadata) = self.call(reqwest::Method::GET, version, None, true).await? else {
+		let version = self.physical_version(tenant_id, version)?;
+		let Some(metadata) = self
+			.call(reqwest::Method::GET, &version, None, true)
+			.await?
+		else {
 			return Ok(());
 		};
 		if metadata["state"] == "DISABLED" || metadata["state"] == "DESTROYED" {
@@ -560,11 +611,14 @@ impl Store for SecretManager {
 	async fn destroy(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		_tenant: &str,
+		tenant_id: TenantId,
 		version: &str,
 	) -> Result<()> {
-		self.validate_version(version)?;
-		let Some(metadata) = self.call(reqwest::Method::GET, version, None, true).await? else {
+		let version = self.physical_version(tenant_id, version)?;
+		let Some(metadata) = self
+			.call(reqwest::Method::GET, &version, None, true)
+			.await?
+		else {
 			return Ok(());
 		};
 		if metadata["state"] == "DESTROYED" {
@@ -582,11 +636,11 @@ impl Store for SecretManager {
 	async fn delete(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		_tenant: &str,
+		tenant_id: TenantId,
 		resource: &str,
 	) -> Result<()> {
-		self.validate_resource(resource)?;
-		self.call(reqwest::Method::DELETE, resource, None, true)
+		let physical = self.physical_resource(tenant_id, resource)?;
+		self.call(reqwest::Method::DELETE, &physical, None, true)
 			.await
 			.map(drop)
 	}

@@ -1,0 +1,949 @@
+[
+  {
+    "name": "message_read",
+    "description": "Read the Task's messages, unread Notices, or the current Work Claims and Board entries with view set to board.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "view": {
+          "type": "string",
+          "enum": ["messages", "board"]
+        },
+        "message_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Specific Message IDs to fetch in full."
+        },
+        "notice_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Specific Notice IDs to inspect."
+        },
+        "unread_notices": {
+          "type": "boolean",
+          "description": "Read unread Notices when the turn Notice budget left indicators."
+        },
+        "after_task_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Return items with task_seq strictly greater than this cursor."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "message_search",
+    "description": "Search the Task's messages by text or by kind.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "board_kind": {
+          "type": "string",
+          "enum": [
+            "announcement",
+            "claim",
+            "finding",
+            "progress",
+            "handover",
+            "candidate_submitted",
+            "judge_defect",
+            "goal_revised",
+            "question"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "message_post",
+    "description": "Share an announcement, a finding, progress, a handover or a question with equal peers. Address specific peers with recipient_run_ids from participant_list.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "body": {
+          "type": "string",
+          "description": "At most 32000 characters. Plain @UUID text in body never addresses a Run."
+        },
+        "recipient_run_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Explicit recipient Run IDs of active Participants on this Task."
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["normal", "high", "urgent"]
+        },
+        "reason": {
+          "type": "string",
+          "description": "Required non-empty justification when priority is urgent."
+        },
+        "board_kind": {
+          "type": "string",
+          "enum": [
+            "announcement",
+            "finding",
+            "progress",
+            "handover",
+            "question"
+          ]
+        },
+        "reply_to_id": {
+          "type": "string",
+          "description": "The message this one answers."
+        },
+        "artifact_refs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "artifact_id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": ["artifact_id", "version"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["body"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "participant_list",
+    "description": "List the Task's Participants with their Run IDs, Agent identities, specialties, execution state, Work Claims, published Artifacts and waiting reasons.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "recovery_details",
+    "description": "Inspect the Run's environment and recovery details: pinned base image, Execution Pod replacement state, latest verified checkpoint, excluded directories, and OS package installation/upgrade/removal history.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "peer_wait",
+    "description": "Release your Worker Slot and any held Work Claims until any condition in any_of matches, an Urgent Notice arrives, or timeout_seconds elapses.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "any_of": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "reply" },
+                  "message_id": { "type": "string", "format": "uuid" }
+                },
+                "required": ["kind", "message_id"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "artifact" },
+                  "artifact_id": { "type": "string", "format": "uuid" },
+                  "minimum_version": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["kind", "artifact_id", "minimum_version"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "message_from" },
+                  "run_id": { "type": "string", "format": "uuid" }
+                },
+                "required": ["kind", "run_id"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "mention" }
+                },
+                "required": ["kind"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "claim_released" },
+                  "claim_id": { "type": "string", "format": "uuid" },
+                  "claim_generation": {
+                    "type": ["integer", "null"],
+                    "minimum": 0
+                  }
+                },
+                "required": ["kind", "claim_id"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "elapsed" },
+                  "seconds": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["kind", "seconds"],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1800,
+          "description": "Maximum wait duration in seconds (default 300)."
+        }
+      },
+      "required": ["any_of"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "work_claim",
+    "description": "Claim exclusive work over one resource and its input version, for 5 minutes. Optional case_key links this claim and operations using it to a case.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "case_key": { "type": "string" },
+        "resource_kind": {
+          "type": "string"
+        },
+        "resource_key": {
+          "type": "string"
+        },
+        "input_version": {
+          "type": "string"
+        }
+      },
+      "required": ["resource_kind", "resource_key", "input_version"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "work_claim_renew",
+    "description": "Renew a Work Claim with an Artifact version published since the last renewal.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "hold": {
+          "type": "object",
+          "properties": {
+            "claim_id": {
+              "type": "string"
+            },
+            "claim_generation": {
+              "type": "integer"
+            }
+          },
+          "required": ["claim_id", "claim_generation"],
+          "additionalProperties": false,
+          "description": "The answer to work_claim."
+        },
+        "published": {
+          "type": "object",
+          "properties": {
+            "artifact_id": {
+              "type": "string"
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": ["artifact_id", "version"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["hold", "published"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "work_claim_release",
+    "description": "Release a Work Claim.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "claim_id": {
+          "type": "string"
+        },
+        "claim_generation": {
+          "type": "integer"
+        }
+      },
+      "required": ["claim_id", "claim_generation"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "file_search",
+    "description": "List the Workspace Files and the Task's Artifacts, with their ids and versions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "file_import",
+    "description": "Copy one Workspace File (file_id) or Artifact (artifact_id) at an exact version into the Pod: read-only under /context, or to path under /work.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file_id": {
+          "type": "string"
+        },
+        "artifact_id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "path": {
+          "type": "string",
+          "description": "Where under /work to write an editable copy. Leave it out for /context."
+        }
+      },
+      "required": ["version"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "file_read",
+    "description": "Read part of a file by path, or of a Workspace File (file_id) or Artifact (artifact_id) at an exact version.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "A file in /work, /tmp or /context."
+        },
+        "file_id": {
+          "type": "string"
+        },
+        "artifact_id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "offset": {
+          "type": "integer",
+          "description": "The byte to start at.",
+          "minimum": 0
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "artifact_publish",
+    "description": "Publish a file from /work of at most 64 MiB, or content, as an immutable Artifact version that peers can import.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "description": "The file under /work to publish."
+        },
+        "content": {
+          "type": "string",
+          "description": "Text to publish instead of a file."
+        },
+        "content_base64": {
+          "type": "string",
+          "description": "Bytes to publish instead of a file."
+        },
+        "media_type": {
+          "type": "string"
+        },
+        "artifact_id": {
+          "type": "string",
+          "description": "The Artifact this is a new version of."
+        },
+        "input_version": {
+          "type": "string",
+          "description": "The input version the work used."
+        },
+        "completed_range": {
+          "type": "object",
+          "properties": {
+            "unit": {
+              "type": "string"
+            },
+            "from": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "through": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": ["unit", "from", "through"],
+          "additionalProperties": false,
+          "description": "The units this version completes."
+        },
+        "files_manifest": {
+          "type": "array",
+          "description": "The files inside an archive.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              },
+              "size_bytes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": ["path", "sha256", "size_bytes"],
+            "additionalProperties": false
+          }
+        },
+        "claim": {
+          "type": "object",
+          "properties": {
+            "claim_id": {
+              "type": "string"
+            },
+            "claim_generation": {
+              "type": "integer"
+            }
+          },
+          "required": ["claim_id", "claim_generation"],
+          "additionalProperties": false,
+          "description": "The Work Claim this work was done under."
+        }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "candidate_submit",
+    "description": "Submit a complete answer with exact Artifact versions for independent judgment.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "goal_revision": {
+          "type": "integer"
+        },
+        "answer_text": {
+          "type": "string"
+        },
+        "artifact_versions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "artifact_id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": ["artifact_id", "version"],
+            "additionalProperties": false
+          }
+        },
+        "replaces_candidate_id": {
+          "type": "string",
+          "description": "Your earlier submission that this one replaces."
+        }
+      },
+      "required": ["goal_revision", "answer_text"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "memory_lookup",
+    "description": "Find Workspace Memory notes by text, id or tags. Notes are suggestions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "agent_discover",
+    "description": "List the Agents and specialists you can invite, with their versions, names, models, engines and uses. Or set skill to list, discover-work, or a Registry key to read instructions. Use case_key to find related work.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "case_key": { "type": "string" },
+        "skill": { "type": "string" }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "help_request",
+    "description": "Invite another Agent to the Task as an equal peer.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": "object",
+          "properties": {
+            "agent_id": {
+              "type": "string"
+            },
+            "agent_version": {
+              "type": "string"
+            }
+          },
+          "required": ["agent_id", "agent_version"],
+          "additionalProperties": false,
+          "description": "An Agent or specialist that agent_discover lists."
+        },
+        "need": {
+          "type": "string",
+          "description": "What you need help with."
+        }
+      },
+      "required": ["agent", "need"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "specialist_create",
+    "description": "Define a specialist for this Task from what the Task's Agents already use.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": "object",
+          "properties": {
+            "agent_id": {
+              "type": "string"
+            },
+            "agent_version": {
+              "type": "string"
+            }
+          },
+          "required": ["agent_id", "agent_version"],
+          "additionalProperties": false,
+          "description": "The id and version to give the specialist, for help_request."
+        },
+        "name": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "engine": {
+          "description": "What it runs on: an engine that one of the Task's Agents already runs on. Leave it out to use your own.",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "internal_model"
+                },
+                "model_id": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "required": ["kind", "model_id"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "external_acp"
+                },
+                "harness": {
+                  "enum": ["claude_code", "codex", "antigravity"]
+                },
+                "model": {
+                  "type": ["string", "null"]
+                },
+                "connection_id": {
+                  "type": ["string", "null"],
+                  "format": "uuid"
+                }
+              },
+              "required": ["kind", "harness"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "uses": {
+          "type": "object",
+          "description": "What it uses, each at the version the Task's Agents pin.",
+          "properties": {
+            "skills": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "plugins": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "connections": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": ["agent", "name", "instructions", "uses"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "human_request",
+    "description": "Ask the Requester a question. The answer starts your next turn.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string"
+        }
+      },
+      "required": ["question"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "goal_propose",
+    "description": "Propose a Goal revision. For unrelated work with no authorized Duty, supply independent_title to propose a separate Task in the Requester Inbox. For a subscribed observation.* Duty use observation_topic and case_key instead, with the new observation in proposed_text.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "observation_topic": { "type": "string" },
+        "case_key": { "type": "string" },
+        "independent_title": { "type": "string" },
+        "proposed_text": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": ["proposed_text", "reason"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "retire",
+    "description": "Leave this Task and release your Work Claims.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "connection_call",
+    "description": "Run one exact operation on a Connection. A change outside Aidash may wait for consent, and after consent the identical call runs.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "connection_id": {
+          "type": "string"
+        },
+        "destination": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "description": "POST or another HTTP method, or the name of an MCP operation."
+        },
+        "target": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "object",
+          "description": "The operation's arguments."
+        },
+        "request": {
+          "type": "string"
+        },
+        "claim": {
+          "type": "object",
+          "properties": {
+            "claim_id": {
+              "type": "string"
+            },
+            "claim_generation": {
+              "type": "integer"
+            }
+          },
+          "required": ["claim_id", "claim_generation"],
+          "additionalProperties": false,
+          "description": "The Work Claim this call belongs to."
+        },
+        "schema_digest": {
+          "type": "string",
+          "description": "The pinned schema digest of an MCP operation."
+        }
+      },
+      "required": [
+        "connection_id",
+        "destination",
+        "operation",
+        "target",
+        "arguments"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "script_invoke",
+    "description": "Run a Workspace Script on its Runner.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "script_tool_id": {
+          "type": "string"
+        },
+        "input": {
+          "type": "object",
+          "description": "The Script's input."
+        }
+      },
+      "required": ["script_tool_id", "input"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "plugin_check",
+    "description": "Validate and try a published Plugin archive (tar or tar.gz Artifact) in an isolated sandbox.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "artifact_id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "calls": {
+          "type": "array",
+          "description": "Tool calls to try on its MCP servers.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "server": {
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              },
+              "arguments": {
+                "type": "object"
+              }
+            },
+            "required": ["server", "tool", "arguments"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["artifact_id", "version"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  }
+]

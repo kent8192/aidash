@@ -1,0 +1,609 @@
+use super::*;
+use crate::{
+	OutsideTx,
+	ports::WorkspaceRepository,
+	test_support::{MemoryRepository, connect, in_tenant, participants},
+};
+use aidash_domain::{
+	AgentEngine, BoardEntryKind, CandidateStatus, RunPhase, WaitReason,
+	artifact::NewArtifact,
+	budgets::{Charge, NewReservation, Payment, Purpose, ReservationState, Reserved},
+	candidate::{AfterAnswer, GapAnswer, Submission, Submitted},
+	ids::GoalRevision,
+	judgment::{Applied, AttemptState, Verdict},
+	message::NewMessage,
+	notice::{Interrupt, NoticeKind},
+	scaling::{SlotFacts, WorkerDemand},
+	task::{
+		GoalText, Leave, Stall, TaskLimits,
+		help::Admission,
+		specialist::{NewSpecialist, WorkingSet},
+	},
+};
+use chrono::Duration;
+use serde_json::json;
+
+mod corrections;
+mod engines;
+mod monitoring;
+mod notices;
+mod peer_wait;
+mod scratch;
+mod spending;
+mod wakeups;
+
+const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
+
+fn submit(answer: &str) -> Submission {
+	Submission {
+		id: Uuid::new_v4().into(),
+		goal_revision: GoalRevision::FIRST,
+		answer_text: answer.into(),
+		artifact_versions: Vec::new(),
+		replaces: None,
+	}
+}
+fn judge(ws: &mut WorkspaceState, task: TaskId) -> RunAuthority {
+	let judge = ws.tasks[&task].judgments.last().unwrap().judge_run_id;
+	ws.acquire(task, judge, "judge", Duration::hours(1), NOW)
+		.unwrap()
+}
+fn accepted() -> Verdict {
+	Verdict::Met {
+		reason: "Checked all pages.".into(),
+	}
+}
+fn charge(ws: &WorkspaceState, authority: RunAuthority, purpose: Purpose) -> NewReservation {
+	NewReservation {
+		attempt_id: Uuid::new_v4().into(),
+		tenant_id: ws.tenant.id,
+		authority,
+		purpose,
+		request_digest: "b".repeat(64),
+		payment: Payment::Metered,
+	}
+}
+/// What KEDA reads if this is the only Workspace and no Worker is up.
+fn demand(ws: &WorkspaceState, now: DateTime<Utc>) -> WorkerDemand {
+	worker_demand(
+		[ws.actionable_units(now).unwrap()],
+		SlotFacts {
+			effective_ready: 0,
+			most: 10,
+		},
+	)
+}
+/// A Task of `requester`, with everything else as people get it unasked.
+fn task_of(ws: &WorkspaceState, requester: IdentityId) -> NewTask {
+	NewTask {
+		id: Uuid::new_v4().into(),
+		workspace_id: ws.workspace.id,
+		requester,
+		title: "Review".into(),
+		goal: GoalText::parse("Read").unwrap(),
+		limits: TaskLimits::default(),
+		duty_event_id: None,
+	}
+}
+
+#[test]
+fn a_peer_finishes_with_the_retired_authors_exact_version() {
+	let (mut ws, runs) = participants(2, NOW);
+	let (author, peer) = (runs[0], runs[1]);
+	let id = author.task_id;
+	let artifact = Uuid::new_v4().into();
+	let report = |version| NewArtifact {
+		id: artifact,
+		name: "report.txt".into(),
+		sha256: format!("{version:064x}"),
+		size_bytes: 12,
+		storage_key: format!("report/{version}"),
+		media_type: "text/plain".into(),
+		input_version: None,
+		completed_range: None,
+		files_manifest: None,
+	};
+	let first = ws.publish(author, report(1), None, NOW).unwrap();
+	let paid = NewReservation {
+		payment: Payment::Included,
+		..charge(&ws, author, Purpose::Participant)
+	};
+	let route = InferenceRoute {
+		model: "primary".into(),
+		connection_id: None,
+	};
+	ws.reserve_inference(paid.clone(), route.clone(), NOW)
+		.unwrap();
+	let mut result = submit("Page 3 is missing");
+	result.artifact_versions.push(first.reference());
+	let proposed = ws.submit(peer, result.clone(), NOW).unwrap();
+	assert_eq!(proposed, Submitted::Pending(result.id));
+	result.id = Uuid::new_v4().into();
+	assert!(matches!(
+		ws.submit(author, result, NOW).unwrap(),
+		Submitted::Same(_)
+	));
+	let judge = judge(&mut ws, id);
+	assert!(ws.publish(judge, report(2), None, NOW).is_err());
+	let second = ws.publish(author, report(2), None, NOW).unwrap();
+	assert_eq!(second.version, 2);
+	ws.leave(author, Leave::Retire, NOW).unwrap();
+	ws.leave(peer, Leave::Retire, NOW).unwrap();
+	assert_eq!(ws.tasks[&id].task.all_retired_review_rounds, 0);
+	assert_eq!(
+		ws.verdict(judge, accepted(), NOW).unwrap(),
+		Applied::Completed
+	);
+	let state = ws.task_mut(id).unwrap();
+	assert_eq!(
+		state
+			.outcome()
+			.unwrap()
+			.deliverable
+			.unwrap()
+			.artifact_versions,
+		vec![first.reference()]
+	);
+	assert!(state.mark_delivered(NOW).unwrap());
+	assert!(!state.mark_delivered(NOW).unwrap());
+	assert!(state.outcome().is_none());
+	use aidash_domain::provider::usage::{ProviderCost, ReportedUsage};
+	assert_eq!(
+		ws.reconcile_stale_dispatches(NOW).unwrap(),
+		vec![paid.attempt_id]
+	);
+	assert!(ws.reconcile_stale_dispatches(NOW).unwrap().is_empty());
+	assert_eq!(
+		ws.reservations[&paid.attempt_id].state,
+		ReservationState::Unknown
+	);
+	let late = |n| ReportedUsage {
+		input_tokens: Some(13),
+		cache_read_tokens: Some(8),
+		output_tokens: Some(n),
+		cost: Some(ProviderCost {
+			nanocredits: 7,
+			upstream_nanocredits: None,
+		}),
+		..Default::default()
+	};
+	assert!(ws.record_usage(paid.attempt_id, late(4), NOW).unwrap());
+	assert!(!ws.record_usage(paid.attempt_id, late(9), NOW).unwrap());
+	let saved = &ws.inference_usage[&paid.attempt_id];
+	assert_eq!(saved.route, route);
+	assert_eq!(
+		(
+			saved.input_tokens,
+			saved.cache_read_tokens,
+			saved.output_tokens
+		),
+		(Some(13), Some(8), Some(4))
+	);
+	assert_eq!(ws.spending(NOW).spent_nanocredits, 7);
+	assert_eq!(ws.reservations[&paid.attempt_id].run_id, author.run_id);
+}
+
+#[tokio::test]
+async fn only_one_submitter_edit_commits_and_a_goal_revision_invalidates_the_queue() {
+	let (mut ws, runs) = participants(2, NOW);
+	let (author, peer) = (runs[0], runs[1]);
+	let id = author.task_id;
+	let first = submit("draft");
+	let pending = first.id;
+	ws.submit(author, first, NOW).unwrap();
+	let old = judge(&mut ws, id);
+	let replacement = |words: &str| Submission {
+		replaces: Some(pending),
+		..submit(words)
+	};
+	assert!(ws.submit(peer, replacement("unauthorized"), NOW).is_err());
+	let queued = submit("alternative");
+	assert_eq!(
+		ws.submit(peer, queued.clone(), NOW).unwrap(),
+		Submitted::Queued(queued.id)
+	);
+	let workspace = ws.workspace.id;
+	let repo = MemoryRepository::new(ws);
+	let edit = async |answer: &str| {
+		let new = replacement(answer);
+		OutsideTx::test_root(async |out| {
+			repo.transact(out, workspace, move |state, now| {
+				state.submit(author, new, now)
+			})
+			.await
+		})
+		.await
+	};
+	let (a, b) = tokio::join!(edit("one"), edit("two"));
+	let winner = match (a, b) {
+		(
+			Ok(Submitted::Pending(w)),
+			Err(Error::StaleCandidate {
+				current: Some(c), ..
+			}),
+		)
+		| (
+			Err(Error::StaleCandidate {
+				current: Some(c), ..
+			}),
+			Ok(Submitted::Pending(w)),
+		) => {
+			assert_eq!(c, w);
+			w
+		}
+		other => panic!("{other:?}"),
+	};
+	let mut ws = repo.snapshot();
+	assert!(ws.verdict(old, accepted(), NOW).is_err());
+	assert_eq!(ws.tasks[&id].judgments[0].state, AttemptState::Discarded);
+	assert_eq!(ws.tasks[&id].judgments[1].candidate_id, winner);
+	let now = NOW + Duration::seconds(1);
+	let goal = GoalText::parse("Report every page").unwrap();
+	assert!(
+		ws.revise_goal(
+			id,
+			Uuid::new_v4().into(),
+			GoalRevision::FIRST,
+			goal.clone(),
+			now
+		)
+		.is_err()
+	);
+	ws.revise_goal(
+		id,
+		ws.tenant.owner_identity_id,
+		GoalRevision::FIRST,
+		goal,
+		now,
+	)
+	.unwrap();
+	let t = &ws.tasks[&id];
+	assert!(
+		t.candidates
+			.iter()
+			.all(|c| c.status == CandidateStatus::Superseded)
+	);
+	assert_eq!(t.task.started_judgment_attempts, 2);
+	assert_eq!(t.goals.len(), 2);
+	assert_eq!(t.task.status, TaskStatus::Active);
+}
+
+#[test]
+fn human_partial_acceptance_and_a_retry_cannot_bypass_the_judge_limit() {
+	let (mut ws, runs) = participants(1, NOW);
+	let worker = runs[0];
+	let task = worker.task_id;
+	let who = ws.tenant.owner_identity_id;
+	ws.task_mut(task).unwrap().task.max_judgment_attempts = 1;
+	let new = submit("Only the first half");
+	let id = new.id;
+	ws.submit(worker, new, NOW).unwrap();
+	let auth = judge(&mut ws, task);
+	let call = charge(&ws, auth, Purpose::GoalJudge);
+	ws.reserve(call.clone(), NOW).unwrap();
+	ws.release_unsent(call.attempt_id, NOW).unwrap();
+	let second = charge(&ws, auth, Purpose::GoalJudge);
+	ws.reserve(second.clone(), NOW).unwrap();
+	assert!(matches!(
+		ws.reserve(second.clone(), NOW).unwrap(),
+		Reserved::Recovered(ReservationState::Dispatched)
+	));
+	ws.settle(second.attempt_id, Some(6), NOW).unwrap();
+	let question = Verdict::NeedsHuman {
+		question: "Which edition?".into(),
+		reason: "Only one edition is accessible.".into(),
+	};
+	ws.verdict(auth, question, NOW).unwrap();
+	assert_eq!(
+		ws.answer_gap(
+			task,
+			who,
+			id,
+			GapAnswer::AcceptsAsIs("Good enough".into()),
+			NOW
+		)
+		.unwrap(),
+		AfterAnswer::StillOpen
+	);
+	ws.answer_gap(
+		task,
+		who,
+		id,
+		GapAnswer::Information("Second edition".into()),
+		NOW,
+	)
+	.unwrap();
+	let state = &ws.tasks[&task];
+	assert_eq!(state.task.status, TaskStatus::WaitingForHuman);
+	assert_eq!(state.task.started_judgment_attempts, 1);
+	assert_eq!(state.judgments[0].dispatches, 2);
+	assert_eq!(
+		state.clarifications(id).unwrap(),
+		vec![(
+			"Which edition?".into(),
+			GapAnswer::Information("Second edition".into())
+		)]
+	);
+	assert!(state.runs.values().all(|r| r.phase != RunPhase::Running));
+	assert!(state.task.deliverable_candidate_id.is_none());
+}
+
+#[test]
+fn help_coalesces_and_a_specialist_shares_access_and_room_for_runs() {
+	let (mut ws, runs) = participants(2, NOW);
+	let (a, b) = (runs[0], runs[1]);
+	let id = a.task_id;
+	let engine = ws.engine(&ws.tasks[&id].runs[&a.run_id]).unwrap();
+	let t = ws.task_mut(id).unwrap();
+	t.task.max_concurrency = 3;
+	let agent = AgentRef {
+		agent_id: "reader-specialist".into(),
+		agent_version: "1".into(),
+	};
+	let mut proposed = NewSpecialist {
+		agent: agent.clone(),
+		name: "Reader".into(),
+		instructions: "Check the index".into(),
+		engine: engine.clone(),
+		uses: WorkingSet::default(),
+	};
+	proposed.uses.connections.insert(Uuid::new_v4().into());
+	assert!(ws.create_specialist(a, proposed.clone(), NOW).is_err());
+	proposed.uses.connections.clear();
+	proposed.engine = AgentEngine::InternalModel {
+		model_id: Uuid::new_v4(),
+	};
+	assert!(ws.create_specialist(a, proposed.clone(), NOW).is_err());
+	proposed.engine = engine;
+	ws.create_specialist(a, proposed, NOW).unwrap();
+	assert_eq!(
+		ws.request_help(a, agent.clone(), " Check index", 0, NOW)
+			.unwrap(),
+		Admission::WaitsForSlot
+	);
+	assert_eq!(ws.actionable_units(NOW).unwrap().ready_runs, 1);
+	let Admission::Joined(joined) = ws
+		.request_help(b, agent.clone(), "check  INDEX", 1, NOW)
+		.unwrap()
+	else {
+		panic!()
+	};
+	assert!(joined.is_task_local_specialist);
+	assert_eq!(ws.tasks[&id].help[0].requested_by, vec![a.run_id, b.run_id]);
+	assert!(ws.request_help(a, agent, "other request", 1, NOW).is_err());
+	let specialist = ws
+		.acquire(id, joined.id, "free", Duration::minutes(1), NOW)
+		.unwrap();
+	ws.submit(a, submit("draft"), NOW).unwrap();
+	ws.leave(a, Leave::Retire, NOW).unwrap();
+	let judge = judge(&mut ws, id);
+	for (auth, purpose) in [
+		(specialist, Purpose::Participant),
+		(b, Purpose::Participant),
+		(judge, Purpose::GoalJudge),
+	] {
+		let call = charge(&ws, auth, purpose);
+		ws.reserve(call, NOW).unwrap();
+	}
+	let posing = charge(&ws, specialist, Purpose::GoalJudge);
+	assert!(ws.reserve(posing, NOW).is_err(), "a role is not a choice");
+}
+
+#[test]
+fn warnings_precede_reclamation_and_reviews_end_in_a_question() {
+	let (mut ws, runs) = participants(1, NOW);
+	let auth = runs[0];
+	let task = auth.task_id;
+	ws.task_mut(task)
+		.unwrap()
+		.task
+		.max_all_retired_review_rounds = 1;
+	let warn = NOW + Duration::minutes(15);
+	assert_eq!(
+		ws.detect_stall(task, auth.run_id, warn).unwrap(),
+		Stall::Warn
+	);
+	let notice = ws.turn(auth, warn).unwrap().unwrap();
+	assert!(matches!(
+		notice.notices[0].kind,
+		NoticeKind::StallWarning { .. }
+	));
+	let now = warn + Duration::minutes(10);
+	assert_eq!(
+		ws.detect_stall(task, auth.run_id, now).unwrap(),
+		Stall::Reclaim
+	);
+	let replacement = ws.tasks[&task]
+		.runs
+		.values()
+		.find(|r| r.phase == RunPhase::Ready)
+		.unwrap()
+		.id;
+	assert_ne!(replacement, auth.run_id);
+	let next = ws
+		.acquire(task, replacement, "second", Duration::minutes(1), now)
+		.unwrap();
+	ws.leave(next, Leave::Retire, now).unwrap();
+	ws.advance(task, now).unwrap();
+	let state = &ws.tasks[&task];
+	assert_eq!(state.task.all_retired_review_rounds, 1);
+	assert_eq!(state.task.status, TaskStatus::WaitingForHuman);
+	assert_eq!(
+		state.messages.last().unwrap().board_kind,
+		Some(BoardEntryKind::Question)
+	);
+	assert!(state.outcome().is_none());
+}
+
+#[test]
+fn a_reply_is_both_a_turn_notice_and_the_same_searchable_message() {
+	let (mut ws, runs) = participants(2, NOW);
+	let (a, b) = (runs[0], runs[1]);
+	let post = |body: &str, reply_to, board_kind| NewMessage {
+		recipient_run_ids: vec![],
+		priority: Default::default(),
+		reason: None,
+		task_seq: 0,
+		id: Uuid::new_v4().into(),
+		reply_to,
+		board_kind,
+		body: body.into(),
+		artifact_refs: Vec::new(),
+	};
+	let original = ws
+		.post_run(
+			a,
+			post("Investigating", None, Some(BoardEntryKind::Announcement)),
+			NOW,
+		)
+		.unwrap();
+	let reply = ws
+		.post_run(b, post("Which page?", Some(original.id), None), NOW)
+		.unwrap();
+	let person = ws.tenant.owner_identity_id;
+	let board = ws.board(person, a.task_id, NOW).unwrap();
+	assert_eq!(board.len(), 1);
+	assert_eq!(board[0].message, ws.thread(person, a.task_id).unwrap()[0]);
+	let next = ws.turn(a, NOW).unwrap().unwrap();
+	assert!(
+		matches!(next.notices[0].kind,NoticeKind::Mention{message_id,..} if message_id==reply.id)
+	);
+	assert!(ws.turn(a, NOW).unwrap().is_none());
+	assert!(ws.thread(Uuid::new_v4().into(), a.task_id).is_err());
+}
+
+#[test]
+fn each_wake_reason_is_visible_at_zero_workers_without_counting_a_run_twice() {
+	use aidash_domain::{
+		duties::{Definition, EventInput},
+		identity::Principal,
+	};
+	let (mut ws, runs) = participants(1, NOW);
+	let auth = runs[0];
+	let owner = ws.tenant.owner_identity_id;
+	let after = NOW + Duration::hours(1);
+	let expired = demand(&ws, after);
+	assert_eq!(
+		(
+			expired.expired_leases,
+			expired.active_runs,
+			expired.demand_slots
+		),
+		(1, 0, 1)
+	);
+	let next = ws
+		.acquire(
+			auth.task_id,
+			auth.run_id,
+			"takeover",
+			Duration::minutes(1),
+			after,
+		)
+		.unwrap();
+	assert!(ws.admit(auth, after).is_err());
+	assert_eq!(ws.tasks[&auth.task_id].grants[0].revoked_at, Some(after));
+	ws.leave(next, Leave::Wait(WaitReason::HumanQuestion), after)
+		.unwrap();
+	assert_eq!(demand(&ws, after).demand_slots, 0);
+	ws.answer_run(auth.task_id, auth.run_id, owner, json!("edition 2"), after)
+		.unwrap();
+	let released = demand(&ws, after);
+	assert_eq!(
+		(
+			released.released_waits,
+			released.ready_runs,
+			released.demand_slots
+		),
+		(1, 0, 1)
+	);
+	ws.stop_task(auth.task_id, owner, after).unwrap();
+	assert_eq!(demand(&ws, after).undelivered_outcomes, 1);
+	ws.task_mut(auth.task_id)
+		.unwrap()
+		.mark_delivered(after)
+		.unwrap();
+	let def:Definition=serde_json::from_value(json!({"title":"Inbox","goal":"Review inbox","roster":[{"agent":{"agent_id":"reader","agent_version":"1.0.0"},"count":3}],"initial_participants":3,"trigger":{"trigger_kind":"webhook","trigger_config":{}}})).unwrap();
+	let duty = ws
+		.draft_duty(Principal::Person(owner), def.clone(), after)
+		.unwrap();
+	ws.enable_duty(owner, duty, &def, after).unwrap();
+	ws.record_event(
+		duty,
+		EventInput {
+			external_event_key: "one".into(),
+			payload: json!({}),
+		},
+		None,
+		after,
+	)
+	.unwrap();
+	let due = demand(&ws, after);
+	assert_eq!((due.due_duties, due.demand_slots), (1, 1));
+	ws.stop_duty(owner, duty, after).unwrap();
+	let agent = ws.tasks[&auth.task_id].agents.clone();
+	ws.start_task(task_of(&ws, owner), &agent, after).unwrap();
+	let ready = demand(&ws, after);
+	assert_eq!((ready.ready_runs, ready.demand_slots), (3, 3));
+}
+
+#[test]
+fn a_task_cannot_pin_another_tasks_local_specialist_before_a_person_saves_it() {
+	let (mut ws, runs) = participants(1, NOW);
+	let person = ws.tenant.owner_identity_id;
+	let new = task_of(&ws, person);
+	let engine = ws
+		.engine(&ws.tasks[&runs[0].task_id].runs[&runs[0].run_id])
+		.unwrap();
+	let specialist = ws
+		.create_specialist(
+			runs[0],
+			NewSpecialist {
+				agent: AgentRef {
+					agent_id: "expert".into(),
+					agent_version: "1".into(),
+				},
+				name: "Expert".into(),
+				instructions: "Read the index".into(),
+				engine,
+				uses: WorkingSet::default(),
+			},
+			NOW,
+		)
+		.unwrap();
+	let pins = std::slice::from_ref(&specialist);
+	assert!(ws.start_task(new.clone(), pins, NOW).is_err());
+	let (definition, by_run) = ws
+		.export_specialist(runs[0].task_id, &specialist, person)
+		.unwrap();
+	in_tenant(&mut ws, NOW, |tenant| {
+		tenant.register_specialist(person, definition, by_run, NOW)
+	})
+	.unwrap();
+	let task = ws.start_task(new, pins, NOW).unwrap();
+	assert!(
+		ws.tasks[&task]
+			.runs
+			.values()
+			.all(|r| !r.is_task_local_specialist)
+	);
+}
+
+/// Whoever stops the last Run does not bring the next one, so the next look at the Task does.
+#[test]
+fn a_task_that_lost_its_last_run_to_an_interrupt_is_reviewed_once() {
+	let (mut ws, runs) = participants(1, NOW);
+	let auth = runs[0];
+	ws.interrupt(auth, Interrupt::AccessLost, NOW).unwrap();
+	assert_eq!(ws.actionable_units(NOW).unwrap().released_waits, 1);
+	let review = ws
+		.acquire_next("next", Duration::minutes(1), NOW)
+		.unwrap()
+		.unwrap();
+	assert_ne!(review.run_id, auth.run_id);
+	assert_eq!(ws.tasks[&auth.task_id].task.all_retired_review_rounds, 1);
+	let units = ws.actionable_units(NOW).unwrap();
+	assert_eq!(
+		(units.released_waits, units.active_runs, units.ready_runs),
+		(0, 1, 0)
+	);
+}

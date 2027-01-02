@@ -1,6 +1,5 @@
-//! The compact JWS that Capability Tokens and Federation tokens share. A token
-//! type differs in its claims and its `typ`, never in how it is signed or how
-//! its header and signature are read.
+//! Compact JWS for the capabilities of the brokers. Each token kind has its own
+//! claims and `typ`. All share the same signing and verification rules.
 use crate::{PublicKeys, SignError, TokenSigner};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::Signature;

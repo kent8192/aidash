@@ -4,7 +4,7 @@ status: accepted
 
 # Aggregate state machines own transitions and runtimes only observe
 
-Decided on 2026-12-19 in the #1934 grilling. Builds on [ADR 0217](0217-the-server-runs-the-task-layer-state-machines-and-the-runner-only-observes.md), [ADR 0218](0218-subnode-journal-owns-stop-and-settle-effects.md), [ADR 0220](0220-local-transactions-have-one-owner-and-publish-events-at-commit.md) and [ADR 0222](0222-a-card-s-team-state-has-one-writer.md).
+Decided on 2026-12-19 in the #1934 grilling. Builds on [ADR 0217](0217-the-server-runs-the-task-layer-state-machines-and-the-runner-only-observes.md), [ADR 0218](deprecated/0218-subnode-journal-owns-stop-and-settle-effects.md), [ADR 0220](0220-local-transactions-have-one-owner-and-publish-events-at-commit.md) and [ADR 0222](deprecated/0222-a-card-s-team-state-has-one-writer.md).
 
 In live verification of the #1818 stack, a conducted child Run paused on `ContextUnreducible` with zero `human_requests`, its Task stayed `RUNNING`, its Work Queue held its slot, the waiting Conductor stayed asleep until the one-hour ceiling, and the Kanban stayed in `Doing` (#1934). Even after moving Task Layers (#1731) and Subnode Journal stop/settle (#1732) into domain state machines, the stall occurred at the seam between state machines: every component made a locally valid transition, yet no actor held responsibility for making the next step of progress.
 
@@ -15,12 +15,12 @@ In live verification of the #1818 stack, a conducted child Run paused on `Contex
 Keep state machines aligned to ownership and lock boundaries rather than merging them into one global machine or letting ad-hoc table machines proliferate.
 
 - **Core aggregates** live as pure transition functions in `aidash-domain` that take canonical state and a typed event (with time passed as data) and return the next state plus explicit typed effects or commands:
-  1. **Run execution** ([ADR 0227](0227-run-execution-state-machine-interventions-and-card-progress-ownership.md))
-  2. **Subnode Journal / Team / Work Queue** ([ADR 0218](0218-subnode-journal-owns-stop-and-settle-effects.md), amended in ADR 0227)
+  1. **Run execution** ([ADR 0227](deprecated/0227-run-execution-state-machine-interventions-and-card-progress-ownership.md))
+  2. **Subnode Journal / Team / Work Queue** ([ADR 0218](deprecated/0218-subnode-journal-owns-stop-and-settle-effects.md), amended in ADR 0227)
   3. **Task Pod / Task Layer / Checkpoint / Storage** ([ADR 0217](0217-the-server-runs-the-task-layer-state-machines-and-the-runner-only-observes.md))
   4. **Activation**, **Card Settlement / Failure Delivery**, **Durable Operations**, **Tool Invocations**, **Capability Approvals** and **Shared Dependency Outages** ([ADR 0228](0228-side-effect-approval-outage-and-distributed-protocol-state-machines.md))
 - **Typed contracts across boundaries.** Downstream subsystems never interpret raw columns (`phase`, `control`, `pending` JSON, `causes`) to infer lifecycle semantics. They consume typed queries derived from the owning machine's canonical state.
-- **Durable progress-responsibility handoff.** Cross-aggregate coordination inside a Card is owned by the [Card Writer](0222-a-card-s-team-state-has-one-writer.md), which serializes Settle Requests, team-stop effects and Intervention requests without routing routine worker steps or heartbeats through the Card lock. Settle Requests preserve FIFO order (ADR 0222), Interventions preserve per-Run causal order and deduplication, and Card Writer guarantees fair turns across request kinds rather than a single global cross-type FIFO order (so an undeliverable notice cannot starve Settle, and parallel workers never contend on a Card-wide sequence).
+- **Durable progress-responsibility handoff.** Cross-aggregate coordination inside a Card is owned by the [Card Writer](deprecated/0222-a-card-s-team-state-has-one-writer.md), which serializes Settle Requests, team-stop effects and Intervention requests without routing routine worker steps or heartbeats through the Card lock. Settle Requests preserve FIFO order (ADR 0222), Interventions preserve per-Run causal order and deduplication, and Card Writer guarantees fair turns across request kinds rather than a single global cross-type FIFO order (so an undeliverable notice cannot starve Settle, and parallel workers never contend on a Card-wide sequence).
 
 ### 2. Global liveness invariant
 

@@ -1,4 +1,5 @@
 use super::*;
+use aidash_application::ports::tools::TrialPlace;
 use rstest::rstest;
 use std::{
 	sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -10,8 +11,11 @@ impl Drop for Guard {
 		self.0.fetch_add(1, Ordering::SeqCst);
 	}
 }
-fn id() -> SessionId {
-	SessionId::from_u128(9)
+fn trial(id: u128) -> SessionScope {
+	SessionScope::Trial {
+		place: TrialPlace::Workspace(uuid::Uuid::from_u128(1).into()),
+		id: uuid::Uuid::from_u128(id),
+	}
 }
 #[rstest]
 #[tokio::test]
@@ -27,7 +31,7 @@ async fn closure_rejects_new_admission_and_drains_an_already_running_job() {
 	sessions
 		.permit()
 		.unwrap()
-		.spawn(id(), async move {
+		.spawn(trial(9), async move {
 			let _guard = guard;
 			started.notify_one();
 			waiting.notified().await;
@@ -70,7 +74,7 @@ async fn a_pending_admission_remains_in_the_drain_set_until_launch_or_rollback(
 	if launch {
 		let completed = completed.clone();
 		permit
-			.spawn(id(), async move {
+			.spawn(trial(9), async move {
 				completed.store(true, Ordering::SeqCst);
 				Ok(())
 			})
@@ -91,7 +95,7 @@ async fn dropping_the_driver_aborts_jobs_even_when_a_server_handle_remains() {
 	sessions
 		.permit()
 		.unwrap()
-		.spawn(id(), async move {
+		.spawn(trial(9), async move {
 			let _guard = guard;
 			std::future::pending::<Result<()>>().await
 		})
@@ -116,7 +120,7 @@ async fn dropping_the_last_owner_cancels_jobs_without_a_detached_driver() {
 	sessions
 		.permit()
 		.unwrap()
-		.spawn(id(), async move {
+		.spawn(trial(9), async move {
 			let _guard = guard;
 			std::future::pending::<Result<()>>().await
 		})
@@ -141,7 +145,7 @@ async fn cancellation_after_drain_deadline_rejects_launch_and_drops_the_unstarte
 	let guard = Guard(dropped.clone());
 	let called = attempted.clone();
 	let error = permit
-		.spawn(id(), async move {
+		.spawn(trial(9), async move {
 			let _guard = guard;
 			called.store(true, Ordering::SeqCst);
 			Ok(())
@@ -168,14 +172,14 @@ async fn failed_jobs_do_not_stop_the_remaining_session_or_close_admission() {
 	sessions
 		.permit()
 		.unwrap()
-		.spawn(SessionId::from_u128(8), async {
+		.spawn(trial(8), async {
 			Err(Error::Unavailable("session failed".into()))
 		})
 		.unwrap();
 	sessions
 		.permit()
 		.unwrap()
-		.spawn(id(), async move {
+		.spawn(trial(9), async move {
 			let _guard = guard;
 			started.notify_one();
 			waiting.notified().await;
@@ -217,7 +221,7 @@ async fn the_process_supervisor_applies_its_shared_drain_deadline_to_sandbox_job
 	sessions
 		.permit()
 		.unwrap()
-		.spawn(id(), async move {
+		.spawn(trial(9), async move {
 			let _guard = guard;
 			std::future::pending::<Result<()>>().await
 		})

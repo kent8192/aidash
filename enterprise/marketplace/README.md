@@ -9,8 +9,7 @@ cd marketplace
 reinhardt-admin startapp distribution --with-pages
 ```
 
-The reference scaffolds use templates from Reinhardt revision
-`4660a68ed59bd790103feca71786b834fe0a762e`. The package remains a named member
+The reference scaffolds use templates from Reinhardt `v0.4.0-alpha.24`. The package remains a named member
 of the Enterprise workspace and retains its service/protocol/migration identity.
 
 ```text
@@ -33,7 +32,7 @@ src/
 Pages calls the app's typed `#[server_fn]` stubs. Native registration injects the
 owning service and request; adapters retain the existing cookie, CSRF and
 admission policies without a network hop or a second database connection.
-OIDC/BFF, Registry and binary download APIs retain their external contracts. Product access/refresh tokens remain native. The existing
+Product access and refresh tokens remain native. The existing
 Claude-authored CSS and Pages design are preserved. Components use `page!`
 and the owning app's hooks. Marketplace publication forms use `form!`,
 `use_form` and `use_form_action` for typed values, validation and pending/error
@@ -99,7 +98,7 @@ AIDASH_MARKETPLACE_DATABASE_URL="$MARKETPLACE_OWNER_URL" \
 cargo run --manifest-path enterprise/Cargo.toml -p aidash-marketplace-server
 ```
 
-No Cloud migrations, NATS, worker process or Tenant provisioning is involved.
+No Cloud migrations, NATS, worker process or Workspace provisioning is involved.
 Secrets are read from mounted files, each at least 32 characters. Register the
 `marketplace` confidential OIDC client with the Authentication Server using the
 exact `${AIDASH_MARKETPLACE_ORIGIN}/auth/callback` redirect and the same client
@@ -168,16 +167,18 @@ Connection credential in `Authorization: Bearer ...` and this body:
 }
 ```
 
-Optional `owner_tenant_id` selects only the Tenant bound to that Connection.
-Tenant Entitlements are keyed by **both Deployment and Tenant**, preventing a
-same-named Tenant on a different Deployment from inheriting ownership. The
-Account must match the explicit Account Link made when creating the Connection;
-caller-supplied ownership assertions cannot expand it. New acquisitions recheck
-Account status with the Authentication Server. Download responses include the
-authoritative `entitlement_expires_at` when rights have a deadline; Registry must
-retain and enforce that deadline for new registration/execution. Installed copies need no
-Marketplace request for each execution. Local Catalog Approval and offline
-Recall enforcement belong to Registry/Run admission.
+The example selects the personal Library with an Account Connection.
+For a Workspace Connection, include `owner_workspace_id` with the UUID bound
+at enrollment. The service checks that exact Workspace and the Account linked
+to the Connection. Omitting the Workspace ID cannot select a personal Library
+through a Workspace Connection. A Workspace Entitlement covers one Deployment
+and Workspace pair, even if two Deployments use the same UUID.
+
+New acquisitions recheck Account status with the Authentication Server.
+Download responses include `entitlement_expires_at` when rights have a deadline.
+Registry must retain and enforce that deadline on registration and execution.
+A person must save and enable a downloaded Plugin before other Runs can use it.
+Installed copies need no Marketplace request for each execution.
 
 `GET /api/marketplace/recalls` with the same credential returns the complete
 append-only Recall set. The authorized Aidash Recall integration may issue a Recall through
@@ -192,7 +193,8 @@ MCP/API implementation of the protected operation.
 ## Service integrations
 
 Provision Connection enrollment through `POST /internal/enrollments` using the
-trusted enrollment-service Bearer credential and `{deployment_id,tenant_id?}`. Give its
+trusted enrollment-service Bearer credential. Send `{deployment_id,workspace_id}`
+for a Workspace Library or `{deployment_id}` for a personal Library. Give the
 ten-minute, one-use enrollment token to the Deployment Administrator. The signed-in person
 explicitly links their Account by creating a Connection with
 `POST /api/marketplace/connections`, `{deployment_id,enrollment_token}` plus
@@ -202,13 +204,13 @@ enrollment secret to a Self-hosted installation. Revocation is product-local.
 
 The existing Billing service sends verified/idempotent grant or revoke events to
 `POST /internal/billing/events`, authenticated by the independent billing Bearer
-secret. Body: `{event_id,plugin_id,owner,expires_at,revoked}`. `owner` is either
+secret. Send `{event_id,plugin_id,owner,expires_at,revoked}`. Set `owner` to
 `{"kind":"account","id":"UUID"}` or
-`{"kind":"tenant","id":{"deployment_id":"...","tenant_id":"..."}}`.
-An exact event retry is accepted; changed data with the same event ID returns 409. Existing Billing ownership references are not rewritten. The secret is
-intended for an authenticated Billing adapter after provider verification,
-never a browser. Whoever maintains the Billing integration must provision and
-activate the live payment-provider adapter separately.
+`{"kind":"workspace","id":{"deployment_id":"...","workspace_id":"UUID"}}`.
+An exact event retry succeeds. Changed data with the same event ID returns 409.
+Only the authenticated Billing adapter may use this secret after provider
+verification. Keep the secret out of the browser. Provision and activate the
+live payment provider separately.
 
 ## Verification
 

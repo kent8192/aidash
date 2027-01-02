@@ -1,9 +1,0 @@
-{
-  "provider": "openai_compatible",
-  "model_id": "local-model",
-  "endpoint": "http://127.0.0.1:11434/v1",
-  "context_window": 128000,
-  "provider_max_output_tokens": 16384,
-  "modalities": ["text"],
-  "cost": {}
-}

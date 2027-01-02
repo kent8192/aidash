@@ -1,17 +1,21 @@
-//! Per-person MCP OAuth grants (ADR 0100). Tokens never enter metadata responses.
-pub use crate::plan_connections::Owner;
+//! A Tenant's MCP OAuth grants (ADRs 0100 and 0289). Tokens never enter metadata responses.
 use crate::{
 	Error, Result,
-	connection_calls::{ConnectionCalls, ExchangeGrant, Receipt},
 	plan_connections::RefreshFailure,
-	ports::{oauth::*, registry::DefinitionLookup},
+	ports::oauth::*,
 	provider_access::KeyMaterialReader,
 	provider_authorization::{challenge, random_secret},
 	provider_credentials::{ClientBinding, Store},
-	tenant_secrets::{SecretCall, SecretRoute},
+	workspace_secrets::{SecretCall, SecretRoute},
 };
+use aidash_capability::connection::ClientSecretRef;
 use aidash_domain::oauth_connections::{
 	self as domain, ClientRef, ConnectionState, OAuthConnection,
+};
+use aidash_domain::{
+	TenantAccess, TenantId,
+	ids::{ConnectionId, IdentityId},
+	rotation::Recovery,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -22,17 +26,65 @@ use url::Url;
 use uuid::Uuid;
 
 pub const LIFETIME_MINUTES: i64 = 15;
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[schemars(rename = "ConnectionToolReference")]
-pub struct ToolRef {
-	pub id: String,
+#[derive(Clone)]
+pub struct ExchangeGrant {
+	pub configured: bool,
+	pub issuer: String,
+	pub resource: String,
+	pub client_id: String,
+	pub client: Option<ClientSecretRef>,
+	pub redirect_uri: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
 	pub version: String,
+	pub expires_in: Option<u64>,
+	pub scope: Option<String>,
+	#[serde(default)]
+	pub refresh: bool,
+}
+#[async_trait]
+pub trait ConnectionCalls: Send + Sync {
+	async fn exchange(
+		&self,
+		tenant_id: TenantId,
+		connection: ConnectionId,
+		grant: ExchangeGrant,
+		code: &str,
+		verifier: &SecretString,
+	) -> Result<Receipt>;
+	async fn refresh(
+		&self,
+		tenant_id: TenantId,
+		connection: ConnectionId,
+		version: &str,
+	) -> std::result::Result<Receipt, RefreshFailure>;
+	async fn revoke(
+		&self,
+		tenant_id: TenantId,
+		connection: ConnectionId,
+		version: &str,
+	) -> Result<()>;
+	async fn route(
+		&self,
+		tenant_id: TenantId,
+		connection: ConnectionId,
+		version: &str,
+		call: SecretCall,
+	) -> Result<SecretRoute>;
+}
+
+/// Bounds from the enabled Tenant Plugin's MCP tool, supplied by its adapter.
+pub struct ToolGrant {
+	pub endpoint: String,
+	pub scopes: Vec<String>,
 }
 /// Private pending state. The server adds its browser/session binding before reserving it.
 #[derive(Serialize, Deserialize)]
 pub struct Pending {
-	pub owner_tenant: String,
-	pub owner_subject: String,
+	pub tenant_id: TenantId,
+	pub connected_by: IdentityId,
 	pub resource: String,
 	pub issuer: String,
 	pub client: ClientRef,
@@ -41,7 +93,7 @@ pub struct Pending {
 	pub redirect_uri: String,
 	pub return_to: String,
 	/// A disconnected/replaced connection must never be resurrected by its old callback.
-	pub connection: Uuid,
+	pub connection: ConnectionId,
 	pub revision: i64,
 }
 pub struct Begin {
@@ -72,10 +124,9 @@ impl Outcome {
 #[schemars(rename = "OAuthConnectionMetadata")]
 pub struct Metadata {
 	pub configured: bool,
-	pub scratch_space: Option<Uuid>,
-	pub id: Uuid,
-	pub tenant: String,
-	pub subject: String,
+	pub id: ConnectionId,
+	pub tenant_id: TenantId,
+	pub connected_by: IdentityId,
 	pub resource: String,
 	pub issuer: String,
 	pub scopes: Vec<String>,
@@ -87,16 +138,12 @@ pub struct Metadata {
 }
 impl From<OAuthConnection> for Metadata {
 	fn from(r: OAuthConnection) -> Self {
-		let (configured, scratch_space) = match r.client {
-			ClientRef::Configured { scratch_space, .. } => (true, scratch_space),
-			_ => (false, None),
-		};
+		let configured = matches!(r.client, ClientRef::Configured { .. });
 		Self {
 			configured,
-			scratch_space,
 			id: r.id,
-			tenant: r.tenant,
-			subject: r.subject,
+			tenant_id: r.tenant_id,
+			connected_by: r.connected_by,
 			resource: r.resource,
 			issuer: r.issuer,
 			scopes: r.scopes,
@@ -109,7 +156,7 @@ impl From<OAuthConnection> for Metadata {
 	}
 }
 pub struct Bearer {
-	pub connection: Uuid,
+	pub connection: ConnectionId,
 	pub access_token: SecretString,
 }
 #[derive(Serialize, schemars::JsonSchema)]
@@ -127,7 +174,7 @@ pub struct Probe {
 #[derive(Clone)]
 pub struct DynamicClient {
 	pub id: Uuid,
-	pub tenant: String,
+	pub tenant_id: TenantId,
 	pub issuer: String,
 	pub redirect_uri: String,
 	pub client_id: String,
@@ -138,7 +185,7 @@ pub struct DynamicClient {
 /// pass (ADR 0234).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefreshClaim {
-	pub connection: Uuid,
+	pub connection: ConnectionId,
 	pub owner_token: Uuid,
 	pub generation: i64,
 	pub base_revision: i64,
@@ -149,7 +196,7 @@ pub enum ClaimOutcome {
 	Acquired(RefreshClaim),
 	Busy,
 	Uncertain {
-		connection: Uuid,
+		connection: ConnectionId,
 		generation: i64,
 		base_revision: i64,
 		intent_version: Option<String>,
@@ -158,20 +205,25 @@ pub enum ClaimOutcome {
 
 /// Every operation executes in a short DB transaction; no DB transaction or
 /// advisory lock ever spans OAuth HTTP, broker, or Secret Store I/O (ADR 0234).
+/// All reads and writes are scoped to the Tenant. Recheck membership inside the
+/// transaction and enforce an administrator's authority for grant administration.
+/// Only live connections are listed. Revocation retains a tombstone for operation
+/// history. A caller that uses a connection for a Workspace first checks that the
+/// Tenant opened it to that Workspace.
 #[async_trait]
 pub trait Repository: Send + Sync {
-	async fn list(&self, owner: &Owner) -> Result<Vec<OAuthConnection>>;
-	/// Returns the owner's existing connection for `resource`, or inserts `candidate`.
+	async fn list(&self, owner: &TenantAccess) -> Result<Vec<OAuthConnection>>;
+	/// Returns the Tenant's existing connection for `resource`, or inserts `candidate`.
 	async fn find_or_insert_pending(
 		&self,
-		owner: &Owner,
+		owner: &TenantAccess,
 		resource: &str,
 		candidate: &OAuthConnection,
 	) -> Result<(OAuthConnection, bool)>;
 	/// Persists `row` only if the stored row still has `expected_revision`.
 	async fn save_if_revision(
 		&self,
-		owner: &Owner,
+		owner: &TenantAccess,
 		expected_revision: i64,
 		row: &OAuthConnection,
 	) -> Result<()>;
@@ -179,35 +231,42 @@ pub trait Repository: Send + Sync {
 	/// touching a refresh that is under way: that one already replaces the
 	/// token, and a new revision would fence its commit out after the refresh
 	/// token was spent.
-	async fn expire_access(&self, owner: &Owner, id: Uuid, expected_revision: i64) -> Result<()>;
+	async fn expire_access(
+		&self,
+		owner: &TenantAccess,
+		id: ConnectionId,
+		expected_revision: i64,
+	) -> Result<()>;
 	/// Atomically cancels pending attempts for `resource`, transitions `id` to
 	/// `NeedsReconnection` and records that it is being disconnected, returning
-	/// the updated row. Until the row is deleted no grant can be saved into it.
+	/// the updated row. No further grant can be saved into a disconnecting row.
 	/// Repeating it returns the row unchanged, so that a repeated disconnection
 	/// finishes one that was interrupted.
 	async fn mark_disconnected_and_cancel(
 		&self,
-		owner: &Owner,
-		id: Uuid,
+		owner: &TenantAccess,
+		id: ConnectionId,
 	) -> Result<OAuthConnection>;
 	/// Whether `id` is being disconnected: its secrets are being destroyed.
-	async fn is_disconnecting(&self, owner: &Owner, id: Uuid) -> Result<bool>;
-	/// Deletes `id` only if its revision still matches `expected_revision`.
-	async fn delete_if_revision(
+	async fn is_disconnecting(&self, owner: &TenantAccess, id: ConnectionId) -> Result<bool>;
+	/// Records a revoked tombstone for `id` only if its revision still matches.
+	async fn finish_revocation(
 		&self,
-		owner: &Owner,
-		id: Uuid,
+		owner: &TenantAccess,
+		id: ConnectionId,
 		expected_revision: i64,
 	) -> Result<()>;
-	/// Cancels every pending attempt of `owner` and returns the owner's rows.
-	async fn cancel_attempts_and_list(&self, owner: &Owner) -> Result<Vec<OAuthConnection>>;
+	/// Cancels every pending attempt and returns the Tenant's live rows.
+	async fn cancel_attempts_and_list(&self, owner: &TenantAccess) -> Result<Vec<OAuthConnection>>;
 	/// Acquires a durable refresh claim for `connection_id` at `expected_revision`.
 	/// An expired `claimed` or `dispatched` claim advances to `uncertain` instead
-	/// of silently authorizing another rotating refresh.
+	/// of silently authorizing another rotating refresh. A connection that needs
+	/// reconnection can be claimed too, to recover a pair its refresh stored
+	/// late; one that is being disconnected cannot.
 	async fn acquire_refresh_claim(
 		&self,
-		owner: &Owner,
-		connection_id: Uuid,
+		owner: &TenantAccess,
+		connection_id: ConnectionId,
 		expected_revision: i64,
 		lease_seconds: i64,
 	) -> Result<ClaimOutcome>;
@@ -215,7 +274,7 @@ pub trait Repository: Send + Sync {
 	/// rotating refresh token request.
 	async fn mark_refresh_dispatched(
 		&self,
-		owner: &Owner,
+		owner: &TenantAccess,
 		claim: RefreshClaim,
 		intent_version: &str,
 	) -> Result<()>;
@@ -223,7 +282,7 @@ pub trait Repository: Send + Sync {
 	/// `claim`, `intent_version`, `base_revision`, and lease expiry still match.
 	async fn commit_refresh_fenced(
 		&self,
-		owner: &Owner,
+		owner: &TenantAccess,
 		claim: RefreshClaim,
 		intent_version: &str,
 		row: &OAuthConnection,
@@ -231,14 +290,14 @@ pub trait Repository: Send + Sync {
 	/// Returns a `claimed` or `dispatched` claim to `idle` when no rotation occurred.
 	async fn release_refresh_claim(
 		&self,
-		owner: &Owner,
+		owner: &TenantAccess,
 		claim: RefreshClaim,
 		intent_version: Option<&str>,
 	) -> Result<()>;
 	/// Marks a `dispatched` claim as `uncertain` when the refresh outcome is unknown.
 	async fn mark_refresh_uncertain(
 		&self,
-		owner: &Owner,
+		owner: &TenantAccess,
 		claim: RefreshClaim,
 		intent_version: &str,
 	) -> Result<()>;
@@ -246,20 +305,21 @@ pub trait Repository: Send + Sync {
 	/// a recovered receipt or terminal state, and clears the claim to `idle`.
 	async fn resolve_uncertain_refresh(
 		&self,
-		owner: &Owner,
-		connection_id: Uuid,
+		owner: &TenantAccess,
+		connection_id: ConnectionId,
 		expected_generation: i64,
 		updated: Option<&OAuthConnection>,
 	) -> Result<()>;
-	async fn owners(&self, tenant: &str) -> Result<Vec<Owner>>;
+
 	async fn prune_candidates(
 		&self,
+		owner: &TenantAccess,
 		after: Option<Uuid>,
 		limit: usize,
 	) -> Result<Vec<OAuthConnection>>;
 	async fn dynamic_client(
 		&self,
-		tenant: &str,
+		tenant_id: TenantId,
 		issuer: &str,
 		redirect_uri: &str,
 	) -> Result<Option<DynamicClient>>;
@@ -269,9 +329,9 @@ pub trait Repository: Send + Sync {
 	/// read under the lock that orders registrations. One whose answer was lost
 	/// has ended by then, so this tells whether it took effect.
 	async fn settled_client(&self, client: &DynamicClient) -> Result<Option<DynamicClient>>;
-	async fn dynamic_clients(&self, tenant: &str) -> Result<Vec<DynamicClient>>;
-	async fn delete_dynamic_client(&self, tenant: &str, id: Uuid) -> Result<()>;
-	async fn answer_requests(&self, owner: &Owner, resource: &str) -> Result<()>;
+	async fn dynamic_clients(&self, tenant_id: TenantId) -> Result<Vec<DynamicClient>>;
+	async fn delete_dynamic_client(&self, tenant_id: TenantId, id: Uuid) -> Result<()>;
+	async fn answer_requests(&self, owner: &TenantAccess, resource: &str) -> Result<()>;
 }
 
 const REFRESH_LEASE_SECONDS: i64 = 60;
@@ -289,7 +349,7 @@ struct Stored {
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Intent {
-	connection: Uuid,
+	connection: ConnectionId,
 	revision: i64,
 	pin: String,
 }
@@ -309,19 +369,7 @@ fn unavailable() -> Error {
 		domain::CONNECTION_UNAVAILABLE,
 	)
 }
-fn require_space(row: &OAuthConnection, space: Uuid) -> Result<()> {
-	if matches!(&row.client,ClientRef::Configured{scratch_space:Some(approved),..} if *approved==space)
-	{
-		Ok(())
-	} else {
-		Err(required())
-	}
-}
-/// Whether a call for `expected`, from `space`, may use this connection.
-fn admit(row: &OAuthConnection, expected: Option<Uuid>, space: Option<Uuid>) -> Result<()> {
-	if let Some(space) = space {
-		require_space(row, space)?;
-	}
+fn admit(row: &OAuthConnection, expected: Option<ConnectionId>) -> Result<()> {
 	if expected.is_some_and(|id| id != row.id) {
 		return Err(required());
 	}
@@ -356,8 +404,20 @@ impl Service {
 		self.reader.as_deref().ok_or_else(unavailable)
 	}
 
-	pub async fn list(&self, owner: &Owner) -> Result<Vec<Metadata>> {
-		let rows = self.repository.list(owner).await?;
+	pub async fn list(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &TenantAccess,
+	) -> Result<Vec<Metadata>> {
+		let mut rows = self.repository.list(owner).await?;
+		if rows.iter().any(|r| r.tenant_id != owner.tenant_id()) {
+			return Err(required());
+		}
+		for row in &mut rows {
+			// A failed recovery leaves the recorded state to show; the next
+			// call tries again.
+			let _ = self.recover_given_up(outside, owner, row).await;
+		}
 		Ok(rows.into_iter().map(Into::into).collect())
 	}
 	/// `endpoint` is the configured transport URL. Discovery initializes that exact URL: a
@@ -378,49 +438,30 @@ impl Service {
 			},
 		})
 	}
-	// Keep the browser-bound fields explicit alongside the registry read port.
+	// Keep the browser-bound fields explicit alongside the declared tool bounds.
 	#[allow(clippy::too_many_arguments)]
 	pub async fn begin(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		resource: &str,
 		requested: &[String],
-		tool: Option<&ToolRef>,
-		lookup: &mut dyn DefinitionLookup,
+		tool: Option<&ToolGrant>,
 		redirect_uri: &Url,
 		return_to: &str,
 	) -> Result<Begin> {
+		owner.require_administrator(owner.tenant_id())?;
 		// The canonical form is the Connection's identity and resource indicator; discovery
 		// probes the configured transport URL itself (see `probe`).
 		let endpoint = resource;
 		let resource = domain::canonical_resource(endpoint)?;
 		let declared = if let Some(tool) = tool {
-			let entry = lookup.definition(&tool.id, &tool.version).await?;
-			if entry.kind != "tool" {
+			if domain::canonical_resource(&tool.endpoint)? != resource {
 				return Err(Error::Invalid(
-					"connection tool must name an MCP tool".into(),
+					"connection tool does not name this MCP resource".into(),
 				));
 			}
-			let config = match aidash_domain::tool::legacy_config(&entry.config)? {
-				Some(config) => Some(config),
-				None => {
-					serde_json::from_value::<aidash_domain::tool::providers::ToolDescriptor>(
-						entry.config,
-					)?
-					.transport
-				}
-			};
-			match config {
-				Some(aidash_domain::tool::ToolConfig::Mcp {
-					endpoint, scopes, ..
-				}) if domain::canonical_resource(&endpoint)? == resource => scopes,
-				_ => {
-					return Err(Error::Invalid(
-						"connection tool does not name this MCP resource".into(),
-					));
-				}
-			}
+			Some(tool.scopes.as_slice())
 		} else {
 			None
 		};
@@ -447,11 +488,11 @@ impl Service {
 		}
 		let ceiling = self
 			.policy
-			.scope_ceiling(outside, &owner.tenant, &resource)
+			.scope_ceiling(outside, owner.tenant_id(), &resource)
 			.await?;
 		let scopes = domain::admissible_scopes(
 			requested,
-			declared.as_deref(),
+			declared,
 			prm.scopes_supported.as_deref(),
 			ceiling.as_deref(),
 		)?;
@@ -475,24 +516,23 @@ impl Service {
 	pub async fn begin_configured(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		issuer: &str,
-		scratch_space: Option<Uuid>,
 		resource: &str,
 		requested: &[String],
 		redirect_uri: &Url,
 		return_to: &str,
 	) -> Result<Begin> {
-		let (person, tenant) = self
-			.policy
-			.registered_clients(outside, &owner.tenant, &owner.subject, issuer)
-			.await?;
-		let client = domain::pick_client(person.as_ref(), tenant.as_ref())
+		owner.require_administrator(owner.tenant_id())?;
+		let client = self
+			.registered_client(outside, owner, issuer)
+			.await?
 			.ok_or_else(|| Error::Invalid("Register the OAuth Client before connecting.".into()))?;
 		let provider = client
 			.provider
 			.as_ref()
 			.ok_or_else(|| Error::Invalid("The OAuth Client needs provider endpoints.".into()))?;
+		provider.validate()?;
 		let resource = domain::canonical_resource(resource)?;
 		if resource != domain::canonical_resource(&provider.resource)? {
 			return Err(Error::Invalid(
@@ -501,7 +541,7 @@ impl Service {
 		}
 		let ceiling = self
 			.policy
-			.scope_ceiling(outside, &owner.tenant, &resource)
+			.scope_ceiling(outside, owner.tenant_id(), &resource)
 			.await?;
 		let scopes = domain::admissible_scopes(
 			if requested.is_empty() {
@@ -518,7 +558,6 @@ impl Service {
 		server.authorization_endpoint =
 			Url::parse(&provider.authorization_endpoint).map_err(|_| unavailable())?;
 		let reference = ClientRef::Configured {
-			scratch_space,
 			client: client.id,
 			token_endpoint: provider.token_endpoint.clone(),
 		};
@@ -543,7 +582,7 @@ impl Service {
 	async fn begin_grant(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		resource: String,
 		server: AuthorizationServer,
 		scopes: Vec<String>,
@@ -552,12 +591,11 @@ impl Service {
 		return_to: &str,
 	) -> Result<Begin> {
 		let issuer = &server.issuer;
-		let existing = self
-			.repository
-			.list(owner)
-			.await?
-			.into_iter()
-			.find(|r| r.resource == resource);
+		let existing = self.repository.list(owner).await?.into_iter().find(|r| {
+			r.tenant_id == owner.tenant_id()
+				&& r.state != ConnectionState::Revoked
+				&& r.resource == resource
+		});
 		// A disconnection that is under way or was interrupted destroys whatever
 		// this connection's resource holds. Finish it: the new grant then starts
 		// a new connection with a resource of its own.
@@ -576,13 +614,13 @@ impl Service {
 				let id = Uuid::now_v7();
 				let now = Utc::now();
 				self.store
-					.create_connection(outside, &owner.tenant, id)
+					.create_connection(outside, owner.tenant_id(), id)
 					.await?;
 				let secret_resource = self.store.connection_resource(id);
 				let candidate = OAuthConnection {
-					id,
-					tenant: owner.tenant.clone(),
-					subject: owner.subject.clone(),
+					id: id.into(),
+					tenant_id: owner.tenant_id(),
+					connected_by: owner.identity_id(),
 					resource: resource.clone(),
 					issuer: issuer.clone(),
 					client: client_ref.clone(),
@@ -607,7 +645,7 @@ impl Service {
 						if error.is_forbidden() {
 							let _ = self
 								.store
-								.delete(outside, &owner.tenant, &secret_resource)
+								.delete(outside, owner.tenant_id(), &secret_resource)
 								.await;
 						}
 						return Err(error);
@@ -616,13 +654,19 @@ impl Service {
 				if !inserted {
 					let _ = gone(
 						self.store
-							.delete(outside, &owner.tenant, &secret_resource)
+							.delete(outside, owner.tenant_id(), &secret_resource)
 							.await,
 					);
 				}
 				winner
 			}
 		};
+		if row.tenant_id != owner.tenant_id()
+			|| row.state == ConnectionState::Revoked
+			|| row.resource != resource
+		{
+			return Err(required());
+		}
 		let state = SecretString::from(random_secret());
 		let verifier = SecretString::from(random_secret());
 		let mut url = server.authorization_endpoint;
@@ -641,8 +685,8 @@ impl Service {
 			authorization_url: url.into(),
 			state,
 			pending: Pending {
-				owner_tenant: owner.tenant.clone(),
-				owner_subject: owner.subject.clone(),
+				tenant_id: owner.tenant_id(),
+				connected_by: owner.identity_id(),
 				resource,
 				issuer: issuer.clone(),
 				client: client_ref,
@@ -655,27 +699,47 @@ impl Service {
 			},
 		})
 	}
+	async fn registered_client(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &TenantAccess,
+		issuer: &str,
+	) -> Result<Option<domain::OAuthClient>> {
+		let client = self
+			.policy
+			.registered_client(outside, owner.tenant_id(), issuer)
+			.await?;
+		if client
+			.as_ref()
+			.is_some_and(|client| client.tenant_id != owner.tenant_id() || client.issuer != issuer)
+		{
+			return Err(required());
+		}
+		Ok(client)
+	}
+
 	async fn pick_client(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		server: &AuthorizationServer,
 		redirect_uri: &Url,
 	) -> Result<(ClientRef, ClientCredentials)> {
-		let (person, tenant) = self
-			.policy
-			.registered_clients(outside, &owner.tenant, &owner.subject, &server.issuer)
-			.await?;
-		if let Some(client) = domain::pick_client(person.as_ref(), tenant.as_ref()) {
+		if let Some(client) = self
+			.registered_client(outside, owner, &server.issuer)
+			.await?
+		{
 			if client.provider.is_some() {
 				return Err(Error::Invalid(
 					"Start this OAuth Connection with its configured issuer.".into(),
 				));
 			}
 			let secret = match (&client.secret_resource, &client.pinned_version) {
-				(Some(r), Some(v)) if self.calls.is_none() => {
-					Some(self.reader()?.read(outside, &owner.tenant, r, v).await?)
-				}
+				(Some(r), Some(v)) if self.calls.is_none() => Some(
+					self.reader()?
+						.read(outside, owner.tenant_id(), r, v)
+						.await?,
+				),
 				(Some(_), Some(_)) => None,
 				(None, None) => None,
 				_ => return Err(unavailable()),
@@ -690,7 +754,7 @@ impl Service {
 		}
 		let cached = self
 			.repository
-			.dynamic_client(&owner.tenant, &server.issuer, redirect_uri.as_str())
+			.dynamic_client(owner.tenant_id(), &server.issuer, redirect_uri.as_str())
 			.await?;
 		let cached = if let Some(cached) = cached {
 			cached
@@ -703,7 +767,7 @@ impl Service {
 			let resource = self.store.connection_resource(id);
 			let pin = if issued.client_secret.is_some() {
 				self.store
-					.create_connection(outside, &owner.tenant, id)
+					.create_connection(outside, owner.tenant_id(), id)
 					.await?;
 				let payload = seal(
 					&serde_json::json!({"client_secret":issued.client_secret.as_ref().map(ExposeSecret::expose_secret)}),
@@ -712,7 +776,7 @@ impl Service {
 					.store
 					.add_client_version(
 						outside,
-						&owner.tenant,
+						owner.tenant_id(),
 						&resource,
 						ClientBinding {
 							configured_resource: None,
@@ -725,7 +789,10 @@ impl Service {
 					.await;
 				if written.is_err() {
 					// No row names this resource yet.
-					let _ = self.store.delete(outside, &owner.tenant, &resource).await;
+					let _ = self
+						.store
+						.delete(outside, owner.tenant_id(), &resource)
+						.await;
 				}
 				written?
 			} else {
@@ -733,7 +800,7 @@ impl Service {
 			};
 			let candidate = DynamicClient {
 				id,
-				tenant: owner.tenant.clone(),
+				tenant_id: owner.tenant_id(),
 				issuer: server.issuer.clone(),
 				redirect_uri: redirect_uri.to_string(),
 				client_id: issued.client_id,
@@ -751,7 +818,10 @@ impl Service {
 				Err(error) => {
 					match self.repository.settled_client(&candidate).await {
 						Ok(stored) if stored.as_ref().is_none_or(|row| row.id != id) => {
-							let _ = self.store.delete(outside, &owner.tenant, &resource).await;
+							let _ = self
+								.store
+								.delete(outside, owner.tenant_id(), &resource)
+								.await;
 						}
 						_ => tracing::warn!(
 							"an unconfirmed OAuth registration keeps its client secret"
@@ -761,16 +831,26 @@ impl Service {
 				}
 			};
 			if winner.id != id {
-				gone(self.store.delete(outside, &owner.tenant, &resource).await)?;
+				gone(
+					self.store
+						.delete(outside, owner.tenant_id(), &resource)
+						.await,
+				)?;
 			}
 			winner
 		};
+		if cached.tenant_id != owner.tenant_id()
+			|| cached.issuer != server.issuer
+			|| cached.redirect_uri != redirect_uri.as_str()
+		{
+			return Err(required());
+		}
 		let client_secret = if self.calls.is_none() && !cached.pinned_version.is_empty() {
 			let secret = self
 				.reader()?
 				.read(
 					outside,
-					&owner.tenant,
+					owner.tenant_id(),
 					&cached.secret_resource,
 					&cached.pinned_version,
 				)
@@ -796,20 +876,16 @@ impl Service {
 	async fn exchange_grant(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		p: &Pending,
 	) -> Result<ExchangeGrant> {
-		use aidash_capability::connection::{ClientKind, ClientSecretRef};
+		use aidash_capability::connection::ClientKind;
 		let (client_id, client) = match &p.client {
 			ClientRef::Registered { client: id } | ClientRef::Configured { client: id, .. } => {
-				let (person, tenant) = self
-					.policy
-					.registered_clients(outside, &owner.tenant, &owner.subject, &p.issuer)
-					.await?;
-				let c = person
-					.into_iter()
-					.chain(tenant)
-					.find(|c| c.id == *id)
+				let c = self
+					.registered_client(outside, owner, &p.issuer)
+					.await?
+					.filter(|c| c.id == *id)
 					.ok_or_else(required)?;
 				let reference = match (c.secret_resource, c.pinned_version) {
 					(Some(_), Some(_)) => Some(ClientSecretRef {
@@ -822,12 +898,16 @@ impl Service {
 				(c.client_id, reference)
 			}
 			ClientRef::Dynamic { client_id } => {
-				let c = self
-					.repository
-					.dynamic_client(&owner.tenant, &p.issuer, &p.redirect_uri)
-					.await?
-					.filter(|c| &c.client_id == client_id)
-					.ok_or_else(required)?;
+				let c =
+					self.repository
+						.dynamic_client(owner.tenant_id(), &p.issuer, &p.redirect_uri)
+						.await?
+						.filter(|c| {
+							c.tenant_id == owner.tenant_id()
+								&& c.issuer == p.issuer && c.redirect_uri == p.redirect_uri
+								&& &c.client_id == client_id
+						})
+						.ok_or_else(required)?;
 				let reference = if c.pinned_version.is_empty() {
 					None
 				} else {
@@ -852,7 +932,11 @@ impl Service {
 		})
 	}
 	/// Metadata-only resolution for Cloud. Every route rechecks the current pin.
-	pub async fn brokered_connection(&self, owner: &Owner, resource: &str) -> Result<Uuid> {
+	pub async fn brokered_connection(
+		&self,
+		owner: &TenantAccess,
+		resource: &str,
+	) -> Result<ConnectionId> {
 		let resource = domain::canonical_resource(resource)?;
 		let row = self.active_row(owner, &resource).await?;
 		Ok(row.id)
@@ -860,7 +944,7 @@ impl Service {
 	pub async fn brokered_route(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		resource: &str,
 		call: SecretCall,
 	) -> Result<SecretRoute> {
@@ -872,9 +956,9 @@ impl Service {
 	pub async fn brokered_route_for(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		resource: &str,
-		connection: Uuid,
+		connection: ConnectionId,
 		call: SecretCall,
 	) -> Result<SecretRoute> {
 		self.brokered_route_inner(outside, owner, resource, Some(connection), call)
@@ -883,24 +967,20 @@ impl Service {
 	async fn brokered_route_inner(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		resource: &str,
-		expected: Option<Uuid>,
+		expected: Option<ConnectionId>,
 		call: SecretCall,
 	) -> Result<SecretRoute> {
 		let calls = self.calls.as_ref().ok_or_else(unavailable)?;
+		call.check_tenant(owner.tenant_id())?;
+		crate::workspace_secrets::connection_forward_rest(resource, &call.destination)?;
 		let resource = domain::canonical_resource(resource)?;
 		let mut row = self.active_row(owner, &resource).await?;
-		let space = match &call.subject {
-			aidash_capability::tenant_secret::SecretSubject::ScratchSpace { space, .. } => {
-				Some(*space)
-			}
-			_ => None,
-		};
-		admit(&row, expected, space)?;
+		admit(&row, expected)?;
 		if !fresh(&row)
 			&& let Some(claim) = self
-				.acquire_refresh_claim_waiting(outside, owner, &mut row, expected, space)
+				.acquire_refresh_claim_waiting(outside, owner, &mut row, expected)
 				.await?
 		{
 			if let Err(error) = self
@@ -915,7 +995,7 @@ impl Service {
 				return Err(error);
 			}
 			match calls
-				.refresh(&row.tenant, row.id, numeric_pin(&row.pinned_version)?)
+				.refresh(row.tenant_id, row.id, numeric_pin(&row.pinned_version)?)
 				.await
 			{
 				Ok(receipt) => {
@@ -974,9 +1054,18 @@ impl Service {
 				}
 			}
 		}
-		calls
-			.route(&row.tenant, row.id, numeric_pin(&row.pinned_version)?, call)
-			.await
+		let route = calls
+			.route(
+				row.tenant_id,
+				row.id,
+				numeric_pin(&row.pinned_version)?,
+				call,
+			)
+			.await?;
+		if route.tenant_id != owner.tenant_id() {
+			return Err(required());
+		}
+		Ok(route)
 	}
 
 	async fn grant_server(&self, issuer: &str, client: &ClientRef) -> Result<AuthorizationServer> {
@@ -990,28 +1079,26 @@ impl Service {
 	async fn credentials(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		issuer: &str,
 		client: &ClientRef,
 		redirect_uri: &str,
 	) -> Result<ClientCredentials> {
 		match client {
 			ClientRef::Registered { client: id } | ClientRef::Configured { client: id, .. } => {
-				let (person, tenant) = self
-					.policy
-					.registered_clients(outside, &owner.tenant, &owner.subject, issuer)
-					.await?;
-				let c = person
-					.into_iter()
-					.chain(tenant)
-					.find(|c| c.id == *id)
+				let c = self
+					.registered_client(outside, owner, issuer)
+					.await?
+					.filter(|c| c.id == *id)
 					.ok_or_else(required)?;
 				Ok(ClientCredentials {
 					client_id: c.client_id,
 					client_secret: match (c.secret_resource, c.pinned_version) {
-						(Some(r), Some(v)) => {
-							Some(self.reader()?.read(outside, &owner.tenant, &r, &v).await?)
-						}
+						(Some(r), Some(v)) => Some(
+							self.reader()?
+								.read(outside, owner.tenant_id(), &r, &v)
+								.await?,
+						),
 						(None, None) => None,
 						_ => return Err(unavailable()),
 					},
@@ -1020,9 +1107,13 @@ impl Service {
 			ClientRef::Dynamic { client_id } => {
 				let c = self
 					.repository
-					.dynamic_client(&owner.tenant, issuer, redirect_uri)
+					.dynamic_client(owner.tenant_id(), issuer, redirect_uri)
 					.await?
-					.filter(|c| c.client_id == *client_id)
+					.filter(|c| {
+						c.tenant_id == owner.tenant_id()
+							&& c.issuer == issuer && c.redirect_uri == redirect_uri
+							&& c.client_id == *client_id
+					})
 					.ok_or_else(required)?;
 				// A public Dynamic client pins no version, and the broker holds a
 				// Cloud client's secret: both mirror the cached-client path above.
@@ -1031,7 +1122,7 @@ impl Service {
 						.reader()?
 						.read(
 							outside,
-							&owner.tenant,
+							owner.tenant_id(),
 							&c.secret_resource,
 							&c.pinned_version,
 						)
@@ -1055,10 +1146,17 @@ impl Service {
 	pub async fn complete(
 		&self,
 		outside: &mut crate::OutsideTx,
+		owner: &TenantAccess,
 		pending: Pending,
 		code: Option<&str>,
 		error: Option<&str>,
 	) -> Result<Outcome> {
+		owner.require_administrator(pending.tenant_id)?;
+		if owner.identity_id() != pending.connected_by {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
+		}
 		if error.is_some() || code.is_none() {
 			return Ok(if error == Some("access_denied") {
 				Outcome::Denied
@@ -1066,26 +1164,25 @@ impl Service {
 				Outcome::Failed
 			});
 		}
-		let owner = Owner {
-			tenant: pending.owner_tenant.clone(),
-			subject: pending.owner_subject.clone(),
-		};
 		let mut row = self
 			.repository
-			.list(&owner)
+			.list(owner)
 			.await?
 			.into_iter()
 			.find(|r| {
-				r.id == pending.connection
+				r.tenant_id == owner.tenant_id()
+					&& r.state != ConnectionState::Revoked
+					&& r.id == pending.connection
 					&& r.resource == pending.resource
 					&& r.revision == pending.revision
 			})
 			.ok_or_else(|| Error::Conflict("connection changed while authorizing".into()))?;
+		row.connected_by = owner.identity_id();
 		if let Some(calls) = &self.calls {
-			let grant = self.exchange_grant(outside, &owner, &pending).await?;
+			let grant = self.exchange_grant(outside, owner, &pending).await?;
 			let receipt = calls
 				.exchange(
-					&owner.tenant,
+					owner.tenant_id(),
 					row.id,
 					grant,
 					code.unwrap_or_default(),
@@ -1094,12 +1191,14 @@ impl Service {
 				.await?;
 			let previous = row.state != ConnectionState::Pending;
 			if let Err(error) = apply_receipt(&mut row, &receipt, &pending.scopes) {
-				let _ = calls.revoke(&owner.tenant, row.id, &receipt.version).await;
+				let _ = calls
+					.revoke(owner.tenant_id(), row.id, &receipt.version)
+					.await;
 				let _ = self
 					.store
 					.destroy(
 						outside,
-						&row.tenant,
+						row.tenant_id,
 						&format!("{}/versions/{}", row.secret_resource, receipt.version),
 					)
 					.await;
@@ -1110,16 +1209,18 @@ impl Service {
 			row.state = ConnectionState::Active;
 			if let Err(e) = self
 				.repository
-				.save_if_revision(&owner, pending.revision, &row)
+				.save_if_revision(owner, pending.revision, &row)
 				.await
 			{
-				match self.settled(&owner, &row, &e).await {
+				match self.settled(owner, &row, &e).await {
 					Settled::Stored => {}
 					Settled::Refused => {
-						let _ = calls.revoke(&owner.tenant, row.id, &receipt.version).await;
+						let _ = calls
+							.revoke(owner.tenant_id(), row.id, &receipt.version)
+							.await;
 						let _ = self
 							.store
-							.destroy(outside, &row.tenant, &row.pinned_version)
+							.destroy(outside, row.tenant_id, &row.pinned_version)
 							.await;
 						return Err(e);
 					}
@@ -1128,7 +1229,7 @@ impl Service {
 			}
 
 			self.repository
-				.answer_requests(&owner, &row.resource)
+				.answer_requests(owner, &row.resource)
 				.await?;
 			return Ok(if previous {
 				Outcome::Reconnected
@@ -1140,7 +1241,7 @@ impl Service {
 		let client = self
 			.credentials(
 				outside,
-				&owner,
+				owner,
 				&pending.issuer,
 				&pending.client,
 				&pending.redirect_uri,
@@ -1177,7 +1278,7 @@ impl Service {
 				.store
 				.add_version(
 					outside,
-					&owner.tenant,
+					owner.tenant_id(),
 					&row.secret_resource,
 					&seal(&stored)?,
 				)
@@ -1191,14 +1292,14 @@ impl Service {
 			row.updated_at = Utc::now();
 			row.revision += 1;
 			self.repository
-				.save_if_revision(&owner, pending.revision, &row)
+				.save_if_revision(owner, pending.revision, &row)
 				.await
 		}
 		.await;
 		if let Err(e) = written {
 			let added = row.pinned_version != replaced;
 			let settled = if added {
-				self.settled(&owner, &row, &e).await
+				self.settled(owner, &row, &e).await
 			} else {
 				Settled::Refused
 			};
@@ -1215,7 +1316,7 @@ impl Service {
 					if added {
 						let _ = self
 							.store
-							.destroy(outside, &row.tenant, &row.pinned_version)
+							.destroy(outside, row.tenant_id, &row.pinned_version)
 							.await;
 					}
 					return Err(e);
@@ -1225,7 +1326,7 @@ impl Service {
 		}
 
 		self.repository
-			.answer_requests(&owner, &row.resource)
+			.answer_requests(owner, &row.resource)
 			.await?;
 		Ok(if previous {
 			Outcome::Reconnected
@@ -1235,7 +1336,7 @@ impl Service {
 	}
 	/// What became of the grant that `row` names, after its save ended with
 	/// `error`. Reads the connection after the failed short transaction ended.
-	async fn settled(&self, owner: &Owner, row: &OAuthConnection, error: &Error) -> Settled {
+	async fn settled(&self, owner: &TenantAccess, row: &OAuthConnection, error: &Error) -> Settled {
 		let stored = self
 			.repository
 			.list(owner)
@@ -1267,7 +1368,7 @@ impl Service {
 	) -> Result<Journal> {
 		let secret = self
 			.reader()?
-			.read(outside, &row.tenant, &row.secret_resource, pin)
+			.read(outside, row.tenant_id, &row.secret_resource, pin)
 			.await
 			.map_err(|_| unavailable())?;
 		serde_json::from_str(secret.expose_secret()).map_err(|_| unavailable())
@@ -1276,15 +1377,16 @@ impl Service {
 	pub async fn prune_page(
 		&self,
 		outside: &mut crate::OutsideTx,
+		owner: &TenantAccess,
 		after: Option<Uuid>,
 	) -> Result<crate::provider_credentials::Reconciliation> {
 		use crate::provider_credentials::{RECONCILIATION_BATCH_SIZE, Reconciliation};
 		let rows = self
 			.repository
-			.prune_candidates(after, RECONCILIATION_BATCH_SIZE)
+			.prune_candidates(owner, after, RECONCILIATION_BATCH_SIZE)
 			.await?;
 		let next = if rows.len() == RECONCILIATION_BATCH_SIZE {
-			rows.last().map(|row| row.id)
+			rows.last().map(|row| row.id.get())
 		} else {
 			None
 		};
@@ -1294,7 +1396,7 @@ impl Service {
 			failed: 0,
 		};
 		for row in rows {
-			match self.prune(outside, &row).await {
+			match self.prune(outside, owner, &row).await {
 				Ok(true) => result.cleaned += 1,
 				Ok(false) => {}
 				Err(_) => result.failed += 1,
@@ -1306,16 +1408,16 @@ impl Service {
 	async fn prune(
 		&self,
 		outside: &mut crate::OutsideTx,
+		owner: &TenantAccess,
 		candidate: &OAuthConnection,
 	) -> Result<bool> {
-		let owner = Owner {
-			tenant: candidate.tenant.clone(),
-			subject: candidate.subject.clone(),
-		};
+		if candidate.tenant_id != owner.tenant_id() {
+			return Err(required());
+		}
 		let ClaimOutcome::Acquired(claim) = self
 			.repository
 			.acquire_refresh_claim(
-				&owner,
+				owner,
 				candidate.id,
 				candidate.revision,
 				REFRESH_LEASE_SECONDS,
@@ -1325,8 +1427,9 @@ impl Service {
 			return Ok(false);
 		};
 		let result = async {
-			let Some(row) = self.repository.list(&owner).await?.into_iter().find(|row| {
-				row.id == candidate.id
+			let Some(row) = self.repository.list(owner).await?.into_iter().find(|row| {
+				row.tenant_id == owner.tenant_id()
+					&& row.id == candidate.id
 					&& row.revision == candidate.revision
 					&& row.state == ConnectionState::Active
 					&& row.pinned_version == candidate.pinned_version
@@ -1336,7 +1439,7 @@ impl Service {
 			let current = numeric_pin(&row.pinned_version)?;
 			let versions = self
 				.store
-				.versions(outside, &row.tenant, &row.secret_resource)
+				.versions(outside, row.tenant_id, &row.secret_resource)
 				.await?;
 			// A newer version can be an uncommitted refresh intent or receipt. Only
 			// the route's recovery protocol can resolve it. Keep the whole journal.
@@ -1353,14 +1456,14 @@ impl Service {
 				}
 			}
 			for pin in &older {
-				gone(self.store.destroy(outside, &row.tenant, pin).await)?;
+				gone(self.store.destroy(outside, row.tenant_id, pin).await)?;
 			}
 			Ok(!older.is_empty())
 		}
 		.await;
 		let _ = self
 			.repository
-			.release_refresh_claim(&owner, claim, None)
+			.release_refresh_claim(owner, claim, None)
 			.await;
 		result
 	}
@@ -1369,7 +1472,7 @@ impl Service {
 	async fn recover_uncertain(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		row: &mut OAuthConnection,
 		generation: i64,
 		intent_version: Option<&str>,
@@ -1389,37 +1492,15 @@ impl Service {
 			revision: row.revision,
 			pin: row.pinned_version.clone(),
 		};
-		let mut intent = intent_version.is_some();
-		let mut receipts = Vec::new();
-		for pin in self
-			.store
-			.versions(outside, &row.tenant, &row.secret_resource)
-			.await?
-		{
-			if pin == row.pinned_version {
-				continue;
-			}
-			match self.read(outside, row, &pin).await? {
-				Journal::Intent { refresh_intent } if refresh_intent == base => intent = true,
-				Journal::Tokens(s) if s.replacement.as_ref() == Some(&base) => {
-					receipts.push((pin, s))
-				}
-				_ => {}
-			}
-		}
-		use aidash_domain::rotation::Recovery;
-		match Recovery::oauth(intent, receipts) {
+		let (intent, receipts) = self.scan_journal(outside, row, &base).await?;
+		match Recovery::oauth(intent || intent_version.is_some(), receipts) {
 			Recovery::Current => {
 				self.repository
 					.resolve_uncertain_refresh(owner, row.id, generation, None)
 					.await
 			}
 			Recovery::Commit((pin, s)) => {
-				row.pinned_version = pin;
-				row.access_expires_at = s.expires_at;
-				row.scopes = s.scope;
-				row.updated_at = Utc::now();
-				row.revision += 1;
+				adopt(row, pin, s);
 				self.repository
 					.resolve_uncertain_refresh(owner, row.id, generation, Some(row))
 					.await
@@ -1434,18 +1515,138 @@ impl Service {
 			}
 		}
 	}
-	async fn active_row(&self, owner: &Owner, resource: &str) -> Result<OAuthConnection> {
-		let row = self
-			.repository
-			.list(owner)
+	/// Whether the refresh that started from `base` left its intent, and the
+	/// pairs it stored.
+	async fn scan_journal(
+		&self,
+		outside: &mut crate::OutsideTx,
+		row: &OAuthConnection,
+		base: &Intent,
+	) -> Result<(bool, Vec<(String, Stored)>)> {
+		let mut intent = false;
+		let mut receipts = Vec::new();
+		for pin in self
+			.store
+			.versions(outside, row.tenant_id, &row.secret_resource)
 			.await?
-			.into_iter()
-			.find(|r| r.resource == resource)
-			.ok_or_else(required)?;
+		{
+			if pin == row.pinned_version {
+				continue;
+			}
+			match self.read(outside, row, &pin).await? {
+				Journal::Intent { refresh_intent } if refresh_intent == *base => intent = true,
+				Journal::Tokens(s) if s.replacement.as_ref() == Some(base) => {
+					receipts.push((pin, s))
+				}
+				_ => {}
+			}
+		}
+		Ok((intent, receipts))
+	}
+	/// Adopts the pair of a refresh that stored it only after another call had
+	/// recorded that the connection needs reconnection. That record kept the pin
+	/// and is the one change since the refresh's base. Without exactly one pair
+	/// of that refresh nothing is written and `row` stays as it is.
+	async fn recover_given_up(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &TenantAccess,
+		row: &mut OAuthConnection,
+	) -> Result<()> {
+		// The broker keeps its own rotations (ADR 0100).
+		if self.calls.is_some() || row.state != ConnectionState::NeedsReconnection {
+			return Ok(());
+		}
+		let base = Intent {
+			connection: row.id,
+			revision: row.revision - 1,
+			pin: row.pinned_version.clone(),
+		};
+		// A journal that cannot be read proves nothing: the owner is still
+		// asked to reconnect.
+		let Ok((_, receipts)) = self.scan_journal(outside, row, &base).await else {
+			return Ok(());
+		};
+		let Recovery::Commit((pin, s)) = Recovery::oauth(true, receipts) else {
+			return Ok(());
+		};
+		let mut recovered = row.clone();
+		adopt(&mut recovered, pin.clone(), s);
+		match self
+			.repository
+			.acquire_refresh_claim(owner, row.id, row.revision, REFRESH_LEASE_SECONDS)
+			.await?
+		{
+			ClaimOutcome::Acquired(claim) => {
+				if let Err(error) = self
+					.repository
+					.mark_refresh_dispatched(owner, claim, &pin)
+					.await
+				{
+					let _ = self
+						.repository
+						.release_refresh_claim(owner, claim, None)
+						.await;
+					return Err(error);
+				}
+				if let Err(error) = self
+					.repository
+					.commit_refresh_fenced(owner, claim, &pin, &recovered)
+					.await
+				{
+					let _ = self
+						.repository
+						.mark_refresh_uncertain(owner, claim, &pin)
+						.await;
+					return Err(error);
+				}
+			}
+			// An earlier recovery of this pair was interrupted.
+			ClaimOutcome::Uncertain { generation, .. } => {
+				self.repository
+					.resolve_uncertain_refresh(owner, row.id, generation, Some(&recovered))
+					.await?;
+			}
+			ClaimOutcome::Busy => return Err(unavailable()),
+		}
+		*row = recovered;
+		Ok(())
+	}
+	/// The connection for one call, after a pair that its refresh stored late
+	/// was recovered.
+	async fn usable_row(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &TenantAccess,
+		resource: &str,
+	) -> Result<OAuthConnection> {
+		let mut row = self.live_row(owner, resource).await?;
+		match self.recover_given_up(outside, owner, &mut row).await {
+			Ok(()) if row.state == ConnectionState::Active => Ok(row),
+			Ok(()) => Err(required()),
+			// The connection changed since it was read.
+			Err(Error::Conflict(_)) => self.active_row(owner, resource).await,
+			Err(error) => Err(error),
+		}
+	}
+	async fn active_row(&self, owner: &TenantAccess, resource: &str) -> Result<OAuthConnection> {
+		let row = self.live_row(owner, resource).await?;
 		if row.state != ConnectionState::Active {
 			return Err(required());
 		}
 		Ok(row)
+	}
+	async fn live_row(&self, owner: &TenantAccess, resource: &str) -> Result<OAuthConnection> {
+		self.repository
+			.list(owner)
+			.await?
+			.into_iter()
+			.find(|r| {
+				r.tenant_id == owner.tenant_id()
+					&& r.state != ConnectionState::Revoked
+					&& r.resource == resource
+			})
+			.ok_or_else(required)
 	}
 	/// Claims the refresh of `row`. `None` means that it needs none any more:
 	/// another call refreshed it, or an interrupted refresh was recovered. The
@@ -1454,10 +1655,9 @@ impl Service {
 	async fn acquire_refresh_claim_waiting(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		row: &mut OAuthConnection,
-		expected: Option<Uuid>,
-		space: Option<Uuid>,
+		expected: Option<ConnectionId>,
 	) -> Result<Option<RefreshClaim>> {
 		for _ in 0..REFRESH_BUSY_RETRIES {
 			let read = row.revision;
@@ -1495,7 +1695,7 @@ impl Service {
 			{
 				return Err(error);
 			}
-			admit(row, expected, space)?;
+			admit(row, expected)?;
 			if fresh(row) {
 				return Ok(None);
 			}
@@ -1503,7 +1703,7 @@ impl Service {
 		Err(unavailable())
 	}
 	/// Forces the next call to refresh after a resource rejects its bearer.
-	pub async fn invalidate(&self, owner: &Owner, resource: &str) -> Result<()> {
+	pub async fn invalidate(&self, owner: &TenantAccess, resource: &str) -> Result<()> {
 		let resource = domain::canonical_resource(resource)?;
 		let row = self.active_row(owner, &resource).await?;
 		self.repository
@@ -1513,7 +1713,7 @@ impl Service {
 	pub async fn bearer(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		resource: &str,
 	) -> Result<Bearer> {
 		self.bearer_inner(outside, owner, resource, None)
@@ -1523,29 +1723,29 @@ impl Service {
 				_ => unavailable(),
 			})
 	}
-	pub async fn space_bearer(
+	pub async fn bearer_for(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		resource: &str,
-		space: Uuid,
+		expected: ConnectionId,
 	) -> Result<Bearer> {
-		self.bearer_inner(outside, owner, resource, Some(space))
+		self.bearer_inner(outside, owner, resource, Some(expected))
 			.await
 	}
 	async fn bearer_inner(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &TenantAccess,
 		resource: &str,
-		space: Option<Uuid>,
+		expected: Option<ConnectionId>,
 	) -> Result<Bearer> {
 		if self.calls.is_some() {
 			return Err(unavailable());
 		}
 		let resource = domain::canonical_resource(resource)?;
-		let mut row = self.active_row(owner, &resource).await?;
-		admit(&row, None, space)?;
+		let mut row = self.usable_row(outside, owner, &resource).await?;
+		admit(&row, expected)?;
 		if fresh(&row) {
 			let Journal::Tokens(old) = self.read(outside, &row, &row.pinned_version).await? else {
 				return Err(unavailable());
@@ -1556,7 +1756,7 @@ impl Service {
 			});
 		}
 		let Some(claim) = self
-			.acquire_refresh_claim_waiting(outside, owner, &mut row, None, space)
+			.acquire_refresh_claim_waiting(outside, owner, &mut row, expected)
 			.await?
 		else {
 			let Journal::Tokens(old) = self.read(outside, &row, &row.pinned_version).await? else {
@@ -1638,7 +1838,7 @@ impl Service {
 			.store
 			.add_version(
 				outside,
-				&row.tenant,
+				row.tenant_id,
 				&row.secret_resource,
 				&seal(&Journal::Intent {
 					refresh_intent: intent.clone(),
@@ -1661,7 +1861,11 @@ impl Service {
 			.mark_refresh_dispatched(owner, claim, &intent_pin)
 			.await
 		{
-			let _ = gone(self.store.destroy(outside, &row.tenant, &intent_pin).await);
+			let _ = gone(
+				self.store
+					.destroy(outside, row.tenant_id, &intent_pin)
+					.await,
+			);
 			let _ = self
 				.repository
 				.release_refresh_claim(owner, claim, None)
@@ -1681,7 +1885,11 @@ impl Service {
 		{
 			Ok(v) => v,
 			Err(RefreshFailure::Unavailable(_)) => {
-				gone(self.store.destroy(outside, &row.tenant, &intent_pin).await)?;
+				gone(
+					self.store
+						.destroy(outside, row.tenant_id, &intent_pin)
+						.await,
+				)?;
 				let _ = self
 					.repository
 					.release_refresh_claim(owner, claim, Some(&intent_pin))
@@ -1731,7 +1939,7 @@ impl Service {
 			.store
 			.add_version(
 				outside,
-				&row.tenant,
+				row.tenant_id,
 				&row.secret_resource,
 				&seal(receipt.value())?,
 			)
@@ -1792,7 +2000,7 @@ impl Service {
 			.reader()?
 			.read(
 				outside,
-				&row.tenant,
+				row.tenant_id,
 				&row.secret_resource,
 				&row.pinned_version,
 			)
@@ -1806,29 +2014,33 @@ impl Service {
 	pub async fn disconnect(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
-		id: Uuid,
+		owner: &TenantAccess,
+		id: ConnectionId,
 	) -> Result<Disconnection> {
+		owner.require_administrator(owner.tenant_id())?;
 		// Commit access closure and cancel pending attempts before deleting any secrets.
 		let row = self
 			.repository
 			.mark_disconnected_and_cancel(owner, id)
 			.await?;
+		if row.tenant_id != owner.tenant_id() || row.id != id {
+			return Err(required());
+		}
 		if let Some(calls) = &self.calls {
 			let mut revoked = true;
 			for pin in self.held_versions(outside, &row).await? {
 				if calls
-					.revoke(&row.tenant, row.id, numeric_pin(&pin)?)
+					.revoke(row.tenant_id, row.id, numeric_pin(&pin)?)
 					.await
 					.is_err()
 				{
 					revoked = false
 				}
-				gone(self.store.destroy(outside, &row.tenant, &pin).await)?;
+				gone(self.store.destroy(outside, row.tenant_id, &pin).await)?;
 			}
 			gone(
 				self.store
-					.delete_emptied(outside, &row.tenant, &row.secret_resource)
+					.delete_emptied(outside, row.tenant_id, &row.secret_resource)
 					.await,
 			)?;
 			self.finish_disconnection(owner, &row).await?;
@@ -1860,11 +2072,11 @@ impl Service {
 				Ok(Journal::Intent { .. }) => {}
 				Err(_) => revoked = false,
 			}
-			gone(self.store.destroy(outside, &row.tenant, &pin).await)?;
+			gone(self.store.destroy(outside, row.tenant_id, &pin).await)?;
 		}
 		gone(
 			self.store
-				.delete_emptied(outside, &row.tenant, &row.secret_resource)
+				.delete_emptied(outside, row.tenant_id, &row.secret_resource)
 				.await,
 		)?;
 		self.finish_disconnection(owner, &row).await?;
@@ -1879,17 +2091,21 @@ impl Service {
 	) -> Result<Vec<String>> {
 		match self
 			.store
-			.versions(outside, &row.tenant, &row.secret_resource)
+			.versions(outside, row.tenant_id, &row.secret_resource)
 			.await
 		{
 			Err(Error::NotFound(_)) => Ok(Vec::new()),
 			versions => versions,
 		}
 	}
-	async fn finish_disconnection(&self, owner: &Owner, row: &OAuthConnection) -> Result<()> {
+	async fn finish_disconnection(
+		&self,
+		owner: &TenantAccess,
+		row: &OAuthConnection,
+	) -> Result<()> {
 		let deleted = self
 			.repository
-			.delete_if_revision(owner, row.id, row.revision)
+			.finish_revocation(owner, row.id, row.revision)
 			.await;
 		if matches!(deleted, Err(Error::Conflict(_)))
 			&& self
@@ -1904,53 +2120,50 @@ impl Service {
 		}
 		deleted
 	}
-	pub async fn force_disconnect(
+	pub async fn retire_tenant(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
-		id: Uuid,
-	) -> Result<Disconnection> {
-		self.disconnect(outside, owner, id).await
-	}
-	pub async fn retire_subject(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		subject: &str,
+		owner: &TenantAccess,
 	) -> Result<()> {
-		let owner = Owner {
-			tenant: tenant.into(),
-			subject: subject.into(),
-		};
-		let rows = self.repository.cancel_attempts_and_list(&owner).await?;
-		for row in rows {
-			self.disconnect(outside, &owner, row.id).await?;
+		let tenant_id = owner.tenant_id();
+		owner.require_owner(tenant_id)?;
+		for row in self.repository.cancel_attempts_and_list(owner).await? {
+			if row.tenant_id != tenant_id {
+				return Err(required());
+			}
+			self.disconnect(outside, owner, row.id).await?;
 		}
-		Ok(())
-	}
-	pub async fn retire_tenant(&self, outside: &mut crate::OutsideTx, tenant: &str) -> Result<()> {
-		for owner in self.repository.owners(tenant).await? {
-			self.retire_subject(outside, tenant, &owner.subject).await?;
-		}
-		for client in self.repository.dynamic_clients(tenant).await? {
+		for client in self.repository.dynamic_clients(tenant_id).await? {
+			if client.tenant_id != tenant_id {
+				return Err(required());
+			}
 			for pin in self
 				.store
-				.versions(outside, tenant, &client.secret_resource)
+				.versions(outside, tenant_id, &client.secret_resource)
 				.await?
 			{
-				gone(self.store.destroy(outside, tenant, &pin).await)?;
+				gone(self.store.destroy(outside, tenant_id, &pin).await)?;
 			}
 			gone(
 				self.store
-					.delete(outside, tenant, &client.secret_resource)
+					.delete(outside, tenant_id, &client.secret_resource)
 					.await,
 			)?;
 			self.repository
-				.delete_dynamic_client(tenant, client.id)
+				.delete_dynamic_client(tenant_id, client.id)
 				.await?;
 		}
 		Ok(())
 	}
+}
+/// Pins a pair that a refresh of `row` stored.
+fn adopt(row: &mut OAuthConnection, pin: String, pair: Stored) {
+	row.state = ConnectionState::Active;
+	row.pinned_version = pin;
+	row.access_expires_at = pair.expires_at;
+	row.scopes = pair.scope;
+	row.updated_at = Utc::now();
+	row.revision += 1;
 }
 fn numeric_pin(pin: &str) -> Result<&str> {
 	let v = pin.rsplit('/').next().ok_or_else(unavailable)?;

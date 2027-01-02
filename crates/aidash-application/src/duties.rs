@@ -1,852 +1,647 @@
-//! Duty use cases (#1011, ADR 0142; from the Schedules of #557, ADR 0134).
-//! The scope owns one transaction and acts for one person: a person managing
-//! Duties in the dashboard, or the person at the root of an Agent's Run when
-//! an Agent calls a Duty tool. A Duty set up here acts as that person, its
-//! Requester.
-use crate::{Error, Result};
-use aidash_domain::ForbiddenReason;
-use aidash_domain::{
-	approval_rules::ApprovalMode,
-	duties::{
-		self, Actor, BudgetRemoval, Change, Definition, Deleter, Duty, Halt, Patch, Tick,
-		templates::{Source, Template},
-	},
-	nodes::NodeName,
-	registry::EntityRef,
+//! Duty transactions. Receipt precedes delivery. A poll or filter is an
+//! idempotent Script call made between transactions, without a model.
+use crate::{
+	Error, Result,
+	coordination::{TaskState, WorkspaceState},
+	script_tools::ScriptCall,
 };
-use async_trait::async_trait;
+use aidash_domain::{
+	AdvanceConsent, Duty, ExactCall, RunAuthority, RunPhase, TaskId,
+	consent::{AdvanceGrant, CallEffect},
+	duties::{
+		Definition, Delivery, DeliveryChecks, DutyEvent, DutyStatus, EventInput, EventOutcome,
+		ExplicitWait, Intake, Trigger,
+		schedule::{DEFAULT_MAX_LATENESS_SECONDS, Timing},
+		scripts::{Filter, FilterResult, PollOutput},
+	},
+	identity::Principal,
+	ids::{ConsentId, DutyId, IdentityId},
+	task::AgentRef,
+	workspace::Access,
+};
 use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// A managed Secret Store writes webhook secrets and delegates verification to
-/// the Tenant Secret broker. The application never reads the payload back.
-#[async_trait]
-pub trait ManagedWebhookSecrets: Send + Sync {
-	/// The Secret Store resource that holds one trigger's signing secret.
-	fn resource(&self, trigger: Uuid) -> String;
-	async fn add_version(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		trigger: Uuid,
-		secret: &secrecy::SecretString,
-	) -> Result<String>;
-	async fn disable(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		trigger: Uuid,
-		version: &str,
-	) -> Result<()>;
-	/// Destroys one version for good, whose publication was refused.
-	async fn destroy(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		trigger: Uuid,
-		version: &str,
-	) -> Result<()>;
-	async fn retire_older(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		trigger: Uuid,
-		version: &str,
-		previous: Option<&str>,
-	) -> Result<()>;
-	async fn verify(
-		&self,
-		tenant: &str,
-		trigger: Uuid,
-		version: &str,
-		body: &[u8],
-		signature: Option<&str>,
-	) -> Result<bool>;
-	async fn delete(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		trigger: Uuid,
-	) -> Result<()>;
+#[derive(Clone, Default)]
+pub struct Duties {
+	pub duties: BTreeMap<DutyId, Duty>,
+	pub events: Vec<DutyEvent>,
+	pub advance_consents: Vec<AdvanceConsent>,
+	/// The cursor from each Watcher's last successfully consumed Script receipt.
+	pub cursors: BTreeMap<DutyId, Value>,
+	pub webhook_versions: BTreeMap<DutyId, String>,
 }
 
-/// Which Duties a list shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Listing {
-	/// Every Duty of one Thread the person can see: the Duty whose own
-	/// Thread it is and those registered from it.
-	Thread(Uuid),
-	/// The person's own Duties, in every Thread, and those waiting for
-	/// them to take over as the named successor.
-	Mine,
-	/// Every Duty of the Tenant, for holders of `duty.administer`.
-	Tenant,
-	/// The Duties whose Tasks work in a named Scratch Space, of those the
-	/// person can see (#1377). The caller checks the person may read the
-	/// space.
-	ScratchSpace(Uuid),
-}
-
-/// Persistence and policy for one person's Duty transaction.
-#[async_trait]
-pub trait DutyScope: Send {
-	/// The person acting.
-	fn subject(&self) -> &str;
-	/// The credential the person's Duties are admitted with: their
-	/// Mapping's own long-lived credential, whichever credential they act
-	/// with now, so a Duty outlives an API token and stops only when the
-	/// Mapping does (ADR 0134). A subject without a Mapping keeps the
-	/// credential it acts with.
-	async fn requester_credential(&mut self) -> Result<Uuid>;
-	/// The Duty an Agent's tool call with this key already registered.
-	async fn created_by(&mut self, run: Uuid, key: &str) -> Result<Option<Duty>>;
-	fn now(&self) -> DateTime<Utc>;
-	/// Refuses unless the Tenant's policy allows `action` on the Thread.
-	async fn require_thread(&mut self, thread: Uuid, action: &str) -> Result<()>;
-	/// Whether the person may see the Thread.
-	async fn sees_thread(&mut self, thread: Uuid) -> Result<bool>;
-	/// Whether the Tenant's policy allows the person `duty.administer`.
-	async fn administers(&mut self) -> Result<bool>;
-	/// Whether the Tenant's policy lets the person use the mode.
-	async fn mode_allowed(&mut self, mode: ApprovalMode) -> Result<bool>;
-	/// Refuses an Agent version of the Tenant this person could not start.
-	async fn require_playbook(&mut self, reference: &EntityRef) -> Result<()>;
-	/// Refuses a Duty that hands its work to the Conductor when neither the
-	/// Tenant nor the Duty names a model the Conductor can run on (#1659).
-	async fn require_conductor(
-		&mut self,
-		selection: Option<&aidash_domain::TaskModel>,
-	) -> Result<()>;
-	async fn require_agent(
-		&mut self,
-		agent: &EntityRef,
-		_selection: Option<&aidash_domain::TaskModel>,
-	) -> Result<()>;
-	/// The newest version of the Agent the person could start, if newer.
-	async fn newer_agent_version(&mut self, agent: &EntityRef) -> Result<Option<String>>;
-	/// Whether `subject` names an enabled person of the Tenant.
-	async fn is_person(&mut self, subject: &str) -> Result<bool>;
-	/// The Cloud Tier's cap on the Tenant's Duties, if any. There is no
-	/// other count limit (#1012).
-	async fn tier_cap(&mut self) -> Result<Option<u32>>;
-	/// The Tenant's Duties. The adapter serializes registrations of one
-	/// Tenant so two cannot pass a Tier cap together.
-	async fn count(&mut self) -> Result<i64>;
-	/// Opens the registration Thread in the default Scratch Space of the
-	/// Node hosting `from`. The Requester's first message contains the
-	/// Duty's title and mission.
-	async fn open_thread(&mut self, from: Uuid, definition: &Definition) -> Result<Uuid>;
-	/// Opens it in `node`, for a Duty registered from no Thread, when the
-	/// Requester may start a Thread there.
-	async fn open_thread_in(&mut self, node: &NodeName, definition: &Definition) -> Result<Uuid>;
-	/// Refuses, naming the space and saying why, a Duty whose named Scratch
-	/// Space its Requester can no longer use for new Tasks (#1377).
-	async fn require_scratch_space(&mut self, duty: &Duty) -> Result<()>;
-	/// When the Thread was deleted, or None while it is not. A deleted Thread
-	/// keeps its row, so this reads it whoever may see it.
-	async fn thread_deleted_at(&mut self, thread: Uuid) -> Result<Option<DateTime<Utc>>>;
-	/// Opens a new own Thread for a Duty whose Thread was deleted at
-	/// `deleted_at`, in that Thread's Node and the Node's default Scratch Space
-	/// where a Duty's Tasks work (ADR 0162), created by the Requester, with the
-	/// Duty's title and its mission as the first message plus a line saying
-	/// when the previous Thread was deleted. The person must be allowed to open
-	/// a Thread there as anyone would: use the Node and the Scratch Space and
-	/// create a Thread; taking a Duty over grants none of these. Refuses, saying
-	/// why, when that Scratch Space cannot be used (ADR 0145).
-	async fn reopen_thread(
-		&mut self,
-		deleted: Uuid,
-		deleted_at: DateTime<Utc>,
-		definition: &Definition,
-	) -> Result<Uuid>;
-	/// Stages a replacement Thread binding for the permission checks in this
-	/// transaction. The final save raises the Duty's revision.
-	async fn bind_replacement_thread(&mut self, duty: &Duty, deleted: Uuid) -> Result<()>;
-	async fn insert(&mut self, duty: &Duty) -> Result<()>;
-	/// Loads and locks a Duty for change.
-	async fn load_for_update(&mut self, id: Uuid) -> Result<Duty>;
-	async fn load(&mut self, id: Uuid) -> Result<Duty>;
-	/// Saves a loaded Duty; the adapter raises its revision.
-	async fn save(&mut self, duty: &Duty) -> Result<()>;
-	async fn delete(&mut self, id: Uuid) -> Result<()>;
-	/// Hands a Duty over to its successor in this transaction: the Duty's
-	/// own Thread, when it opened one and it is not deleted, becomes theirs,
-	/// and the bookings Runs made for its triggers are dropped, so no event
-	/// of the Duty wakes a Run acting for the departed Requester.
-	async fn hand_over(&mut self, duty: &Duty, successor: &str) -> Result<()>;
-	/// Who last set each Budget that targets the Duty (#1012).
-	async fn budget_setters(&mut self, duty: Uuid) -> Result<Vec<String>>;
-	/// Whether the Tenant's policy allows the person `budget.manage`.
-	async fn manages_budgets(&mut self) -> Result<bool>;
-	async fn list(&mut self, listing: Listing) -> Result<Vec<Duty>>;
-	/// The latest ticks of a Duty, newest first.
-	async fn ticks(&mut self, id: Uuid, limit: u32) -> Result<Vec<Tick>>;
-}
-
-/// Who registers a Duty.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Origin {
-	/// A person in the dashboard.
-	Person,
-	/// An Agent, for the person at the root of this Run's chain (#557 decision
-	/// 6), in the tool call with this invocation key; a retried call returns
-	/// the Duty the first one registered.
-	Agent { run_id: Uuid, key: String },
-}
-
-/// A Duty with what its page shows beside it.
-#[derive(Debug, Clone)]
-pub struct Detail {
-	pub duty: Duty,
-	pub ticks: Vec<Tick>,
-	/// A newer version of its Agent the Requester could move it to.
-	pub newer_agent_version: Option<String>,
-	/// What the person viewing it may do.
-	pub may_edit: bool,
-	pub may_administer: bool,
-}
-
-/// The most ticks a Duty's page shows.
-pub const HISTORY_LIMIT: u32 = 50;
-
-/// Checks everything a definition names as the person who will be its
-/// Requester: the Thread, the Agent version, Playbook or Conductor, and the mode.
-async fn check_definition(
-	scope: &mut dyn DutyScope,
-	thread: Uuid,
-	definition: &Definition,
-) -> Result<()> {
-	if let Some(selection) = &definition.task_model {
-		selection
-			.validate()
-			.map_err(|e| aidash_domain::TaskModelRefusal::TaskModelUnusable {
-				reasons: vec![e.to_string()],
-			})?;
+impl Duties {
+	fn duty_mut(&mut self, id: DutyId) -> Result<&mut Duty> {
+		self.duties
+			.get_mut(&id)
+			.ok_or_else(|| Error::NotFound("Duty".into()))
 	}
-	definition.validate(scope.now())?;
-	// Every way in (person, Agent tool, template, resume) meets this rule.
-	if let Some(reason) = aidash_domain::identity::tenant_administration::duty_agent_refusal(
-		"",
-		definition.agent.as_ref().map(|a| a.id.as_str()),
-	) {
-		return Err(Error::Invalid(reason.into()));
+
+	fn busy(&self, id: DutyId, tasks: &BTreeMap<TaskId, TaskState>) -> bool {
+		tasks.values().any(|t| {
+			t.task.status.is_open()
+				&& t.task.duty_event_id.is_some_and(|key| {
+					self.events.iter().any(|e| {
+						e.id == key && e.duty_id == id && e.workspace_id == t.task.workspace_id
+					})
+				})
+		})
 	}
-	// Its Runs start Tasks here, so the Requester must be able to.
-	scope.require_thread(thread, "task.create").await?;
-	if let Some(agent) = &definition.agent {
-		scope
-			.require_agent(agent, definition.task_model.as_ref())
-			.await?;
+
+	/// A busy Duty cannot start the next Task yet. A matching explicit wait can
+	/// still consume an event. Count actionable Duties, not queued messages.
+	pub fn due(&self, tasks: &BTreeMap<TaskId, TaskState>, now: DateTime<Utc>) -> u64 {
+		self.deadlines(tasks).filter(|due| *due <= now).count() as u64
 	}
-	if let Some(reference) = &definition.playbook {
-		scope.require_playbook(reference).await?;
-	}
-	if definition.conductor {
-		scope
-			.require_conductor(definition.task_model.as_ref())
-			.await?;
-	}
-	if let Some(mode) = definition.approval_mode
-		&& !scope.mode_allowed(mode).await?
-	{
-		return Err(Error::Invalid(
-			"the Tenant's policy does not let you use that Approval Mode".into(),
-		));
-	}
-	Ok(())
-}
 
-/// Registers a Duty from `thread` acting as the scope's person. The Duty
-/// opens its own Thread beside it (#1008, ADR 0140).
-pub async fn register(
-	scope: &mut dyn DutyScope,
-	thread: Uuid,
-	definition: Definition,
-	origin: Origin,
-) -> Result<Duty> {
-	register_with(scope, Place::Beside(thread), definition, origin, None).await
-}
-
-/// Registers a Duty in `node` from no Thread, as an app's Duty template does
-/// (#1658 decision 31). The same rules hold, checked on the Thread it opens.
-pub async fn register_in(
-	scope: &mut dyn DutyScope,
-	node: &NodeName,
-	definition: Definition,
-) -> Result<Duty> {
-	register_with(scope, Place::In(node), definition, Origin::Person, None).await
-}
-
-/// Sets up a Duty from a Marketplace template the person may install
-/// (#1011 D4) from `thread`, as a Duty registered there: it opens its own
-/// Thread beside it (#1008). The person who installs it is its Requester, as
-/// for any Duty they set up, and it is staffed by `agent`, else by the Agent
-/// the template suggests or by the Conductor when it says so, with `task_model` when that Agent has no model of
-/// its own. Its time trigger is the template's; its other
-/// triggers are the person's to create, since only they may hold a webhook
-/// secret. The template version is recorded so a later one can be offered as
-/// an update.
-pub async fn install_template(
-	scope: &mut dyn DutyScope,
-	thread: Uuid,
-	template: &Template,
-	agent: Option<EntityRef>,
-	task_model: Option<aidash_domain::TaskModel>,
-	source: Source,
-) -> Result<Duty> {
-	template.validate(scope.now())?;
-	let agent = agent.or_else(|| template.agent.as_ref().map(|agent| agent.reference()));
-	if agent.is_none() && !template.conductor {
-		return Err(Error::Invalid(
-			"choose the Agent that carries the Duty out".into(),
-		));
-	}
-	register_with(
-		scope,
-		Place::Beside(thread),
-		template.definition(agent, task_model),
-		Origin::Person,
-		Some(source),
-	)
-	.await
-}
-
-/// Where a new Duty's own Thread opens.
-enum Place<'a> {
-	/// Beside the Thread it is registered from.
-	Beside(Uuid),
-	In(&'a NodeName),
-}
-
-async fn register_with(
-	scope: &mut dyn DutyScope,
-	place: Place<'_>,
-	definition: Definition,
-	origin: Origin,
-	template: Option<Source>,
-) -> Result<Duty> {
-	if let Place::Beside(thread) = place {
-		scope.require_thread(thread, "thread.read").await?;
-	}
-	if let Origin::Agent { run_id, key } = &origin
-		&& let Some(existing) = scope.created_by(*run_id, key).await?
-	{
-		return Ok(existing);
-	}
-	// Without an origin, its own Thread is what the rules are checked on; a
-	// refusal below undoes it with everything else.
-	let (thread, opened) = match place {
-		Place::Beside(thread) => (thread, None),
-		Place::In(node) => {
-			let own = scope.open_thread_in(node, &definition).await?;
-			(own, Some(own))
-		}
-	};
-	scope.require_thread(thread, duties::CREATE).await?;
-	let requester = scope.subject().to_owned();
-	// A Duty always acts as one person (ADR 0134): a service or Agent
-	// subject cannot be a Requester, however it authenticated.
-	if !scope.is_person(&requester).await? {
-		return Err(Error::Invalid(
-			"a Duty acts as a person, and only a person of the Tenant can register one".into(),
-		));
-	}
-	check_definition(scope, thread, &definition).await?;
-	let total = scope.count().await?;
-	duties::admit_within_tier(total, scope.tier_cap().await?)?;
-	let now = scope.now();
-	let own = match opened {
-		Some(own) => own,
-		None => scope.open_thread(thread, &definition).await?,
-	};
-	let mut duty = Duty {
-		id: Uuid::new_v4(),
-		thread_id: own,
-		// `thread` is the Duty's own when it was registered from none: an origin
-		// marks a Thread the Duty opened, which goes to its successor with it.
-		origin_thread_id: Some(thread),
-		requester,
-		credential_id: scope.requester_credential().await?,
-		definition,
-		anchor: now,
-		next_scheduled_at: None,
-		watcher_next_at: None,
-		halt: None,
-		halted_at: None,
-		halt_reason: None,
-		successor: None,
-		consecutive_failures: 0,
-		created_by_run_id: match &origin {
-			Origin::Person => None,
-			Origin::Agent { run_id, .. } => Some(*run_id),
-		},
-		creation_key: match origin {
-			Origin::Person => None,
-			Origin::Agent { key, .. } => Some(key),
-		},
-		template,
-		revision: 0,
-		created_at: now,
-		updated_at: now,
-	};
-	duty.restart(now)?;
-	scope.insert(&duty).await?;
-	Ok(duty)
-}
-
-async fn actor(scope: &mut dyn DutyScope) -> Result<(String, bool)> {
-	let administers = scope.administers().await?;
-	Ok((scope.subject().to_owned(), administers))
-}
-
-/// Loads a Duty the person can see, or reports it missing.
-async fn visible(scope: &mut dyn DutyScope, id: Uuid, lock: bool) -> Result<Duty> {
-	let duty = if lock {
-		scope.load_for_update(id).await?
-	} else {
-		scope.load(id).await?
-	};
-	if sees(scope, &duty).await? {
-		Ok(duty)
-	} else {
-		Err(Error::NotFound("duty not found".into()))
-	}
-}
-
-/// Whether the person may see the Duty. The named successor sees the Duty
-/// they are asked to take over, even without the Thread, so they can review
-/// and take it over.
-async fn sees(scope: &mut dyn DutyScope, duty: &Duty) -> Result<bool> {
-	Ok(duty.requester == scope.subject()
-		|| duty.successor.as_deref() == Some(scope.subject())
-		|| scope.sees_thread(duty.thread_id).await?
-		|| match duty.origin_thread_id {
-			Some(origin) => scope.sees_thread(origin).await?,
-			None => false,
-		} || scope.administers().await?)
-}
-
-async fn permitted(scope: &mut dyn DutyScope, duty: &Duty, change: Change) -> Result<()> {
-	let (subject, administers) = actor(scope).await?;
-	duties::permit(
-		Actor {
-			subject: &subject,
-			administers,
-		},
-		duty.standing(),
-		change,
-	)?;
-	Ok(())
-}
-
-/// Changes a Duty's settings. Only its Requester may, and only while it
-/// holds `duty.create` there.
-pub async fn update(scope: &mut dyn DutyScope, id: Uuid, patch: Patch) -> Result<Duty> {
-	let mut duty = visible(scope, id, true).await?;
-	permitted(scope, &duty, Change::Edit).await?;
-	if patch.is_empty() {
-		return Ok(duty);
-	}
-	change(scope, &mut duty, &patch).await?;
-	scope.save(&duty).await?;
-	Ok(duty)
-}
-
-/// Moves a Duty installed from a template to a later version of it (#1011
-/// D4), as its Requester's own edit: the template's mission, procedure and
-/// scripts replace the Duty's, and its title, Agent and triggers stay.
-/// Nothing moves a Duty to a new version but this.
-pub async fn update_from_template(
-	scope: &mut dyn DutyScope,
-	id: Uuid,
-	template: &Template,
-	source: Source,
-) -> Result<Duty> {
-	let mut duty = visible(scope, id, true).await?;
-	permitted(scope, &duty, Change::Edit).await?;
-	if !duty
-		.template
-		.as_ref()
-		.is_some_and(|current| current.precedes(&source))
-	{
-		return Err(Error::Invalid(
-			"only a later version of the template the Duty was installed from updates it".into(),
-		));
-	}
-	template.validate(scope.now())?;
-	change(scope, &mut duty, &template.update_patch()).await?;
-	duty.template = Some(Source {
-		install_key: duty
-			.template
-			.as_ref()
-			.and_then(|current| current.install_key),
-		..source
-	});
-	scope.save(&duty).await?;
-	Ok(duty)
-}
-
-/// A Duty of the person's own, for them to publish as a template (#1011
-/// D4). Only its Requester publishes a Duty: its mission and scripts are
-/// theirs to share.
-pub async fn own(scope: &mut dyn DutyScope, id: Uuid) -> Result<Duty> {
-	let duty = visible(scope, id, false).await?;
-	if duty.requester != scope.subject() {
-		return Err(Error::Invalid(
-			"only the Duty's Requester can publish it as a template".into(),
-		));
-	}
-	Ok(duty)
-}
-
-/// Applies `patch` to a loaded Duty as its Requester's edit; the caller saves.
-async fn change(scope: &mut dyn DutyScope, duty: &mut Duty, patch: &Patch) -> Result<()> {
-	let (definition, retimed) = patch.apply(&duty.definition);
-	// A new Thread opens with the title and mission as edited.
-	replace_deleted_thread(scope, duty, &definition).await?;
-	scope.require_thread(duty.thread_id, duties::CREATE).await?;
-	check_definition(scope, duty.thread_id, &definition).await?;
-	let rewatched = definition.watcher != duty.definition.watcher
-		|| definition.watcher_tool != duty.definition.watcher_tool;
-	duty.definition = definition;
-	let now = scope.now();
-	if retimed && duty.halt.is_none() {
-		duty.restart(now)?;
-	} else if rewatched && duty.halt.is_none() {
-		// A changed Watcher runs at the next pass, a removed one never again.
-		duty.rewatch(now);
-	} else if rewatched {
-		duty.watcher_next_at = None;
-	}
-	duty.updated_at = now;
-	Ok(())
-}
-
-/// A Duty its Requester may change: for adding or removing its triggers.
-pub async fn editable(scope: &mut dyn DutyScope, id: Uuid) -> Result<Duty> {
-	let duty = visible(scope, id, true).await?;
-	permitted(scope, &duty, Change::Edit).await?;
-	Ok(duty)
-}
-
-pub async fn pause(scope: &mut dyn DutyScope, id: Uuid) -> Result<Duty> {
-	let mut duty = visible(scope, id, true).await?;
-	permitted(scope, &duty, Change::Pause).await?;
-	if duty.halt.is_some() {
-		return Ok(duty);
-	}
-	let now = scope.now();
-	duty.stop(Halt::Paused, now);
-	duty.updated_at = now;
-	scope.save(&duty).await?;
-	Ok(duty)
-}
-
-/// Opens a new own Thread for a Duty whose Thread was deleted, as its
-/// Requester's first edit or resume after the deletion (ADR 0145). The old
-/// Thread's memory stays with it. A Duty from before #1008 worked in the
-/// Thread it was registered in; that Thread becomes its origin, so the new
-/// one is handed over with the Duty like any Duty's own Thread.
-async fn replace_deleted_thread(
-	scope: &mut dyn DutyScope,
-	duty: &mut Duty,
-	definition: &Definition,
-) -> Result<()> {
-	let Some(deleted_at) = scope.thread_deleted_at(duty.thread_id).await? else {
-		return Ok(());
-	};
-	let deleted = duty.thread_id;
-	duty.thread_id = scope.reopen_thread(deleted, deleted_at, definition).await?;
-	duty.origin_thread_id.get_or_insert(deleted);
-	// The replacement must bear the Duty ID when policy checks its Thread.
-	scope.bind_replacement_thread(duty, deleted).await
-}
-
-/// Takes over a Duty whose Requester left, as its named successor's own
-/// action: they become its Requester, and it stays stopped, as paused, until
-/// they resume it (ADR 0145). Their rights and what the Duty names are
-/// checked when they edit or resume it.
-pub async fn take_over(scope: &mut dyn DutyScope, id: Uuid) -> Result<Duty> {
-	let mut duty = visible(scope, id, true).await?;
-	permitted(scope, &duty, Change::TakeOver).await?;
-	let subject = scope.subject().to_owned();
-	if !scope.is_person(&subject).await? {
-		return Err(Error::Invalid(
-			"a Duty acts as a person, and only a person of the Tenant can take one over".into(),
-		));
-	}
-	scope.hand_over(&duty, &subject).await?;
-	let now = scope.now();
-	duty.take_over(&subject, now);
-	duty.updated_at = now;
-	scope.save(&duty).await?;
-	Ok(duty)
-}
-
-/// Resumes a Duty as its Requester's own action. A named successor takes
-/// it over first (ADR 0145). A Duty whose Thread was deleted gets a new one.
-pub async fn resume(scope: &mut dyn DutyScope, id: Uuid) -> Result<Duty> {
-	let mut duty = visible(scope, id, true).await?;
-	permitted(scope, &duty, Change::Resume).await?;
-	let definition = duty.definition.clone();
-	replace_deleted_thread(scope, &mut duty, &definition).await?;
-	// Resuming is registering again: the person must still be allowed to,
-	// within the limits, with what the Duty names.
-	scope.require_thread(duty.thread_id, duties::CREATE).await?;
-	check_definition(scope, duty.thread_id, &duty.definition).await?;
-	// Its named Scratch Space may have been deleted, or the person removed
-	// from it, since it stopped; editing it to another space comes first.
-	scope.require_scratch_space(&duty).await?;
-	let now = scope.now();
-	// The person resumes it as their own action, with their Mapping's
-	// credential as it stands now (ADR 0134).
-	duty.credential_id = scope.requester_credential().await?;
-	duty.clear_halt();
-	duty.consecutive_failures = 0;
-	duty.restart(now)?;
-	duty.updated_at = now;
-	scope.save(&duty).await?;
-	Ok(duty)
-}
-
-/// Deletes a Duty, as a person. Its Budgets go with it, so one someone else
-/// set needs `budget.manage` (#1012 decision 25).
-pub async fn delete(scope: &mut dyn DutyScope, id: Uuid) -> Result<()> {
-	delete_as(scope, id, Deleter::Person).await
-}
-
-/// `duty_delete` by an Agent: an Agent never removes a Budget, so it only
-/// pauses a Duty a Budget targets (#1012 decision 25).
-pub async fn delete_by_agent(scope: &mut dyn DutyScope, id: Uuid) -> Result<()> {
-	delete_as(scope, id, Deleter::Agent).await
-}
-
-async fn delete_as(scope: &mut dyn DutyScope, id: Uuid, deleter: Deleter) -> Result<()> {
-	let duty = visible(scope, id, true).await?;
-	permitted(scope, &duty, Change::Delete).await?;
-	let setters = scope.budget_setters(id).await?;
-	if duties::budget_removal(deleter, scope.subject(), &setters)?
-		== BudgetRemoval::NeedsBudgetManage
-		&& !scope.manages_budgets().await?
-	{
-		return Err(Error::Invalid(duties::BUDGET_SET_BY_SOMEONE_ELSE.into()));
-	}
-	scope.delete(id).await
-}
-
-/// Names who may take over a Duty whose Requester left.
-pub async fn name_successor(scope: &mut dyn DutyScope, id: Uuid, successor: &str) -> Result<Duty> {
-	let mut duty = visible(scope, id, true).await?;
-	permitted(scope, &duty, Change::NameSuccessor).await?;
-	if !scope.is_person(successor).await? {
-		return Err(Error::Invalid(
-			"a successor must be a person of the Tenant".into(),
-		));
-	}
-	duty.successor = Some(successor.to_owned());
-	duty.updated_at = scope.now();
-	scope.save(&duty).await?;
-	Ok(duty)
-}
-
-pub async fn list(scope: &mut dyn DutyScope, listing: Listing) -> Result<Vec<Duty>> {
-	match listing {
-		Listing::Thread(thread) => {
-			scope.require_thread(thread, "thread.read").await?;
-		}
-		Listing::Mine => {}
-		Listing::Tenant => {
-			if !scope.administers().await? {
-				return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
+	pub(crate) fn deadlines<'a>(
+		&'a self,
+		tasks: &'a BTreeMap<TaskId, TaskState>,
+	) -> impl Iterator<Item = DateTime<Utc>> + 'a {
+		self.duties.values().filter_map(move |duty| {
+			let earlier = |event| duty.next_due_at.into_iter().chain(event).min();
+			if duty.status != DutyStatus::Enabled || duty.requester_identity_id.is_none() {
+				return None;
 			}
-		}
-		Listing::ScratchSpace(_) => {
-			let mut seen = vec![];
-			for duty in scope.list(listing).await? {
-				if sees(scope, &duty).await? {
-					seen.push(duty);
+			let mut pending: Vec<_> = self
+				.events
+				.iter()
+				.filter(|e| {
+					e.duty_id == duty.id
+						&& e.workspace_id == duty.workspace_id
+						&& e.outcome == EventOutcome::Pending
+				})
+				.collect();
+			pending.sort_by_key(|e| (e.received_at, e.id));
+			for event in &pending {
+				let key = wait_key(duty.id, &event.external_event_key);
+				if tasks.values().any(|state| {
+					state.task.status.is_open()
+						&& state.runs.values().any(|r| {
+							r.phase == RunPhase::WaitingForOperation
+								&& state.wait_keys.get(&r.id) == Some(&key)
+						})
+				}) {
+					return earlier(Some(event.next_attempt_at));
 				}
 			}
-			return Ok(seen);
+			if self.busy(duty.id, tasks) {
+				return duty.next_due_at;
+			}
+			let mut keys = BTreeSet::new();
+			let mut first = None;
+			for event in pending.into_iter().rev() {
+				if !duty.definition.coalesce_by_key
+					|| event.coalesce_key.as_ref().is_none_or(|k| keys.insert(k))
+				{
+					first = Some(event.next_attempt_at);
+				}
+			}
+			earlier(first)
+		})
+	}
+}
+
+fn wait_key(id: DutyId, key: &str) -> String {
+	format!("duty:{id}:{key}")
+}
+
+pub struct WatcherPoll {
+	pub call: ScriptCall,
+	id: DutyId,
+	enabled_at: Option<DateTime<Utc>>,
+	due: DateTime<Utc>,
+	next: Option<DateTime<Utc>>,
+	read: ExactCall,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PollSettlement {
+	Settled { recorded: usize },
+	Malformed,
+	Stale,
+}
+
+impl WorkspaceState {
+	fn duty_requester(&self, id: DutyId) -> Result<Access> {
+		let duty = self
+			.duties
+			.duties
+			.get(&id)
+			.ok_or_else(|| Error::NotFound("Duty".into()))?;
+		let member = duty
+			.requester_identity_id
+			.ok_or_else(|| Error::Conflict("the Duty needs a Requester".into()))?;
+		let by = self.access(member)?;
+		duty.require_enabled(by)?;
+		Ok(by)
+	}
+
+	pub fn draft_duty(
+		&mut self,
+		by: Principal,
+		definition: Definition,
+		now: DateTime<Utc>,
+	) -> Result<DutyId> {
+		let id = Uuid::new_v4().into();
+		let duty = match by {
+			Principal::Person(identity) => {
+				Duty::draft(id, self.access(identity)?, definition, now)?
+			}
+			Principal::Run(auth) => {
+				let run = self.participant(auth, now)?;
+				let task = &self.tasks[&auth.task_id].task;
+				Duty::draft_by_run(
+					id,
+					self.access(task.requester_identity_id)?,
+					task,
+					run,
+					&auth,
+					definition,
+					now,
+				)?
+			}
+		};
+		self.duties.duties.insert(id, duty);
+		Ok(id)
+	}
+
+	/// A Run edits a draft of its own Requester. The domain checks both and the new definition.
+	pub fn revise_duty(
+		&mut self,
+		auth: RunAuthority,
+		id: DutyId,
+		definition: Definition,
+		now: DateTime<Utc>,
+	) -> Result<&Duty> {
+		let run = self.participant(auth, now)?;
+		let task = &self.tasks[&auth.task_id].task;
+		let requester = self.access(task.requester_identity_id)?;
+		let mut duty = self
+			.duties
+			.duties
+			.get(&id)
+			.cloned()
+			.ok_or_else(|| Error::NotFound("Duty".into()))?;
+		duty.revise_draft(requester, task, run, &auth, definition, now)?;
+		let place = self.duties.duty_mut(id)?;
+		*place = duty;
+		Ok(place)
+	}
+
+	pub fn enable_duty(
+		&mut self,
+		person: IdentityId,
+		id: DutyId,
+		review: &Definition,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		let by = self.access(person)?;
+		if let Some(connection) = review.connection_id {
+			self.connection(connection)?;
 		}
+		self.duties.duty_mut(id)?.enable(by, review, now)?;
+		Ok(())
 	}
-	scope.list(listing).await
+
+	pub fn stop_duty(&mut self, person: IdentityId, id: DutyId, now: DateTime<Utc>) -> Result<()> {
+		let by = self.access(person)?;
+		self.duties.duty_mut(id)?.stop(by, now)?;
+		Ok(())
+	}
+
+	pub fn take_over_duty(
+		&mut self,
+		person: IdentityId,
+		id: DutyId,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		let by = self.access(person)?;
+		self.duties.duty_mut(id)?.take_over(by, now)?;
+		Ok(())
+	}
+
+	pub fn grant_advance_consent(
+		&mut self,
+		administrator: IdentityId,
+		id: DutyId,
+		grant: AdvanceGrant,
+		now: DateTime<Utc>,
+	) -> Result<ConsentId> {
+		let by = self.access(administrator)?;
+		by.require_administrator(self.workspace.id)?;
+		let duty = self
+			.duties
+			.duties
+			.get(&id)
+			.ok_or_else(|| Error::NotFound("Duty".into()))?;
+		if duty.workspace_id != self.workspace.id {
+			return Err(Error::Invalid(
+				"grant does not match the Duty Workspace".into(),
+			));
+		}
+		let key = Uuid::new_v4().into();
+		let consent = AdvanceConsent::grant(
+			key,
+			id,
+			by,
+			self.connection(grant.connection_id)?,
+			grant,
+			now,
+		)?;
+		self.duties.advance_consents.push(consent);
+		Ok(key)
+	}
+
+	pub fn revoke_advance_consent(
+		&mut self,
+		administrator: IdentityId,
+		id: ConsentId,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		let by = self.access(administrator)?;
+		self.duties
+			.advance_consents
+			.iter_mut()
+			.find(|c| c.id == id)
+			.ok_or_else(|| Error::NotFound("advance consent".into()))?
+			.revoke(by, now)?;
+		Ok(())
+	}
+
+	/// Record input from the authenticated trigger. Payload fields never
+	/// select the Duty, Requester, Connection, coalescing policy or Goal.
+	pub(crate) fn record_event(
+		&mut self,
+		id: DutyId,
+		input: EventInput,
+		coalesce_key: Option<String>,
+		now: DateTime<Utc>,
+	) -> Result<Intake> {
+		self.duty_requester(id)?;
+		let duty = &self.duties.duties[&id];
+		Ok(duty.record(
+			&mut self.duties.events,
+			Uuid::now_v7().into(),
+			input,
+			coalesce_key,
+			now,
+		)?)
+	}
+
+	/// Trusted Workspace events are routed by the host's topic. Neither
+	/// the input nor the script chooses the Task or the recipient.
+	pub fn workspace_event(
+		&mut self,
+		topic: &str,
+		input: EventInput,
+		coalesce_key: Option<String>,
+		now: DateTime<Utc>,
+	) -> Result<Vec<Intake>> {
+		let matching: Vec<_> = self
+			.duties
+			.duties
+			.values()
+			.filter(|d| {
+				d.workspace_id == self.workspace.id
+					&& d.status == DutyStatus::Enabled
+					&& matches!(&d.definition.trigger,Trigger::WorkspaceEvent{topic:name} if name==topic)
+			})
+			.map(|d| d.id)
+			.collect();
+		matching
+			.into_iter()
+			.map(|id| self.record_event(id, input.clone(), coalesce_key.clone(), now))
+			.collect()
+	}
+
+	pub fn tick_duty(&mut self, id: DutyId, now: DateTime<Utc>) -> Result<Option<Intake>> {
+		self.duty_requester(id)?;
+		let duty = &self.duties.duties[&id];
+		let Trigger::Schedule(schedule) = &duty.definition.trigger else {
+			return Err(Error::Invalid("Duty has no schedule".into()));
+		};
+		let Some(due) = duty.next_due_at else {
+			return Ok(None);
+		};
+		let timing = Timing {
+			trigger: Some(schedule.clone()),
+			anchor: duty.enabled_at.unwrap_or(duty.created_at),
+			max_lateness_seconds: DEFAULT_MAX_LATENESS_SECONDS,
+		};
+		let Some(tick) = timing.claim(due, now)? else {
+			return Ok(None);
+		};
+		let event = EventInput {
+			external_event_key: format!("schedule:{}", tick.scheduled_at.to_rfc3339()),
+			payload: json!({"scheduled_at":tick.scheduled_at,"skipped":tick.skipped}),
+		};
+		let intake = self.record_event(id, event, None, now)?;
+		if let Intake::Recorded(key) = intake
+			&& tick.late
+		{
+			self.duties
+				.events
+				.iter_mut()
+				.find(|event| event.id == key)
+				.expect("recorded")
+				.end(EventOutcome::Skipped, "late schedule".into(), now)?;
+		}
+		let duty = self.duties.duty_mut(id)?;
+		duty.next_due_at = tick.next;
+		duty.updated_at = now;
+		Ok(Some(intake))
+	}
+
+	/// The host supplies a checked effect, never a Script's declaration.
+	pub fn prepare_poll(
+		&self,
+		id: DutyId,
+		read: ExactCall,
+		effect: CallEffect,
+		now: DateTime<Utc>,
+	) -> Result<WatcherPoll> {
+		let requester = self.duty_requester(id)?;
+		let duty = &self.duties.duties[&id];
+		let cursor = self.duties.cursors.get(&id).cloned().unwrap_or_default();
+		let poll = duty.poll(
+			requester,
+			self.connection(read.connection_id)?,
+			&read,
+			effect,
+			cursor,
+			now,
+		)?;
+		let due = duty.next_due_at.expect("poll is due");
+		let call = ScriptCall::duty(
+			self.workspace.id,
+			id,
+			poll.script_tool_id,
+			format!("poll:{id}:{}", due.to_rfc3339()),
+			poll.input,
+		);
+		Ok(WatcherPoll {
+			call,
+			id,
+			enabled_at: duty.enabled_at,
+			due,
+			next: poll.next_due_at,
+			read,
+		})
+	}
+
+	/// A malformed Script receipt consumes this tick but advances no cursor.
+	/// Commit this return value even for Malformed. A repeated receipt is stale.
+	pub fn settle_poll(
+		&mut self,
+		poll: &WatcherPoll,
+		output: Value,
+		now: DateTime<Utc>,
+	) -> Result<PollSettlement> {
+		self.duty_requester(poll.id)?;
+		let duty = &self.duties.duties[&poll.id];
+		if duty.next_due_at != Some(poll.due) || duty.enabled_at != poll.enabled_at {
+			return Ok(PollSettlement::Stale);
+		}
+		self.connection(poll.read.connection_id)?
+			.scope()
+			.covers(&poll.read)
+			.map_err(aidash_domain::Error::from)?;
+		let outcome = match PollOutput::parse(output) {
+			Err(_) => PollSettlement::Malformed,
+			Ok(batch) => {
+				let mut recorded = 0;
+				for event in batch.events {
+					if matches!(
+						self.record_event(poll.id, event, None, now)?,
+						Intake::Recorded(_)
+					) {
+						recorded += 1;
+					}
+				}
+				self.duties.cursors.insert(poll.id, batch.cursor);
+				PollSettlement::Settled { recorded }
+			}
+		};
+		let row = self.duties.duty_mut(poll.id)?;
+		row.next_due_at = poll.next;
+		row.updated_at = now;
+		Ok(outcome)
+	}
+
+	pub fn wait_for_event(
+		&mut self,
+		auth: RunAuthority,
+		duty: DutyId,
+		event_key: &str,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		self.duty_requester(duty)?;
+		self.participant(auth, now)?;
+		EventInput {
+			external_event_key: event_key.to_owned(),
+			payload: Value::Null,
+		}
+		.validate()?;
+		self.wait_operation(auth, wait_key(duty, event_key), now)
+	}
+
+	pub fn filter_call(&self, id: DutyId, filter: &Filter) -> Result<ScriptCall> {
+		self.duty_requester(id)?;
+		let duty = &self.duties.duties[&id];
+		let event = self
+			.duties
+			.events
+			.iter()
+			.find(|e| {
+				e.duty_id == id
+					&& e.outcome == EventOutcome::Pending
+					&& e.external_event_key == filter.input.external_event_key
+					&& e.payload == filter.input.payload
+					&& Some(filter.script_tool_id) == duty.definition.filter_script_tool_id
+			})
+			.ok_or_else(|| Error::Conflict("stale filter".into()))?;
+		let key = format!(
+			"filter:{}:{}:{}",
+			event.id,
+			event.attempts,
+			duty.enabled_at.expect("enabled").to_rfc3339()
+		);
+		Ok(ScriptCall::duty(
+			self.workspace.id,
+			id,
+			filter.script_tool_id,
+			key,
+			serde_json::to_value(&filter.input)?,
+		))
+	}
+
+	fn reviewed_agents(&self, definition: &Definition) -> Result<Vec<AgentRef>> {
+		let current = self.registry.current_agents();
+		let mut first = Vec::new();
+		let mut helpers = Vec::new();
+		for entry in &definition.roster {
+			let mut pin = &entry.agent;
+			if entry.auto_update
+				&& let Some(next) = current
+					.iter()
+					.find(|a| a.definition.agent.agent_id == pin.agent_id)
+				&& next.definition.agent != *pin
+			{
+				let old = self.registry.agents.get(pin).ok_or_else(|| {
+					Error::Conflict("Review the unavailable Agent version".into())
+				})?;
+				if old.definition.engine != next.definition.engine
+					|| old.definition.uses != next.definition.uses
+					|| !old
+						.removed_default_tools
+						.is_subset(&next.removed_default_tools)
+				{
+					return Err(Error::Conflict(
+						"Review changed Agent access or spending before starting".into(),
+					));
+				}
+				pin = &next.definition.agent;
+			}
+			if entry.count == 0 {
+				if self.offered_agent(pin).is_ok() {
+					helpers.push(pin.clone());
+				}
+			} else {
+				self.offered_agent(pin)
+					.map_err(|_| Error::Conflict("An initial Duty Agent is unavailable".into()))?;
+				first.extend(std::iter::repeat_n(pin.clone(), usize::from(entry.count)));
+			}
+		}
+		first.extend(helpers);
+		Ok(first)
+	}
+
+	/// With no decision, a configured filter returns Delivery::Filter. Invoke
+	/// its pinned Script outside the transaction then submit Filter::result.
+	/// The domain checks the event, attempts and reviewed version again.
+	///
+	/// Resolve the reviewed roster at delivery, including on retries.
+	pub fn deliver_duty(
+		&mut self,
+		id: DutyId,
+		_agents: &[AgentRef],
+		filter: Option<FilterResult>,
+		now: DateTime<Utc>,
+	) -> Result<Delivery> {
+		let requester = self.duty_requester(id)?;
+		let duty = &self.duties.duties[&id];
+		if let Some(connection) = duty.definition.connection_id {
+			self.connection(connection)?;
+		}
+		let busy = self.duties.busy(id, &self.tasks);
+		let prefix = format!("duty:{id}:");
+		// Try delivery on copies until both the event and its destination can commit.
+		let mut waiting = Vec::new();
+		for state in self.tasks.values().filter(|s| s.task.status.is_open()) {
+			for (run_id, key) in &state.wait_keys {
+				if let Some(key) = key.strip_prefix(&prefix)
+					&& let Some(run) = state.runs.get(run_id)
+				{
+					waiting.push((key, run.clone()));
+				}
+			}
+		}
+		let waits = waiting
+			.iter_mut()
+			.map(|(key, run)| ExplicitWait {
+				duty_id: id,
+				external_event_key: key,
+				generation: run.execution_generation,
+				run,
+			})
+			.collect();
+		// Settled events can hold large payloads and never change on delivery.
+		let (indices, mut pending): (Vec<_>, Vec<_>) = self
+			.duties
+			.events
+			.iter()
+			.enumerate()
+			.filter(|(_, e)| {
+				e.duty_id == id
+					&& e.workspace_id == self.workspace.id
+					&& e.outcome == EventOutcome::Pending
+			})
+			.map(|(index, event)| (index, event.clone()))
+			.unzip();
+		let delivery = duty.deliver(
+			&mut pending,
+			DeliveryChecks {
+				requester,
+				busy,
+				waits,
+				filter,
+			},
+			Uuid::new_v4().into(),
+			now,
+		)?;
+		match &delivery {
+			Delivery::Started(started) => {
+				match self.reviewed_agents(&duty.definition).and_then(|agents| {
+					self.insert_task(started.task.clone(), started.goal.clone(), &agents, now)
+				}) {
+					Ok(task_id) => {
+						let task = self.task(task_id)?;
+						let key = self.cause(task).map(|c| c.case_key.clone()).or_else(|| {
+							pending
+								.iter()
+								.find(|e| Some(e.id) == task.task.duty_event_id)
+								.and_then(|e| e.coalesce_key.clone())
+						});
+						if let Some(key) = key {
+							self.task_mut(task_id)?.discovery.cases.insert(key);
+						}
+						self.tasks
+							.get_mut(&task_id)
+							.expect("just started")
+							.duty_input = Some(Value::String(started.input.clone()));
+					}
+					// Nothing was kept of the attempt. The Duty shows why until one succeeds.
+					Err(refusal) => {
+						let event = self
+							.duties
+							.events
+							.iter_mut()
+							.find(|e| Some(e.id) == started.task.duty_event_id);
+						let Some(event) = event else {
+							return Err(refusal);
+						};
+						event.retry(now)?;
+						event.reason = Some(refusal.words());
+						return Ok(Delivery::RetryAt(event.next_attempt_at));
+					}
+				}
+			}
+			Delivery::Delivered { run_id, input, .. } => {
+				let task = self
+					.tasks
+					.values_mut()
+					.find(|s| s.runs.contains_key(run_id))
+					.ok_or_else(|| Error::NotFound("waiting Run".into()))?;
+				task.resolve_wait(*run_id, Value::String(input.clone()), now)?;
+			}
+			_ => {}
+		}
+		for (index, event) in indices.into_iter().zip(pending) {
+			self.duties.events[index] = event;
+		}
+		Ok(delivery)
+	}
 }
 
-pub async fn detail(scope: &mut dyn DutyScope, id: Uuid) -> Result<Detail> {
-	let duty = visible(scope, id, false).await?;
-	let ticks = scope.ticks(id, HISTORY_LIMIT).await?;
-	let newer_agent_version = match &duty.definition.agent {
-		Some(agent) => scope.newer_agent_version(agent).await?,
-		None => None,
-	};
-	let (subject, administers) = actor(scope).await?;
-	let may_edit = duties::permit(
-		Actor {
-			subject: &subject,
-			administers,
-		},
-		duty.standing(),
-		Change::Edit,
-	)
-	.is_ok();
-	Ok(Detail {
-		duty,
-		ticks,
-		newer_agent_version,
-		may_edit,
-		may_administer: administers,
-	})
-}
-
-/// What an Agent sends to the Duty tools. The Duty is set up for the person
-/// at the root of the Run's chain, in the Run's Thread.
-pub mod tool {
-	use aidash_domain::{
-		approval_rules::ApprovalMode,
-		duties::{ModeChoice, Trigger, TriggerChoice},
-		registry::EntityRef,
-	};
-	use schemars::JsonSchema;
-	use serde::Deserialize;
-	use uuid::Uuid;
-
-	#[derive(Debug, Clone, Deserialize, JsonSchema)]
-	#[serde(deny_unknown_fields)]
-	pub struct Create {
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub playbook: Option<EntityRef>,
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub task_model: Option<aidash_domain::TaskModel>,
-		/// A short name people see in the Duty list.
-		pub title: String,
-		/// What the Duty is for, written as a person would ask it; every Task
-		/// it starts is asked this.
-		pub mission: String,
-		/// The checklist the Agent follows on every Task, if any.
-		#[serde(default)]
-		pub procedure: Option<String>,
-		#[serde(default)]
-		pub goal: Option<String>,
-		/// The Agent version to start; this Run's own Agent when omitted.
-		#[serde(default)]
-		pub agent: Option<EntityRef>,
-		/// When it wakes by the clock:
-		/// `{"kind":"cron","expression":"0 9 * * 1-5","time_zone":"Asia/Tokyo"}`
-		/// (minute hour day-of-month month day-of-week) or
-		/// `{"kind":"interval","every_seconds":3600}`. Omit it for a Duty that
-		/// wakes only on its other triggers.
-		#[serde(default)]
-		pub trigger: Option<Trigger>,
-		/// The Approval Mode of its Runs; the person's own default when omitted.
-		#[serde(default)]
-		pub approval_mode: Option<ApprovalMode>,
-		/// How late, in seconds, a tick missed while Aidash was down may still run.
-		#[serde(default)]
-		pub max_lateness_seconds: Option<i64>,
-		/// Failed Tasks in a row after which the Duty pauses itself; 0 never
-		/// pauses it. 3 when omitted.
-		#[serde(default)]
-		pub pause_after_failures: Option<i32>,
-	}
-
-	#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
-	#[serde(deny_unknown_fields)]
-	pub struct List {}
-
-	#[derive(Debug, Clone, Deserialize, JsonSchema)]
-	#[serde(deny_unknown_fields)]
-	pub struct Update {
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub playbook: Option<EntityRef>,
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub task_model: Option<aidash_domain::TaskModel>,
-		pub duty_id: Uuid,
-		#[serde(default)]
-		pub title: Option<String>,
-		#[serde(default)]
-		pub mission: Option<String>,
-		#[serde(default)]
-		pub procedure: Option<String>,
-		#[serde(default)]
-		pub goal: Option<String>,
-		#[serde(default)]
-		pub agent: Option<EntityRef>,
-		/// A new time trigger, or `{"kind":"none"}` to remove it.
-		#[serde(default)]
-		pub trigger: Option<TriggerChoice>,
-		/// `default` returns to the person's own default mode.
-		#[serde(default)]
-		pub approval_mode: Option<ModeChoice>,
-		#[serde(default)]
-		pub max_lateness_seconds: Option<i64>,
-		#[serde(default)]
-		pub pause_after_failures: Option<i32>,
-	}
-
-	/// What `duty_delete` does.
-	#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-	#[serde(rename_all = "snake_case")]
-	pub enum Removal {
-		#[default]
-		Delete,
-		/// Keep the Duty but stop it firing until the person resumes it.
-		Pause,
-	}
-
-	#[derive(Debug, Clone, Deserialize, JsonSchema)]
-	#[serde(deny_unknown_fields)]
-	pub struct Delete {
-		pub duty_id: Uuid,
-		#[serde(default)]
-		pub action: Removal,
-	}
-
-	/// An event for a Duty on another Node (#1013). Its Requester set up a
-	/// `node_event` trigger and gave you the Node and the trigger's id.
-	#[derive(Debug, Clone, Deserialize, JsonSchema)]
-	#[serde(deny_unknown_fields)]
-	pub struct Notify {
-		/// The address of the Node the Duty is on, such as
-		/// `aidash://deployment/quiet-falcon-4f8k2m1z`.
-		pub node_id: String,
-		/// The id of the Duty's `node_event` trigger.
-		pub trigger_id: Uuid,
-		/// The event: JSON of at most 256 KiB. The Duty reads it as data.
-		#[serde(default)]
-		pub payload: serde_json::Value,
-	}
-
-	/// Emit an event on a topic of a Node in this Tenant (#1656, ADR 0214).
-	#[derive(Debug, Clone, Deserialize, JsonSchema)]
-	#[serde(deny_unknown_fields)]
-	pub struct EventEmit {
-		/// Topic name on the target Node (1 to 256 bytes).
-		pub topic: String,
-		/// Target Node name in this Tenant; defaults to the calling Run's Node.
-		#[serde(default)]
-		pub node: Option<String>,
-		/// The event payload: JSON of at most 256 KiB. The receiving Duty reads it as data.
-		#[serde(default)]
-		pub payload: serde_json::Value,
-		/// Correlation / deduplication key for `latest_per_key` or Delayed Event upserts.
-		#[serde(default)]
-		pub key: Option<String>,
-		/// Optional RFC 3339 timestamp to schedule a Delayed Event (#1656).
-		#[serde(default)]
-		pub deliver_at: Option<chrono::DateTime<chrono::Utc>>,
-	}
-
-	/// Cancel a scheduled Delayed Event identified by `(node, topic, key)` (#1656).
-	#[derive(Debug, Clone, Deserialize, JsonSchema)]
-	#[serde(deny_unknown_fields)]
-	pub struct EventCancel {
-		pub topic: String,
-		#[serde(default)]
-		pub node: Option<String>,
-		pub key: String,
-	}
-}
+mod webhooks;
+pub use webhooks::{DutyWebhook, ManagedWebhookSecrets, Webhooks};
+mod worker;
+pub use worker::DutyWorker;
 
 #[cfg(test)]
 mod tests;

@@ -6,6 +6,8 @@ status: accepted
 
 Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Evidence Requirements, Evidence Wait and proof-only Judgment Holds end. Missing observations or unprovable facts escalate to the Conductor or requester instead of looping or blocking on mandatory proof checks.
 
+Amended by [the 2026-12-30 amendment to ADR 0143](0143-the-only-brakes-on-agents-are-authority-consent-budgets-and-peoples-approvals.md#amendment-2026-12-30). No money Budget limits a judgment. The amendment does not change the dispatch and time allowances below.
+
 [Issue #2607](https://github.com/kent8192/aidash/issues/2607) tracks adoption.
 This decision amends ADRs 0161 and 0211 for newly started work.
 
@@ -118,7 +120,7 @@ after a Drive lookup, a restart can continue with the saved result without
 repeating the lookup or the model request that asked for it.
 
 Apply the dispatch safeguards of
-[ADR 0233](0233-work-queue-judgments-settle-through-card-writer-and-leased-settlement.md)
+[ADR 0233](deprecated/0233-work-queue-judgments-settle-through-card-writer-and-leased-settlement.md)
 to each turn. Recover an uncertain attempt or use the existing recovery
 path for its scope. Never automatically resend it. Settle usage for each
 attempt independently. Intermediate tool requests are valid progress.
@@ -134,7 +136,7 @@ current access. Keep private reasoning and unrelated history out of feedback.
 
 ## What sharing preserves
 
-[ADR 0211](0211-evidence-for-a-work-queue-item.md) excludes private Run
+[ADR 0211](deprecated/0211-evidence-for-a-work-queue-item.md) excludes private Run
 histories. Amend that boundary only for the authorized portion described
 above and the scoped investigation of Participant records. Omit inaccessible
 optional material. If access prevents assessment

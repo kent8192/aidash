@@ -21,8 +21,8 @@ fn read(context: &mut Context, id: &str, result: Value) {
 	context.push(ContextEvent::tool(
 		ToolCall {
 			id: id.into(),
-			name: "thread_read".into(),
-			arguments: json!({"kind":"message","id":id}),
+			name: "message_read".into(),
+			arguments: json!({"message_id":id}),
 		},
 		result,
 	));
@@ -30,7 +30,7 @@ fn read(context: &mut Context, id: &str, result: Value) {
 
 fn main() {
 	let mut context = Context::default();
-	let pinned = json!({"task":{"id":"shipping","revision":1,"title":"Check the shipping label"}});
+	let pinned = json!({"task":{"id":"shipping","current_goal_revision":1,"title":"Check the shipping label"}});
 	let mut updates = Vec::new();
 	// The first two complete turns supply a long, reusable history. Elide the
 	// first read at a fixed point in every arm, retaining the second.
@@ -67,7 +67,7 @@ fn main() {
 		let seq = step as i64 + 1;
 		let id = format!("record{seq}");
 		let mut page = json!({"run_messages":[{
-			"seq":seq,"sender":"human","record":{"kind":"message","id":id},"requires_thread_read":true
+			"seq":seq,"author_kind":"person","record":{"kind":"message","id":id},"requires_message_read":true
 		}]});
 		record_evidence(&mut context, &mut page, 0);
 		let mut result = json!({"record":id,"verification_code":code});
@@ -108,12 +108,12 @@ fn main() {
 		}
 		for (arm, native) in [("head", base), ("tail", tail), ("append", append)] {
 			let request = ModelRequest {
-				instructions: "Check the current shipping label. Original parcel class is GLS, units are kg. Use the run_message_summary with the greatest through_input_seq for the destination. A customer_correction from a thread_read with seq greater than through_input_seq overrides that destination, regardless of message order. Use verification_code from the latest thread_read result. All required reads are already shown. Return only a JSON object with fields city, class, units, code. Do not call tools.".into(),
+				instructions: "Check the current shipping label. Original parcel class is GLS, units are kg. Use the run_message_summary with the greatest through_input_seq for the destination. A customer_correction from a message_read with seq greater than through_input_seq overrides that destination, regardless of message order. Use verification_code from the latest message_read result. All required reads are already shown. Return only a JSON object with fields city, class, units, code. Do not call tools.".into(),
 				context: ModelContext::Native(native),
 				tools: vec![ToolSpec {
-					name:"thread_read".into(),
+					name:"message_read".into(),
 					description:"Read one message record.".into(),
-					parameters:json!({"type":"object","properties":{"kind":{"type":"string"},"id":{"type":"string"}}}),
+					parameters:json!({"type":"object","properties":{"message_id":{"type":"string"}},"required":["message_id"]}),
 				}],
 				..Default::default()
 			};

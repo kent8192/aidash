@@ -13,11 +13,18 @@ license = "Apache-2.0"
 [features]
 history = ["dep:reqwest", "reqwest/rustls", "dep:uuid"]
 process = [
+  "dep:ignore",
+  "dep:base64",
   "dep:flate2",
   "dep:reqwest",
   "reqwest/rustls",
+  "reqwest/stream",
   "dep:tar",
+  "dep:uuid",
+  "uuid/v4",
   "uuid/v5",
+  "tokio/io-std",
+  "tokio/net",
   "tokio/process",
   "tokio/rt",
   "tokio/signal",
@@ -29,7 +36,9 @@ path = "src/bin/aidash-acp.rs"
 required-features = ["process"]
 
 [dependencies]
+ignore = { version = "0.4", optional = true }
 aidash-runner-protocol = { path = "../../aidash-runner-protocol" }
+base64 = { version = "0.23", optional = true }
 flate2 = { version = "1", optional = true }
 rustix = { version = "1", features = ["fs", "process"] }
 sha2 = "0.10"
@@ -49,5 +58,9 @@ tokio = { version = "1", features = ["io-util", "macros", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 
 [dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jsonschema = { version = "0.33", default-features = false }
 tempfile = "3"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "test-util"] }

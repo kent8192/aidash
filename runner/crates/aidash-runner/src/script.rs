@@ -22,7 +22,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-	collections::{BTreeMap, HashMap},
+	collections::HashMap,
 	path::Path,
 	sync::Mutex,
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -113,8 +113,8 @@ fn verify_artifact(language: ScriptRunLanguage, artifact: &ScriptArtifact) -> Re
 /// Checks every dependency file against its digest. `script_launch.py` checks
 /// them again where it unpacks them, and limits what they unpack to.
 pub(crate) fn verify(program: &ScriptProgram) -> Reply<()> {
-	if program.bundled_app && program.language == ScriptRunLanguage::Shell {
-		return Err(refused("an App's own script is not written in shell"));
+	if program.bundled_app {
+		return Err(refused("only standalone scripts are supported"));
 	}
 	program
 		.artifacts
@@ -128,10 +128,10 @@ pub(crate) struct Launch<'a> {
 	pub language: ScriptRunLanguage,
 	pub source: &'a str,
 	pub effects: &'a [String],
-	pub bundled_app: bool,
-	pub node: Option<&'a str>,
+	pub workspace_id: Option<&'a str>,
+	pub operation_id: Uuid,
+	pub run_id: Option<Uuid>,
 	pub input: &'a Value,
-	pub mock_models: Option<&'a BTreeMap<String, Vec<Value>>>,
 	pub seconds: u32,
 	pub artifacts: &'a [ScriptArtifact],
 }

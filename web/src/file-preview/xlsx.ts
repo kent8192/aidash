@@ -14,15 +14,15 @@ export interface XlsxParseOptions {
 }
 
 /**
- * Reads an XLSX File version with ExcelJS and keeps only stored cell values.
+ * Reads an XLSX file with ExcelJS and keeps only stored cell values.
  * ExcelJS does not calculate formulas, so a formula cell shows its cached
  * result; a formula without one shows as empty. Charts, images, macros and
  * hyperlink targets are not part of the result at all.
  */
-export async function parseXlsx(
+export const parseXlsx = async (
   bytes: ArrayBuffer,
   options: XlsxParseOptions = {},
-): Promise<SpreadsheetWorkbook> {
+): Promise<SpreadsheetWorkbook> => {
   if (bytes.byteLength > FILE_PREVIEW_BYTE_LIMIT) {
     throw new SpreadsheetPreviewError("filePreviewSpreadsheetTooLarge");
   }
@@ -66,13 +66,13 @@ export async function parseXlsx(
   });
 
   return { kind: "xlsx", sheets };
-}
+};
 
-function worksheetMerges(
+const worksheetMerges = (
   worksheet: ExcelJS.Worksheet,
   rowCount: number,
   columnCount: number,
-): SpreadsheetMerge[] {
+): SpreadsheetMerge[] => {
   const ranges = (worksheet.model?.merges ?? []) as string[];
   const merges: SpreadsheetMerge[] = [];
   for (const range of ranges) {
@@ -89,11 +89,11 @@ function worksheetMerges(
     });
   }
   return merges;
-}
+};
 
-function parseAddress(
+const parseAddress = (
   address: string | undefined,
-): { row: number; column: number } | null {
+): { row: number; column: number } | null => {
   if (!address) return null;
   const match = /^\$?([A-Za-z]{1,3})\$?([1-9][0-9]*)$/.exec(address.trim());
   if (!match) return null;
@@ -102,21 +102,21 @@ function parseAddress(
     column = column * 26 + char.charCodeAt(0) - 64;
   }
   return { row: Number(match[2]), column };
-}
+};
 
 /**
  * Stored value as text. Formula cells use their cached result, dates use the
  * stored instant and simple number formats are applied; anything ExcelJS
  * cannot describe faithfully stays the plain stored value.
  */
-export function cellText(cell: ExcelJS.Cell): string {
+export const cellText = (cell: ExcelJS.Cell): string => {
   return formatStoredValue(cell.value, cell.numFmt);
-}
+};
 
-export function formatStoredValue(
+export const formatStoredValue = (
   value: ExcelJS.CellValue,
   numFmt: string | undefined,
-): string {
+): string => {
   if (value === null || value === undefined) return "";
   if (value instanceof Date) return formatDate(value, numFmt);
   if (typeof value === "number") return formatNumber(value, numFmt);
@@ -143,17 +143,17 @@ export function formatStoredValue(
     if (typeof record.error === "string") return record.error;
   }
   return String(value);
-}
+};
 
-function formatDate(value: Date, numFmt: string | undefined): string {
+const formatDate = (value: Date, numFmt: string | undefined): string => {
   const iso = value.toISOString();
   const date = iso.slice(0, 10);
   const time = iso.slice(11, 19);
   const wantsTime = /[hs]/i.test(numFmt ?? "") || time !== "00:00:00";
   return wantsTime ? `${date} ${time}` : date;
-}
+};
 
-function formatNumber(value: number, numFmt: string | undefined): string {
+const formatNumber = (value: number, numFmt: string | undefined): string => {
   const format = (numFmt ?? "").trim();
   if (!format) return String(value);
   const decimals = fractionDigits(format);
@@ -168,20 +168,20 @@ function formatNumber(value: number, numFmt: string | undefined): string {
     return String(value);
   }
   return String(value);
-}
+};
 
-function numberFormat(
+const numberFormat = (
   fractionDigits: number,
   grouping: boolean,
-): Intl.NumberFormat {
+): Intl.NumberFormat => {
   return new Intl.NumberFormat("en-US", {
     useGrouping: grouping,
     minimumFractionDigits: fractionDigits,
     maximumFractionDigits: fractionDigits,
   });
-}
+};
 
-function fractionDigits(format: string): number {
+const fractionDigits = (format: string): number => {
   const dot = format.lastIndexOf(".");
   if (dot < 0) return 0;
   let digits = 0;
@@ -191,4 +191,4 @@ function fractionDigits(format: string): number {
     else break;
   }
   return Math.min(digits, 20);
-}
+};

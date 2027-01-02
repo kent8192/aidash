@@ -9,8 +9,7 @@ cd auth
 reinhardt-admin startapp authentication --with-pages
 ```
 
-The reference scaffolds use templates from Reinhardt revision
-`4660a68ed59bd790103feca71786b834fe0a762e`. The package remains a named member
+The reference scaffolds use templates from Reinhardt `v0.4.0-alpha.24`. The package remains a named member
 of the Enterprise workspace and retains its service/protocol/migration identity.
 
 ```text
@@ -122,48 +121,13 @@ user interactions, accounts and protected data retain their own authentication
 and CSRF checks. Real GCIP project/provider configuration and workload access to
 the GCIP account-status API are deployment prerequisites.
 
-## Identity migration
+## Identity and Workspace access
 
-Export legacy Identity records through an authorized migration procedure,
-preserving their UUID, issuer and subject. Import the administratively provisioned JSON file:
-
-```sh
-cargo run --locked --manifest-path enterprise/Cargo.toml -p aidash-auth-server -- \
-  --config /run/aidash/auth-owner.toml import-legacy /run/aidash/identities.json
-```
-
-The input is an array of `aidash_domain::accounts::ExternalIdentity` records.
-An authorized offline export of Cloud's `dashboard_identities` maps `id`,
-`issuer`, `subject` and `last_valid_at` without changing them. Set `status` to
-`Disabled` and `disable_epoch` to 1 when `disabled_at` is present; otherwise use
-`Enabled` and 0. Always set `first_account` to null and `linked` to false:
-
-```json
-[
-  {
-    "id": "00000000-0000-0000-0000-000000000001",
-    "issuer": "https://securetoken.google.com/example-project/tenants/shared",
-    "subject": "original-gcip-subject",
-    "first_account": null,
-    "linked": false,
-    "status": "Enabled",
-    "disable_epoch": 0,
-    "last_valid_at": null
-  }
-]
-```
-
-Exclude email and display attributes. The serving Authentication Server never
-receives Cloud database credentials. Before cutover compare the export's count
-and sorted UUID/issuer/subject tuples with the source snapshot, and verify the
-same tuples after import. Import refuses a source pair already stored under a
-different UUID. Replaying an export preserves later Links and stop observations.
-It must not assign Accounts or active login Links. Existing Account association
-history cannot be changed by import. Stage this before enabling Cloud's shared
-authentication mode: old interactive sessions will require login, but already
-admitted work must be verifiable by its original source even before first
-Account assignment. Do not replace local Mapping, Billing ownership or Run
-origin references with Account IDs.
+Start with a new database under [ADR 0284](../../docs/adr/0284-start-with-independent-workspaces-and-a-new-database.md).
+The Authentication Server owns its schema and never reads a Cloud database.
+Configure GCIP sign-in pools in `gcip_tenants`. The issuer includes the pool
+so two pools can use the same subject independently. The product checks
+Workspace membership separately on each request.
 
 Keep the direct GCIP and common-auth sign-in settings mutually exclusive. A
 rollback of product images must keep common authentication and its current stop
@@ -173,15 +137,14 @@ including across restoration of product data. Back up each independently
 provisioned service database under the deployment's recovery procedure before
 cutover; this change does not run a production migration or backup.
 
-At first new sign-in a never-assigned Identity chooses a new Account or attaches
+At first sign-in an Identity chooses a new Account or attaches
 to an existing Account after fresh proof on both sides. Equal emails do not link.
 An Identity's first Account remains historical after unlinking, and reattachment
 to another Account is not supported. Source-session revocation does not itself
 cancel admitted work.
 
 Verified upstream email and display name travel with that original source's
-proof and sessions so existing Cloud display and Demo Reservation behavior can
-continue. They are ephemeral issuer metadata, expire with their proof/session,
+proof and sessions so existing Cloud display behavior can continue. They are ephemeral issuer metadata, expire with their proof/session,
 and are never combined into an Account profile or used to link Accounts. The
 service's migration set includes `0002_ephemeral_source_profiles`; migrate before
 rolling the serving image. Product-local display erasure remains authoritative.

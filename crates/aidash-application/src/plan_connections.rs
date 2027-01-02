@@ -12,18 +12,21 @@
 //! before rotated credential storage completes), the expired claim never
 //! silently authorizes a second refresh: it transitions to `uncertain`,
 //! reconciles any durable replacement, and otherwise requires explicit
-//! reconnection.
+//! reconnection. A replacement that becomes durable only after that is still
+//! adopted, as long as nothing else has changed the connection.
 use crate::{
 	Error, Result,
 	provider_access::KeyMaterialReader,
 	provider_authorization::{challenge, random_secret},
 	provider_credentials::Store,
+	task_group::spawn_shielded_root,
 };
 use aidash_domain::plan_connections::{
-	self as domain, Callback, CallbackResult, Failure, MappedIdentity, Pin, PlanConnection,
-	PlanModel, State,
+	self as domain, Callback, CallbackResult, Failure, Pin, PlanConnection, PlanModel, Scope, State,
 };
 use aidash_domain::provider_credentials::Provider;
+use aidash_domain::rotation::Recovery;
+use aidash_domain::{TenantId, ids::IdentityId};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use secrecy::{ExposeSecret, SecretString};
@@ -43,15 +46,49 @@ pub const SYSTEM_ACTOR: &str = "system";
 /// refresh the ending interrupted can add one version while the first runs.
 const ENDING_ROUNDS: usize = 2;
 
+/// The waits before each further try of a write that must not be lost.
+const RETRY_WAITS: [std::time::Duration; 3] = [
+	std::time::Duration::from_millis(100),
+	std::time::Duration::from_millis(250),
+	std::time::Duration::from_millis(500),
+];
+
 /// Bounded retry count when concurrent writers advance revision/generation
 /// while reading or reconciling a connection snapshot.
 const MAX_SNAPSHOT_RELOADS: usize = 4;
 
-/// The subject that owns a Plan Connection, in its Tenant.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Owner {
-	pub tenant: String,
-	pub subject: String,
+/// How long a call waits for the refresh that another call has under way. A
+/// refresh takes a few seconds; a stuck one holds its claim for
+/// [`REFRESH_LEASE_SECONDS`].
+const REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+const REFRESH_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+/// What must be left of an access token that is used while its replacement is
+/// being fetched, so that the request reaches OpenAI before the expiry.
+const ACCESS_LEEWAY_SECONDS: i64 = 15;
+
+/// One call's wait for a refresh that another call has under way.
+#[derive(Default)]
+struct RefreshWait {
+	until: Option<tokio::time::Instant>,
+	/// The connection's revision when it last waited.
+	revision: Option<i64>,
+}
+impl RefreshWait {
+	async fn pause(&mut self, row: &PlanConnection) -> Result<()> {
+		let now = tokio::time::Instant::now();
+		if *self.until.get_or_insert(now + REFRESH_WAIT) <= now {
+			return Err(plan_unavailable());
+		}
+		self.revision = Some(row.revision);
+		tokio::time::sleep(REFRESH_POLL).await;
+		Ok(())
+	}
+	/// Whether the connection changed since the last wait, so that a token
+	/// rejected before it is no longer the current one.
+	fn is_over(&self, row: &PlanConnection) -> bool {
+		self.revision
+			.is_some_and(|revision| revision != row.revision)
+	}
 }
 
 /// Fenced ownership token and monotonic generation for one refresh attempt.
@@ -165,12 +202,11 @@ impl From<Error> for Unwritten {
 	}
 }
 
-/// Point-in-time read of one owner's Plan Connection, mapped identities, and
+/// Point-in-time read of one owner's Plan Connection, and
 /// durable refresh claim, captured with database time in one short transaction.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
 	pub row: Option<PlanConnection>,
-	pub mapped: Vec<MappedIdentity>,
 	pub claim: Option<RefreshClaimState>,
 	pub db_now: DateTime<Utc>,
 }
@@ -178,6 +214,7 @@ pub struct Snapshot {
 /// The host-held half of one authorization. The browser or desktop client
 /// receives only `url`.
 pub struct Request {
+	pub scope: Scope,
 	pub state: SecretString,
 	pub nonce: SecretString,
 	pub verifier: SecretString,
@@ -188,13 +225,20 @@ pub struct Request {
 /// Starts one authorization for a loopback `port`: the desktop client's
 /// listener, or [`domain::PASTE_PORT`] for a paste. A reconnect reuses the
 /// connection's issued client, so OpenAI keeps its registration and limits.
-pub fn begin(host_id: &str, port: u16, saved_client: Option<&str>) -> Result<Request> {
+pub fn begin(
+	scope: Scope,
+	host_id: &str,
+	port: u16,
+	saved_client: Option<&str>,
+) -> Result<Request> {
 	let redirect_uri = domain::redirect_uri(port)?;
 	let state = SecretString::from(random_secret());
 	let nonce = SecretString::from(random_secret());
 	let verifier = SecretString::from(random_secret());
-	let mut url = url::Url::parse(Provider::Chatgpt.authorization_url())
-		.map_err(|_| Error::Invalid("invalid Sign in with ChatGPT URL".into()))?;
+	let mut url = Provider::Chatgpt
+		.authorization_url()
+		.and_then(|url| url::Url::parse(url).ok())
+		.ok_or_else(|| Error::Invalid("invalid Sign in with ChatGPT URL".into()))?;
 	{
 		let mut query = url.query_pairs_mut();
 		query
@@ -213,6 +257,7 @@ pub fn begin(host_id: &str, port: u16, saved_client: Option<&str>) -> Result<Req
 		}
 	}
 	Ok(Request {
+		scope,
 		state,
 		nonce,
 		verifier,
@@ -284,25 +329,31 @@ pub trait Authorization: Send + Sync {
 /// HTTP call.
 #[async_trait]
 pub trait Repository: Send + Sync {
-	/// Reads the owner's Plan Connection, mapped identities, refresh claim, and
+	/// Check the current Run lease, pinned personal account and that the Run's
+	/// Workspace belongs to the owner's Personal Tenant together, before a
+	/// provider call can spend this Plan.
+	async fn check_run(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Scope,
+		authority: aidash_domain::RunAuthority,
+		pin: &Pin,
+	) -> Result<()>;
+
+	/// Reads the owner's Plan Connection, refresh claim, and
 	/// database timestamp in one short transaction.
 	async fn read_snapshot(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 	) -> Result<Snapshot>;
 	/// The owner's row once every change of it that is under way has ended. A
 	/// caller whose own commit was not confirmed learns here what became of it.
 	async fn settled_row(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 	) -> Result<Option<PlanConnection>>;
-
-	/// The owner of one connection, read in one short transaction.
-	async fn owner_of(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Option<Owner>>;
-	/// The owners of every Plan Connection in one Tenant.
-	async fn owners(&self, outside: &mut crate::OutsideTx, tenant: &str) -> Result<Vec<Owner>>;
 
 	/// Inserts the initial registration row under the owner lock if none
 	/// exists. Returns `true` when this call created the row.
@@ -310,14 +361,13 @@ pub trait Repository: Send + Sync {
 		&self,
 		outside: &mut crate::OutsideTx,
 		value: &PlanConnection,
-		expected_identity: Uuid,
 		reconnecting: bool,
 		event: &'static str,
 		actor: &str,
 	) -> Result<bool>;
 
-	/// Commits a connected or reconnected grant when `expected_identity` is
-	/// still sole and the stored row matches `expected_revision`, `client_id`,
+	/// Commits a connected or reconnected grant when the owner still matches
+	/// and the stored row matches `expected_revision`, `client_id`,
 	/// and `account`. Resets any refresh claim to `idle` while incrementing its
 	/// fencing generation so late writes from prior refreshes are rejected.
 	/// Refused with [`being_disconnected`] while an ending holds the claim, or
@@ -327,8 +377,7 @@ pub trait Repository: Send + Sync {
 	async fn save_reconnected(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
-		expected_identity: Uuid,
+		owner: &Scope,
 		expected_revision: i64,
 		expected_generation: i64,
 		value: &PlanConnection,
@@ -341,7 +390,7 @@ pub trait Repository: Send + Sync {
 	async fn save_state(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		expected_revision: i64,
 		value: &PlanConnection,
 		event: &'static str,
@@ -354,8 +403,8 @@ pub trait Repository: Send + Sync {
 	async fn acquire_refresh_claim(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
-		pin: Pin,
+		owner: &Scope,
+		pin: &Pin,
 		expected_revision: i64,
 		lease: Duration,
 	) -> Result<ClaimOutcome>;
@@ -365,7 +414,7 @@ pub trait Repository: Send + Sync {
 	async fn mark_refresh_dispatched(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		claim: RefreshClaim,
 		intent_version: &str,
 		lease: Duration,
@@ -378,7 +427,7 @@ pub trait Repository: Send + Sync {
 	async fn commit_refreshed(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		claim: RefreshClaim,
 		intent_version: &str,
 		value: &PlanConnection,
@@ -393,7 +442,7 @@ pub trait Repository: Send + Sync {
 	async fn commit_recovered(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		expected_revision: i64,
 		expected_generation: Option<i64>,
 		value: &PlanConnection,
@@ -407,7 +456,7 @@ pub trait Repository: Send + Sync {
 	async fn mark_refresh_uncertain(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		claim: Option<RefreshClaim>,
 		expected_revision: i64,
 		expected_generation: Option<i64>,
@@ -420,7 +469,7 @@ pub trait Repository: Send + Sync {
 	async fn release_refresh_claim(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		claim: RefreshClaim,
 		intent_version: Option<String>,
 	) -> Result<bool>;
@@ -430,7 +479,7 @@ pub trait Repository: Send + Sync {
 	async fn release_undispatched_expired_claim(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		expected_generation: i64,
 		expected_revision: i64,
 	) -> Result<bool>;
@@ -442,7 +491,7 @@ pub trait Repository: Send + Sync {
 	async fn finish_discard(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		claim: Option<RefreshClaim>,
 		expected_revision: i64,
 		value: &PlanConnection,
@@ -457,18 +506,16 @@ pub trait Repository: Send + Sync {
 	async fn begin_disconnect(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		expected_revision: i64,
 	) -> Result<Option<Ending>>;
 
-	/// Checks whether the owner has a connection to retire (optionally only
-	/// when unmapped) and takes its claim as [`Self::begin_disconnect`] does,
+	/// Takes the claim on the connection, if any, as [`Self::begin_disconnect`] does,
 	/// without deleting the row yet.
 	async fn begin_retire(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
-		only_if_unmapped: bool,
+		owner: &Scope,
 	) -> Result<Option<Ending>>;
 
 	/// Renews the lease of an ending that still holds its claim on an
@@ -479,7 +526,7 @@ pub trait Repository: Send + Sync {
 	async fn extend_ending(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		claim: RefreshClaim,
 	) -> Result<()>;
 
@@ -489,7 +536,7 @@ pub trait Repository: Send + Sync {
 	async fn release_ending(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		claim: RefreshClaim,
 	) -> Result<()>;
 
@@ -507,6 +554,8 @@ pub trait Repository: Send + Sync {
 
 /// What a pending authorization contributes to its completion.
 pub struct Pending<'a> {
+	/// Scope of the initiating session, recovered from its server-held attempt.
+	pub scope: Scope,
 	/// The `state` generated for this attempt; the callback must return it.
 	pub state: &'a str,
 	pub verifier: &'a SecretString,
@@ -533,11 +582,10 @@ pub enum Outcome {
 #[schemars(rename = "PlanConnectionMetadata")]
 pub struct Metadata {
 	pub id: Uuid,
-	pub tenant: String,
-	pub subject: String,
+	pub tenant_id: TenantId,
+	pub owner_identity_id: IdentityId,
 	pub provider: Provider,
-	/// Effective state, including the connecting identity's current Mapping
-	/// eligibility. The stored grant state is preserved while identity use pauses.
+	/// Effective state of the Personal Tenant's connection.
 	pub state: State,
 	pub connected_at: DateTime<Utc>,
 	pub refreshed_at: Option<DateTime<Utc>>,
@@ -549,8 +597,8 @@ impl From<&PlanConnection> for Metadata {
 	fn from(value: &PlanConnection) -> Self {
 		Self {
 			id: value.id,
-			tenant: value.tenant.clone(),
-			subject: value.subject.clone(),
+			tenant_id: value.tenant_id,
+			owner_identity_id: value.owner_identity_id,
 			provider: value.provider,
 			state: value.state,
 			connected_at: value.connected_at,
@@ -583,21 +631,23 @@ struct Stored {
 /// receipt from attaching to a reconnect or another identity's grant.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RefreshIntent {
-	tenant: String,
-	subject: String,
+	tenant_id: TenantId,
+	owner_identity_id: IdentityId,
 	connection: Uuid,
-	identity: Uuid,
 	revision: i64,
 	pin: Option<String>,
 }
 impl RefreshIntent {
 	fn for_row(row: &PlanConnection) -> Self {
+		Self::at(row, row.revision)
+	}
+	/// The intent of a refresh that started from `row` at `revision`.
+	fn at(row: &PlanConnection, revision: i64) -> Self {
 		Self {
-			tenant: row.tenant.clone(),
-			subject: row.subject.clone(),
+			tenant_id: row.tenant_id,
+			owner_identity_id: row.owner_identity_id,
 			connection: row.id,
-			identity: row.identity_id,
-			revision: row.revision,
+			revision,
 			pin: row.pinned_version.clone(),
 		}
 	}
@@ -620,7 +670,7 @@ enum StoredVersion {
 	},
 	/// A lost-key version may contain an unknown live grant. This token-free
 	/// record survives ordinary cleanup under an available encryption key.
-	Unconfirmed {
+	RevocationPending {
 		revocation_unconfirmed: Uuid,
 	},
 }
@@ -752,6 +802,27 @@ enum RecoveryOutcome {
 	Reload,
 }
 
+/// Waits before another try of a write that failed with `error`. `false` once
+/// `waits` is used up, if the same write would be refused again, or if the
+/// caller's token may not open another transaction (`usable`).
+async fn may_retry(
+	usable: bool,
+	error: &Error,
+	waits: &mut std::slice::Iter<'_, std::time::Duration>,
+) -> bool {
+	// A conflict is a refusal of this attempt, not of the write.
+	let refused = error.is_refusal() && !matches!(error, Error::Conflict(_));
+	if refused || !usable {
+		return false;
+	}
+	let Some(wait) = waits.next() else {
+		return false;
+	};
+	tokio::time::sleep(*wait).await;
+	true
+}
+
+#[derive(Clone)]
 pub struct Service {
 	pub repository: Arc<dyn Repository>,
 	/// Plan versions must be durable and visible through `versions`/`reader`
@@ -763,6 +834,20 @@ pub struct Service {
 }
 
 impl Service {
+	/// Check adapter output too. Never use another Tenant's pin, even on
+	/// a cleanup or recovery path that otherwise only checks the revision.
+	async fn snapshot(&self, outside: &mut crate::OutsideTx, owner: &Scope) -> Result<Snapshot> {
+		let snapshot = self.repository.read_snapshot(outside, owner).await?;
+		if snapshot.row.as_ref().is_some_and(|row| {
+			row.tenant_id != owner.tenant_id()
+				|| row.owner_identity_id != owner.owner_identity_id()
+				|| row.provider != Provider::Chatgpt
+		}) {
+			return Err(Error::Plan(Failure::NotConnected));
+		}
+		Ok(snapshot)
+	}
+
 	async fn tokens(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -771,7 +856,7 @@ impl Service {
 	) -> Result<Tokens> {
 		let secret = self
 			.reader
-			.read(outside, &row.tenant, &row.secret_resource, version)
+			.read(outside, row.tenant_id, &row.secret_resource, version)
 			.await?;
 		Tokens::open(&secret)
 	}
@@ -780,11 +865,11 @@ impl Service {
 	pub async fn status(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 	) -> Result<Option<Metadata>> {
 		let mut reloads = 0usize;
 		loop {
-			let snapshot = self.repository.read_snapshot(outside, owner).await?;
+			let snapshot = self.snapshot(outside, owner).await?;
 			let Some(mut row) = snapshot.row else {
 				return Ok(None);
 			};
@@ -811,30 +896,20 @@ impl Service {
 				continue;
 			}
 			let mut metadata = Metadata::from(&row);
-			// Identity Disablement pauses rather than mutates the stored state.
-			// Another identity mapped to the subject never inherits this grant.
-			if !row.serves(&snapshot.mapped) {
-				metadata.state = State::Ineligible;
-			} else if row.state == State::Active && row.require_usable(Utc::now()).is_err() {
+			if row.state == State::Active && row.require_usable(*owner, Utc::now()).is_err() {
 				metadata.state = State::NeedsReconnection;
 			}
 			return Ok(Some(metadata));
 		}
 	}
 
-	/// Refuses before OpenAI issues anything when `identity` may not hold the
-	/// owner's Plan Connection: it is not the only active External Identity
-	/// mapped to the subject.
+	/// Only the Personal Tenant Owner can start or renew this connection.
 	pub async fn check(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
-		identity: Uuid,
+		owner: &Scope,
 	) -> Result<Option<String>> {
-		let snapshot = self.repository.read_snapshot(outside, owner).await?;
-		if domain::sole_identity(&snapshot.mapped) != Some(identity) {
-			return Err(shared_subject());
-		}
+		let snapshot = self.snapshot(outside, owner).await?;
 		Ok(snapshot.row.map(|row| row.client_id))
 	}
 
@@ -845,15 +920,14 @@ impl Service {
 	pub async fn complete(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
-		identity: Uuid,
+		owner: &Scope,
 		pending: Pending<'_>,
 		callback: &Callback,
 		actor: &str,
 	) -> Result<Outcome> {
 		// Bind the callback to the attempt that generated its state before
 		// trusting anything else in it, including a denial.
-		if callback.state != pending.state {
+		if *owner != pending.scope || callback.state != pending.state {
 			return Err(Error::Invalid(
 				"the callback does not belong to this Sign in with ChatGPT attempt".into(),
 			));
@@ -908,15 +982,7 @@ impl Service {
 			// Keep the sign-in without plan usage: a later attempt reuses the
 			// issued client instead of registering another one.
 			if self
-				.register(
-					outside,
-					owner,
-					identity,
-					&client,
-					&account,
-					reconnecting,
-					actor,
-				)
+				.register(outside, owner, &client, &account, reconnecting, actor)
 				.await
 				.is_err()
 			{
@@ -936,7 +1002,6 @@ impl Service {
 			.write(
 				outside,
 				owner,
-				identity,
 				client.clone(),
 				account,
 				&issued,
@@ -972,17 +1037,13 @@ impl Service {
 	async fn register(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
-		identity: Uuid,
+		owner: &Scope,
 		client: &str,
 		account: &str,
 		reconnecting: bool,
 		actor: &str,
 	) -> Result<bool> {
-		let snapshot = self.repository.read_snapshot(outside, owner).await?;
-		if domain::sole_identity(&snapshot.mapped) != Some(identity) {
-			return Err(shared_subject());
-		}
+		let snapshot = self.snapshot(outside, owner).await?;
 		if snapshot.row.is_some() {
 			return Ok(false);
 		}
@@ -994,12 +1055,13 @@ impl Service {
 		let now = Utc::now();
 		let id = Uuid::now_v7();
 		let resource = self.store.plan_resource(id);
-		self.store.create_plan(outside, &owner.tenant, id).await?;
+		self.store
+			.create_plan(outside, owner.tenant_id(), id)
+			.await?;
 		let row = PlanConnection {
 			id,
-			tenant: owner.tenant.clone(),
-			subject: owner.subject.clone(),
-			identity_id: identity,
+			tenant_id: owner.tenant_id(),
+			owner_identity_id: owner.owner_identity_id(),
 			provider: Provider::Chatgpt,
 			client_id: client.to_owned(),
 			account: account.to_owned(),
@@ -1018,7 +1080,6 @@ impl Service {
 			.insert_registered(
 				outside,
 				&row,
-				identity,
 				reconnecting,
 				"plan_connection.registered",
 				actor,
@@ -1028,7 +1089,8 @@ impl Service {
 			Ok(created) => {
 				if !created {
 					// Another registration won the owner row; remove our unused resource.
-					self.delete_resource(outside, &row.tenant, &resource).await;
+					self.delete_resource(outside, row.tenant_id, &resource)
+						.await;
 				}
 				Ok(created)
 			}
@@ -1037,7 +1099,8 @@ impl Service {
 			Err(error) => match self.repository.settled_row(outside, owner).await {
 				Ok(Some(stored)) if stored.id == id => Ok(true),
 				Ok(_) => {
-					self.delete_resource(outside, &row.tenant, &resource).await;
+					self.delete_resource(outside, row.tenant_id, &resource)
+						.await;
 					Err(error)
 				}
 				Err(_) => {
@@ -1052,8 +1115,7 @@ impl Service {
 	async fn write(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
-		identity: Uuid,
+		owner: &Scope,
 		client: String,
 		account: String,
 		issued: &Issued,
@@ -1062,20 +1124,9 @@ impl Service {
 		actor: &str,
 	) -> std::result::Result<Outcome, Unwritten> {
 		let first = self
-			.register(
-				outside,
-				owner,
-				identity,
-				&client,
-				&account,
-				reconnecting,
-				actor,
-			)
+			.register(outside, owner, &client, &account, reconnecting, actor)
 			.await?;
-		let snapshot = self.repository.read_snapshot(outside, owner).await?;
-		if domain::sole_identity(&snapshot.mapped) != Some(identity) {
-			return Err(shared_subject().into());
-		}
+		let snapshot = self.snapshot(outside, owner).await?;
 		let mut row = snapshot.row.ok_or_else(|| {
 			Error::Conflict("the Plan Connection was disconnected while connecting".into())
 		})?;
@@ -1111,7 +1162,7 @@ impl Service {
 		if !first || row.revision != 1 {
 			let versions = self
 				.store
-				.versions(outside, &row.tenant, &row.secret_resource)
+				.versions(outside, row.tenant_id, &row.secret_resource)
 				.await?;
 			let unresolved_claim = match &snapshot.claim {
 				// The rotated pair is stored, so its grant is known and a later
@@ -1125,11 +1176,10 @@ impl Service {
 						intent_version: Some(intent),
 						..
 					},
-				) => {
-					!self
-						.replacement_stored(outside, &row, &versions, intent)
-						.await
-				}
+				) => self
+					.stored_replacement(outside, &row, &versions, intent)
+					.await
+					.is_none(),
 				Some(
 					RefreshClaimState::Uncertain {
 						intent_version: None,
@@ -1160,15 +1210,12 @@ impl Service {
 			.store
 			.add_version(
 				outside,
-				&owner.tenant,
+				owner.tenant_id(),
 				&row.secret_resource,
 				&Tokens::seal(issued),
 			)
 			.await?;
 		row.pinned_version = Some(version.clone());
-		// The identity that renewed the grant is the one it serves from now on.
-		// Runs admitted for the previous identity keep pins it no longer holds.
-		row.identity_id = identity;
 		row.state = State::Active;
 		row.access_expires_at = now + lifetime;
 		row.earliest_refresh_at = earliest_refresh(issued, row.access_expires_at);
@@ -1186,7 +1233,6 @@ impl Service {
 			.save_reconnected(
 				outside,
 				owner,
-				identity,
 				expected_revision,
 				expected_generation,
 				&row,
@@ -1208,7 +1254,7 @@ impl Service {
 								.is_none_or(|stored| stored.revision <= row.revision)
 						}) =>
 				{
-					self.destroy_quietly(outside, &row.tenant, &version).await;
+					self.destroy_quietly(outside, row.tenant_id, &version).await;
 					return Err(Unwritten::Refused(error));
 				}
 				// The version is or was pinned, for all this call knows. A later
@@ -1217,7 +1263,7 @@ impl Service {
 			}
 		}
 		for version in stale {
-			self.destroy_quietly(outside, &row.tenant, &version).await;
+			self.destroy_quietly(outside, row.tenant_id, &version).await;
 		}
 		Ok(if first {
 			Outcome::Connected
@@ -1239,7 +1285,7 @@ impl Service {
 	) -> Vec<String> {
 		let Ok(versions) = self
 			.store
-			.versions(outside, &row.tenant, &row.secret_resource)
+			.versions(outside, row.tenant_id, &row.secret_resource)
 			.await
 		else {
 			return Vec::new();
@@ -1248,7 +1294,7 @@ impl Service {
 		for version in versions {
 			let Ok(value) = self
 				.reader
-				.read(outside, &row.tenant, &row.secret_resource, &version)
+				.read(outside, row.tenant_id, &row.secret_resource, &version)
 				.await
 			else {
 				continue;
@@ -1291,7 +1337,7 @@ impl Service {
 			.filter_map(|(version, entry)| {
 				let disposable = match entry {
 					StoredVersion::Intent { .. } => resolved.contains(&version),
-					StoredVersion::Unconfirmed { .. } => false,
+					StoredVersion::RevocationPending { .. } => false,
 					StoredVersion::Tokens(Stored {
 						rotation: Some(receipt),
 						..
@@ -1311,7 +1357,7 @@ impl Service {
 	pub async fn disconnect(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		expected_revision: i64,
 		actor: &str,
 	) -> Result<Disconnection> {
@@ -1335,42 +1381,14 @@ impl Service {
 		Ok(Disconnection { revoked })
 	}
 
-	/// Ends every Plan Connection of an owner who lost access: a removed or
-	/// disabled Mapping, or leaving the Tenant (ADR 0007).
+	/// Revoke and erase the Personal Tenant's plan before deleting it.
 	pub async fn retire(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		actor: &str,
 	) -> Result<()> {
-		self.finish_retirement(outside, owner, false, actor).await
-	}
-
-	/// [`Self::retire`] once the identity that connected the subject's
-	/// connection no longer holds an enabled Mapping to it. A Mapping of
-	/// another identity never keeps the connection, and Identity Disablement
-	/// alone only pauses it.
-	pub async fn retire_unmapped(
-		&self,
-		outside: &mut crate::OutsideTx,
-		owner: &Owner,
-		actor: &str,
-	) -> Result<()> {
-		self.finish_retirement(outside, owner, true, actor).await
-	}
-
-	async fn finish_retirement(
-		&self,
-		outside: &mut crate::OutsideTx,
-		owner: &Owner,
-		only_if_unmapped: bool,
-		actor: &str,
-	) -> Result<()> {
-		let Some(ending) = self
-			.repository
-			.begin_retire(outside, owner, only_if_unmapped)
-			.await?
-		else {
+		let Some(ending) = self.repository.begin_retire(outside, owner).await? else {
 			return Ok(());
 		};
 		// Gone means that a concurrent disconnect or retirement finished first.
@@ -1394,12 +1412,19 @@ impl Service {
 	async fn end(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		ending: &Ending,
 		cancel_attempts: bool,
 		event: &'static str,
 		actor: &str,
 	) -> Result<bool> {
+		if ending.row.tenant_id != owner.tenant_id()
+			|| ending.row.owner_identity_id != owner.owner_identity_id()
+			|| ending.row.provider != Provider::Chatgpt
+			|| ending.row.id != ending.claim.connection
+		{
+			return Err(Error::Plan(Failure::NotConnected));
+		}
 		let ended: Result<bool> = async {
 			// The row is the only pointer to the tokens: delete them first, so a
 			// failed cleanup leaves the connection for a retried disconnect.
@@ -1424,37 +1449,20 @@ impl Service {
 		ended
 	}
 
-	/// Ends every Plan Connection in one Tenant, as recording a Tenant
-	/// Deletion requires before any purge (#239).
-	pub async fn retire_tenant(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		actor: &str,
-	) -> Result<()> {
-		for owner in self.repository.owners(outside, tenant).await? {
-			self.retire(outside, &owner, actor).await?;
-		}
-		Ok(())
-	}
-
 	/// Whether the connection admission pinned may serve a call now. Unlike
 	/// [`Self::bearer`] it neither reads Plan Tokens nor refreshes them.
-	pub async fn usable(&self, outside: &mut crate::OutsideTx, pin: Pin) -> Result<()> {
-		let owner = self
-			.repository
-			.owner_of(outside, pin.connection)
-			.await?
-			.ok_or(Error::Plan(Failure::NotConnected))?;
-		let snapshot = self.repository.read_snapshot(outside, &owner).await?;
+	pub async fn usable(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Scope,
+		pin: &Pin,
+	) -> Result<()> {
+		let snapshot = self.snapshot(outside, owner).await?;
 		let row = snapshot
 			.row
 			.filter(|row| row.holds(pin))
 			.ok_or(Error::Plan(Failure::NotConnected))?;
-		if !row.serves(&snapshot.mapped) {
-			return Err(Error::Plan(Failure::NotConnected));
-		}
-		row.require_usable(Utc::now())
+		row.require_usable(*owner, Utc::now())
 			.map(drop)
 			.map_err(Error::Plan)
 	}
@@ -1465,21 +1473,19 @@ impl Service {
 	pub async fn mark_unreadable(
 		&self,
 		outside: &mut crate::OutsideTx,
+		owner: &Scope,
 		id: Uuid,
 		pinned_lost: bool,
 		actor: &str,
 	) -> Result<()> {
-		let Some(owner) = self.repository.owner_of(outside, id).await? else {
-			return Ok(());
-		};
-		let snapshot = self.repository.read_snapshot(outside, &owner).await?;
+		let snapshot = self.snapshot(outside, owner).await?;
 		let Some(mut row) = snapshot.row.filter(|row| row.id == id) else {
 			return Ok(());
 		};
 		let expected_revision = row.revision;
 		let versions = self
 			.store
-			.versions(outside, &row.tenant, &row.secret_resource)
+			.versions(outside, row.tenant_id, &row.secret_resource)
 			.await?;
 		self.retain_uncertainty(outside, &row, &versions).await?;
 		if pinned_lost && row.state != State::NeedsReconnection {
@@ -1489,7 +1495,7 @@ impl Service {
 				.repository
 				.save_state(
 					outside,
-					&owner,
+					owner,
 					expected_revision,
 					&row,
 					"plan_connection.needs_reconnection",
@@ -1511,8 +1517,8 @@ impl Service {
 		for version in versions {
 			if let Ok(value) = self
 				.reader
-				.read(outside, &row.tenant, &row.secret_resource, version)
-				.await && matches!(StoredVersion::open(&value), Ok(StoredVersion::Unconfirmed { revocation_unconfirmed }) if revocation_unconfirmed == row.id)
+				.read(outside, row.tenant_id, &row.secret_resource, version)
+				.await && matches!(StoredVersion::open(&value), Ok(StoredVersion::RevocationPending { revocation_unconfirmed }) if revocation_unconfirmed == row.id)
 			{
 				return Ok(());
 			}
@@ -1520,29 +1526,29 @@ impl Service {
 		self.mark_uncertain(outside, row).await
 	}
 
-	/// Whether the refresh that wrote `intent` also stored the pair it was
-	/// issued, along with the intent that proves it. An unreadable version
-	/// proves nothing.
-	async fn replacement_stored(
+	/// The version in which the refresh that wrote `intent` stored the pair it
+	/// was issued, if the intent that proves it is there too. An unreadable
+	/// version proves nothing.
+	async fn stored_replacement(
 		&self,
 		outside: &mut crate::OutsideTx,
 		row: &PlanConnection,
 		versions: &[String],
 		intent: &str,
-	) -> bool {
+	) -> Option<String> {
 		if !versions.iter().any(|version| version == intent) {
-			return false;
+			return None;
 		}
 		for version in versions {
 			if let Ok(value) = self
 				.reader
-				.read(outside, &row.tenant, &row.secret_resource, version)
+				.read(outside, row.tenant_id, &row.secret_resource, version)
 				.await && matches!(StoredVersion::open(&value), Ok(StoredVersion::Tokens(Stored { rotation: Some(rotation), .. })) if rotation.intent_version == intent)
 			{
-				return true;
+				return Some(version.clone());
 			}
 		}
-		false
+		None
 	}
 
 	/// Stores the marker of a grant whose revocation is unconfirmed.
@@ -1554,9 +1560,9 @@ impl Service {
 		self.store
 			.add_version(
 				outside,
-				&row.tenant,
+				row.tenant_id,
 				&row.secret_resource,
-				&StoredVersion::Unconfirmed {
+				&StoredVersion::RevocationPending {
 					revocation_unconfirmed: row.id,
 				}
 				.seal(),
@@ -1567,15 +1573,29 @@ impl Service {
 
 	/// The access token for one call on the connection admission pinned.
 	/// Refreshes only when the token is about to expire, serialized durably
-	/// across all workers and instances via a fenced database claim.
-	pub async fn bearer(&self, outside: &mut crate::OutsideTx, pin: Pin) -> Result<SecretString> {
-		self.access_inner(outside, pin, false).await
+	/// across all workers and instances via a fenced database claim. During
+	/// another call's refresh it serves the old token while that still works,
+	/// and otherwise waits for the new one.
+	pub async fn bearer(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Scope,
+		pin: &Pin,
+	) -> Result<SecretString> {
+		self.access_inner(outside, owner, pin, false).await
 	}
 
 	/// Forces one refresh after OpenAI rejected the access token. Returns
 	/// whether the caller may retry with the new token.
-	pub async fn refresh_rejected(&self, outside: &mut crate::OutsideTx, pin: Pin) -> Result<bool> {
-		self.access_inner(outside, pin, true).await.map(|_| true)
+	pub async fn refresh_rejected(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Scope,
+		pin: &Pin,
+	) -> Result<bool> {
+		self.access_inner(outside, owner, pin, true)
+			.await
+			.map(|_| true)
 	}
 
 	/// Checks the pin in a short transaction, reconciles any expired or
@@ -1584,30 +1604,25 @@ impl Service {
 	async fn access_inner(
 		&self,
 		outside: &mut crate::OutsideTx,
-		pin: Pin,
+		owner: &Scope,
+		pin: &Pin,
 		mut force: bool,
 	) -> Result<SecretString> {
 		let mut reloads = 0usize;
+		let mut wait = RefreshWait::default();
 		loop {
-			let owner = self
-				.repository
-				.owner_of(outside, pin.connection)
-				.await?
-				.ok_or(Error::Plan(Failure::NotConnected))?;
-			let snapshot = self.repository.read_snapshot(outside, &owner).await?;
+			let snapshot = self.snapshot(outside, owner).await?;
 			let mut row = snapshot
 				.row
 				.filter(|row| row.holds(pin))
 				.ok_or(Error::Plan(Failure::NotConnected))?;
-			if !row.serves(&snapshot.mapped) {
-				return Err(Error::Plan(Failure::NotConnected));
-			}
+			force &= !wait.is_over(&row);
 			let active_claim = claim_is_active(snapshot.claim.as_ref(), snapshot.db_now);
 			if !active_claim {
 				match self
 					.recover_snapshot(
 						outside,
-						&owner,
+						owner,
 						&mut row,
 						snapshot.claim.as_ref(),
 						snapshot.db_now,
@@ -1637,20 +1652,28 @@ impl Service {
 				return Err(Error::Plan(failure));
 			}
 			let now = Utc::now();
-			let version = match row.require_usable(now) {
+			let version = match row.require_usable(*owner, now) {
 				Ok(version) => version.to_owned(),
 				// Unused past its refresh lifetime: record that it needs
 				// reconnection and destroy its tokens, not only refuse the call.
 				Err(Failure::NeedsReconnection) if row.state == State::Active => {
 					if active_claim {
-						return Err(plan_unavailable());
+						wait.pause(&row).await?;
+						continue;
 					}
-					self.discard(outside, &owner, row, State::NeedsReconnection, None, None)
+					self.discard(outside, owner, row, State::NeedsReconnection, None, None)
 						.await?;
 					return Err(Error::Plan(Failure::NeedsReconnection));
 				}
 				Err(failure) => return Err(Error::Plan(failure)),
 			};
+			let still_works = !force
+				&& (!row.needs_refresh(now)
+					|| row.access_expires_at > now + Duration::seconds(ACCESS_LEEWAY_SECONDS));
+			if active_claim && !still_works {
+				wait.pause(&row).await?;
+				continue;
+			}
 			// OpenAI may refuse a refresh before its `earliest_refresh_at`, and
 			// a refused refresh would end the grant: wait instead.
 			if force && !row.may_refresh(now) {
@@ -1660,7 +1683,10 @@ impl Service {
 				Ok(tokens) => tokens,
 				// Whoever holds the claim is replacing or deleting this version
 				// and records the outcome itself.
-				Err(Error::Invalid(_)) if active_claim => return Err(plan_unavailable()),
+				Err(Error::Invalid(_)) if active_claim => {
+					wait.pause(&row).await?;
+					continue;
+				}
 				// The Store rejects this pin for good: a discard destroyed its
 				// version but lost the transition, or its Master Key is gone.
 				// Record the reconnection instead of failing every call on it.
@@ -1672,7 +1698,7 @@ impl Service {
 						.repository
 						.save_state(
 							outside,
-							&owner,
+							owner,
 							expected_revision,
 							&row,
 							"plan_connection.needs_reconnection",
@@ -1693,19 +1719,17 @@ impl Service {
 				}
 				Err(error) => return Err(error),
 			};
-			if !force && !row.needs_refresh(now) {
+			if active_claim || (!force && !row.needs_refresh(now)) {
 				return Ok(tokens.access);
-			}
-			if active_claim {
-				return Err(plan_unavailable());
 			}
 			let lease = Duration::seconds(REFRESH_LEASE_SECONDS);
 			match self
 				.repository
-				.acquire_refresh_claim(outside, &owner, pin, row.revision, lease)
+				.acquire_refresh_claim(outside, owner, pin, row.revision, lease)
 				.await?
 			{
-				ClaimOutcome::Busy => return Err(plan_unavailable()),
+				ClaimOutcome::Busy if still_works => return Ok(tokens.access),
+				ClaimOutcome::Busy => wait.pause(&row).await?,
 				ClaimOutcome::Moved => {
 					reloads += 1;
 					if reloads >= MAX_SNAPSHOT_RELOADS {
@@ -1721,7 +1745,7 @@ impl Service {
 					match self
 						.reconcile_uncertain(
 							outside,
-							&owner,
+							owner,
 							&mut row,
 							generation,
 							base_revision,
@@ -1750,9 +1774,20 @@ impl Service {
 					}
 				}
 				ClaimOutcome::Acquired(claim) => {
-					return self
-						.refresh_claimed(outside, &owner, row, tokens, claim, lease, now)
-						.await;
+					// The old refresh token is spent once OpenAI has rotated
+					// it. A Run cancelled after that must not take the only
+					// copy of the new one with it.
+					let (service, owner) = (self.clone(), *owner);
+					let refresh = spawn_shielded_root(outside, move |outside| {
+						Box::pin(async move {
+							service
+								.refresh_claimed(outside, &owner, row, tokens, claim, lease, now)
+								.await
+						})
+					});
+					let refreshed = refresh.try_join().await.map_err(|_| plan_unavailable())?;
+					refreshed.apply_refusal_note();
+					return refreshed.value;
 				}
 			}
 		}
@@ -1761,12 +1796,13 @@ impl Service {
 	async fn recover_snapshot(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		row: &mut PlanConnection,
 		claim: Option<&RefreshClaimState>,
 		db_now: DateTime<Utc>,
 	) -> Result<RecoveryOutcome> {
-		if row.state != State::Active {
+		if row.state != State::Active && !matches!(claim, Some(RefreshClaimState::Uncertain { .. }))
+		{
 			return Ok(RecoveryOutcome::Clean);
 		}
 		match claim {
@@ -1897,13 +1933,13 @@ impl Service {
 		&self,
 		outside: &mut crate::OutsideTx,
 		row: &PlanConnection,
+		base: &RefreshIntent,
 	) -> Result<(bool, Vec<String>, Vec<(String, Replacement)>)> {
-		let base = RefreshIntent::for_row(row);
 		let mut intents = Vec::new();
 		let mut replacements = Vec::new();
 		let versions = self
 			.store
-			.versions(outside, &row.tenant, &row.secret_resource)
+			.versions(outside, row.tenant_id, &row.secret_resource)
 			.await?;
 		let pinned_exists = row
 			.pinned_version
@@ -1915,7 +1951,7 @@ impl Service {
 			}
 			let value = match self
 				.reader
-				.read(outside, &row.tenant, &row.secret_resource, &version)
+				.read(outside, row.tenant_id, &row.secret_resource, &version)
 				.await
 			{
 				Ok(value) => value,
@@ -1925,7 +1961,7 @@ impl Service {
 					// but keep failures for versions that still exist.
 					if !self
 						.store
-						.versions(outside, &row.tenant, &row.secret_resource)
+						.versions(outside, row.tenant_id, &row.secret_resource)
 						.await?
 						.contains(&version)
 					{
@@ -1936,13 +1972,13 @@ impl Service {
 				Err(error) => return Err(error),
 			};
 			match StoredVersion::open(&value)? {
-				StoredVersion::Intent { refresh_intent } if refresh_intent == base => {
+				StoredVersion::Intent { refresh_intent } if refresh_intent == *base => {
 					intents.push(version)
 				}
 				StoredVersion::Tokens(Stored {
 					rotation: Some(rotation),
 					..
-				}) if rotation.intent == base => replacements.push((version, rotation)),
+				}) if rotation.intent == *base => replacements.push((version, rotation)),
 				_ => {}
 			}
 		}
@@ -1954,14 +1990,23 @@ impl Service {
 	async fn reconcile_uncertain(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		row: &mut PlanConnection,
 		generation: i64,
 		base_revision: i64,
 		intent_version: Option<String>,
 	) -> Result<RecoveryOutcome> {
 		if row.state != State::Active {
-			return Ok(RecoveryOutcome::NeedsReconnection);
+			return self
+				.recover_given_up(
+					outside,
+					owner,
+					row,
+					generation,
+					base_revision,
+					intent_version.as_deref(),
+				)
+				.await;
 		}
 		if row.revision != base_revision {
 			return Ok(RecoveryOutcome::Reload);
@@ -1978,16 +2023,97 @@ impl Service {
 		.await
 	}
 
+	/// Adopts the pair of a refresh that stored it only after another caller had
+	/// recorded that the connection needs reconnection. That record is the one
+	/// change since the refresh's base: a reconnection, a disconnect or a
+	/// discard leaves another revision, claim or pin. Anything short of that
+	/// refresh's own pair leaves the connection as it was recorded.
+	async fn recover_given_up(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Scope,
+		row: &mut PlanConnection,
+		generation: i64,
+		base_revision: i64,
+		intent_version: Option<&str>,
+	) -> Result<RecoveryOutcome> {
+		if row.state != State::NeedsReconnection
+			|| row.pinned_version.is_none()
+			|| row.revision != base_revision.saturating_add(1)
+		{
+			return Ok(RecoveryOutcome::Clean);
+		}
+		let base = RefreshIntent::at(row, base_revision);
+		let (pinned_exists, intents, replacements) =
+			match self.scan_recovery(outside, row, &base).await {
+				Ok(found) => found,
+				// An unreadable version proves nothing, and the state that asks
+				// the owner to reconnect must stay readable.
+				Err(Error::Invalid(_)) => return Ok(RecoveryOutcome::Clean),
+				Err(error) => return Err(error),
+			};
+		match Recovery::plan(pinned_exists, &intents, replacements, |(_, r)| {
+			&r.intent_version
+		}) {
+			Recovery::Commit((version, replacement))
+				if intent_version.is_none_or(|recorded| recorded == replacement.intent_version) =>
+			{
+				self.commit_replacement(outside, owner, row, Some(generation), version, replacement)
+					.await
+			}
+			_ => Ok(RecoveryOutcome::Clean),
+		}
+	}
+
+	/// Pins a stored `replacement`, unless the connection changed since `row`
+	/// was read. The next refresh cleans up what it supersedes.
+	async fn commit_replacement(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Scope,
+		row: &mut PlanConnection,
+		expected_generation: Option<i64>,
+		version: String,
+		replacement: Replacement,
+	) -> Result<RecoveryOutcome> {
+		let expected_revision = row.revision;
+		row.state = State::Active;
+		row.pinned_version = Some(version);
+		row.access_expires_at = replacement.access_expires_at;
+		row.earliest_refresh_at = replacement.earliest_refresh_at;
+		row.refresh_expires_at = replacement.refresh_expires_at;
+		row.refreshed_at = Some(replacement.refreshed_at);
+		row.revision += 1;
+		if self
+			.repository
+			.commit_recovered(
+				outside,
+				owner,
+				expected_revision,
+				expected_generation,
+				row,
+				"plan_connection.refreshed",
+				SYSTEM_ACTOR,
+			)
+			.await?
+		{
+			Ok(RecoveryOutcome::Recovered)
+		} else {
+			Ok(RecoveryOutcome::Reload)
+		}
+	}
+
 	async fn reconcile_store(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		row: &mut PlanConnection,
 		source: RecoverySource,
 	) -> Result<RecoveryOutcome> {
 		let expected_revision = row.revision;
-		use aidash_domain::rotation::Recovery;
-		let (pinned_exists, intents, replacements) = self.scan_recovery(outside, row).await?;
+		let base = RefreshIntent::for_row(row);
+		let (pinned_exists, intents, replacements) =
+			self.scan_recovery(outside, row, &base).await?;
 		let recovery = Recovery::plan(pinned_exists, &intents, replacements, |(_, r)| {
 			&r.intent_version
 		});
@@ -2026,29 +2152,16 @@ impl Service {
 			}
 		};
 		if let Recovery::Commit((version, replacement)) = recovery {
-			row.pinned_version = Some(version);
-			row.access_expires_at = replacement.access_expires_at;
-			row.earliest_refresh_at = replacement.earliest_refresh_at;
-			row.refresh_expires_at = replacement.refresh_expires_at;
-			row.refreshed_at = Some(replacement.refreshed_at);
-			row.revision += 1;
-			return if self
-				.repository
-				.commit_recovered(
+			return self
+				.commit_replacement(
 					outside,
 					owner,
-					expected_revision,
-					expected_generation,
 					row,
-					"plan_connection.refreshed",
-					SYSTEM_ACTOR,
+					expected_generation,
+					version,
+					replacement,
 				)
-				.await?
-			{
-				Ok(RecoveryOutcome::Recovered)
-			} else {
-				Ok(RecoveryOutcome::Reload)
-			};
+				.await;
 		}
 		row.state = State::NeedsReconnection;
 		row.revision += 1;
@@ -2076,11 +2189,135 @@ impl Service {
 		}
 	}
 
+	/// Takes back a refresh that did not spend its token. The intent goes
+	/// first: one left behind reads as an interrupted refresh, which ends the
+	/// connection, and so does a claim still dispatched with it.
+	async fn withdraw_intent(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Scope,
+		claim: RefreshClaim,
+		intent_version: &str,
+	) -> Result<()> {
+		let mut waits = RETRY_WAITS.iter();
+		while let Err(error) = gone(
+			self.store
+				.destroy(outside, owner.tenant_id(), intent_version)
+				.await,
+		) {
+			if !may_retry(outside.is_usable(), &error, &mut waits).await {
+				return Err(error);
+			}
+		}
+		// Whether the dispatch was recorded is unknown if its commit failed.
+		for recorded in [Some(intent_version.to_owned()), None] {
+			let mut waits = RETRY_WAITS.iter();
+			loop {
+				match self
+					.repository
+					.release_refresh_claim(outside, owner, claim, recorded.clone())
+					.await
+				{
+					Ok(true) => return Ok(()),
+					Ok(false) => break,
+					Err(error) => {
+						if !may_retry(outside.is_usable(), &error, &mut waits).await {
+							return Err(error);
+						}
+					}
+				}
+			}
+		}
+		Ok(())
+	}
+
+	/// Stores the rotated pair, of which the caller holds the only copy. A
+	/// failed write may have landed, and recovery refuses to choose between two
+	/// copies, so each further try first looks for the last one.
+	async fn store_replacement(
+		&self,
+		outside: &mut crate::OutsideTx,
+		row: &PlanConnection,
+		intent_version: &str,
+		replacement: &SecretString,
+	) -> Result<String> {
+		let mut waits = RETRY_WAITS.iter();
+		loop {
+			let error = match self
+				.store
+				.add_version(outside, row.tenant_id, &row.secret_resource, replacement)
+				.await
+			{
+				Ok(version) => return Ok(version),
+				Err(error) => error,
+			};
+			if !may_retry(outside.is_usable(), &error, &mut waits).await {
+				return Err(error);
+			}
+			if let Ok(versions) = self
+				.store
+				.versions(outside, row.tenant_id, &row.secret_resource)
+				.await && let Some(version) = self
+				.stored_replacement(outside, row, &versions, intent_version)
+				.await
+			{
+				return Ok(version);
+			}
+		}
+	}
+
+	/// Commits the refreshed `row`, whose pair is durable. If every try fails,
+	/// the next call recovers it from the Store.
+	async fn commit_rotation(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Scope,
+		claim: RefreshClaim,
+		intent_version: &str,
+		row: &PlanConnection,
+	) -> Result<CommitRefreshOutcome> {
+		let mut waits = RETRY_WAITS[..2].iter();
+		let mut retried = false;
+		loop {
+			match self
+				.repository
+				.commit_refreshed(
+					outside,
+					owner,
+					claim,
+					intent_version,
+					row,
+					"plan_connection.refreshed",
+					SYSTEM_ACTOR,
+				)
+				.await
+			{
+				// The earlier try committed and only its answer was lost.
+				Ok(CommitRefreshOutcome::Stale)
+					if retried
+						&& self.snapshot(outside, owner).await?.row.is_some_and(|now| {
+							now.id == row.id && now.pinned_version == row.pinned_version
+						}) =>
+				{
+					return Ok(CommitRefreshOutcome::Committed);
+				}
+				Ok(outcome) => return Ok(outcome),
+				Err(error) => {
+					if !may_retry(outside.is_usable(), &error, &mut waits).await {
+						return Err(error);
+					}
+					retried = true;
+				}
+			}
+		}
+	}
+
+	/// Runs on a task that outlives its caller; see [`Self::access_inner`].
 	#[allow(clippy::too_many_arguments)]
 	async fn refresh_claimed(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		mut row: PlanConnection,
 		tokens: Tokens,
 		claim: RefreshClaim,
@@ -2092,7 +2329,7 @@ impl Service {
 			.store
 			.add_version(
 				outside,
-				&row.tenant,
+				row.tenant_id,
 				&row.secret_resource,
 				&StoredVersion::Intent {
 					refresh_intent: intent.clone(),
@@ -2112,15 +2349,26 @@ impl Service {
 		};
 		// Commit dispatch state BEFORE calling the OIDC provider, closing the
 		// database transaction completely before any network I/O.
-		if !self
+		match self
 			.repository
 			.mark_refresh_dispatched(outside, owner, claim, &intent_version, lease)
-			.await?
+			.await
 		{
+			Ok(true) => {}
 			// Claim was lost before dispatch committed; the provider was never called.
-			self.destroy_quietly(outside, &row.tenant, &intent_version)
-				.await;
-			return Err(plan_unavailable());
+			Ok(false) => {
+				self.destroy_quietly(outside, row.tenant_id, &intent_version)
+					.await;
+				return Err(plan_unavailable());
+			}
+			Err(error) => {
+				if outside.is_usable() {
+					let _ = self
+						.withdraw_intent(outside, owner, claim, &intent_version)
+						.await;
+				}
+				return Err(error);
+			}
 		}
 		let rotation = aidash_domain::rotation::Intent::written(&intent_version);
 		let issued = match outside
@@ -2164,15 +2412,10 @@ impl Service {
 				return Err(Error::Plan(Failure::NeedsReconnection));
 			}
 			Err(RefreshFailure::Unavailable(error)) => {
-				// The provider confirmed it did not rotate. A lost cleanup is
+				// The token is unspent. A cleanup that keeps failing is
 				// conservatively treated like an interrupted request on restart.
-				self.store
-					.destroy(outside, &row.tenant, &intent_version)
+				self.withdraw_intent(outside, owner, claim, &intent_version)
 					.await?;
-				let _ = self
-					.repository
-					.release_refresh_claim(outside, owner, claim, Some(intent_version))
-					.await;
 				return Err(error);
 			}
 			Err(RefreshFailure::Ambiguous(error)) => {
@@ -2208,6 +2451,7 @@ impl Service {
 			return Err(self
 				.abandon_rotation(
 					outside,
+					owner,
 					&row,
 					&issued,
 					&intent_version,
@@ -2220,7 +2464,7 @@ impl Service {
 			Ok(lifetime) => lifetime,
 			Err(error) => {
 				return Err(self
-					.abandon_rotation(outside, &row, &issued, &intent_version, claim, error)
+					.abandon_rotation(outside, owner, &row, &issued, &intent_version, claim, error)
 					.await);
 			}
 		};
@@ -2243,19 +2487,16 @@ impl Service {
 		// is already spent.
 		let receipt = rotation.received(replacement);
 		let version = match self
-			.store
-			.add_version(
-				outside,
-				&row.tenant,
-				&row.secret_resource,
-				&receipt.value().seal(),
-			)
+			.store_replacement(outside, &row, &intent_version, &receipt.value().seal())
 			.await
 		{
 			Ok(version) => version,
+			// This token can no longer call out to revoke the grant. The write
+			// may have landed, so the next call looks for it.
+			Err(error) if !outside.is_usable() => return Err(error),
 			Err(error) => {
 				return Err(self
-					.abandon_rotation(outside, &row, &issued, &intent_version, claim, error)
+					.abandon_rotation(outside, owner, &row, &issued, &intent_version, claim, error)
 					.await);
 			}
 		};
@@ -2270,22 +2511,13 @@ impl Service {
 		// durable replacement in the Secret Store so recovery or disconnect can
 		// adopt or revoke it without replaying the spent token.
 		match self
-			.repository
-			.commit_refreshed(
-				outside,
-				owner,
-				claim,
-				&intent_version,
-				&row,
-				"plan_connection.refreshed",
-				SYSTEM_ACTOR,
-			)
+			.commit_rotation(outside, owner, claim, &intent_version, &row)
 			.await?
 		{
 			CommitRefreshOutcome::Committed => {
 				let _ = version.committed();
 				for version in stale {
-					self.destroy_quietly(outside, &row.tenant, &version).await;
+					self.destroy_quietly(outside, row.tenant_id, &version).await;
 				}
 				Ok(issued.access_token)
 			}
@@ -2301,9 +2533,11 @@ impl Service {
 	/// reconnection. Every stored version, including any written for the new
 	/// pair, is destroyed only after confirmed revocation. Otherwise the intent
 	/// remains as evidence of an unknown grant.
+	#[allow(clippy::too_many_arguments)]
 	async fn abandon_rotation(
 		&self,
 		outside: &mut crate::OutsideTx,
+		owner: &Scope,
 		spent: &PlanConnection,
 		issued: &Issued,
 		intent_version: &str,
@@ -2318,12 +2552,8 @@ impl Service {
 			})
 			.await
 			.is_ok();
-		let owner = Owner {
-			tenant: spent.tenant.clone(),
-			subject: spent.subject.clone(),
-		};
 		let recovered = async {
-			let snapshot = self.repository.read_snapshot(outside, &owner).await?;
+			let snapshot = self.snapshot(outside, owner).await?;
 			// Only the state and claim whose token was spent: a reconnect or
 			// newer generation keeps its grant untouched.
 			let Some(mut row) = snapshot.row.filter(|row| {
@@ -2339,7 +2569,7 @@ impl Service {
 			if revoked {
 				self.discard(
 					outside,
-					&owner,
+					owner,
 					row,
 					State::NeedsReconnection,
 					Some(intent_version),
@@ -2354,7 +2584,7 @@ impl Service {
 					.repository
 					.mark_refresh_uncertain(
 						outside,
-						&owner,
+						owner,
 						Some(claim),
 						expected_revision,
 						None,
@@ -2383,13 +2613,15 @@ impl Service {
 
 	/// Marks the connection [`State::Ineligible`] after OpenAI reported that
 	/// the owner's plan cannot be used; its owner is notified by the event.
-	pub async fn mark_ineligible(&self, outside: &mut crate::OutsideTx, pin: Pin) -> Result<()> {
-		let Some(owner) = self.repository.owner_of(outside, pin.connection).await? else {
-			return Ok(());
-		};
+	pub async fn mark_ineligible(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Scope,
+		pin: &Pin,
+	) -> Result<()> {
 		let mut reported = None;
 		for _ in 0..MAX_SNAPSHOT_RELOADS {
-			let snapshot = self.repository.read_snapshot(outside, &owner).await?;
+			let snapshot = self.snapshot(outside, owner).await?;
 			let Some(mut row) = snapshot
 				.row
 				.filter(|row| row.holds(pin) && row.state == State::Active)
@@ -2414,7 +2646,7 @@ impl Service {
 				.repository
 				.save_state(
 					outside,
-					&owner,
+					owner,
 					expected_revision,
 					&row,
 					"plan_connection.ineligible",
@@ -2432,20 +2664,20 @@ impl Service {
 	pub async fn models(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 	) -> Result<Vec<PlanModel>> {
-		let snapshot = self.repository.read_snapshot(outside, owner).await?;
-		let pin = snapshot
+		let snapshot = self.snapshot(outside, owner).await?;
+		let pin = &snapshot
 			.row
 			.map(|row| row.pin())
 			.ok_or(Error::Plan(Failure::NotConnected))?;
-		let access = self.bearer(outside, pin).await?;
+		let access = self.bearer(outside, owner, pin).await?;
 		let result = match self.authorization.models(&access).await {
 			// OpenAI can reject an access token before its recorded expiry.
 			// As for inference, one forced refresh decides whether the owner
 			// must reconnect.
 			Err(Error::Plan(Failure::NeedsReconnection)) => {
-				let access = self.access_inner(outside, pin, true).await?;
+				let access = self.access_inner(outside, owner, pin, true).await?;
 				match self.authorization.models(&access).await {
 					// OpenAI asks for a new sign-in only after a terminal refresh
 					// error or a confirmed revocation; a fresh token's rejection
@@ -2457,7 +2689,7 @@ impl Service {
 			result => result,
 		};
 		if matches!(result, Err(Error::Plan(Failure::Ineligible))) {
-			self.mark_ineligible(outside, pin).await?;
+			self.mark_ineligible(outside, owner, pin).await?;
 		}
 		result
 	}
@@ -2468,7 +2700,7 @@ impl Service {
 	async fn discard(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		mut row: PlanConnection,
 		state: State,
 		resolved_intent: Option<&str>,
@@ -2476,7 +2708,7 @@ impl Service {
 	) -> Result<()> {
 		// Recheck claim ownership and revision before deleting any Secret Store
 		// version so a stale worker never destroys a replacement grant.
-		let snapshot = self.repository.read_snapshot(outside, owner).await?;
+		let snapshot = self.snapshot(outside, owner).await?;
 		let Some(current) = snapshot
 			.row
 			.filter(|current| current.id == row.id && current.revision == row.revision)
@@ -2513,7 +2745,7 @@ impl Service {
 		// retries if cleanup fails.
 		versions.sort_by_key(|version| Some(version) == pinned.as_ref());
 		for version in versions {
-			gone(self.store.destroy(outside, &row.tenant, &version).await)?;
+			gone(self.store.destroy(outside, row.tenant_id, &version).await)?;
 		}
 		let _ = self
 			.repository
@@ -2535,7 +2767,7 @@ impl Service {
 	async fn end_grants(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		ending: &Ending,
 	) -> Result<bool> {
 		let row = &ending.row;
@@ -2555,7 +2787,7 @@ impl Service {
 		}
 		gone(
 			self.store
-				.delete_emptied(outside, &row.tenant, &row.secret_resource)
+				.delete_emptied(outside, row.tenant_id, &row.secret_resource)
 				.await,
 		)?;
 		Ok(revoked)
@@ -2568,13 +2800,13 @@ impl Service {
 	async fn ending_versions(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		ending: &Ending,
 	) -> Result<Vec<String>> {
 		let row = &ending.row;
 		let versions = match self
 			.store
-			.versions(outside, &row.tenant, &row.secret_resource)
+			.versions(outside, row.tenant_id, &row.secret_resource)
 			.await
 		{
 			Err(Error::NotFound(_)) => Vec::new(),
@@ -2592,7 +2824,7 @@ impl Service {
 	async fn revoke_versions(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		ending: &Ending,
 		versions: &[String],
 	) -> Result<bool> {
@@ -2606,7 +2838,7 @@ impl Service {
 		for version in versions {
 			let stored = match self
 				.reader
-				.read(outside, &row.tenant, &row.secret_resource, version)
+				.read(outside, row.tenant_id, &row.secret_resource, version)
 				.await
 			{
 				Ok(value) => StoredVersion::open(&value),
@@ -2635,7 +2867,7 @@ impl Service {
 				Ok(StoredVersion::Intent { refresh_intent }) => {
 					intents.push((version, refresh_intent))
 				}
-				Ok(StoredVersion::Unconfirmed { .. }) => confirmed = false,
+				Ok(StoredVersion::RevocationPending { .. }) => confirmed = false,
 				Err(_) => confirmed = false,
 			}
 		}
@@ -2670,7 +2902,7 @@ impl Service {
 	async fn delete_versions(
 		&self,
 		outside: &mut crate::OutsideTx,
-		owner: &Owner,
+		owner: &Scope,
 		ending: &Ending,
 		mut versions: Vec<String>,
 	) -> Result<()> {
@@ -2685,29 +2917,42 @@ impl Service {
 			self.repository
 				.extend_ending(outside, owner, ending.claim)
 				.await?;
-			gone(self.store.destroy(outside, &row.tenant, &version).await)?;
+			gone(self.store.destroy(outside, row.tenant_id, &version).await)?;
 		}
 		Ok(())
 	}
 
-	async fn destroy_quietly(&self, outside: &mut crate::OutsideTx, tenant: &str, version: &str) {
-		if self.store.destroy(outside, tenant, version).await.is_err() {
+	async fn destroy_quietly(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant_id: TenantId,
+		version: &str,
+	) {
+		if self
+			.store
+			.destroy(outside, tenant_id, version)
+			.await
+			.is_err()
+		{
 			tracing::warn!("Plan Token version cleanup failed");
 		}
 	}
 
-	async fn delete_resource(&self, outside: &mut crate::OutsideTx, tenant: &str, resource: &str) {
-		if self.store.delete(outside, tenant, resource).await.is_err() {
+	async fn delete_resource(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant_id: TenantId,
+		resource: &str,
+	) {
+		if self
+			.store
+			.delete(outside, tenant_id, resource)
+			.await
+			.is_err()
+		{
 			tracing::warn!("Plan Token resource cleanup failed");
 		}
 	}
-}
-
-fn shared_subject() -> Error {
-	Error::Conflict(
-		"a subject that more than one External Identity is mapped to cannot hold a Plan Connection"
-			.into(),
-	)
 }
 
 #[cfg(test)]

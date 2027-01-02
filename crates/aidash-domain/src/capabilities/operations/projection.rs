@@ -1,20 +1,18 @@
-//! Operation output projection borrows its durable input and result without native row types.
-use super::MountedFile as FileEntry;
+//! The operation result a Run reads, and the smaller forms that a waiting Run keeps of it.
 use super::OperationState;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// A stored operation, borrowed for the result it is shown as.
+#[derive(Debug, Clone, Copy)]
 pub struct OperationView<'a> {
 	pub id: Uuid,
-	pub area_id: Uuid,
 	pub kind: &'a str,
 	pub state: OperationState,
-	pub generation: i64,
-	pub revision: i64,
-	pub epoch: i64,
-	pub policy_revision: i64,
 	pub input: &'a serde_json::Value,
 	pub result: &'a serde_json::Value,
 }
+
 impl OperationView<'_> {
 	/// When a running command's Time Limit ends: the start the runner reported
 	/// plus the limit. An operation that has not started or has ended has none.
@@ -24,20 +22,26 @@ impl OperationView<'_> {
 		chrono::DateTime::from_timestamp_micros(((started + seconds) * 1_000_000.0) as i64)
 	}
 }
+
+/// One image a Python cell displayed, saved in the Run's Scratch Space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Display {
+	/// Relative to the Scratch Space root, as `file_read` takes it.
+	pub path: String,
+	pub digest: String,
+	pub size: u64,
+	pub media_type: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationResult {
 	pub operation_id: Uuid,
 	pub kind: String,
 	pub status: String,
-	pub area_id: Uuid,
-	pub generation: i64,
-	pub revision: i64,
-	pub epoch: i64,
-	pub policy_revision: i64,
 	pub termination_confirmed: bool,
-	pub writer_frozen: bool,
 	pub session_id: Option<Uuid>,
-	pub displays: Vec<FileEntry>,
+	pub displays: Vec<Display>,
 	pub exit_code: Option<i64>,
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	pub output: String,
@@ -56,14 +60,11 @@ pub struct OperationResult {
 	/// Seconds since the Runner last obtained the output preview.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub output_stale_seconds: Option<u64>,
-	/// How long a Completion Gate Check's command ran, in milliseconds, as the
-	/// runner measured it. Absent for every other operation.
+	/// How long the command ran, in milliseconds, as the Runner measured it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub runtime_millis: Option<u64>,
-	/// Whether the operation's deadline, rather than its command, ended it, as
-	/// the runner observed. A Completion Gate Check says so either way, and is
-	/// silent when the runner could not tell; any other operation carries it
-	/// only when true.
+	/// Whether the operation's deadline, rather than its command, ended it. Absent when the
+	/// Runner could not tell.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub deadline_expired: Option<bool>,
 	/// Background process adopted after the foreground command exited.
@@ -71,8 +72,8 @@ pub struct OperationResult {
 	pub left_running: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stop_reason: Option<String>,
-	/// Why a command that has not started is still waiting, for example a busy
-	/// Scratch Space. Absent once it starts or ends.
+	/// Why a command that has not started is still waiting, for example for an Execution Pod.
+	/// Absent once it starts or ends.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub waiting_reason: Option<String>,
 }
@@ -80,7 +81,7 @@ pub struct OperationResult {
 /// Shared by operation admission, polling and the scheduler's SQL predicate.
 pub const ACTIVE_OPERATION_STATES: [&str; 4] = ["prepared", "submitted", "running", "cancelling"];
 
-/// Common to full projections, external jobs and compact persisted waits.
+/// Common to full projections, External Agent jobs and compact persisted waits.
 /// A blocked call carries an invocation key, not a UUID.
 #[derive(Deserialize, Default)]
 pub struct OperationHeader {
@@ -110,9 +111,8 @@ impl OperationHeader {
 	}
 }
 
-/// Output pages in older invocation journals omit projection metadata and
-/// may be nested under result. Keep this adapter out of the writer.
-#[derive(Deserialize, Default)]
+/// The part of a command's result that its output page is drawn from.
+#[derive(Debug, Deserialize, Default)]
 pub struct CommandPage {
 	#[serde(default)]
 	pub output: String,
@@ -121,34 +121,6 @@ pub struct CommandPage {
 	pub truncated: bool,
 	pub next_offset: Option<usize>,
 	pub error: Option<crate::tool::receipts::ReceiptError>,
-}
-
-impl CommandPage {
-	pub fn decode(value: &serde_json::Value) -> serde_json::Result<Self> {
-		#[derive(Deserialize)]
-		struct Envelope {
-			result: Option<CommandPage>,
-			#[serde(flatten)]
-			flat: CommandPage,
-		}
-		if let Ok(result) = OperationResult::deserialize(value) {
-			return Ok(Self {
-				output: result.output,
-				exit_code: result.exit_code,
-				truncated: result.truncated,
-				next_offset: result.next_offset,
-				error: result.error.map(Into::into),
-			});
-		}
-		let Envelope { result, flat } = Envelope::deserialize(value)?;
-		Ok(match result {
-			Some(mut inner) => {
-				inner.error = inner.error.or(flat.error);
-				inner
-			}
-			None => flat,
-		})
-	}
 }
 
 #[cfg(test)]
@@ -187,21 +159,18 @@ mod tests {
 	}
 
 	#[test]
-	fn legacy_command_errors_keep_inner_precedence_and_outer_fallback() {
+	fn an_output_page_reads_the_error_of_a_command_as_it_was_recorded() {
 		for (wire, expected) in [
-			(json!({"error":"outer","result":{"error":"inner"}}), "inner"),
 			(
-				json!({"error":{"code":"NO","message":"denied"},"result":{"exit_code":2}}),
-				"NO: denied",
+				json!({"error":{"code":"NO","message":"denied"},"exit_code":2}),
+				Some("NO: denied"),
 			),
-			(json!({"error":"flat"}), "flat"),
+			(json!({"error":"stopped"}), Some("stopped")),
+			(json!({"output":"done","exit_code":0}), None),
 		] {
+			let page = CommandPage::deserialize(&wire).unwrap();
 			assert_eq!(
-				CommandPage::decode(&wire)
-					.unwrap()
-					.error
-					.unwrap()
-					.command_message(),
+				page.error.map(|error| error.command_message()).as_deref(),
 				expected
 			);
 		}

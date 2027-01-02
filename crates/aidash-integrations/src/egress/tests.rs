@@ -1,7 +1,11 @@
 use super::*;
 use aidash_application::Result;
+use aidash_application::coordination::WorkspaceState;
 use aidash_application::upstream::Service;
-use aidash_domain::{egress::ExternalService, keyless::Destination};
+use aidash_domain::{
+	RunAuthority, egress::ExternalService, external_operations::DispatchPermit,
+	keyless::Destination,
+};
 use async_trait::async_trait;
 use axum::{Router, body::Body as AxumBody, extract::State, routing::any};
 use std::sync::{
@@ -11,32 +15,124 @@ use std::sync::{
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+mod refusals;
+
 /// The proxy credential the Sandbox in these tests holds.
 const CREDENTIAL: &str = "operation-token";
 
-/// Admits External service requests for gateway tests. Only the request for a
-/// service reaches it: it is never asked about a Host.
+/// Clone the initial Workspace for each test. Its Run lease is real and the
+/// gateway receives a non-cloneable permit from the application.
+fn participant() -> &'static (WorkspaceState, RunAuthority) {
+	static TEMPLATE: OnceLock<(WorkspaceState, RunAuthority)> = OnceLock::new();
+	TEMPLATE.get_or_init(|| {
+		let (state, runs) = aidash_application::test_support::participants(1, chrono::Utc::now());
+		(state, runs[0])
+	})
+}
+
+struct FixtureDispatch {
+	state: Mutex<WorkspaceState>,
+	destination: &'static str,
+	upload: Vec<UploadChunk>,
+}
+
+fn gateway_settings(destination: &'static str, upload: Vec<UploadChunk>) -> GatewaySettings {
+	GatewaySettings {
+		services: Some(Arc::new(FixtureDispatch {
+			state: Mutex::new(participant().0.clone()),
+			destination,
+			upload,
+		})),
+		..Default::default()
+	}
+}
+
+#[async_trait]
+impl ServiceDispatch for FixtureDispatch {
+	async fn dispatch(
+		&self,
+		scope: &ScopeSettings,
+		request: &ServiceRequest,
+	) -> Result<DispatchPermit> {
+		use aidash_application::external_operations::{Action, Approval, DispatchDecision};
+		use aidash_domain::{consent::CallEffect, external_operations::Payload};
+		let auth = participant().1;
+		let mut state = self.state.lock().unwrap();
+		let now = chrono::Utc::now();
+		let owner = state.tenant.owner_identity_id;
+		let connection_id = aidash_application::test_support::connect(
+			&mut state,
+			"service",
+			&[self.destination],
+			&[&request.method],
+			now,
+		);
+		let (upload, effect) = if request.method == "POST" {
+			(self.upload.clone(), CallEffect::Changes)
+		} else {
+			(Vec::new(), CallEffect::KnownRead)
+		};
+		let op = state.reserve_external(
+			auth,
+			Action {
+				request: None,
+				connection_id,
+				operation: request.method.clone(),
+				target: request.target(),
+				payload: Payload {
+					destination: self.destination.into(),
+					arguments: serde_json::to_value(ServiceArguments {
+						request: request.clone(),
+						upload,
+					})?,
+				},
+				effect,
+				claim: None,
+				attempt_id: None,
+			},
+			now,
+		)?;
+		if effect == CallEffect::Changes {
+			let pending = state
+				.approvals(owner)?
+				.into_iter()
+				.find_map(|approval| match approval {
+					Approval::Consent { consent, .. } if consent.operation_id == op.id => {
+						Some(consent.id)
+					}
+					_ => None,
+				})
+				.expect("fixture upload requires consent");
+			state.decide_consent(owner, auth.task_id, pending, &op.call(), true, now)?;
+		}
+		let DispatchDecision::Send(permit) = state.dispatch_external(auth, op.id, effect, now)?
+		else {
+			panic!("fixture expected a permit")
+		};
+		aidash_application::egress::Transfer::admit(&state, scope, &request.service, &permit, now)?;
+		Ok(*permit)
+	}
+}
+
 #[async_trait]
 trait Authority: Send + Sync {
-	async fn admit(
+	fn settings(&self) -> GatewaySettings {
+		gateway_settings("127.0.0.1", Vec::new())
+	}
+	async fn resolve(&self) -> Result<ScopeSettings> {
+		Ok(scope_settings())
+	}
+	async fn admit(&self, token: &str, service: &str, permit: DispatchPermit) -> Result<Admission>;
+	/// What the scopes answer, for an [`Authority`] that admits nothing.
+	async fn answer(
 		&self,
-		credential: &str,
+		token: &str,
 		service: &str,
-		method: &str,
-		path: &str,
-		digest: &str,
-	) -> Result<Admission>;
-	async fn admit_external(
-		&self,
-		credential: &str,
-		service: &str,
-		method: &str,
-		path: &str,
-		digest: &str,
+		permit: DispatchPermit,
 	) -> Result<ExternalAdmission> {
-		self.admit(credential, service, method, path, digest)
+		self.admit(token, service, permit)
 			.await
-			.map(|admission| ExternalAdmission::Admitted(Box::new(admission)))
+			.map(|a| ExternalAdmission::Admitted(Box::new(a)))
 	}
 }
 
@@ -45,19 +141,15 @@ struct AuthorityScopes(Arc<dyn Authority>);
 #[async_trait]
 impl EgressScopes for AuthorityScopes {
 	async fn resolve(&self, _: &str) -> Result<aidash_application::egress::ScopeSettings> {
-		Ok(scope_settings())
+		self.0.resolve().await
 	}
 	async fn admit_external(
 		&self,
 		credential: &str,
 		service: &str,
-		method: &str,
-		path: &str,
-		digest: &str,
+		permit: DispatchPermit,
 	) -> Result<ExternalAdmission> {
-		self.0
-			.admit_external(credential, service, method, path, digest)
-			.await
+		self.0.answer(credential, service, permit).await
 	}
 	async fn admit_connection(&self, _: &aidash_application::egress::ScopeSettings) -> Result<()> {
 		unreachable!("a service request is not a Host connection")
@@ -67,7 +159,7 @@ impl EgressScopes for AuthorityScopes {
 		_: &aidash_application::egress::ScopeSettings,
 		_: &str,
 	) -> Result<aidash_application::egress::ScopeSettings> {
-		unreachable!("a service request is not a Host connection")
+		Ok(scope_settings())
 	}
 	async fn debit(
 		&self,
@@ -76,6 +168,16 @@ impl EgressScopes for AuthorityScopes {
 		_: u64,
 		_: chrono::NaiveDate,
 		_: uuid::Uuid,
+	) -> Result<()> {
+		unreachable!("a service request is metered by its own meter")
+	}
+	async fn report_forwarded(
+		&self,
+		_: &ScopeSettings,
+		_: Uuid,
+		_: Direction,
+		_: u64,
+		_: chrono::NaiveDate,
 	) -> Result<()> {
 		unreachable!("a service request is metered by its own meter")
 	}
@@ -107,10 +209,11 @@ async fn serve(
 	authority: Arc<dyn Authority>,
 	stopping: watch::Receiver<bool>,
 ) -> crate::Result<()> {
+	let settings = authority.settings();
 	serve_with_scopes(
 		listener,
 		Arc::new(AuthorityScopes(authority)),
-		Default::default(),
+		settings,
 		stopping,
 	)
 	.await
@@ -174,13 +277,6 @@ fn request_head(method: &str, credential: &str, path: &str, length: Option<usize
 #[test]
 fn debit_refusals_use_their_public_codes_and_store_failures_are_temporary() {
 	use aidash_application::Error;
-	let authority = aidash_domain::tool::AuthorityRefusal {
-		tool: "fixture".into(),
-		check: aidash_domain::tool::RefusalCheck::Policy,
-		action: None,
-		subject: None,
-		call: None,
-	};
 	for (error, status, code) in [
 		(
 			Error::Conflict(aidash_domain::egress::LIMIT_EXCEEDED.into()),
@@ -203,17 +299,12 @@ fn debit_refusals_use_their_public_codes_and_store_failures_are_temporary() {
 			"egress_budget_exhausted",
 		),
 		(
-			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted),
 			StatusCode::FORBIDDEN,
 			"egress_forbidden",
 		),
 		(
 			Error::Unauthorized,
-			StatusCode::FORBIDDEN,
-			"egress_forbidden",
-		),
-		(
-			Error::AuthorityRefused(Box::new(authority)),
 			StatusCode::FORBIDDEN,
 			"egress_forbidden",
 		),
@@ -247,10 +338,20 @@ struct Audit {
 	times: Mutex<Vec<RequestTimes>>,
 	finished: Notify,
 }
+impl Audit {
+	fn request(&self, permit: &DispatchPermit) {
+		let call = permit.call();
+		let target = call.target.strip_prefix('/').unwrap();
+		let (path, digest) = target.split_once('?').unwrap_or((target, ""));
+		self.requests
+			.lock()
+			.unwrap()
+			.push((call.operation.clone(), path.into(), digest.into()));
+	}
+}
 #[async_trait]
 impl Meter for Audit {
 	async fn check_active(&self) -> Result<()> {
-		self.check_started.notify_one();
 		if self
 			.slow_checks
 			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
@@ -258,6 +359,7 @@ impl Meter for Audit {
 			})
 			.is_ok()
 		{
+			self.check_started.notify_one();
 			tokio::time::sleep(Duration::from_secs(2)).await;
 		}
 		if self
@@ -267,6 +369,7 @@ impl Meter for Audit {
 			})
 			.is_ok()
 		{
+			self.check_started.notify_one();
 			return Err(aidash_application::Error::upstream(
 				Service::Egress,
 				"call Egress gateway",
@@ -357,8 +460,8 @@ async fn idle_monitor_fixture(
 #[tokio::test]
 async fn a_slow_authority_check_does_not_cut_a_healthy_stream() {
 	let audit = Arc::new(Audit::default());
-	audit.slow_checks.store(1, Ordering::Release);
 	let (response, stop, gateway, upstream) = idle_monitor_fixture(audit.clone()).await;
+	audit.slow_checks.store(1, Ordering::Release);
 	let mut body = response.bytes_stream();
 	assert_eq!(
 		body.next().await.unwrap().unwrap(),
@@ -387,8 +490,8 @@ async fn a_slow_authority_check_does_not_cut_a_healthy_stream() {
 #[tokio::test]
 async fn three_consecutive_authority_failures_cut_the_stream() {
 	let audit = Arc::new(Audit::default());
-	audit.failed_checks.store(3, Ordering::Release);
 	let (response, stop, gateway, upstream) = idle_monitor_fixture(audit.clone()).await;
+	audit.failed_checks.store(3, Ordering::Release);
 	let mut body = response.bytes_stream();
 	assert_eq!(
 		body.next().await.unwrap().unwrap(),
@@ -518,25 +621,20 @@ struct FixtureAuthority {
 }
 #[async_trait]
 impl Authority for FixtureAuthority {
-	async fn admit(
-		&self,
-		token: &str,
-		service: &str,
-		method: &str,
-		path: &str,
-		digest: &str,
-	) -> Result<Admission> {
+	fn settings(&self) -> GatewaySettings {
+		let mut upload = vec![UploadChunk::of(b"first-image-chunk")];
+		upload.extend(vec![UploadChunk::of(&[0x89; CHUNK]); 160]);
+		gateway_settings("127.0.0.1", upload)
+	}
+	async fn admit(&self, token: &str, service: &str, permit: DispatchPermit) -> Result<Admission> {
 		if token != "operation-token" || service != "images" {
 			return Err(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
+				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		self.audit
-			.requests
-			.lock()
-			.unwrap()
-			.push((method.into(), path.into(), digest.into()));
+		self.audit.request(&permit);
 		Ok(Admission {
+			permit,
 			destination: Destination::Permitted,
 			request: Uuid::new_v4(),
 			service: service.into(),
@@ -549,7 +647,7 @@ impl Authority for FixtureAuthority {
 				limits: None,
 			},
 			expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
-			credential: Some("canary-tenant-secret-never-returned".into()),
+			credential: Some("canary-workspace-secret-never-returned".into()),
 			route: None,
 			meter: self.audit.clone(),
 		})
@@ -568,7 +666,7 @@ async fn upload_and_download_stream_before_the_upload_finishes_and_audits_exclud
 				any(|request: Request<AxumBody>| async move {
 					assert_eq!(
 						request.headers()["authorization"],
-						"Bearer canary-tenant-secret-never-returned"
+						"Bearer canary-workspace-secret-never-returned"
 					);
 					assert!(request.headers().get("cookie").is_none());
 					if request.uri().path() == "/redirect" {
@@ -677,6 +775,9 @@ struct DeadlineAuthority(FixtureAuthority);
 struct StalledMeter(Arc<Audit>);
 #[async_trait]
 impl Meter for StalledMeter {
+	async fn check_active(&self) -> Result<()> {
+		self.0.check_active().await
+	}
 	async fn charge(&self, direction: Direction, _: usize) -> Result<()> {
 		match direction {
 			Direction::Sent => Ok(()),
@@ -689,15 +790,8 @@ impl Meter for StalledMeter {
 }
 #[async_trait]
 impl Authority for DeadlineAuthority {
-	async fn admit(
-		&self,
-		token: &str,
-		service: &str,
-		method: &str,
-		path: &str,
-		digest: &str,
-	) -> Result<Admission> {
-		let mut admission = self.0.admit(token, service, method, path, digest).await?;
+	async fn admit(&self, token: &str, service: &str, permit: DispatchPermit) -> Result<Admission> {
+		let mut admission = self.0.admit(token, service, permit).await?;
 		admission.expires_at = chrono::Utc::now() + chrono::Duration::milliseconds(100);
 		admission.meter = Arc::new(StalledMeter(self.0.audit.clone()));
 		Ok(admission)
@@ -767,6 +861,8 @@ async fn broker(
 		.unwrap_or_default()
 		.to_owned();
 	let authorized = request.headers().get("authorization").is_some();
+	assert!(!request.headers().contains_key("proxy-authorization"));
+	assert!(!request.headers().contains_key("x-api-key"));
 	state.calls.lock().unwrap().push((
 		request.method().to_string(),
 		format!("{path}?{query}"),
@@ -821,34 +917,31 @@ struct BrokerAuthority {
 }
 #[async_trait]
 impl Authority for BrokerAuthority {
-	async fn admit(
-		&self,
-		token: &str,
-		service: &str,
-		method: &str,
-		path: &str,
-		digest: &str,
-	) -> Result<Admission> {
+	fn settings(&self) -> GatewaySettings {
+		let mut upload = vec![UploadChunk::of(b"first-broker-chunk")];
+		upload.extend(vec![UploadChunk::of(&[0x42; CHUNK]); 64]);
+		gateway_settings("api.example.test", upload)
+	}
+	async fn admit(&self, token: &str, service: &str, permit: DispatchPermit) -> Result<Admission> {
 		if token != "operation-token" || service != "images" {
 			return Err(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
+				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		self.audit
-			.requests
-			.lock()
-			.unwrap()
-			.push((method.into(), path.into(), digest.into()));
+		self.audit.request(&permit);
+		let bad_token = permit.call().target == "/invalid-token";
 		Ok(Admission {
+			permit,
 			destination: Destination::PublicOnly,
 			request: Uuid::new_v4(),
 			service: service.into(),
 			definition: self.definition.clone(),
 			expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
 			credential: None,
-			route: Some(aidash_application::tenant_secrets::SecretRoute {
+			route: Some(aidash_application::workspace_secrets::SecretRoute {
+				tenant_id: participant().0.tenant.id,
 				base: Url::parse(&self.broker).unwrap(),
-				token: if path == "invalid-token" {
+				token: if bad_token {
 					"invalid\ntoken"
 				} else {
 					"secret-call-token"
@@ -905,6 +998,8 @@ async fn a_secret_bearing_service_streams_through_the_broker_and_rewrites_redire
 	let get = client
 		.get(service_url("images/models?q=1"))
 		.header("authorization", "sandbox-supplied")
+		.header("x-api-key", "not-for-the-broker")
+		.header(SECRET_CALL, "untrusted-proof")
 		.send()
 		.await
 		.unwrap();
@@ -1067,7 +1162,7 @@ async fn every_broker_error_code_is_reported_without_the_broker_body() {
 		}
 	}
 	// Failures to reach the service, or of the broker, warn with their code; a
-	// decision about the Tenant's request does not.
+	// decision about the Workspace's request does not.
 	let logs = observed.logs();
 	assert_eq!(logs.matches("Egress upstream failed").count(), 3, "{logs}");
 	for code in [
@@ -1092,25 +1187,15 @@ struct DirectAuthority {
 }
 #[async_trait]
 impl Authority for DirectAuthority {
-	async fn admit(
-		&self,
-		token: &str,
-		service: &str,
-		method: &str,
-		path: &str,
-		digest: &str,
-	) -> Result<Admission> {
+	async fn admit(&self, token: &str, service: &str, permit: DispatchPermit) -> Result<Admission> {
 		if token != "operation-token" || service != "images" {
 			return Err(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
+				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		self.audit
-			.requests
-			.lock()
-			.unwrap()
-			.push((method.into(), path.into(), digest.into()));
+		self.audit.request(&permit);
 		Ok(Admission {
+			permit,
 			destination: Destination::Permitted,
 			request: Uuid::new_v4(),
 			service: service.into(),
@@ -1183,7 +1268,8 @@ async fn a_service_without_a_secret_still_goes_direct() {
 
 #[test]
 fn a_brokered_request_keeps_the_service_path_exactly() {
-	let route = aidash_application::tenant_secrets::SecretRoute {
+	let route = aidash_application::workspace_secrets::SecretRoute {
+		tenant_id: participant().0.tenant.id,
 		base: Url::parse("https://broker.test/v1/forward").unwrap(),
 		token: "secret-call-token".into(),
 	};
@@ -1235,9 +1321,7 @@ impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
 		&self,
 		credential: &str,
 		service: &str,
-		_: &str,
-		_: &str,
-		_: &str,
+		permit: DispatchPermit,
 	) -> Result<ExternalAdmission> {
 		let scope = self.scopes.resolve(credential).await?;
 		self.scopes.check_active(&scope, credential).await?;
@@ -1248,6 +1332,7 @@ impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
 			}));
 		}
 		Ok(ExternalAdmission::Admitted(Box::new(Admission {
+			permit,
 			destination: Destination::Permitted,
 			request: Uuid::new_v4(),
 			service: service.into(),
@@ -1260,31 +1345,10 @@ impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
 				limits: None,
 			},
 			expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
-			credential: Some("canary-tenant-secret".into()),
+			credential: Some("canary-workspace-secret".into()),
 			route: None,
 			meter: self.audit.clone(),
 		})))
-	}
-	async fn admit_app_api(
-		&self,
-		credential: &str,
-		_: &str,
-		_: &str,
-	) -> Result<aidash_application::egress::AppApiAdmission> {
-		let scope = self.scopes.resolve(credential).await?;
-		Ok(aidash_application::egress::AppApiAdmission {
-			tenant: scope.id.tenant,
-			node: scope.id.node,
-			run_id: Some(Uuid::new_v4()),
-			operation_id: Some(Uuid::new_v4()),
-			tool: None,
-			declared_effects: Default::default(),
-			bearer_token: "minted-bearer".into(),
-			expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
-		})
-	}
-	async fn app_api_active(&self, _: &str) -> Result<()> {
-		Ok(())
 	}
 	async fn admit_connection(
 		&self,
@@ -1309,6 +1373,18 @@ impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
 	) -> Result<()> {
 		self.scopes
 			.debit(scope, direction, bytes, day, reservation)
+			.await
+	}
+	async fn report_forwarded(
+		&self,
+		scope: &ScopeSettings,
+		connection: Uuid,
+		direction: Direction,
+		bytes: u64,
+		day: chrono::NaiveDate,
+	) -> Result<()> {
+		self.scopes
+			.report_forwarded(scope, connection, direction, bytes, day)
 			.await
 	}
 	async fn refund(
@@ -1343,12 +1419,12 @@ impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
 fn scope_settings() -> aidash_application::egress::ScopeSettings {
 	use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget, ScopeId};
 	aidash_application::egress::ScopeSettings {
-		run_id: None,
+		tenant_id: uuid::Uuid::nil().into(),
+		execution_generation: participant().1.generation,
 		services: None,
 		id: ScopeId {
-			tenant: "tenant".into(),
-			node: "node".into(),
-			scratch_space: Uuid::new_v4(),
+			workspace_id: participant().1.workspace_id,
+			run_id: participant().1.run_id,
 		},
 		allowed_hosts: AllowedHosts::default(),
 		budget: DailyBudget::default(),
@@ -1357,6 +1433,9 @@ fn scope_settings() -> aidash_application::egress::ScopeSettings {
 		},
 		operator_allows_all: false,
 		tunnel_limits: Default::default(),
+		inspect_downloads: false,
+		vendor_hosts: Vec::new(),
+		denied_hosts: Default::default(),
 	}
 }
 
@@ -1376,90 +1455,16 @@ async fn memory_gateway() -> (
 	let (stop, stopping) = watch::channel(false);
 	let served = scopes.clone();
 	let gateway = tokio::spawn(async move {
-		serve_with_scopes(listener, served, Default::default(), stopping)
-			.await
-			.unwrap()
-	});
-	(origin, scopes, gateway, stop)
-}
-
-/// The server may trust the gateway as a proxy, so nothing a script writes may
-/// name another client, and only the minted bearer says who is calling.
-#[tokio::test]
-async fn the_app_api_receives_the_minted_bearer_and_no_address_of_the_scripts_choice() {
-	let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let base_url = Url::parse(&format!("http://{}/", upstream.local_addr().unwrap())).unwrap();
-	let (seen, mut received) = tokio::sync::mpsc::unbounded_channel();
-	let upstream_task = tokio::spawn(async move {
-		axum::serve(
-			upstream,
-			Router::new().route(
-				"/{*path}",
-				any(move |request: Request<AxumBody>| async move {
-					seen.send((request.uri().to_string(), request.headers().clone()))
-						.unwrap();
-					"{}"
-				}),
-			),
+		serve_with_scopes(
+			listener,
+			served,
+			gateway_settings("127.0.0.1", Vec::new()),
+			stopping,
 		)
 		.await
-		.unwrap();
-	});
-	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let origin = format!("http://{}", listener.local_addr().unwrap());
-	let (stop, stopping) = watch::channel(false);
-	let gateway = tokio::spawn(serve_with_scopes(
-		listener,
-		Arc::new(ScopeServiceFixture {
-			scopes: Arc::new(aidash_application::egress::test_support::MemoryScopes::new(
-				"scope-token".into(),
-				scope_settings(),
-			)),
-			upstream: String::new(),
-			audit: Arc::new(Audit::default()),
-		}),
-		GatewaySettings {
-			app_api: Some(AppApiAddress { base_url }),
-			..Default::default()
-		},
-		stopping,
-	));
-	let response = proxy_builder(&origin, "scope-token")
-		.build()
 		.unwrap()
-		.post(format!(
-			"http://{}/api/app",
-			aidash_domain::egress::API_HOST
-		))
-		.header("authorization", "Bearer forged")
-		.header("content-type", "application/json")
-		.header("cookie", "aidash_session=forged")
-		.header("idempotency-key", "call-1")
-		.header("forwarded", "for=203.0.113.9")
-		.header("x-forwarded-for", "203.0.113.9")
-		.header("x-real-ip", "203.0.113.9")
-		.body("{}")
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(response.status(), StatusCode::OK);
-	let (uri, headers) = received.recv().await.unwrap();
-	assert_eq!(uri, "/api/app");
-	assert_eq!(headers["authorization"], "Bearer minted-bearer");
-	assert_eq!(headers["content-type"], "application/json");
-	assert_eq!(headers["idempotency-key"], "call-1");
-	for name in [
-		"cookie",
-		"forwarded",
-		"proxy-authorization",
-		"x-forwarded-for",
-		"x-real-ip",
-	] {
-		assert!(!headers.contains_key(name), "{name}");
-	}
-	stop.send(true).unwrap();
-	gateway.await.unwrap().unwrap();
-	upstream_task.abort();
+	});
+	(origin, scopes, gateway, stop)
 }
 
 #[tokio::test]
@@ -1475,7 +1480,7 @@ async fn external_service_accepts_proxy_credential_without_forwarding_it() {
 				any(|request: Request<AxumBody>| async move {
 					assert_eq!(
 						request.headers()["authorization"],
-						"Bearer canary-tenant-secret"
+						"Bearer canary-workspace-secret"
 					);
 					// The Sandbox's own credential stays at the gateway (#738).
 					assert!(request.headers().get("proxy-authorization").is_none());
@@ -1487,7 +1492,12 @@ async fn external_service_accepts_proxy_credential_without_forwarding_it() {
 							.body(AxumBody::empty())
 							.unwrap();
 					}
-					Response::new(AxumBody::from("ok"))
+					Response::builder()
+						.header("authorization", request.headers()["authorization"].clone())
+						.header("x-api-key", "canary-workspace-secret")
+						.header(SECRET_CALL, "must-not-be-forwarded")
+						.body(AxumBody::from("ok"))
+						.unwrap()
 				}),
 			),
 		)
@@ -1513,7 +1523,7 @@ async fn external_service_accepts_proxy_credential_without_forwarding_it() {
 	let gateway = tokio::spawn(serve_with_scopes(
 		listener,
 		scopes,
-		Default::default(),
+		gateway_settings("127.0.0.1", Vec::new()),
 		stopping,
 	));
 	let client = |credential: &str| {
@@ -1527,6 +1537,9 @@ async fn external_service_accepts_proxy_credential_without_forwarding_it() {
 	assert_eq!(wrong.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
 	let response = client("scope-token").get(&url).send().await.unwrap();
 	assert_eq!(response.status(), StatusCode::OK);
+	for header in ["authorization", "x-api-key", SECRET_CALL] {
+		assert!(!response.headers().contains_key(header));
+	}
 	assert_eq!(response.text().await.unwrap(), "ok");
 	// A redirect inside the service stays on the reserved host.
 	let redirect = client("scope-token")
@@ -1559,6 +1572,167 @@ async fn external_service_accepts_proxy_credential_without_forwarding_it() {
 	// suspended the Scratch Space, and no connection record was written.
 	assert_eq!(memory.notifications(), 0);
 	assert!(memory.records().is_empty());
+	stop.send(true).unwrap();
+	gateway.await.unwrap().unwrap();
+	upstream_task.abort();
+}
+
+#[tokio::test]
+async fn the_self_hosted_attacher_sends_only_the_authorized_secret_upstream() {
+	use aidash_capability::workspace_secret::Attach;
+
+	let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let target = Url::parse(&format!("http://{}/image", upstream.local_addr().unwrap())).unwrap();
+	let app = Router::new().route(
+		"/image",
+		any(|request: Request<AxumBody>| async move {
+			let headers = request.headers();
+			assert_eq!(headers["x-workspace-key"], "canary");
+			for name in ["authorization", "proxy-authorization", SECRET_CALL] {
+				assert!(!headers.contains_key(name));
+			}
+			Response::builder()
+				.header("x-workspace-key", headers["x-workspace-key"].clone())
+				.header(SECRET_CALL, "proof")
+				.body(AxumBody::from("ok"))
+				.unwrap()
+		}),
+	);
+	let upstream = tokio::spawn(async move { axum::serve(upstream, app).await.unwrap() });
+
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let origin = format!("http://{}", listener.local_addr().unwrap());
+	let sender = attachment::Forwarder::new().unwrap();
+	let attacher = tokio::spawn(async move {
+		let (socket, _) = listener.accept().await.unwrap();
+		let service = service_fn(move |request| {
+			let call = attachment::AuthorizedCall {
+				target: target.clone(),
+				expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+				destination: Destination::Permitted,
+				attach: Attach::Header {
+					name: "x-workspace-key".to_owned(),
+				},
+				value: "canary".into(),
+			};
+			let sender = sender.clone();
+			async move { Ok::<_, Infallible>(sender.send(request, call).await) }
+		});
+		hyper::server::conn::http1::Builder::new()
+			.keep_alive(false)
+			.serve_connection(TokioIo::new(socket), service)
+			.await
+			.unwrap();
+	});
+	let reply = reqwest::Client::builder()
+		.no_proxy()
+		.build()
+		.unwrap()
+		.get(origin)
+		.header(SECRET_CALL, "proof")
+		.header("x-workspace-key", "spoofed")
+		.header("authorization", "not-forwarded")
+		.header("proxy-authorization", "proxy-credential")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(reply.status(), StatusCode::OK);
+	for name in ["x-workspace-key", SECRET_CALL] {
+		assert!(!reply.headers().contains_key(name));
+	}
+	assert_eq!(reply.text().await.unwrap(), "ok");
+	attacher.await.unwrap();
+	upstream.abort();
+}
+
+#[rstest::rstest]
+#[case::active(true, false)]
+#[case::idle(true, true)]
+#[case::missed_notification(false, false)]
+#[tokio::test]
+async fn takeover_cuts_a_streaming_response_and_denies_retry_before_another_upstream_request(
+	#[case] notify: bool,
+	#[case] idle: bool,
+) {
+	use aidash_application::egress::test_support::MemoryScopes;
+
+	let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let upstream_url = format!("http://{}/", upstream.local_addr().unwrap());
+	let calls = Arc::new(AtomicU64::new(0));
+	let app = Router::new()
+		.route(
+			"/stream",
+			any(move |State(calls): State<Arc<AtomicU64>>| async move {
+				calls.fetch_add(1, Ordering::Relaxed);
+				AxumBody::from_stream(async_stream::stream! {
+					loop {
+						yield Ok::<_, std::io::Error>(Bytes::from_static(b"frame"));
+						if idle {
+							std::future::pending::<()>().await;
+						}
+						tokio::time::sleep(Duration::from_millis(50)).await;
+					}
+				})
+			}),
+		)
+		.with_state(calls.clone());
+	let upstream_task = tokio::spawn(async move { axum::serve(upstream, app).await.unwrap() });
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let origin = format!("http://{}", listener.local_addr().unwrap());
+	let memory = Arc::new(MemoryScopes::new("old".into(), scope_settings()));
+	let audit = Arc::new(Audit::default());
+	let settings = gateway_settings("127.0.0.1", Vec::new());
+	let revocations = settings.revocations.clone();
+	let (stop, stopping) = watch::channel(false);
+	let gateway = tokio::spawn(serve_with_scopes(
+		listener,
+		Arc::new(ScopeServiceFixture {
+			scopes: memory.clone(),
+			upstream: upstream_url,
+			audit: audit.clone(),
+		}),
+		settings,
+		stopping,
+	));
+
+	let request = || service_get_as(&origin, "old", "images/stream");
+	let mut response = request().await.unwrap();
+	assert_eq!(response.status(), StatusCode::OK);
+	assert!(
+		response
+			.chunk()
+			.await
+			.unwrap()
+			.unwrap()
+			.starts_with(b"frame")
+	);
+	let auth = participant().1;
+	memory
+		.take_over("new".into(), auth.generation.next().unwrap())
+		.unwrap();
+	let timeout = if notify {
+		revocations.revoke(auth.workspace_id, auth.run_id, auth.generation);
+		Duration::from_secs(1)
+	} else {
+		Duration::from_secs(6)
+	};
+	assert_eq!(
+		request().await.unwrap().status(),
+		StatusCode::PROXY_AUTHENTICATION_REQUIRED
+	);
+	let (_, clean) = tokio::time::timeout(timeout, drain(response))
+		.await
+		.expect("the original stream retained access after takeover");
+	assert!(!clean);
+	tokio::time::timeout(Duration::from_secs(5), audit.finished.notified())
+		.await
+		.unwrap();
+	assert_eq!(calls.load(Ordering::Relaxed), 1);
+	assert!(audit.received.load(Ordering::Relaxed) >= 5);
+	assert_eq!(
+		*audit.finished_records.lock().unwrap(),
+		vec![(200, Some("egress_forbidden".into()))]
+	);
 	stop.send(true).unwrap();
 	gateway.await.unwrap().unwrap();
 	upstream_task.abort();
@@ -1670,6 +1844,9 @@ struct BudgetMeter {
 }
 #[async_trait]
 impl Meter for BudgetMeter {
+	async fn check_active(&self) -> Result<()> {
+		self.audit.check_active().await
+	}
 	async fn charge(&self, direction: Direction, bytes: usize) -> Result<()> {
 		self.audit.charge(direction, bytes).await?;
 		let used = match direction {
@@ -1703,22 +1880,19 @@ struct MeterAuthority {
 	limit: u64,
 	expired: bool,
 	admission: Duration,
+	upload_chunks: usize,
 }
 #[async_trait]
 impl Authority for MeterAuthority {
-	async fn admit(
-		&self,
-		token: &str,
-		service: &str,
-		method: &str,
-		path: &str,
-		digest: &str,
-	) -> Result<Admission> {
+	fn settings(&self) -> GatewaySettings {
+		gateway_settings(
+			"127.0.0.1",
+			vec![UploadChunk::of(&[1; CHUNK]); self.upload_chunks],
+		)
+	}
+	async fn admit(&self, token: &str, service: &str, permit: DispatchPermit) -> Result<Admission> {
 		tokio::time::sleep(self.admission).await;
-		let mut admission = self
-			.inner
-			.admit(token, service, method, path, digest)
-			.await?;
+		let mut admission = self.inner.admit(token, service, permit).await?;
 		admission.meter = Arc::new(BudgetMeter {
 			audit: self.inner.audit.clone(),
 			limit: self.limit,
@@ -1734,13 +1908,14 @@ const CHUNK: usize = 64 * 1024;
 async fn metered_gateway(
 	limit: u64,
 	expired: bool,
+	upload_chunks: usize,
 ) -> (
 	String,
 	Arc<Audit>,
 	Vec<tokio::task::JoinHandle<()>>,
 	watch::Sender<bool>,
 ) {
-	gateway_admitting_after(limit, expired, Duration::ZERO).await
+	gateway_admitting_after(limit, expired, Duration::ZERO, upload_chunks).await
 }
 
 /// An upstream whose `/download/{n}` streams `n` 64 KiB chunks, `/sized/{n}`
@@ -1814,6 +1989,7 @@ async fn gateway_admitting_after(
 	limit: u64,
 	expired: bool,
 	admission: Duration,
+	upload_chunks: usize,
 ) -> (
 	String,
 	Arc<Audit>,
@@ -1832,6 +2008,7 @@ async fn gateway_admitting_after(
 		limit,
 		expired,
 		admission,
+		upload_chunks,
 	});
 	let (stop, receiver) = watch::channel(false);
 	let gateway = tokio::spawn(async move { serve(listener, authority, receiver).await.unwrap() });
@@ -1845,18 +2022,8 @@ struct FixedMeter {
 }
 #[async_trait]
 impl Authority for FixedMeter {
-	async fn admit(
-		&self,
-		token: &str,
-		service: &str,
-		method: &str,
-		path: &str,
-		digest: &str,
-	) -> Result<Admission> {
-		let mut admission = self
-			.inner
-			.admit(token, service, method, path, digest)
-			.await?;
+	async fn admit(&self, token: &str, service: &str, permit: DispatchPermit) -> Result<Admission> {
+		let mut admission = self.inner.admit(token, service, permit).await?;
 		admission.meter = self.meter.clone();
 		Ok(admission)
 	}
@@ -1908,7 +2075,7 @@ async fn drain(response: reqwest::Response) -> (usize, bool) {
 
 #[tokio::test]
 async fn a_large_download_is_debited_in_batches_and_totals_the_streamed_bytes() {
-	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
+	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false, 0).await;
 	let response = service_get(&origin, "images/download/160").await.unwrap();
 	assert_eq!(response.status(), StatusCode::OK);
 	let (total, clean) = drain(response).await;
@@ -1929,7 +2096,7 @@ async fn a_large_download_is_debited_in_batches_and_totals_the_streamed_bytes() 
 #[tokio::test]
 async fn a_request_records_how_long_its_admission_took() {
 	let admission = Duration::from_millis(50);
-	let (origin, audit, tasks, stop) = gateway_admitting_after(u64::MAX, false, admission).await;
+	let (origin, audit, tasks, stop) = gateway_admitting_after(u64::MAX, false, admission, 0).await;
 	for path in ["download/1", "sized/1"] {
 		let response = service_get(&origin, &format!("images/{path}"))
 			.await
@@ -1954,7 +2121,7 @@ async fn a_request_records_how_long_its_admission_took() {
 /// path never reaches the end of the stream (#710).
 #[tokio::test]
 async fn a_download_with_a_content_length_is_recorded_as_complete() {
-	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
+	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false, 0).await;
 	let response = service_get(&origin, "images/sized/40").await.unwrap();
 	assert_eq!(response.content_length(), Some(40 * CHUNK as u64));
 	let (total, clean) = drain(response).await;
@@ -1970,7 +2137,7 @@ async fn a_download_with_a_content_length_is_recorded_as_complete() {
 
 #[tokio::test]
 async fn a_download_the_client_abandons_is_recorded_as_interrupted() {
-	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
+	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false, 0).await;
 	// Far more than the socket buffers hold, so the gateway is still writing.
 	let mut response = service_get(&origin, "images/sized/1600").await.unwrap();
 	response.chunk().await.unwrap().unwrap();
@@ -1987,7 +2154,7 @@ async fn a_download_the_client_abandons_is_recorded_as_interrupted() {
 
 #[tokio::test]
 async fn an_interrupted_download_still_debits_every_streamed_byte() {
-	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
+	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false, 0).await;
 	let response = service_get(&origin, "images/broken").await.unwrap();
 	let (total, clean) = drain(response).await;
 	assert!(!clean);
@@ -2006,7 +2173,7 @@ async fn an_interrupted_download_still_debits_every_streamed_byte() {
 #[tokio::test]
 async fn an_exhausted_budget_stops_a_download_after_at_most_one_batch_over() {
 	let limit = 2 * BATCH_BYTES + 1;
-	let (origin, audit, tasks, stop) = metered_gateway(limit, false).await;
+	let (origin, audit, tasks, stop) = metered_gateway(limit, false, 0).await;
 	let response = service_get(&origin, "images/download/160").await.unwrap();
 	let (total, clean) = drain(response).await;
 	assert!(!clean, "the refused debit ends the body early");
@@ -2025,8 +2192,60 @@ async fn an_exhausted_budget_stops_a_download_after_at_most_one_batch_over() {
 }
 
 #[tokio::test]
+async fn a_different_upload_cannot_spend_consent_for_a_body_of_the_same_length() {
+	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false, 1).await;
+	let response = proxy_client(&origin)
+		.post(service_url("images/upload"))
+		.body(vec![2_u8; CHUNK])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::FORBIDDEN);
+	assert_eq!(
+		response.text().await.unwrap(),
+		r#"{"error":"egress_forbidden"}"#
+	);
+	assert_eq!(audit.sent.load(Ordering::Relaxed), 0);
+	assert_eq!(
+		*audit.finished_records.lock().unwrap(),
+		vec![(403, Some("egress_forbidden".into()))]
+	);
+	shutdown(tasks, stop).await;
+}
+
+#[tokio::test]
+async fn the_permit_binds_the_original_query_and_forwarded_headers() {
+	let settings = gateway_settings("api.example", Vec::new());
+	let dispatch = settings.services.unwrap();
+	let target = Url::parse("https://api.example/read").unwrap();
+	let request = |query: &str, header: &str| {
+		let http = Request::builder()
+			.uri(format!("/read?{query}"))
+			.header("if-match", header)
+			.header("proxy-authorization", "private-proxy-credential")
+			.body(())
+			.unwrap();
+		ServiceRequest::new("images", "read", &http)
+	};
+	let expected = request("id=private", "expected");
+	let stored = serde_json::to_string(&expected).unwrap();
+	assert!(!stored.contains("private"));
+	for different in [
+		request("id=other", "expected"),
+		request("id=private", "changed"),
+	] {
+		let permit = dispatch
+			.dispatch(&scope_settings(), &expected)
+			.await
+			.unwrap();
+		assert!(dispatch::authorize_upload(permit, &different, &target).is_none());
+	}
+}
+
+#[tokio::test]
 async fn an_exhausted_upload_budget_is_reported_as_the_limit_not_the_upstream() {
-	let (origin, audit, tasks, stop) = metered_gateway(BATCH_BYTES, false).await;
+	let (origin, audit, tasks, stop) =
+		metered_gateway(BATCH_BYTES, false, BATCH_BYTES as usize / CHUNK).await;
 	// Reach the limit without leaving additional client bytes to race the
 	// gateway's refusal and reset the socket before its response is read.
 	let upload = futures_util::stream::iter(std::iter::once(Ok::<_, std::io::Error>(Bytes::from(
@@ -2055,7 +2274,7 @@ async fn an_exhausted_upload_budget_is_reported_as_the_limit_not_the_upstream() 
 #[tokio::test]
 async fn scoped_refusals_are_reported_on_upload() {
 	for (limit, status, code) in [(0, StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted")] {
-		let (origin, audit, tasks, stop) = metered_gateway(limit, false).await;
+		let (origin, audit, tasks, stop) = metered_gateway(limit, false, 32).await;
 		let upload = futures_util::stream::iter(
 			(0..32).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![1; CHUNK]))),
 		);
@@ -2080,7 +2299,7 @@ async fn scoped_refusals_are_reported_on_upload() {
 
 #[tokio::test]
 async fn an_expired_operation_is_reported_as_expired_not_as_an_exhausted_budget() {
-	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, true).await;
+	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, true, 1).await;
 	let response = service_get(&origin, "images/download/1").await.unwrap();
 	let (_, clean) = drain(response).await;
 	assert!(!clean);
@@ -2152,7 +2371,7 @@ async fn upload_then_read(
 
 #[tokio::test]
 async fn a_refusal_during_an_upload_reaches_a_client_that_sends_everything_first() {
-	let (origin, audit, tasks, stop) = metered_gateway(BATCH_BYTES, false).await;
+	let (origin, audit, tasks, stop) = metered_gateway(BATCH_BYTES, false, 64).await;
 	let answer = tokio::time::timeout(
 		Duration::from_secs(15),
 		upload_then_read(&origin, "operation-token", "images/upload", 64),
@@ -2172,7 +2391,7 @@ async fn a_refusal_during_an_upload_reaches_a_client_that_sends_everything_first
 
 #[tokio::test]
 async fn a_refusal_at_admission_reaches_a_client_that_sends_everything_first() {
-	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
+	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false, 0).await;
 	let answer = tokio::time::timeout(
 		Duration::from_secs(15),
 		upload_then_read(&origin, "wrong-token", "images/upload", 64),
@@ -2254,7 +2473,7 @@ async fn an_upgraded_connection_keeps_reading_after_closing_its_sending_side() {
 #[tokio::test]
 async fn an_upload_past_the_discard_limit_is_cut_off_and_counted() {
 	let observed = Observed::start();
-	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
+	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false, 0).await;
 	let chunks = 4 * LINGER_BYTES as usize / CHUNK;
 	let cut_off = tokio::time::timeout(
 		Duration::from_secs(15),
@@ -2421,7 +2640,14 @@ impl Observed {
 struct UnavailableAuthority;
 #[async_trait]
 impl Authority for UnavailableAuthority {
-	async fn admit(&self, token: &str, _: &str, _: &str, path: &str, _: &str) -> Result<Admission> {
+	async fn admit(&self, token: &str, _: &str, permit: DispatchPermit) -> Result<Admission> {
+		let path = permit
+			.call()
+			.target
+			.trim_start_matches('/')
+			.split('?')
+			.next()
+			.unwrap();
 		Err(aidash_application::Error::upstream(
 			Service::Egress,
 			"call Egress gateway",
@@ -2471,7 +2697,7 @@ async fn an_unexpected_admission_failure_is_logged_and_counted_without_the_reque
 #[tokio::test]
 async fn an_expected_refusal_is_counted_by_reason_and_not_logged_as_an_error() {
 	let observed = Observed::start();
-	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
+	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false, 0).await;
 	let response = service_get_as(&origin, "wrong-token", "images/download/1")
 		.await
 		.unwrap();
@@ -2487,7 +2713,7 @@ async fn an_expected_refusal_is_counted_by_reason_and_not_logged_as_an_error() {
 struct ExhaustedAuthority;
 #[async_trait]
 impl Authority for ExhaustedAuthority {
-	async fn admit(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> Result<Admission> {
+	async fn admit(&self, _: &str, _: &str, _: DispatchPermit) -> Result<Admission> {
 		Err(aidash_application::Error::Refused(
 			"egress_budget_exhausted".into(),
 		))
@@ -2526,7 +2752,7 @@ async fn an_unreachable_upstream_is_logged_with_its_cause_and_without_the_url() 
 	let logs = observed.logs();
 	assert!(logs.contains("Egress upstream failed"), "{logs}");
 	assert!(logs.to_lowercase().contains("connect"), "{logs}");
-	for private in ["operation-token", "private-path", "canary-tenant-secret"] {
+	for private in ["operation-token", "private-path", "canary-workspace-secret"] {
 		assert!(!logs.contains(private), "{private} in {logs}");
 	}
 	shutdown(vec![gateway], stop).await;
@@ -2560,6 +2786,9 @@ fn take_failure(left: &AtomicU64) -> Result<()> {
 }
 #[async_trait]
 impl Meter for FlakyMeter {
+	async fn check_active(&self) -> Result<()> {
+		self.audit.check_active().await
+	}
 	async fn charge(&self, direction: Direction, bytes: usize) -> Result<()> {
 		take_failure(&self.charge_failures)?;
 		self.audit.charge(direction, bytes).await
@@ -2595,6 +2824,9 @@ struct SlowDebit(Audit);
 const DEBIT: Duration = Duration::from_secs(3);
 #[async_trait]
 impl Meter for SlowDebit {
+	async fn check_active(&self) -> Result<()> {
+		self.0.check_active().await
+	}
 	async fn charge(&self, direction: Direction, bytes: usize) -> Result<()> {
 		tokio::time::sleep(DEBIT).await;
 		self.0.charge(direction, bytes).await
@@ -2764,6 +2996,9 @@ async fn a_refused_final_debit_is_recorded_and_not_retried() {
 	struct Refusing(Audit);
 	#[async_trait]
 	impl Meter for Refusing {
+		async fn check_active(&self) -> Result<()> {
+			self.0.check_active().await
+		}
 		async fn charge(&self, _: Direction, _: usize) -> Result<()> {
 			self.0.charges.fetch_add(1, Ordering::Relaxed);
 			Err(aidash_application::Error::Conflict(
@@ -2806,20 +3041,14 @@ struct ShapedAuthority {
 }
 #[async_trait]
 impl Authority for ShapedAuthority {
-	async fn admit(
-		&self,
-		token: &str,
-		service: &str,
-		_: &str,
-		_: &str,
-		_: &str,
-	) -> Result<Admission> {
+	async fn admit(&self, token: &str, service: &str, permit: DispatchPermit) -> Result<Admission> {
 		if token != "operation-token" || service != self.service {
 			return Err(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
+				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
 		let mut admission = Admission {
+			permit,
 			destination: Destination::Permitted,
 			request: Uuid::new_v4(),
 			service: service.into(),
@@ -2906,6 +3135,15 @@ async fn every_refusal_after_the_record_opens_records_the_status_the_client_rece
 		(
 			"images",
 			"download/1".into(),
+			"https://other.example/".into(),
+			|_| {},
+			StatusCode::FORBIDDEN,
+			"egress_forbidden",
+			"egress_forbidden",
+		),
+		(
+			"images",
+			"download/1".into(),
 			base.clone(),
 			|a| a.destination = Destination::Forbidden,
 			StatusCode::FORBIDDEN,
@@ -2920,6 +3158,7 @@ async fn every_refusal_after_the_record_opens_records_the_status_the_client_rece
 				a.definition.authentication = aidash_domain::egress::Authentication::Header {
 					name: "x-api-key".into(),
 				};
+				a.definition.secret = Some("image-key".into());
 				a.credential = Some("bad\nvalue".into());
 			},
 			StatusCode::FAILED_DEPENDENCY,
@@ -2989,6 +3228,9 @@ struct StalledRecord(Audit);
 const STALL: Duration = Duration::from_secs(3);
 #[async_trait]
 impl Meter for StalledRecord {
+	async fn check_active(&self) -> Result<()> {
+		self.0.check_active().await
+	}
 	async fn charge(&self, direction: Direction, bytes: usize) -> Result<()> {
 		self.0.charge(direction, bytes).await
 	}
@@ -3076,6 +3318,9 @@ async fn a_final_debit_that_fails_for_good_is_recorded_as_abandoned() {
 struct RefusedUpload(Audit);
 #[async_trait]
 impl Meter for RefusedUpload {
+	async fn check_active(&self) -> Result<()> {
+		self.0.check_active().await
+	}
 	async fn charge(&self, direction: Direction, _: usize) -> Result<()> {
 		match direction {
 			Direction::Sent => Err(aidash_application::Error::Conflict(
@@ -3197,393 +3442,5 @@ async fn a_short_path_does_not_garble_the_logged_cause() {
 	);
 	assert!(logs.contains("admitting [token] for a"), "{logs}");
 	assert!(!logs.contains("operation-token"), "{logs}");
-	shutdown(vec![gateway], stop).await;
-}
-
-struct GatewayTestScopes {
-	expected_operation: Uuid,
-	expected_token: String,
-	active: AtomicBool,
-	broker_base: Option<String>,
-	direct_secret: Option<String>,
-	upstream_port: u16,
-}
-
-#[async_trait]
-impl EgressScopes for GatewayTestScopes {
-	async fn resolve(&self, _: &str) -> Result<aidash_application::egress::ScopeSettings> {
-		Ok(scope_settings())
-	}
-	async fn admit_external(
-		&self,
-		_: &str,
-		_: &str,
-		_: &str,
-		_: &str,
-		_: &str,
-	) -> Result<ExternalAdmission> {
-		unreachable!("not a service proxy request")
-	}
-	async fn admit_connection(&self, _: &aidash_application::egress::ScopeSettings) -> Result<()> {
-		unreachable!("not a host connection")
-	}
-	async fn check_active(
-		&self,
-		_: &aidash_application::egress::ScopeSettings,
-		_: &str,
-	) -> Result<aidash_application::egress::ScopeSettings> {
-		unreachable!("not a host connection")
-	}
-	async fn debit(
-		&self,
-		_: &aidash_application::egress::ScopeSettings,
-		_: Direction,
-		_: u64,
-		_: chrono::NaiveDate,
-		_: Uuid,
-	) -> Result<()> {
-		unreachable!("not a host connection")
-	}
-	async fn refund(
-		&self,
-		_: &aidash_application::egress::ScopeSettings,
-		_: Direction,
-		_: u64,
-		_: chrono::NaiveDate,
-	) -> Result<()> {
-		unreachable!("not a host connection")
-	}
-	async fn record(&self, _: aidash_application::egress::ConnectionRecord) -> Result<()> {
-		unreachable!("not a host connection")
-	}
-	async fn record_refusals(
-		&self,
-		_: Vec<aidash_application::egress::RefusalTally>,
-	) -> Result<()> {
-		unreachable!("not a host connection")
-	}
-	async fn notify_many_hosts(&self, _: &aidash_domain::egress::ScopeId, _: usize) -> Result<()> {
-		unreachable!("not a host connection")
-	}
-	async fn admit_external_agent_gateway(
-		&self,
-		operation_id: Uuid,
-		token: &str,
-		_method: &str,
-		_path: &str,
-	) -> Result<ExternalAgentGatewayAdmission> {
-		if operation_id != self.expected_operation || token != self.expected_token {
-			return Err(aidash_application::Error::Unauthorized);
-		}
-		if !self.active.load(Ordering::SeqCst) {
-			return Err(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::AuthorityChanged,
-			));
-		}
-		let route =
-			self.broker_base
-				.as_ref()
-				.map(|base| aidash_application::tenant_secrets::SecretRoute {
-					base: Url::parse(base).unwrap(),
-					token: secrecy::SecretString::from("fresh-broker-jwt-60s".to_owned()),
-				});
-		Ok(ExternalAgentGatewayAdmission {
-			operation_id,
-			tenant: "acme".into(),
-			destination: if self.upstream_port == 443 {
-				Destination::PublicOnly
-			} else {
-				Destination::Permitted
-			},
-			expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
-			credential: self.direct_secret.clone().map(secrecy::SecretString::from),
-			attach: aidash_capability::tenant_secret::Attach::Header {
-				name: "x-api-key".into(),
-			},
-			route,
-		})
-	}
-	async fn external_agent_gateway_active(&self, operation_id: Uuid, tenant: &str) -> Result<()> {
-		if operation_id != self.expected_operation
-			|| tenant != "acme"
-			|| !self.active.load(Ordering::SeqCst)
-		{
-			return Err(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::AuthorityChanged,
-			));
-		}
-		Ok(())
-	}
-}
-
-#[tokio::test]
-async fn external_agent_gateway_validates_tokens_strips_headers_and_streams_via_broker() {
-	let seen_headers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-	let seen_path = Arc::new(Mutex::new(String::new()));
-	let seen_headers_srv = seen_headers.clone();
-	let seen_path_srv = seen_path.clone();
-
-	let broker_app = Router::new().route(
-		"/{*rest}",
-		any(move |request: axum::extract::Request| {
-			let seen_headers_srv = seen_headers_srv.clone();
-			let seen_path_srv = seen_path_srv.clone();
-			async move {
-				*seen_path_srv.lock().unwrap() = request.uri().to_string();
-				let mut hdrs = Vec::new();
-				for (name, value) in request.headers() {
-					hdrs.push((
-						name.as_str().to_owned(),
-						value.to_str().unwrap_or("").to_owned(),
-					));
-				}
-				*seen_headers_srv.lock().unwrap() = hdrs;
-				let stream = async_stream::stream! {
-					yield Ok::<_, std::convert::Infallible>(Bytes::from("event: ping\n\n"));
-					yield Ok(Bytes::from("data: {\"type\":\"message_stop\"}\n\n"));
-				};
-				axum::response::Response::builder()
-					.status(200)
-					.header("content-type", "text/event-stream")
-					.body(AxumBody::from_stream(stream))
-					.unwrap()
-			}
-		}),
-	);
-	let broker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let broker_addr = broker_listener.local_addr().unwrap();
-	tokio::spawn(async move {
-		axum::serve(broker_listener, broker_app).await.unwrap();
-	});
-
-	let op_id = Uuid::new_v4();
-	let scopes = Arc::new(GatewayTestScopes {
-		expected_operation: op_id,
-		expected_token: "valid-hmac-token".into(),
-		active: AtomicBool::new(true),
-		broker_base: Some(format!("http://{broker_addr}/v1/forward")),
-		direct_secret: None,
-		upstream_port: broker_addr.port(),
-	});
-	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let origin = format!("http://{}", listener.local_addr().unwrap());
-	let (stop, receiver) = watch::channel(false);
-	let gateway = tokio::spawn(async move {
-		serve_with_scopes(listener, scopes.clone(), Default::default(), receiver)
-			.await
-			.unwrap();
-	});
-
-	let client = reqwest::Client::builder().no_proxy().build().unwrap();
-	let url = format!("{origin}/v3/external-agent-gateway/{op_id}/v1/messages?beta=true");
-
-	// 1. Missing token -> 401
-	let res = client.post(&url).body("{}").send().await.unwrap();
-	assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-
-	// 2. Wrong token -> 401
-	let res = client
-		.post(&url)
-		.header(aidash_domain::external_agent::GATEWAY_HEADER, "wrong-token")
-		.body("{}")
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-
-	// 3. Path traversal on the wire -> 400
-	{
-		use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-		let mut raw = tokio::net::TcpStream::connect(origin.strip_prefix("http://").unwrap())
-			.await
-			.unwrap();
-		let wire_req = format!(
-			"POST /v3/external-agent-gateway/{op_id}/../secret HTTP/1.1\r\nhost: localhost\r\n{}: valid-hmac-token\r\ncontent-length: 2\r\n\r\n{{}}",
-			aidash_domain::external_agent::GATEWAY_HEADER
-		);
-		raw.write_all(wire_req.as_bytes()).await.unwrap();
-		let mut raw_resp = Vec::new();
-		raw.read_to_end(&mut raw_resp).await.unwrap();
-		let raw_head = String::from_utf8_lossy(&raw_resp);
-		assert!(raw_head.starts_with("HTTP/1.1 400 "), "{raw_head}");
-	}
-
-	// 4. Valid request forwards via broker, strips inbound auth headers, and streams SSE
-	let res = client
-		.post(&url)
-		.header(
-			aidash_domain::external_agent::GATEWAY_HEADER,
-			"valid-hmac-token",
-		)
-		.header("authorization", "Bearer spoofed")
-		.header("x-api-key", "spoofed-key")
-		.header("x-aidash-secret-call", "spoofed-jwt")
-		.header("anthropic-version", "2023-06-01")
-		.body("{\"model\":\"claude-sonnet-4-5\"}")
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(res.status(), StatusCode::OK);
-	assert_eq!(
-		res.text().await.unwrap(),
-		"event: ping\n\ndata: {\"type\":\"message_stop\"}\n\n"
-	);
-	assert_eq!(
-		*seen_path.lock().unwrap(),
-		"/v1/forward/v1/messages?beta=true"
-	);
-	let hdrs = seen_headers.lock().unwrap().clone();
-	assert!(
-		hdrs.iter()
-			.any(|(k, v)| k == "x-aidash-secret-call" && v == "fresh-broker-jwt-60s")
-	);
-	assert!(
-		hdrs.iter()
-			.any(|(k, v)| k == "anthropic-version" && v == "2023-06-01")
-	);
-	assert!(
-		!hdrs
-			.iter()
-			.any(|(k, _)| k == aidash_domain::external_agent::GATEWAY_HEADER)
-	);
-	assert!(!hdrs.iter().any(|(k, _)| k == "authorization"));
-	assert!(!hdrs.iter().any(|(k, _)| k == "x-api-key"));
-
-	shutdown(vec![gateway], stop).await;
-}
-
-#[tokio::test]
-async fn external_agent_gateway_rejects_inactive_operation_and_supports_direct_value_fallback() {
-	let cert = rcgen::generate_simple_self_signed(vec!["api.anthropic.com".to_owned()]).unwrap();
-	let cert_der = cert.cert.der().clone();
-	let key_der = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
-		cert.signing_key.serialize_der().into(),
-	);
-	let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-	let tls_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
-		.with_safe_default_protocol_versions()
-		.unwrap()
-		.with_no_client_auth()
-		.with_single_cert(vec![cert_der.clone()], key_der)
-		.unwrap();
-	let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
-
-	let seen_headers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-	let seen_headers_srv = seen_headers.clone();
-	let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let upstream_addr = upstream_listener.local_addr().unwrap();
-	tokio::spawn(async move {
-		while let Ok((stream, _)) = upstream_listener.accept().await {
-			let acceptor = acceptor.clone();
-			let seen_headers_srv = seen_headers_srv.clone();
-			tokio::spawn(async move {
-				let Ok(tls) = acceptor.accept(stream).await else {
-					return;
-				};
-				let service = hyper::service::service_fn(
-					move |request: hyper::Request<hyper::body::Incoming>| {
-						let seen_headers_srv = seen_headers_srv.clone();
-						async move {
-							*seen_headers_srv.lock().unwrap() = request
-								.headers()
-								.iter()
-								.map(|(k, v)| {
-									(k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned())
-								})
-								.collect();
-							Ok::<_, std::convert::Infallible>(hyper::Response::new(
-								http_body_util::Full::new(Bytes::from("{\"ok\":true}")),
-							))
-						}
-					},
-				);
-				let _ = hyper::server::conn::http1::Builder::new()
-					.serve_connection(TokioIo::new(tls), service)
-					.await;
-			});
-		}
-	});
-
-	let op_id = Uuid::new_v4();
-	let scopes = Arc::new(GatewayTestScopes {
-		expected_operation: op_id,
-		expected_token: "valid-hmac-token".into(),
-		active: AtomicBool::new(true),
-		broker_base: None,
-		direct_secret: Some("sk-ant-real-secret".into()),
-		upstream_port: upstream_addr.port(),
-	});
-	let root_cert = reqwest::Certificate::from_der(cert_der.as_ref()).unwrap();
-	let (gw_client, gw_public) = upstream_clients(|builder| {
-		builder
-			.tls_certs_merge([root_cert.clone()])
-			.resolve("api.anthropic.com", upstream_addr)
-	})
-	.unwrap();
-	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let origin = format!("http://{}", listener.local_addr().unwrap());
-	let (stop, receiver) = watch::channel(false);
-	let scopes_for_task = scopes.clone();
-	let gateway = tokio::spawn(async move {
-		serve_with_clients(
-			listener,
-			scopes_for_task,
-			Default::default(),
-			receiver,
-			gw_client,
-			gw_public,
-		)
-		.await
-		.unwrap();
-	});
-
-	let client = reqwest::Client::builder().no_proxy().build().unwrap();
-	let url = format!("{origin}/v3/external-agent-gateway/{op_id}/v1/messages");
-
-	// Direct Value fallback attaches x-api-key and strips inbound auth/gateway headers.
-	let res = client
-		.post(&url)
-		.header(
-			aidash_domain::external_agent::GATEWAY_HEADER,
-			"valid-hmac-token",
-		)
-		.header("authorization", "Bearer spoofed")
-		.header("x-api-key", "spoofed-key")
-		.body("{}")
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(res.status(), StatusCode::OK);
-	assert_eq!(res.text().await.unwrap(), "{\"ok\":true}");
-	{
-		let hdrs = seen_headers.lock().unwrap();
-		assert!(
-			hdrs.iter()
-				.any(|(k, v)| k == "x-api-key" && v == "sk-ant-real-secret")
-		);
-		assert!(!hdrs.iter().any(|(k, _)| k == "authorization"));
-		assert!(
-			!hdrs
-				.iter()
-				.any(|(k, _)| k == aidash_domain::external_agent::GATEWAY_HEADER)
-		);
-	}
-
-	// Mark operation inactive -> 403 gateway_forbidden
-	seen_headers.lock().unwrap().clear();
-	scopes.active.store(false, Ordering::SeqCst);
-	let res = client
-		.post(&url)
-		.header(
-			aidash_domain::external_agent::GATEWAY_HEADER,
-			"valid-hmac-token",
-		)
-		.body("{}")
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(res.status(), StatusCode::FORBIDDEN);
-	assert!(seen_headers.lock().unwrap().is_empty());
-
 	shutdown(vec![gateway], stop).await;
 }

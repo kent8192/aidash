@@ -24,13 +24,13 @@ type ImageState = {
  * `<img>`; SVG markup is never inserted into the dashboard's DOM. Every
  * object URL is revoked when the component unmounts or the bytes change.
  */
-export function ImageFilePreview({
+export const ImageFilePreview = ({
   bytes,
   mediaType,
   fileName,
   className,
   onDownload,
-}: ImageFilePreviewProps) {
+}: ImageFilePreviewProps) => {
   const { t } = useI18n();
   const tooLarge = exceedsFilePreviewLimit(bytes);
   const [state, setState] = useState<ImageState | null>(null);
@@ -77,4 +77,4 @@ export function ImageFilePreview({
       />
     </div>
   );
-}
+};

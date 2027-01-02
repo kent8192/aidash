@@ -1,26 +1,26 @@
 //! Document extraction and page images run on the Runner (#1168 decisions 6–8).
 //!
-//! The sandboxed scripts write their result to a file under `/work` and print a
-//! small summary. The server reads the summary from the operation's standard
-//! output, then fetches the file in parts, so neither side holds a whole book's
-//! text. Reference files, Drive indexing and Reference Documents share this.
+//! The sandboxed scripts write their result to a file and print a small summary. The server
+//! reads the summary from the operation's standard output, then fetches the file in parts, so
+//! neither side holds a whole book's text. Everything that reads an uploaded document shares
+//! this: Reference Documents, Workspace files and Artifacts.
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use uuid::Uuid;
 
-/// The file `extract.py` writes its text to; pages are separated by `\f`.
-pub const EXTRACTION_OUTPUT: &str = "extracted.txt";
-/// The file `extract.py` writes a PDF's top-level bookmarks to.
-pub const OUTLINE_OUTPUT: &str = "outline.json";
+mod readability;
+pub use readability::{Readability, ReadabilityCheck, readability, sniffed_media_type};
+
 /// The file `aidash-sandbox-tools render` draws a page image into.
 pub const PAGE_IMAGE_OUTPUT: &str = "page.png";
+
 pub const PDF: &str = "application/pdf";
 pub const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 pub const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 pub const PPTX: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+
 pub fn visual_document(media_type: &str) -> bool {
 	matches!(media_type, PDF | XLSX | DOCX | PPTX)
 }
+
 /// The media type of a page image.
 pub const PAGE_IMAGE_MEDIA_TYPE: &str = "image/png";
 /// The resolution a page image is drawn at (#1168 decision 8).
@@ -39,7 +39,7 @@ pub const BUDGET_MARGIN_SECONDS: u64 = 30;
 /// The bytes the Runner returns per output read.
 pub const OUTPUT_PART_BYTES: u64 = 4 << 20;
 
-/// What one extraction found, as `extract.py` prints it.
+/// What one extraction found, as the parser prints it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
 	pub state: String,
@@ -69,7 +69,7 @@ pub struct Bookmark {
 	pub page: Option<u32>,
 }
 
-/// How much work a document is, as `extract.py --count` prints it: its pages,
+/// How much work a document is, as the parser's count prints it: its pages,
 /// slides or sheets. A document it cannot open settles with `state` instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CountSummary {
@@ -193,7 +193,7 @@ pub struct OutputFile {
 	pub digest: String,
 }
 
-/// The extraction states a Reference file can settle in.
+/// The states an extraction can settle in.
 pub fn state_supported(state: &str) -> bool {
 	matches!(
 		state,
@@ -211,89 +211,6 @@ pub fn state_supported(state: &str) -> bool {
 /// operator action (#1168 decision 6).
 pub fn document_seconds(units: u64) -> u64 {
 	DOCUMENT_START_SECONDS.saturating_add(units.saturating_mul(PAGE_SECONDS))
-}
-
-/// The command that counts a document's pages, slides or sheets, and its time.
-pub fn count_command() -> (String, u64) {
-	(
-		"python -I /opt/aidash/extract.py --count".to_owned(),
-		document_seconds(0),
-	)
-}
-
-/// The command and the operation time for extracting `units` pages, slides or
-/// sheets. The extractor stops `BUDGET_MARGIN_SECONDS` before the operation's
-/// time and names any pages it had no time for.
-pub fn extraction_command(units: u64) -> (String, u64) {
-	let seconds = document_seconds(units);
-	let budget = seconds.saturating_sub(BUDGET_MARGIN_SECONDS).max(1);
-	(
-		format!("python -I /opt/aidash/extract.py {budget}"),
-		seconds,
-	)
-}
-
-/// The command that draws `page`, counted from 1.
-pub fn render_command(target: &PageTarget) -> String {
-	use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-	let command = format!("/opt/aidash/aidash-sandbox-tools render {}", target.page);
-	if target.visual == VisualOptions::default() && !target.text_only {
-		return command;
-	}
-	let options = json!({"visual": target.visual, "text_only": target.text_only});
-	let encoded = URL_SAFE_NO_PAD.encode(options.to_string().as_bytes());
-	format!("{command} {encoded}")
-}
-
-/// The Runner/1 request of a one-file shell operation that writes `output`.
-pub struct OperationRequest<'a> {
-	pub operation: Uuid,
-	pub area: Uuid,
-	pub digest: &'a str,
-	pub code: &'a str,
-	pub seconds: u64,
-	pub file: Uuid,
-	pub size: u64,
-	pub file_digest: &'a str,
-	pub outputs: &'a [&'a str],
-	/// The pages, slides or sheets the operation's time was computed from.
-	pub work_units: u64,
-	/// Remove the operation's record from the Runner once its result was collected.
-	pub release_on_ack: bool,
-}
-
-impl OperationRequest<'_> {
-	pub fn body(&self) -> Value {
-		let mut body = json!({"operation_id":self.operation,"area_id":self.area,"epoch":1,"digest":self.digest,
-			"kind":"shell","code":self.code,"seconds":self.seconds,"outputs":self.outputs,
-			"work_units":self.work_units,
-			"files":[{"file_id":self.file,"path":"original","scope":"references","size":self.size,"digest":self.file_digest}]});
-		if self.release_on_ack {
-			body["release_on_ack"] = json!(true);
-		}
-		body
-	}
-}
-
-/// The summary a terminal operation printed, if it printed one whole.
-pub fn summary<T: serde::de::DeserializeOwned>(observed: &Value) -> Option<T> {
-	use base64::Engine as _;
-	if observed["truncated"] == true {
-		return None;
-	}
-	let bytes = base64::engine::general_purpose::STANDARD
-		.decode(observed["stdout"].as_str()?)
-		.ok()?;
-	serde_json::from_slice(&bytes).ok()
-}
-
-/// The declared output `name` of a terminal operation, if it wrote one.
-pub fn output_file(observed: &Value, name: &str) -> Option<OutputFile> {
-	observed["files"]
-		.as_array()?
-		.iter()
-		.filter_map(|file| serde_json::from_value::<OutputFile>(file.clone()).ok())
-		.find(|file| file.path == name)
 }
 
 #[cfg(test)]

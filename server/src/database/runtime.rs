@@ -1,14 +1,18 @@
-//! The long-running server's PostgreSQL login and pool.
+//! The PostgreSQL logins and pools of a process.
 //!
 //! Migrations run as the role that owns every table. Servers and workers log in
-//! as a separate role that row-level security binds (#223), so they refuse a
-//! login that would bypass it. The migration Job's maintenance steps,
-//! `memory-recovery` and `demo-data`, run under that owner and so open
-//! [`connect_maintenance`], which accepts the owner but nothing else that
-//! bypasses row-level security.
+//! as separate roles that row-level security binds (#223), so they refuse a login
+//! that would bypass it. The migration Job's maintenance steps, such as
+//! `memory-recovery`, run under that owner and so open [`connect_maintenance`],
+//! which accepts the owner but nothing else that bypasses row-level security.
+//!
+//! [`open`] makes every pool. It returns none on a database of another
+//! installation (ADR 0284, [`super::lineage`]) or for a login that
+//! [`refuse_bypass`] refuses, and no connection it hands out has a scope of its
+//! own.
 mod budget;
 
-use super::{fair_share, limits, native::Pool};
+use super::{fair_share, limits, native::Pool, workload::CheckedSessionAuth};
 use crate::{Error, Result};
 use reinhardt::db::backends::DatabaseConnection;
 use reinhardt::db::orm::execution::convert_values;
@@ -16,7 +20,7 @@ use reinhardt::query::{
 	Alias, Expr, ExprTrait, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr, TableRef,
 };
-use sqlx::Executor as _;
+use sqlx::{Executor as _, postgres::PgPoolOptions};
 use std::time::Duration;
 
 /// Each API or worker process constructs one set and clones the pool handles.
@@ -28,20 +32,30 @@ pub(crate) struct ProcessPools {
 }
 
 impl ProcessPools {
-	#[allow(clippy::disallowed_methods)] // Startup reads PostgreSQL catalogs and connection settings.
+	#[allow(clippy::disallowed_methods)] // Startup reads a PostgreSQL connection setting.
 	pub(crate) async fn connect(url: &str) -> Result<Self> {
 		let budget = budget::Budget::from_env()?;
 		let statement_limit = limits::statement_limit()?;
-		let work = open(url, budget.work, statement_limit, Some("work"), true).await?;
-		let connection = work.connection();
-		require_unprivileged(&connection).await?;
+		let open = async |connections, name, fair| {
+			open(
+				url,
+				connections,
+				statement_limit,
+				Some(name),
+				fair,
+				Login::Server,
+			)
+			.await
+		};
+		let work = open(budget.work, "work", true).await?;
 		let (sql, values) = Query::select()
 			.expr_as(
 				Expr::cust("current_setting('max_connections')::integer"),
 				Alias::new("max_connections"),
 			)
 			.build(PostgresQueryBuilder);
-		let max_connections = connection
+		let max_connections = work
+			.connection()
 			.fetch_one(&sql, convert_values(values))
 			.await?
 			.get::<i32>("max_connections")
@@ -54,15 +68,8 @@ impl ProcessPools {
 				"Configured database pools across server and worker replicas exceed PostgreSQL max_connections"
 			);
 		}
-		let control = open(url, budget.control, statement_limit, Some("control"), false).await?;
-		let recovery = open(
-			url,
-			budget.recovery,
-			statement_limit,
-			Some("recovery"),
-			false,
-		)
-		.await?;
+		let control = open(budget.control, "control", false).await?;
+		let recovery = open(budget.recovery, "recovery", false).await?;
 		tracing::info!(
 			control = budget.control,
 			work = budget.work,
@@ -77,41 +84,43 @@ impl ProcessPools {
 	}
 }
 
-#[allow(clippy::disallowed_methods)] // The startup login check reads only PostgreSQL catalogs.
 pub(crate) async fn connect_egress(url: &str) -> Result<Pool> {
 	// The Helm connection budget reserves eight slots per Egress gateway replica.
-	let pool = open(url, 8, limits::statement_limit()?, Some("egress"), false).await?;
-	require_unprivileged(&pool.connection()).await?;
-	Ok(pool)
+	open(
+		url,
+		8,
+		limits::statement_limit()?,
+		Some("egress"),
+		false,
+		Login::Server,
+	)
+	.await
 }
 
-#[allow(clippy::disallowed_methods)] // The startup login check reads only PostgreSQL catalogs.
 pub(crate) async fn connect_preview(url: &str) -> Result<Pool> {
 	// The Helm connection budget reserves eight slots per standalone Preview replica.
-	let pool = open(url, 8, limits::statement_limit()?, Some("preview"), false).await?;
-	require_unprivileged(&pool.connection()).await?;
-	Ok(pool)
+	open(
+		url,
+		8,
+		limits::statement_limit()?,
+		Some("preview"),
+		false,
+		Login::Server,
+	)
+	.await
 }
 
 /// Open the server's pool, refusing a login that row-level security would not bind.
 ///
 /// The pool settings mirror Reinhardt's PostgreSQL defaults. Every connection
-/// is reset when it returns to the pool, so a session-level setting made by
-/// mistake cannot reach the next borrower; derived pools clone these options
-/// and inherit the reset.
-#[allow(clippy::disallowed_methods)] // Verify the login against PostgreSQL catalogs before returning the connection.
+/// is reset when it returns to the pool and starts its next use without a scope,
+/// so a session-level setting made by mistake cannot reach the next borrower;
+/// derived pools clone these options and inherit both.
+#[allow(clippy::disallowed_methods)] // The caller asks for the connection itself.
 pub async fn connect(url: &str, max_connections: u32) -> Result<DatabaseConnection> {
-	let connection = open(
-		url,
-		max_connections,
-		limits::statement_limit()?,
-		None,
-		false,
-	)
-	.await?
-	.connection();
-	require_unprivileged(&connection).await?;
-	Ok(connection)
+	let limit = limits::statement_limit()?;
+	let pool = open(url, max_connections, limit, None, false, Login::Server).await?;
+	Ok(pool.connection())
 }
 
 /// Open the pool of a host command that runs once and ends, such as
@@ -120,33 +129,66 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<DatabaseConnecti
 /// The login check is the server's: a login that row-level security would not
 /// bind is refused. The statement limit is not applied, because a command is not
 /// a request or a worker and may legitimately run a long statement (ADR 0113).
-#[allow(clippy::disallowed_methods)] // Verify the login against PostgreSQL catalogs before returning the connection.
+#[allow(clippy::disallowed_methods)] // The caller asks for the connection itself.
 pub async fn connect_command(url: &str, max_connections: u32) -> Result<DatabaseConnection> {
-	let connection = open(url, max_connections, None, None, false)
-		.await?
-		.connection();
-	require_unprivileged(&connection).await?;
-	Ok(connection)
+	let pool = open(url, max_connections, None, None, false, Login::Server).await?;
+	Ok(pool.connection())
 }
 
 /// Open a pool for a maintenance command that the migration Job runs under the
-/// migration owner (`aidash_owner`), such as `memory-recovery` and `demo-data`.
-/// The owner is accepted
-/// because `FORCE ROW LEVEL SECURITY` binds it like any other login: a
-/// statement that scans a Tenant-owned table fails without a scope (`TS001`),
-/// and every write through [`Pool`](super::native::Pool) opens one. The
-/// command's code issues no DDL. Everything that would bypass the policy is
-/// still refused: a superuser, `BYPASSRLS`, `REPLICATION`, a session that
-/// switched roles, a role that can `SET ROLE` to one of those, and membership
-/// in a role that reaches the server's files or programs.
-#[allow(clippy::disallowed_methods)] // Verify the migration owner using only PostgreSQL catalogs.
+/// migration owner (`aidash_owner`), such as `memory-recovery`. The owner is
+/// accepted because `FORCE ROW LEVEL SECURITY` binds it like any other login: a
+/// statement that scans an owned table fails without a scope (`WS001`),
+/// and every write through [`Pool`] opens one. The command's code issues no DDL.
+/// Everything that would bypass the policy is still refused: a superuser,
+/// `BYPASSRLS`, `REPLICATION`, a session that switched roles, a role that can
+/// `SET ROLE` to one of those, and membership in a role that reaches the server's
+/// files or programs.
+#[allow(clippy::disallowed_methods)] // The caller asks for the connection itself.
 pub async fn connect_maintenance(url: &str, max_connections: u32) -> Result<DatabaseConnection> {
 	// A maintenance command is long by design and has no statement limit.
-	let connection = open(url, max_connections, None, None, false)
-		.await?
-		.connection();
-	refuse_bypass(&connection, Login::Maintenance).await?;
-	Ok(connection)
+	let pool = open(url, max_connections, None, None, false, Login::Maintenance).await?;
+	Ok(pool.connection())
+}
+
+/// The settings that every pool shares.
+///
+/// A connection starts without a scope, and [`run_before_acquire`] takes away the
+/// one that its login's defaults would bring back each time it is borrowed. So a
+/// statement outside a transaction that [entered](super::scope::enter) a scope is
+/// refused, whoever used the connection before (ADR 0284).
+fn pool_options(max_connections: u32, auth: CheckedSessionAuth) -> PgPoolOptions {
+	PgPoolOptions::new()
+		.max_connections(max_connections)
+		.acquire_timeout(fair_share::ACQUIRE_TIMEOUT)
+		.idle_timeout(Some(Duration::from_secs(10)))
+		// `run_before_acquire` always asks the server something, which shows that
+		// the connection is alive as SQLx's own ping would.
+		.test_before_acquire(false)
+		.after_connect(move |connection, _| {
+			let auth = auth.clone();
+			Box::pin(async move {
+				super::workload::check_with_auth(&mut *connection, &auth).await?;
+				super::scope::clear(connection).await
+			})
+		})
+		.before_acquire(|connection, meta| Box::pin(run_before_acquire(connection, meta.age)))
+}
+
+/// Prepare a pooled connection for its next borrower. One that can't be prepared
+/// is closed with `Ok(false)`, for the reason given in [`run_after_release`].
+async fn run_before_acquire(
+	connection: &mut sqlx::PgConnection,
+	age: Duration,
+) -> sqlx::Result<bool> {
+	let prepared = async {
+		super::scope::clear(&mut *connection).await?;
+		super::workload::reusable(connection, age).await
+	};
+	Ok(prepared.await.unwrap_or_else(|error: sqlx::Error| {
+		tracing::info!(%error, "closing a database connection that stopped answering");
+		false
+	}))
 }
 
 async fn run_after_release(
@@ -200,7 +242,12 @@ async fn run_after_release(
 		super::workload::reusable(&mut *connection, age).await
 	})
 	.await
-	.map_err(|_| sqlx::Error::PoolTimedOut)
+	.map_err(|_| {
+		sqlx::Error::Io(std::io::Error::new(
+			std::io::ErrorKind::TimedOut,
+			"database connection reset timed out in after_release",
+		))
+	})
 	.and_then(|result| result);
 	if let Some(identity) = disposal_identity {
 		if matches!(reusable, Ok(true)) {
@@ -256,17 +303,9 @@ pub(super) async fn open_for_test(
 		limits::with_server_keepalive(super::workload::options_with_credentials(url).await?);
 	let session_auth = super::workload::current_session_auth(&options)?;
 	let session_auth_mode = session_auth.mode;
-	let pool = sqlx::postgres::PgPoolOptions::new()
-		.max_connections(max_connections)
+	let pool = pool_options(max_connections, session_auth)
 		.min_connections(0)
-		.acquire_timeout(fair_share::ACQUIRE_TIMEOUT)
-		.idle_timeout(Some(Duration::from_secs(10)))
 		.max_lifetime(Some(max_lifetime))
-		.after_connect(move |c, _| {
-			let auth = session_auth.clone();
-			Box::pin(async move { super::workload::check_with_auth(c, &auth).await })
-		})
-		.before_acquire(|c, meta| Box::pin(super::workload::reusable(c, meta.age)))
 		.after_release(move |connection, meta| {
 			let hook = hook.clone();
 			Box::pin(async move { run_after_release(connection, meta.age, Some(&hook)).await })
@@ -277,12 +316,14 @@ pub(super) async fn open_for_test(
 	Ok(Pool::new(pool, None, false))
 }
 
+#[allow(clippy::disallowed_methods)] // The login check reads only PostgreSQL catalogs.
 async fn open(
 	url: &str,
 	max_connections: u32,
 	statement_limit: Option<Duration>,
 	name: Option<&'static str>,
 	fair: bool,
+	login: Login,
 ) -> Result<Pool> {
 	let base_options = limits::with_statement_limit(
 		limits::with_server_keepalive(super::workload::options(url)?),
@@ -304,17 +345,9 @@ async fn open(
 	};
 	let session_auth = super::workload::current_session_auth(&options)?;
 	let session_auth_mode = session_auth.mode;
-	let pool = sqlx::postgres::PgPoolOptions::new()
-		.max_connections(max_connections)
+	let driver = match pool_options(max_connections, session_auth)
 		.min_connections(1)
-		.acquire_timeout(fair_share::ACQUIRE_TIMEOUT)
-		.idle_timeout(Some(Duration::from_secs(10)))
 		.max_lifetime(Some(Duration::from_secs(55 * 60)))
-		.after_connect(move |c, _| {
-			let auth = session_auth.clone();
-			Box::pin(async move { super::workload::check_with_auth(c, &auth).await })
-		})
-		.before_acquire(|c, meta| Box::pin(super::workload::reusable(c, meta.age)))
 		.after_release(|connection, meta| {
 			Box::pin(async move {
 				run_after_release(
@@ -326,16 +359,23 @@ async fn open(
 				.await
 			})
 		})
-		.connect_with(options)
+		.connect_with(options.clone())
 		.await
-		.map_err(|error| match (name, error) {
-			(Some(name), sqlx::Error::PoolTimedOut) => {
-				Error::from(fair_share::pool_busy(name, max_connections as usize))
-			}
-			(_, error) => Error::from(error),
-		})?;
-	super::workload::spawn_cloud_sql_token_refresher(pool.clone(), base_options, session_auth_mode);
-	Ok(Pool::new(pool, name, fair))
+	{
+		Ok(driver) => driver,
+		Err(error) => return Err(limits::startup_error(&options, error).await),
+	};
+	{
+		let mut connection = match driver.acquire().await {
+			Ok(connection) => connection,
+			Err(error) => return Err(limits::startup_error(&options, error).await),
+		};
+		super::lineage::verify(&mut connection).await?;
+	}
+	let pool = Pool::new(driver.clone(), name, fair);
+	refuse_bypass(&pool.connection(), login).await?;
+	super::workload::spawn_cloud_sql_token_refresher(driver, base_options, session_auth_mode);
+	Ok(pool)
 }
 
 /// Which logins a check accepts.
@@ -365,10 +405,7 @@ fn member_of(owner: &str) -> SimpleExpr {
 /// Functions count as owned objects. Privileges such as `CREATE`, `TRUNCATE`
 /// and `TRIGGER` are checked for every role the login is a member of, because
 /// `SET ROLE` reaches a role whose privileges are not inherited.
-pub async fn require_unprivileged(connection: &DatabaseConnection) -> Result<()> {
-	refuse_bypass(connection, Login::Server).await
-}
-
+/// [`Login::Maintenance`] may own objects, but nothing else on this list.
 async fn refuse_bypass(connection: &DatabaseConnection, login: Login) -> Result<()> {
 	let role = Alias::new("r");
 	let class = Alias::new("c");
@@ -498,7 +535,7 @@ async fn refuse_bypass(connection: &DatabaseConnection, login: Login) -> Result<
 			),
 			Alias::new("creator"),
 		)
-		// TRUNCATE skips row-level security, so it empties every tenant's rows.
+		// TRUNCATE skips row-level security, so it empties every Workspace's rows.
 		// TRIGGER lets the login replace a table's triggers, including the
 		// guards migrations install, with any function it may execute.
 		.expr_as(
@@ -562,3 +599,6 @@ async fn refuse_bypass(connection: &DatabaseConnection, login: Login) -> Result<
 		}
 	)))
 }
+
+#[cfg(test)]
+mod tests;

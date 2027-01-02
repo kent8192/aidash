@@ -1,138 +1,38 @@
+//! What a Run shows its model besides text: images, audio and drawn document pages.
+//!
+//! A selection names exact bytes by version and digest and never holds them. The request that
+//! shows them opens them again under the authority the Run has then.
+use crate::capabilities::{extraction::VisualOptions, operations::FileScope};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod handle;
 pub use handle::{MediaHandle, MediaRendition, MediaSource, encoded_base64_len, valid_sha256_hex};
 
-/// Metadata disclosed with a visible Thread message; attachment bytes are never included.
+/// An input selected for the Run's model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ThreadAttachment {
-	pub id: Uuid,
-	pub filename: String,
-	pub media_type: String,
-	pub size_bytes: i64,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub width: Option<i32>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub height: Option<i32>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub duration_ms: Option<i64>,
-	/// The Image Description its writer gave an image, if any (#622).
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub description: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct AttachmentRecord {
-	pub message_id: Uuid,
-	pub attachment: ThreadAttachment,
-	pub sha256: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct MessageAttachment {
-	pub message_id: Uuid,
-	pub attachment: ThreadAttachment,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Selection {
-	pub file_id: Uuid,
-	pub expected_digest: String,
-}
-
-/// A file reference can additionally name a creator-owned Subnode Area.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ModelFileSelection {
-	pub file_id: Uuid,
-	pub expected_digest: String,
-	/// Saved as `workspace_id` in a Run's `pending` before #1008.
-	#[serde(
-		default,
-		skip_serializing_if = "Option::is_none",
-		alias = "workspace_id"
-	)]
-	pub thread_id: Option<Uuid>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub area_id: Option<Uuid>,
-}
-
-/// An input selected for the Run's model. A file selection keeps its stored shape.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ModelMedia {
-	File(ModelFileSelection),
+	File(FileSelection),
 	ScratchImage(ScratchImageSelection),
-	DriveFile(DriveFileSelection),
-	ThreadAttachment(ThreadAttachmentSelection),
 	PageImage(PageImageSelection),
 }
 
-mod origin;
-pub use origin::*;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct PageImageSelection {
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub visual: Option<crate::capabilities::extraction::VisualOptions>,
-	pub origin: PageImageOrigin,
-	pub page_image: String,
-	pub page: u32,
-	pub source_digest: String,
-}
-
-/// The Agent version a Reference Document belongs to.
+/// A stored file version: an image, or audio.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ReferenceDocumentSource {
-	pub agent_id: String,
-	pub agent_version: String,
-}
-
-/// A Drive image selected by its immutable entry and digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DriveFileSelection {
-	pub drive_entry: Uuid,
+pub struct FileSelection {
+	pub scope: FileScope,
+	pub file_id: Uuid,
+	pub version: i32,
 	pub expected_digest: String,
-}
-
-/// An immutable attachment selected under the Run's current message authority.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ThreadAttachmentSelection {
-	pub attachment_id: Uuid,
-	pub message_id: Uuid,
-	pub expected_digest: String,
-	#[serde(default)]
+	/// Audio converted to WAV, for a route that takes no other format.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub wav: bool,
 }
 
-impl ModelMedia {
-	/// Scratch Space image selection degrades to metadata when the selected model
-	/// cannot accept images. Other selections retain their existing behavior.
-	pub fn same_source(&self, other: &Self) -> bool {
-		match (self, other) {
-			(Self::ThreadAttachment(left), Self::ThreadAttachment(right)) => {
-				left.attachment_id == right.attachment_id
-					&& left.message_id == right.message_id
-					&& left.expected_digest == right.expected_digest
-			}
-			_ => self == other,
-		}
-	}
-
-	pub fn supported_by(&self, modalities: &[String]) -> bool {
-		!matches!(
-			self,
-			Self::ScratchImage(_) | Self::DriveFile(_) | Self::PageImage(_)
-		) || modalities.iter().any(|item| item == "image")
-	}
-}
-
-/// A Scratch Space image verified by digest again when the model call uses it.
+/// An image in the Run's own Scratch Space. Its file can change, so the digest is checked again
+/// when a request uses it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScratchImageSelection {
@@ -140,127 +40,60 @@ pub struct ScratchImageSelection {
 	pub expected_digest: String,
 }
 
-/// Immutable metadata used to select a file for one model request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectedFile {
+/// One page, slide or worksheet range of a document, drawn as an image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PageImageSelection {
+	pub source: DocumentSource,
+	pub source_digest: String,
+	/// Counted from 1.
+	pub page: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub visual: Option<VisualOptions>,
+	/// The digest of the drawn image.
+	pub page_image: String,
+}
+
+/// The file version a page was drawn from, with the path the Run knows it by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentSource {
+	pub scope: FileScope,
 	pub file_id: Uuid,
+	pub version: i32,
 	pub path: String,
-	pub digest: String,
-	pub size: u64,
-	pub media_type: String,
 }
 
-/// The selection with which this Run's own `workspace_read` put Thread
-/// Attachment `attachment` into its inference, if its history still shows one
-/// for `digest`. Only such an attachment may be an image query (#622 decision
-/// 4). A selection refused for lack of headroom was recorded as an error and
-/// does not count; one a compaction removed must be selected again.
-pub fn selected_attachment(
-	history: &[crate::context::HistoryEntry],
-	attachment: Uuid,
-	digest: &str,
-) -> Option<ThreadAttachmentSelection> {
-	history.iter().rev().find_map(|entry| {
-		let crate::context::ContextEvent::Tool { call, result, .. } = &entry.event else {
-			return None;
-		};
-		let result = crate::agent_result::payload(result);
-		if !crate::tool::thread_tools::is(&call.name, "thread_read")
-			|| call.arguments["kind"] != "attachment"
-			|| call.arguments["representation"] != "model_input"
-			|| result["status"] != "completed"
-		{
-			return None;
-		}
-		let selection: ThreadAttachmentSelection =
-			serde_json::from_value(result["selection"].clone()).ok()?;
-		(selection.attachment_id == attachment
-			&& selection.expected_digest == digest
-			&& call.arguments["id"] == attachment.to_string())
-		.then_some(selection)
-	})
+impl std::fmt::Display for DocumentSource {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.path)
+	}
 }
 
-#[cfg(test)]
-mod tests {
-	use super::*;
-	#[test]
-	fn a_page_image_round_trips_as_itself_and_needs_image_modality() {
-		let page = ModelMedia::PageImage(PageImageSelection {
-			visual: None,
-			page_image: "a".repeat(64),
-			page: 12,
-			origin: crate::media::PageImageOrigin::Reference {
-				path: "references/book.pdf".into(),
-			},
-			source_digest: "b".repeat(64),
-		});
-		let stored = serde_json::to_value(&page).unwrap();
-		assert_eq!(serde_json::from_value::<ModelMedia>(stored).unwrap(), page);
-		assert!(!page.supported_by(&["text".into()]));
-		assert!(page.supported_by(&["image".into()]));
-	}
-	#[test]
-	fn scratch_image_needs_image_modality() {
-		let image = ModelMedia::ScratchImage(ScratchImageSelection {
-			scratch_path: "shared/image.png".into(),
-			expected_digest: "digest".into(),
-		});
-		assert!(!image.supported_by(&["text".into()]));
-		assert!(image.supported_by(&["text".into(), "image".into()]));
-	}
-
-	fn tool(
-		arguments: serde_json::Value,
-		result: serde_json::Value,
-	) -> crate::context::HistoryEntry {
-		crate::context::HistoryEntry {
-			seq: 1,
-			event: crate::context::ContextEvent::Tool {
-				media: None,
-				call: crate::provider::ToolCall {
-					id: "c".into(),
-					name: "workspace_read".into(),
-					arguments,
-				},
-				result,
-			},
+impl ModelMedia {
+	/// Whether both show the same stored bytes, whatever format they are sent in.
+	pub fn same_source(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::File(left), Self::File(right)) => {
+				let original = |file: &FileSelection| FileSelection {
+					wav: false,
+					..file.clone()
+				};
+				original(left) == original(right)
+			}
+			_ => self == other,
 		}
 	}
 
-	#[test]
-	fn only_a_completed_selection_of_the_same_bytes_counts_as_seen() {
-		// Arrange
-		let attachment = Uuid::from_u128(7);
-		let message = Uuid::from_u128(8);
-		let input =
-			serde_json::json!({"kind":"attachment","id":attachment,"representation":"model_input"});
-		let selected = serde_json::json!({"status":"completed","metadata":{"id":attachment},
-			"selection":{"attachment_id":attachment,"message_id":message,"expected_digest":"d1","wav":false}});
-		let metadata_only = serde_json::json!({"kind":"attachment","id":attachment});
-		let refused =
-			serde_json::json!({"status":"error","error":"model media input exceeds count limit"});
-
-		// Act
-		let seen = selected_attachment(&[tool(input.clone(), selected.clone())], attachment, "d1");
-		let other_bytes =
-			selected_attachment(&[tool(input.clone(), selected.clone())], attachment, "d2");
-		let read_only = selected_attachment(
-			&[tool(metadata_only, json_completed(attachment))],
-			attachment,
-			"d1",
-		);
-		let failed = selected_attachment(&[tool(input, refused)], attachment, "d1");
-
-		// Assert
-		assert_eq!(seen.map(|s| s.message_id), Some(message));
-		assert!(other_bytes.is_none());
-		assert!(read_only.is_none());
-		assert!(failed.is_none());
-	}
-
-	fn json_completed(attachment: Uuid) -> serde_json::Value {
-		serde_json::json!({"status":"completed","metadata":{"id":attachment}})
+	/// Whether a model with these input modalities can be shown it at all. What a stored file
+	/// holds is known only when it is opened, so its own type is checked then.
+	pub fn supported_by(&self, modalities: &[String]) -> bool {
+		match self {
+			Self::File(_) => true,
+			Self::ScratchImage(_) | Self::PageImage(_) => {
+				modalities.iter().any(|item| item == "image")
+			}
+		}
 	}
 }
 
@@ -415,15 +248,12 @@ mod history_tests {
 	#[test]
 	fn omission_text_explains_the_cause_at_the_page() {
 		let page = MediaReference {
-			selection: ModelMedia::PageImage(
-				serde_json::from_value(serde_json::json!({
-					"page_image": "image-digest",
-					"page": 12,
-					"source_path": "books/x.pdf",
-					"source_digest": "pdf-digest",
-				}))
-				.unwrap(),
-			),
+			selection: ModelMedia::PageImage(fixtures::page_image(
+				"books/x.pdf",
+				12,
+				"pdf-digest",
+				"image-digest",
+			)),
 			name: "Page 12 of books/x.pdf".into(),
 			audio: false,
 			unavailable: false,
@@ -500,5 +330,71 @@ mod history_tests {
 				[3, 4, 5, 6, 7, 8]
 			);
 		}
+	}
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+	use super::*;
+
+	/// Page `page` of the document at `path`, whose bytes and drawing have the given digests.
+	pub(crate) fn page_image(
+		path: &str,
+		page: u32,
+		source_digest: &str,
+		page_image: &str,
+	) -> PageImageSelection {
+		PageImageSelection {
+			source: DocumentSource {
+				scope: FileScope::WorkspaceFiles,
+				file_id: Uuid::from_u128(7),
+				version: 1,
+				path: path.into(),
+			},
+			source_digest: source_digest.into(),
+			page,
+			visual: None,
+			page_image: page_image.into(),
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn audio(wav: bool) -> ModelMedia {
+		ModelMedia::File(FileSelection {
+			scope: FileScope::Artifacts,
+			file_id: Uuid::from_u128(7),
+			version: 2,
+			expected_digest: "d".repeat(64),
+			wav,
+		})
+	}
+
+	#[test]
+	fn a_drawn_page_and_a_scratch_image_need_a_model_that_reads_images() {
+		let page = ModelMedia::PageImage(fixtures::page_image("book.pdf", 12, "b", "a"));
+		let scratch = ModelMedia::ScratchImage(ScratchImageSelection {
+			scratch_path: "plots/image.png".into(),
+			expected_digest: "digest".into(),
+		});
+		for media in [page, scratch] {
+			let stored = serde_json::to_value(&media).unwrap();
+			assert_eq!(serde_json::from_value::<ModelMedia>(stored).unwrap(), media);
+			assert!(!media.supported_by(&["text".into()]));
+			assert!(media.supported_by(&["text".into(), "image".into()]));
+		}
+	}
+
+	#[test]
+	fn a_file_sent_as_wav_is_still_the_same_source_and_another_version_is_not() {
+		assert!(audio(false).same_source(&audio(true)));
+		let ModelMedia::File(file) = audio(false) else {
+			unreachable!()
+		};
+		let newer = ModelMedia::File(FileSelection { version: 3, ..file });
+		assert!(!audio(false).same_source(&newer));
 	}
 }

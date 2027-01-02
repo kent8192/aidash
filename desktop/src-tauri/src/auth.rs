@@ -54,7 +54,7 @@ pub fn client() -> Result<Client, String> {
 		.redirect(reqwest::redirect::Policy::none())
 		.timeout(Duration::from_secs(20))
 		.build()
-		.map_err(|_| "Cannot initialize secure HTTP".into())
+		.map_err(|_| "Failed to initialize HTTPS transport client.".into())
 }
 /// Native network access is limited to these fixed authentication endpoints.
 #[derive(Clone, Copy)]
@@ -91,7 +91,7 @@ impl Failure {
 	pub fn message(self) -> String {
 		match self {
 			Self::Unauthorized => {
-				"Your saved Aidash session has expired or was revoked. Sign in again.".into()
+				"Your Aidash session expired or was revoked. Please sign in again.".into()
 			}
 			Self::Other(message) => message,
 		}
@@ -105,7 +105,7 @@ pub async fn request<T: DeserializeOwned>(
 ) -> Result<T, Failure> {
 	if endpoint.carries_refresh_credential() && !profile.protects_refresh_credentials() {
 		return Err(Failure::Other(
-			"Desktop refresh credentials require an HTTPS connection".into(),
+			"Persisting desktop refresh credentials requires an HTTPS server.".into(),
 		));
 	}
 	let url = format!("{}{}", profile.origin, endpoint.path());
@@ -114,14 +114,16 @@ pub async fn request<T: DeserializeOwned>(
 		None => client.get(url),
 	};
 	let mut response = request.send().await.map_err(|_| {
-		Failure::Other("Cannot reach Aidash. Check the connection and retry.".into())
+		Failure::Other(
+			"Unable to reach the Aidash server. Check your network and try again.".into(),
+		)
 	})?;
 	if endpoint.expires_credentials(response.status()) {
 		return Err(Failure::Unauthorized);
 	}
 	if !response.status().is_success() {
 		return Err(Failure::Other(format!(
-			"Aidash rejected the authentication request ({})",
+			"Server rejected authentication ({}).",
 			response.status().as_u16()
 		)));
 	}
@@ -129,11 +131,11 @@ pub async fn request<T: DeserializeOwned>(
 	while let Some(chunk) = response
 		.chunk()
 		.await
-		.map_err(|_| Failure::Other("Incomplete Aidash response; retry the operation".into()))?
+		.map_err(|_| Failure::Other("Server response ended prematurely. Please retry.".into()))?
 	{
 		if bytes.len() + chunk.len() > 65536 {
 			return Err(Failure::Other(
-				"Aidash authentication response is too large".into(),
+				"Authentication payload exceeded the maximum allowed size.".into(),
 			));
 		}
 		bytes.extend_from_slice(&chunk);
@@ -144,7 +146,7 @@ pub async fn request<T: DeserializeOwned>(
 	}
 	serde_json::from_slice(&bytes).map_err(|_| {
 		Failure::Other(
-			"Aidash returned an incompatible authentication response. Upgrade the server.".into(),
+			"Server returned an incompatible authentication format. Upgrade Aidash Server.".into(),
 		)
 	})
 }
@@ -159,7 +161,7 @@ pub struct Started {
 }
 
 pub fn authorization_url(value: &str, profile: &Profile) -> Result<Url, String> {
-	let url = Url::parse(value).map_err(|_| "Invalid sign-in URL")?;
+	let url = Url::parse(value).map_err(|_| "Malformed sign-in URL.")?;
 	let pairs = url.query_pairs().collect::<Vec<_>>();
 	if url.origin().ascii_serialization() != profile.origin
 		|| url.path() != "/auth/desktop/authorize"
@@ -170,7 +172,7 @@ pub fn authorization_url(value: &str, profile: &Profile) -> Result<Url, String> 
 		|| pairs[0].0 != "request"
 		|| uuid::Uuid::parse_str(&pairs[0].1).is_err()
 	{
-		return Err("The server sign-in URL does not match this connection. Use the server's configured public origin.".into());
+		return Err("Sign-in URL doesn't match this server's origin. Connect using the server's configured public URL.".into());
 	}
 	Ok(url)
 }
@@ -220,7 +222,7 @@ pub async fn receive(
 ) -> Result<String, String> {
 	let address = listener
 		.local_addr()
-		.map_err(|_| "Cannot read callback address")?
+		.map_err(|_| "Unable to determine local callback address.")?
 		.to_string();
 	let listen = async {
 		loop {
@@ -228,7 +230,7 @@ pub async fn receive(
 			let (mut socket, _) = listener
 				.accept()
 				.await
-				.map_err(|_| "Cannot receive browser sign-in")?;
+				.map_err(|_| "Failed to receive sign-in completion from browser.")?;
 			let exchange = async {
 				let mut data = Zeroizing::new(Vec::new());
 				let mut chunk = [0; 1024];
@@ -236,7 +238,7 @@ pub async fn receive(
 					let n = socket
 						.read(&mut chunk)
 						.await
-						.map_err(|_| "Cannot read browser callback")?;
+						.map_err(|_| "Unable to read browser callback parameters.")?;
 					if n == 0 || data.len() + n > 8192 {
 						return Ok::<_, String>(None);
 					}
@@ -260,7 +262,7 @@ pub async fn receive(
 				socket
 					.write_all(response.as_bytes())
 					.await
-					.map_err(|_| "Cannot acknowledge callback")?;
+					.map_err(|_| "Failed to send confirmation response to browser.")?;
 				Ok(code)
 			};
 			if let Ok(Ok(Some(code))) = tokio::time::timeout(Duration::from_secs(5), exchange).await
@@ -274,8 +276,8 @@ pub async fn receive(
 	cancelled.as_mut().enable();
 	state.current(generation)?;
 	tokio::select! {
-		result = tokio::time::timeout(Duration::from_secs(300),listen) => result.map_err(|_| "Browser sign-in timed out. Please retry.".to_string())?,
-		_ = cancelled => Err("Sign-in cancelled by connection change".into()),
+		result = tokio::time::timeout(Duration::from_secs(300),listen) => result.map_err(|_| "Browser sign-in timed out. Please try again.".to_string())?,
+		_ = cancelled => Err("Sign-in cancelled because the active server changed.".into()),
 	}
 }
 pub fn challenge(verifier: &str) -> String {
@@ -326,7 +328,7 @@ mod tests {
 		.await
 		.expect_err("plaintext refresh credentials must be rejected before I/O");
 		assert!(
-			matches!(failure, Failure::Other(message) if message == "Desktop refresh credentials require an HTTPS connection")
+			matches!(failure, Failure::Other(message) if message == "Persisting desktop refresh credentials requires an HTTPS server.")
 		);
 	}
 	#[test]

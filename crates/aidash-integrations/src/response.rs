@@ -16,6 +16,7 @@ pub(crate) fn capability_failure(status: u16, body: Option<&serde_json::Value>) 
 			| "capability_expired"
 			| "capability_audience"
 			| "capability_tenant"
+			| "capability_workspace"
 			| "capability_credential"
 			| "capability_operation"
 			| "capability_model"
@@ -43,6 +44,18 @@ fn quota_exhausted(body: &serde_json::Value) -> bool {
 				)
 			})
 	})
+}
+
+/// Google answers a key that it does not know, or that has expired, like a malformed request.
+fn unknown_key(status: u16, body: Option<&serde_json::Value>) -> bool {
+	status == 400
+		&& body
+			.and_then(|body| body.pointer("/error/details")?.as_array())
+			.is_some_and(|details| {
+				details
+					.iter()
+					.any(|detail| detail["reason"] == "API_KEY_INVALID")
+			})
 }
 
 /// The provider says it is overloaded, in the body or by Anthropic's 529.
@@ -148,7 +161,11 @@ pub(crate) fn rejection_after(
 		.and_then(serde_json::Value::as_str)
 		.unwrap_or_default();
 	Error::ProviderRejected {
-		status,
+		status: if unknown_key(status, body) {
+			401
+		} else {
+			status
+		},
 		reason: crate::inference::safe_upstream_reason(detail),
 	}
 }
@@ -210,6 +227,7 @@ mod tests {
 			"expired",
 			"audience",
 			"tenant",
+			"workspace",
 			"credential",
 			"operation",
 			"model",

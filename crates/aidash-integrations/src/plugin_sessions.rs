@@ -1,17 +1,23 @@
 //! A Run's MCP sessions with the remote servers of its Agent Plugins (ADR 0073). A session
 //! outlives the harness step that opened it, so the sessions live in one process-wide map that
 //! opens a missing entry on demand and gives up idle ones.
+use crate::plugin_trial::TrialEnvironment;
 use crate::{
 	Error, Result,
 	tools::{TOOL_TIMEOUT, ToolClients},
 };
-use aidash_application::{ports::tools::PluginInputs, tenant_secrets::CallSecret};
+use aidash_application::ports::tools::{SessionScope, StdioInvocation, TrialPlace};
+use aidash_application::{
+	ports::tools::PluginInputs,
+	workspace_secrets::{CallSecret, SecretRouteSource},
+};
 use aidash_application::{
 	ports::tools::{
 		ListFailure, McpMemoryShortage, McpSessionMemoryShort, PluginServer, PluginSessions,
 	},
 	provider_access::KeylessAccess,
 };
+use aidash_capability::workspace_secret::Attach;
 use aidash_domain::agent_plugin::interaction::{
 	CallCheckpoint, InputRequest, RequiredInput, ToolRound,
 };
@@ -19,6 +25,7 @@ use aidash_domain::agent_plugin::{
 	ListedTool, PluginName, RemoteServer, ServerName, schema_digest,
 };
 use aidash_domain::tool::outside::{Ended, OutsideRefusal, mcp::McpFailure};
+use aidash_domain::{ForbiddenReason, RunAuthority, TenantId, WorkspaceId};
 use async_trait::async_trait;
 use reqwest::header::{HeaderName, HeaderValue};
 #[allow(deprecated)] // Both accepted MCP revisions still require sampling.
@@ -179,8 +186,17 @@ pub struct McpPluginSessions {
 	origins: KeylessAccess,
 	clients: ToolClients,
 	state: Arc<Mutex<State>>,
-	tenant: Option<String>,
+	view: View,
 	memory: Option<Arc<dyn McpMemoryShortage>>,
+}
+
+/// Whom the sessions serve. The Tenant is the one whose credentials they may carry.
+#[derive(Clone)]
+enum View {
+	Pool,
+	Workspace(TenantId, WorkspaceId),
+	Bound(TenantId, SessionScope),
+	Trial(TenantId, SessionScope, Arc<dyn TrialEnvironment>),
 }
 
 const _: () = {
@@ -188,19 +204,36 @@ const _: () = {
 	shared::<McpPluginSessions>();
 };
 
-/// A session is reused only with the credential it was opened with: the same OAuth Connection,
-/// or the same Tenant Secret at the same pinned version.
+/// A broker route source is bound to one call. Its token is renewable, but
+/// reusing its transport with another source would mint for the wrong call.
+#[derive(Clone)]
+struct RouteSource(Arc<dyn SecretRouteSource>);
+
+impl PartialEq for RouteSource {
+	fn eq(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.0, &other.0)
+	}
+}
+impl Eq for RouteSource {}
+impl std::hash::Hash for RouteSource {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		std::ptr::hash(Arc::as_ptr(&self.0).cast::<()>(), state);
+	}
+}
+
+/// Keep the attachment policy with the pinned identity, never the value.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Credential {
 	Connection(Uuid),
-	Secret(Uuid, String),
+	BrokeredConnection(Uuid, RouteSource, String),
+	Secret(Uuid, String, Option<String>),
+	Brokered(Uuid, String, RouteSource, String),
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
-	tenant: String,
+	scope: SessionScope,
 	connection: Option<Credential>,
-	run: Uuid,
 	plugin: PluginName,
 	digest: String,
 	server: ServerName,
@@ -209,22 +242,46 @@ struct Key {
 impl Key {
 	fn with_auth(mut self, auth: Option<&CallSecret>) -> Self {
 		self.connection = match auth {
-			Some(
-				CallSecret::Connection { record, .. }
-				| CallSecret::BrokeredConnection { record, .. },
-			) => Some(Credential::Connection(record.id)),
-			Some(CallSecret::Value { record, .. } | CallSecret::Brokered { record, .. }) => {
-				Some(Credential::Secret(record.id, record.version.clone()))
+			Some(CallSecret::Connection { record, .. }) => Some(Credential::Connection(record.id)),
+			Some(CallSecret::BrokeredConnection {
+				record,
+				source,
+				rest,
+			}) => Some(Credential::BrokeredConnection(
+				record.id,
+				RouteSource(source.clone()),
+				rest.clone(),
+			)),
+			Some(CallSecret::Value { record, attach, .. }) => {
+				let header = match attach {
+					Attach::Bearer => None,
+					Attach::Basic { username } => Some(format!("basic:{username}")),
+					Attach::Header { name } => Some(name.clone()),
+				};
+				Some(Credential::Secret(
+					record.id,
+					record.version.clone(),
+					header,
+				))
 			}
+			Some(CallSecret::Brokered {
+				record,
+				source,
+				rest,
+			}) => Some(Credential::Brokered(
+				record.id,
+				record.version.clone(),
+				RouteSource(source.clone()),
+				rest.clone(),
+			)),
 			None => None,
 		};
 		self
 	}
-	fn new(tenant: &str, run: Uuid, server: &PluginServer) -> Self {
+	fn new(scope: SessionScope, server: &PluginServer) -> Self {
 		Self {
-			tenant: tenant.to_owned(),
+			scope,
 			connection: None,
-			run,
 			plugin: server.plugin.clone(),
 			digest: server.digest.clone(),
 			server: server.server.clone(),
@@ -269,17 +326,17 @@ impl State {
 		});
 	}
 
-	/// When replica memory is short, a Tenant already holding more than the mean must wait
+	/// When replica memory is short, a Workspace already holding more than the mean must wait
 	/// for its sessions to close or for memory to recover (ADR 0150).
-	fn admit(&self, tenant: &str, memory_short: bool) -> Result<()> {
+	fn admit(&self, place: TrialPlace, memory_short: bool) -> Result<()> {
 		if memory_short {
-			let tenants: std::collections::HashSet<_> =
-				self.entries.keys().map(|key| key.tenant.as_str()).collect();
-			let share = (self.entries.len() / tenants.len().max(1)).max(1);
+			let places: std::collections::HashSet<_> =
+				self.entries.keys().map(|key| key.scope.place()).collect();
+			let share = (self.entries.len() / places.len().max(1)).max(1);
 			let held = self
 				.entries
 				.keys()
-				.filter(|key| key.tenant == tenant)
+				.filter(|key| key.scope.place() == place)
 				.count();
 			if held > share {
 				return Err(Error::Port(Box::new(McpSessionMemoryShort { share })));
@@ -299,7 +356,7 @@ impl State {
 		if let Some(existing) = self.live(&key) {
 			return Ok(existing);
 		}
-		self.admit(&key.tenant, memory_short)?;
+		self.admit(key.scope.place(), memory_short)?;
 		self.entries.insert(
 			key,
 			Entry {
@@ -331,11 +388,11 @@ impl State {
 		}
 	}
 
-	fn take_run(&mut self, run: Uuid) -> Vec<Arc<Service>> {
+	fn take_scope(&mut self, scope: SessionScope) -> Vec<Arc<Service>> {
 		self.sweep();
 		let mut taken = Vec::new();
 		self.entries.retain(|key, entry| {
-			let ours = key.run == run;
+			let ours = key.scope == scope;
 			if ours {
 				taken.push(entry.service.clone());
 			}
@@ -359,7 +416,7 @@ impl McpPluginSessions {
 				idle,
 				reaping: false,
 			})),
-			tenant: None,
+			view: View::Pool,
 			memory: None,
 		}
 	}
@@ -369,19 +426,52 @@ impl McpPluginSessions {
 		self
 	}
 
-	pub fn scoped(&self, tenant: &str) -> Self {
+	/// A Workspace's short-lived attach listings. Use `bind` for a leased Run.
+	pub fn scoped(&self, tenant: TenantId, workspace: WorkspaceId) -> Self {
 		Self {
-			tenant: Some(tenant.to_owned()),
+			view: View::Workspace(tenant, workspace),
 			..self.clone()
 		}
 	}
 
+	/// A stale close can never cancel the replacement generation's session.
+	pub fn bind(&self, tenant: TenantId, run: RunAuthority) -> Self {
+		Self {
+			view: View::Bound(tenant, SessionScope::Run(run)),
+			..self.clone()
+		}
+	}
+
+	pub(crate) fn trial(
+		mut self,
+		tenant: TenantId,
+		scope: SessionScope,
+		environment: Arc<dyn TrialEnvironment>,
+	) -> Self {
+		self.view = View::Trial(tenant, scope, environment);
+		self
+	}
+
+	fn scope(&self, id: Uuid) -> Result<(TenantId, SessionScope)> {
+		match self.view {
+			View::Bound(tenant, scope) | View::Trial(tenant, scope, _) if scope.id() == id => {
+				Ok((tenant, scope))
+			}
+			View::Workspace(tenant, workspace) => Ok((
+				tenant,
+				SessionScope::Trial {
+					place: TrialPlace::Workspace(workspace),
+					id,
+				},
+			)),
+			_ => Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
+		}
+	}
+
 	fn key(&self, run: Uuid, server: &PluginServer, auth: Option<&CallSecret>) -> Result<Key> {
-		let tenant = self
-			.tenant
-			.as_deref()
-			.ok_or_else(|| Error::Internal(String::from("MCP session requires a Tenant scope")))?;
-		Ok(Key::new(tenant, run, server).with_auth(auth))
+		let (tenant, scope) = self.scope(run)?;
+		crate::tools::auth::validate_tenant(auth, tenant)?;
+		Ok(Key::new(scope, server).with_auth(auth))
 	}
 
 	fn memory_short(&self) -> bool {
@@ -411,7 +501,7 @@ impl McpPluginSessions {
 			}
 			state.sweep();
 			state
-				.admit(&key.tenant, memory_short)
+				.admit(key.scope.place(), memory_short)
 				.map_err(Fault::Early)?;
 		}
 		let client = self
@@ -494,6 +584,7 @@ impl McpPluginSessions {
 	#[allow(clippy::too_many_arguments)] // Keeps the port's complete wire-round identity and checkpoint together.
 	async fn round_once(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -501,20 +592,22 @@ impl McpPluginSessions {
 		expected_digest: &str,
 		replay_safe: bool,
 		arguments: Value,
-		_key: &str,
+		operation_key: &str,
 		checkpoint: Option<&CallCheckpoint>,
 		inputs: Option<Arc<dyn PluginInputs>>,
 		auth: Option<&CallSecret>,
 	) -> Result<ToolRound> {
-		let arguments = arguments
+		let params = arguments
 			.as_object()
-			.cloned()
 			.ok_or_else(|| Error::from(OutsideRefusal::ArgumentsNotObject.error()))?;
 		let previously_accepted = checkpoint.is_some_and(|checkpoint| {
 			checkpoint.input.is_some() || checkpoint.continuation_sends > 0
 		});
 		let key = self.key(run, server, auth)?;
-		let service = match self.session(&key, config, auth, previously_accepted).await {
+		let service = match outside
+			.exclusive(async || self.session(&key, config, auth, previously_accepted).await)
+			.await
+		{
 			Ok(service) => service,
 			Err(fault) => {
 				return crate::tools::tool_setup_failure(fault.for_call(), replay_safe)
@@ -528,15 +621,36 @@ impl McpPluginSessions {
 					.map(ToolRound::Complete);
 			}
 		};
-		if let Err(fault) = verify(&service, tool, expected_digest).await {
+		if let Err(fault) = outside
+			.exclusive(async || verify(&service, tool, expected_digest).await)
+			.await
+		{
 			self.state().forget(&key, &service);
 			let setup = crate::tools::tool_setup_failure(fault.for_call(), replay_safe);
 			return after_earlier_rounds(setup, previously_accepted, replay_safe)
 				.map(ToolRound::Complete);
 		}
+		if let View::Trial(_, trial, environment) = &self.view {
+			environment
+				.admit_call(
+					outside,
+					*trial,
+					server,
+					config,
+					auth,
+					StdioInvocation {
+						tool,
+						schema_digest: expected_digest,
+						arguments: &arguments,
+						operation_key,
+					},
+				)
+				.await?;
+		}
 		// Schema verification cannot elicit or sample; only the tool call may use these ports.
 		scope.inputs(inputs);
-		let mut request = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
+		let mut request =
+			CallToolRequestParams::new(tool.to_owned()).with_arguments(params.clone());
 		if let Some(checkpoint) = checkpoint
 			&& let Some(input) = &checkpoint.input
 		{
@@ -551,7 +665,9 @@ impl McpPluginSessions {
 		// Session recovery never replays a sent tool request, except a definitive
 		// HTTP 401 before execution; the outer authentication layer retries that once. A lost result is
 		// reconciled through the invocation journal, including Read-only tools.
-		let result = service.call_tool_once(request).await;
+		let result = outside
+			.exclusive(async || service.call_tool_once(request).await)
+			.await;
 		self.state().touch(&key, &service);
 		match result {
 			Ok(CallToolResponse::Complete(result)) => {
@@ -814,8 +930,15 @@ fn service_failure(error: &ServiceError) -> ListFailure {
 
 #[async_trait]
 impl PluginSessions for McpPluginSessions {
-	fn for_tenant(&self, tenant: &str) -> Option<Arc<dyn PluginSessions>> {
-		Some(Arc::new(self.scoped(tenant)))
+	fn for_workspace(&self, workspace: WorkspaceId) -> Option<Arc<dyn PluginSessions>> {
+		match self.view {
+			// The pool does not know whose credentials a Workspace may use: see `scoped`.
+			View::Workspace(_, current) if current == workspace => Some(Arc::new(self.clone())),
+			View::Bound(_, scope) if scope.place() == TrialPlace::Workspace(workspace) => {
+				Some(Arc::new(self.clone()))
+			}
+			_ => None,
+		}
 	}
 
 	async fn list(
@@ -893,44 +1016,41 @@ impl PluginSessions for McpPluginSessions {
 		inputs: Option<Arc<dyn PluginInputs>>,
 		auth: Option<&CallSecret>,
 	) -> Result<ToolRound> {
-		let mut result = outside
-			.exclusive(async || {
-				self.round_once(
+		let mut result = self
+			.round_once(
+				outside,
+				run,
+				server,
+				config,
+				tool,
+				expected_digest,
+				replay_safe,
+				arguments.clone(),
+				key,
+				checkpoint,
+				inputs.clone(),
+				auth,
+			)
+			.await;
+		if let Err(error) = &result
+			&& !matches!(self.view, View::Trial(..))
+			&& crate::tools::auth::retry(error, auth).await
+		{
+			result = self
+				.round_once(
+					outside,
 					run,
 					server,
 					config,
 					tool,
 					expected_digest,
 					replay_safe,
-					arguments.clone(),
+					arguments,
 					key,
 					checkpoint,
-					inputs.clone(),
+					inputs,
 					auth,
 				)
-				.await
-			})
-			.await;
-		if let Err(error) = &result
-			&& crate::tools::auth::retry(error, auth).await
-		{
-			result = outside
-				.exclusive(async || {
-					self.round_once(
-						run,
-						server,
-						config,
-						tool,
-						expected_digest,
-						replay_safe,
-						arguments,
-						key,
-						checkpoint,
-						inputs,
-						auth,
-					)
-					.await
-				})
 				.await;
 		}
 		match result {
@@ -945,7 +1065,10 @@ impl PluginSessions for McpPluginSessions {
 	}
 
 	async fn close(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
-		let ended = self.state().take_run(run);
+		let Ok((_, scope)) = self.scope(run) else {
+			return;
+		};
+		let ended = self.state().take_scope(scope);
 		let mut group = aidash_application::TaskGroup::new();
 		for session in ended {
 			group.spawn(outside, end(session));

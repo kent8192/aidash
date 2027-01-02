@@ -66,6 +66,72 @@ async fn a_successor_waits_until_the_server_stops_the_incumbent() {
 	assert!(cluster.pod(new_name).is_some());
 }
 
+/// A Run gets a new generation for every Slot it is given, and only some of them had a Pod. The
+/// server ends all it replaced with one call, however many there were.
+#[tokio::test]
+async fn one_call_ends_every_generation_that_a_later_one_replaced() {
+	use super::task_layers::at;
+	let retire = |through: u64| {
+		let mut case = at(request("pod_retire"), 400, 400);
+		case["body"]["through_generation"] = json!(through);
+		case
+	};
+	let latest = at(successor(&Cluster::default(), ""), 400, 400);
+	for has_journal in [true, false] {
+		let root = tempfile::tempdir().unwrap();
+		let fresh = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let mut server = Server::start(&cluster, root.path()).await;
+		let first = accepted(&server, &request("pod_ensure")).await;
+		let first = first["pod"].as_str().unwrap();
+		// An ended Pod is no writer, but it is still there.
+		cluster.crash(first);
+		let second = successor(&cluster, "");
+		let second = accepted(&server, &second).await;
+		let second = second["pod"].as_str().unwrap();
+		assert!(cluster.pod(first).is_some() && cluster.pod(second).is_some());
+		refused_as_stale(&server, &latest).await;
+		if !has_journal {
+			server.shutdown().await;
+			server = Server::start(&cluster, fresh.path()).await;
+		}
+
+		for through in [0, 401] {
+			let (status, refusal) = send(&server, &retire(through)).await;
+			assert_eq!(status, 400, "{through}: {refusal}");
+		}
+		assert_eq!(accepted(&server, &retire(1)).await, json!({"stopped": [1]}));
+		assert!(cluster.pod(first).is_none() && cluster.pod(second).is_some());
+		assert_eq!(
+			accepted(&server, &retire(399)).await,
+			json!({"stopped": [2]})
+		);
+		assert!(cluster.pod(second).is_none());
+
+		// Nothing that was sent before can start a Pod any more.
+		refused(
+			&server,
+			&at(successor(&cluster, ""), 399, 399),
+			"pod_discarded",
+		)
+		.await;
+		for late in [1, 2, 7] {
+			let late = at(successor(&cluster, ""), late, late);
+			refused_as_stale(&server, &late).await;
+		}
+		let pod = accepted(&server, &latest).await["pod"].clone();
+		assert_eq!(
+			accepted(&server, &retire(399)).await,
+			json!({"stopped": []})
+		);
+		assert!(cluster.pod(pod.as_str().unwrap()).is_some());
+		assert_eq!(
+			accepted(&server, &retire(400)).await,
+			json!({"stopped": [400]})
+		);
+	}
+}
+
 #[tokio::test]
 async fn a_runner_that_lost_its_journal_reads_the_fences_from_kubernetes() {
 	let cluster = Cluster::default();
@@ -179,8 +245,13 @@ async fn a_retired_warm_generation_never_comes_back() {
 		assert_eq!(snapshot["volumes"], json!([]));
 	}
 	refused_as_stale(&server, &warm).await;
+	let mut task = request("pod_ensure");
+	task["body"]["placement"]["pod_id"] = warm["body"]["pod_id"].clone();
+	task["body"]["placement"]["layer_id"] = warm["body"]["pod_id"].clone();
+	refused(&server, &task, "pod_discarded").await;
 	warm["body"]["generation"] = json!(2);
 	assert_eq!(accepted(&server, &warm).await, json!({"accepted":true}));
+	refused_as_stale(&server, &task).await;
 }
 
 /// An ended Pod still holds its volume, and a Runner that lost its journal
@@ -313,7 +384,7 @@ async fn lost_pod_preserves_old_uid_guard_proof_across_replacement_outage_and_re
 	assert_ne!(new_uid, old_uid);
 
 	// Stale old-UID ensure is refused without deleting the replacement Pod.
-	refused_as_stale(&server, &ensure).await;
+	refused(&server, &ensure, "pod_discarded").await;
 	assert_eq!(
 		cluster.pod(&name).unwrap().metadata.uid.as_deref(),
 		Some(new_uid.as_str())
@@ -423,202 +494,23 @@ async fn lost_pod_preserves_old_uid_guard_proof_across_replacement_outage_and_re
 }
 
 #[tokio::test]
-async fn duty_shell_command_carries_thread_hint_and_warns_only_for_foreign_threads() {
+async fn replay_preserves_a_failed_commands_exit_code_and_output() {
 	use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
-
-	let ensure = request("pod_ensure");
-	accepted(&server, &ensure).await;
-	let pod_id = ensure["body"]["placement"]["pod_id"].as_str().unwrap();
-
-	let own_thread = Uuid::new_v4();
-	let foreign_thread = Uuid::new_v4();
-	*cluster.foldscope.lock().unwrap() = Some(json!({
-		"root": [["shared", true]],
-		"duties": [["daily", true]],
-		"threads": [[own_thread.to_string(), true], [foreign_thread.to_string(), true]],
-	}));
-
-	let decode_stdout = |receipt: &Value| {
-		String::from_utf8(
-			STANDARD
-				.decode(receipt["stdout"].as_str().unwrap_or_default())
-				.unwrap(),
-		)
-		.unwrap()
-	};
-	let submit_req = |op: &str, duty_thread: Option<Uuid>| {
-		let mut cmd = request("command_submit");
-		cmd["body"]["operation_id"] = json!(op);
-		cmd["body"]["background"] = json!(false);
-		cmd["body"]["cwd"] = json!("duties/daily");
-		if let Some(thread_id) = duty_thread {
-			cmd["body"]["duty_thread_id"] = json!(thread_id);
-		} else {
-			cmd["body"]
-				.as_object_mut()
-				.unwrap()
-				.remove("duty_thread_id");
-		}
-		cmd
-	};
-	let result_req = |op: &str| {
-		let mut req = request("command_result");
-		req["body"]["operation_id"] = json!(op);
-		req
-	};
-
-	// 1. Legacy pre-upgrade Duty command (no `duty_thread_id` on wire) preserves
-	//    prior behavior: no warning for Thread dirs, and retries without the
-	//    hint replay cleanly, while mutating the hint on retry is rejected.
-	let legacy_op = Uuid::new_v4().to_string();
-	let legacy_submit = submit_req(&legacy_op, None);
-	assert_eq!(accepted(&server, &legacy_submit).await["status"], "running");
-	let legacy_journal: Value = serde_json::from_slice(
-		&fs::read(root.path().join(format!(
-			"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{legacy_op}.json"
-		)))
-		.unwrap(),
-	)
-	.unwrap();
-	assert!(legacy_journal.get("duty_thread_id").is_none());
-
-	// Retry of the already-admitted legacy operation without `duty_thread_id` succeeds.
-	let legacy_retry = accepted(&server, &legacy_submit).await;
-	assert_eq!(legacy_retry["operation_id"], json!(legacy_op));
-	assert_eq!(legacy_retry["status"], "running");
-
-	// Mutating `duty_thread_id` on an already-admitted legacy operation fails as conflict.
-	let legacy_mutated = submit_req(&legacy_op, Some(own_thread));
-	let (conflict_status, _) = send(&server, &legacy_mutated).await;
-	assert_eq!(conflict_status, 409);
-
-	cluster.complete(&legacy_op, 0);
-	let legacy_done = accepted(&server, &result_req(&legacy_op)).await;
-	assert_eq!(legacy_done["status"], "completed");
-	let legacy_stdout = decode_stdout(&legacy_done);
-	assert!(
-		!legacy_stdout.contains("Fold Scope"),
-		"legacy absent-hint Duty command must not warn on threads: {legacy_stdout}"
-	);
-
-	// 2. New Duty command carrying `duty_thread_id = own_thread`: Runner
-	//    persists `duty_thread_id` in the journal, runs `foldscope` on
-	//    settlement, and appends a notice ONLY for `foreign_thread` once.
-	let duty_op = Uuid::new_v4().to_string();
-	let duty_submit = submit_req(&duty_op, Some(own_thread));
-	assert_eq!(accepted(&server, &duty_submit).await["status"], "running");
-	let duty_journal: Value = serde_json::from_slice(
-		&fs::read(root.path().join(format!(
-			"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{duty_op}.json"
-		)))
-		.unwrap(),
-	)
-	.unwrap();
-	assert_eq!(duty_journal["duty_thread_id"], json!(own_thread));
-
-	cluster.complete(&duty_op, 0);
-	let duty_done = accepted(&server, &result_req(&duty_op)).await;
-	assert_eq!(duty_done["status"], "completed");
-	let foreign_path = format!("/work/threads/{foreign_thread}/");
-	let own_path = format!("/work/threads/{own_thread}/");
-	let duty_stdout = decode_stdout(&duty_done);
-	assert_eq!(
-		duty_stdout.matches(&foreign_path).count(),
-		1,
-		"expected foreign thread path once in stdout: {duty_stdout}"
-	);
-	assert!(
-		!duty_stdout.contains(&own_path),
-		"own thread must stay in Fold Scope: {duty_stdout}"
-	);
-	assert!(
-		!duty_stdout.contains("/work/duties/daily/") && !duty_stdout.contains("/work/shared/"),
-		"own duty and shared dir must stay in Fold Scope: {duty_stdout}"
-	);
-
-	// 3. Replaying the same completed Duty command or reading its result again
-	//    must NOT duplicate the notice.
-	let replayed_submit = accepted(&server, &duty_submit).await;
-	let replayed_result = accepted(&server, &result_req(&duty_op)).await;
-	assert_eq!(decode_stdout(&replayed_submit), duty_stdout);
-	assert_eq!(decode_stdout(&replayed_result), duty_stdout);
-
-	// 4. A subsequent Duty command on the same Pod does not re-emit the already
-	//    warned foreign Thread path.
-	let duty_op_2 = Uuid::new_v4().to_string();
-	let duty_submit_2 = submit_req(&duty_op_2, Some(own_thread));
-	assert_eq!(accepted(&server, &duty_submit_2).await["status"], "running");
-	cluster.complete(&duty_op_2, 0);
-	let duty_done_2 = accepted(&server, &result_req(&duty_op_2)).await;
-	let duty_stdout_2 = decode_stdout(&duty_done_2);
-	assert!(
-		!duty_stdout_2.contains(&foreign_path),
-		"already-warned path must not repeat on subsequent command: {duty_stdout_2}"
-	);
-
-	// 5. A final command can write outside the scope before exiting nonzero.
-	// Use its real exit code and layer listing for the signed Pod response.
-	let other = Uuid::new_v4();
-	let op = Uuid::new_v4().to_string();
-	let mut submit = submit_req(&op, Some(own_thread));
-	let code = format!(
-		"set -e; cd ../..; mkdir -p threads/{other} threads/{own_thread} shared; \
-		 echo data > threads/{other}/file; echo data > threads/{own_thread}/file; \
-		 echo data > shared/file; echo ok; exit 1"
-	);
-	submit["body"]["code"] = json!(code);
+	accepted(&server, &request("pod_ensure")).await;
+	let mut submit = request("command_submit");
+	submit["body"]["code"] = json!("echo ok; exit 1");
 	assert_eq!(accepted(&server, &submit).await["status"], "running");
-	let work = root.path().join("work");
-	fs::create_dir_all(work.join("duties/daily")).unwrap();
-	let output = std::process::Command::new("sh")
-		.current_dir(work.join("duties/daily"))
-		.args(["-c", &code])
-		.output()
-		.unwrap();
-	assert_eq!(output.stdout, b"ok\n");
-	assert_eq!(output.status.code(), Some(1));
-	let names = |dir: &str| {
-		fs::read_dir(work.join(dir))
-			.unwrap()
-			.map(|entry| {
-				let entry = entry.unwrap();
-				(
-					entry.file_name().into_string().unwrap(),
-					entry.file_type().unwrap().is_dir(),
-				)
-			})
-			.collect::<Vec<_>>()
-	};
-	*cluster.foldscope.lock().unwrap() = Some(json!({
-		"root": names(""), "threads": names("threads"), "duties": names("duties")
-	}));
-	cluster.complete(&op, output.status.code().unwrap());
-	let done = accepted(&server, &result_req(&op)).await;
-	assert_eq!(done["status"], "completed");
-	assert_eq!(done["exit_code"], 1);
-	let stdout = decode_stdout(&done);
-	assert_eq!(
-		stdout.matches("Not in the Fold Scope").count(),
-		1,
-		"{stdout}"
-	);
-	assert_eq!(
-		stdout.matches(&format!("/work/threads/{other}/")).count(),
-		1,
-		"{stdout}"
-	);
-	assert!(
-		!stdout.contains(&own_path) && !stdout.contains("/work/shared/"),
-		"{stdout}"
-	);
-	assert_eq!(
-		decode_stdout(&accepted(&server, &result_req(&op)).await),
-		stdout
-	);
+	cluster.complete(submit["body"]["operation_id"].as_str().unwrap(), 1);
+	for request in [request("command_result"), submit] {
+		let receipt = accepted(&server, &request).await;
+		assert_eq!(receipt["status"], "completed");
+		assert_eq!(receipt["exit_code"], 1);
+		assert_eq!(receipt["stdout"], STANDARD.encode(b"ok\n"));
+	}
 }
 
 #[tokio::test]
@@ -809,7 +701,7 @@ async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_an
 	*race_cluster.replace_on_helper_manifest.lock().unwrap() = Some(replacement_uid.clone());
 	let mut race_next_cmd = request("command_submit");
 	race_next_cmd["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
-	refused(&race_server, &race_next_cmd, "stale_generation").await;
+	refused(&race_server, &race_next_cmd, "pod_discarded").await;
 
 	// Neither the old space record nor the accepted operation record is rewritten.
 	let saved_after_race: Value =
@@ -822,7 +714,7 @@ async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_an
 	assert_eq!(bg_after_race["status"], "running");
 
 	// Stale ensure must not delete the replacement Pod.
-	refused_as_stale(&race_server, &ensure).await;
+	refused(&race_server, &ensure, "pod_discarded").await;
 	assert_eq!(
 		race_cluster
 			.pod(&race_name)
@@ -1279,6 +1171,44 @@ async fn a_running_command_shows_what_it_printed_so_far() {
 	let unread = accepted(&server, &result).await;
 	assert_eq!(unread["status"], "running");
 	assert_eq!(unread["stdout"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_isolated_test_never_shows_what_it_printed() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	*cluster.helper_manifest.lock().unwrap() = Some(json!({
+		"protocol_version": "2.1.0",
+		"capabilities": [
+			"acp-control", "bootstrap", "checkpoint", "files", "guest-exec", "mcp_session", "network-canary",
+			"prepare", "probe", "rebind-task", "terminate-all", "stop", "stop-command", "supervise", "isolated_tests_v1",
+			"packages", "scratch-archive", "scratch-fingerprint", "scratch-restore",
+		],
+	}));
+	let server = Server::start(&cluster, root.path()).await;
+	let pod = accepted(&server, &request("pod_ensure")).await;
+	let mut submit = request("command_submit");
+	submit["body"]["code"] = json!({"isolated_tests": "cargo"});
+	accepted(&server, &submit).await;
+	let operation = submit["body"]["operation_id"].as_str().unwrap();
+	let mut result = request("command_result");
+	result["body"]["operation_id"] = json!(operation);
+	cluster
+		.printed
+		.lock()
+		.unwrap()
+		.insert(operation.into(), b"private".to_vec());
+
+	let running = accepted(&server, &result).await;
+	assert_eq!(running["status"], "running");
+	assert_eq!(running["stdout"], Value::Null);
+
+	// Nor once its Pod is lost.
+	cluster.crash(pod["pod"].as_str().unwrap());
+	accepted(&server, &request("pod_stop")).await;
+	let ended = accepted(&server, &result).await;
+	assert_eq!(ended["status"], "interrupted");
+	assert_eq!(ended["stdout"], Value::Null);
 }
 
 #[tokio::test]

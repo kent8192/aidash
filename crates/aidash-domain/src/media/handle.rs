@@ -2,10 +2,9 @@
 //!
 //! Replaces raw `Vec<u8>` and full base64 `String` payloads inside inference
 //! requests so worker heap usage is decoupled from media file size.
-use super::{MediaKey, ModelMedia, ThreadAttachmentSelection};
+use super::{FileSelection, MediaKey, ModelMedia};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 /// Exact byte length of the standard base64 encoding of `raw_bytes`, with
 /// overflow protection across the entire `u64` range.
@@ -36,11 +35,11 @@ pub enum MediaRendition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MediaSource {
-	/// Content-addressed `BlobStore` object in the Tenant scope.
+	/// Content-addressed `BlobStore` object of the Workspace.
 	///
 	/// Direct one-pass streaming is allowed ONLY when `immutable_verified` is
 	/// `true`, meaning the backing store guarantees immutable object identity,
-	/// Tenant isolation, exact length, and verified SHA-256 on read (ADR 0246).
+	/// Workspace isolation, exact length, and verified SHA-256 on read (ADR 0246).
 	BlobStore {
 		selection: ModelMedia,
 		#[serde(default)]
@@ -50,22 +49,11 @@ pub enum MediaSource {
 	/// MUST copy to the disk-backed worker spool and verify exact byte length
 	/// and SHA-256 before any byte leaves the node.
 	ScratchSpace { scratch_path: String },
-	/// Legacy DB-inline Thread Attachment (`channel_attachments.content`).
-	/// MUST copy to the disk-backed worker spool and verify before egress.
-	LegacyInlineAttachment {
-		attachment_id: Uuid,
-		message_id: Uuid,
-	},
 	/// Transcoded audio rendition (e.g. WAV derived from compressed audio).
 	/// MUST copy to the disk-backed worker spool and verify before egress.
 	TranscodedAudio {
-		selection: ThreadAttachmentSelection,
+		selection: FileSelection,
 		source_media_type: String,
-	},
-	/// Attachment fetched from a remote Home node over federation.
-	/// MUST copy to the disk-backed worker spool and verify before egress.
-	RemoteAttachment {
-		selection: ThreadAttachmentSelection,
 	},
 }
 
@@ -140,7 +128,8 @@ impl MediaHandle {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::media::PageImageSelection;
+	use crate::{capabilities::operations::FileScope, media::fixtures::page_image};
+	use uuid::Uuid;
 
 	#[test]
 	fn encoded_base64_len_handles_remainders_and_overflow() {
@@ -160,15 +149,7 @@ mod tests {
 
 	#[test]
 	fn only_verified_immutable_blob_store_skips_pre_egress_spool() {
-		let selection = ModelMedia::PageImage(PageImageSelection {
-			visual: None,
-			page_image: "a".repeat(64),
-			page: 1,
-			source_digest: "b".repeat(64),
-			origin: crate::media::PageImageOrigin::Reference {
-				path: "doc.pdf".into(),
-			},
-		});
+		let selection = ModelMedia::PageImage(page_image("doc.pdf", 1, "b", "a"));
 		let handle = |source| MediaHandle {
 			media_type: "image/png".into(),
 			size_bytes: 128,
@@ -198,32 +179,15 @@ mod tests {
 			.requires_pre_egress_spool()
 		);
 		assert!(
-			handle(MediaSource::LegacyInlineAttachment {
-				attachment_id: Uuid::nil(),
-				message_id: Uuid::nil(),
-			})
-			.requires_pre_egress_spool()
-		);
-		assert!(
 			handle(MediaSource::TranscodedAudio {
-				selection: ThreadAttachmentSelection {
-					attachment_id: Uuid::nil(),
-					message_id: Uuid::nil(),
+				selection: FileSelection {
+					scope: FileScope::Artifacts,
+					file_id: Uuid::nil(),
+					version: 1,
 					expected_digest: "a".repeat(64),
 					wav: true,
 				},
 				source_media_type: "audio/mpeg".into(),
-			})
-			.requires_pre_egress_spool()
-		);
-		assert!(
-			handle(MediaSource::RemoteAttachment {
-				selection: ThreadAttachmentSelection {
-					attachment_id: Uuid::nil(),
-					message_id: Uuid::nil(),
-					expected_digest: "a".repeat(64),
-					wav: false,
-				},
 			})
 			.requires_pre_egress_spool()
 		);

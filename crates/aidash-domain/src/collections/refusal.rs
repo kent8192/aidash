@@ -3,8 +3,10 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall, Statement};
+use crate::tool::refusal::ReceiptRefusal;
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 /// Arguments that do not fit each other.
@@ -94,11 +96,14 @@ pub enum CollectionRefusal {
 	Conflict {
 		message: String,
 	},
-	/// The Run arrived through Federation.
-	RemoteRun,
-	/// The Run's delegation chain does not start at a person.
-	NoPerson,
 	Arguments(CollectionArguments),
+}
+
+impl CollectionRefusal {
+	/// The receipt a tool returns for this refusal.
+	pub fn receipt(self) -> Value {
+		ReceiptRefusal::Collections(self).receipt()
+	}
 }
 
 impl Explain for CollectionRefusal {
@@ -106,9 +111,9 @@ impl Explain for CollectionRefusal {
 		use SameCall::{FailsAgain, MaySucceed, Unknown};
 		let quoting = |explanation: Explanation, message: &str, details: &Option<String>| {
 			details.iter().fold(
-				explanation.quoting(Quote::new(QuoteAuthor::Node, message)),
+				explanation.quoting(Quote::new(QuoteAuthor::Records, message)),
 				|explanation, details| {
-					explanation.quoting(Quote::new(QuoteAuthor::Node, details.as_str()))
+					explanation.quoting(Quote::new(QuoteAuthor::Records, details.as_str()))
 				},
 			)
 		};
@@ -158,7 +163,7 @@ impl Explain for CollectionRefusal {
 			Self::QuotaExceeded { message } => quoting(
 				Explanation::new(
 					agent_code!("quota_exceeded"),
-					statement!("The Tenant's storage quota does not allow this write."),
+					statement!("The Workspace's storage quota does not allow this write."),
 					MaySucceed,
 				),
 				message,
@@ -184,16 +189,6 @@ impl Explain for CollectionRefusal {
 				message,
 				&None,
 			),
-			Self::RemoteRun => Explanation::new(
-				agent_code!("collections_local_only"),
-				statement!("A Run that arrived through Federation cannot use collections."),
-				FailsAgain,
-			),
-			Self::NoPerson => Explanation::new(
-				agent_code!("collections_need_person"),
-				statement!("Collections need a Run whose delegation chain starts at a person."),
-				FailsAgain,
-			),
 			Self::Arguments(arguments) => Explanation::new(
 				agent_code!("collection_arguments_invalid"),
 				arguments.statement(),
@@ -202,3 +197,6 @@ impl Explain for CollectionRefusal {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests;

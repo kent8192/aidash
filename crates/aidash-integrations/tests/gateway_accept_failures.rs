@@ -46,18 +46,18 @@ impl preview::Authority for NoAuthority {
 	async fn live(&self, _: &str, _: &str, _: bool) -> Result<Option<preview::Proxy>> {
 		unreachable!("the request names no Host")
 	}
-	async fn served(&self, _: &str, _: Uuid, _: u64) -> Result<()> {
+	async fn served(&self, _: aidash_domain::WorkspaceId, _: Uuid, _: u64) -> Result<()> {
 		unreachable!("the request names no Host")
 	}
 }
 
 fn scope_settings() -> ScopeSettings {
 	ScopeSettings {
-		run_id: None,
+		tenant_id: Uuid::nil().into(),
+		execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 		id: ScopeId {
-			tenant: "tenant".into(),
-			node: "node".into(),
-			scratch_space: Uuid::new_v4(),
+			workspace_id: Uuid::new_v4().into(),
+			run_id: Uuid::new_v4().into(),
 		},
 		allowed_hosts: AllowedHosts::default(),
 		budget: DailyBudget {
@@ -70,6 +70,9 @@ fn scope_settings() -> ScopeSettings {
 		operator_allows_all: false,
 		tunnel_limits: Default::default(),
 		services: None,
+		inspect_downloads: false,
+		vendor_hosts: Vec::new(),
+		denied_hosts: Default::default(),
 	}
 }
 
@@ -197,7 +200,7 @@ async fn both_gateways_outlive_running_out_of_descriptors() {
 	)
 	.await;
 	let logs = LOGS.lock().unwrap();
-	assert!(String::from_utf8_lossy(&logs).contains("raise the node's LimitNOFILE"));
+	assert!(String::from_utf8_lossy(&logs).contains("raise the host's LimitNOFILE"));
 	let metrics = metrics.render();
 	let emfile = metrics
 		.lines()

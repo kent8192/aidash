@@ -26,20 +26,14 @@ path = "src/bin/manage.rs"
 name = "local-dev-db"
 path = "src/bin/local-dev-db.rs"
 
-[[bin]]
-name = "app-check"
-path = "src/bin/app_check.rs"
-
 [dependencies]
-unicode-normalization = "0.1"
-redis = { version = "1", default-features = false, features = ["tokio-comp"] }
 rcgen = { version = "0.14", features = ["x509-parser"] }
 tokio-rustls = { version = "0.26", features = ["ring"] }
 x509-parser = { version = "0.18", features = ["verify"] }
-hyper = { version = "1", features = ["server", "http1"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+prost = "0.14"
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-aes-gcm = "=0.10.3"
 hkdf = "=0.12.4"
 zeroize = "1.9"
 secrecy = { version = "0.10", features = ["serde"] }
@@ -47,6 +41,8 @@ aidash-domain.workspace = true
 aidash-application.workspace = true
 aidash-capability.workspace = true
 aidash-harness.workspace = true
+aidash-runner-protocol.workspace = true
+aidash-scratch-archive.workspace = true
 aidash-runtime.workspace = true
 aidash-integrations = { workspace = true, features = [
   "cloud-adapters",
@@ -74,36 +70,29 @@ reinhardt = { workspace = true, features = [
   "client-router",
   "api",
   "commands-contract",
-  "graphql",
 ] }
 clap = { version = "4", features = ["derive"] }
 http = "1"
-mime_guess = "2"
 tar = { version = "0.4", default-features = false }
 bytes = "1"
+cap-std = "3.4.6"
 ctor = "0.6"
 linkme = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-ciborium = "=0.2.2"
-serde_path_to_error = "0.1"
 # Supply serde-complete schema definitions to Reinhardt OpenAPI.
 schemars = { version = "1.2.2", features = ["chrono04", "uuid1"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 chrono = { version = "0.4", features = ["serde"] }
-rust_decimal = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
-async-graphql.workspace = true
 async-trait = "0.1.89"
-async-nats = "0.46"
 async-stream = "0.3"
 base64 = "0.22"
 getrandom = "0.3"
 flate2 = "1"
 futures-util = "0.3"
-jsonschema = { version = "0.33", default-features = false }
 jsonwebtoken = { version = "11.1", default-features = false, features = [
   "aws_lc_rs",
 ] }
@@ -115,13 +104,8 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 semver = "1"
 sha2 = "0.10"
-serde-saphyr = "=1.3.0"
 hmac = "0.12"
 percent-encoding = "2"
-icu_segmenter = { version = "2.3", default-features = false, features = [
-  "compiled_data",
-] }
-indexmap = "2"
 regex = "1.12"
 libc = "0.2"
 metrics.workspace = true
@@ -151,15 +135,9 @@ cfg_aliases = "0.2"
 
 [dev-dependencies]
 aidash-test-infra.workspace = true
-# In-process recorder for unit tests that read counters (#1428).
-metrics-exporter-prometheus = { version = "0.19", default-features = false }
-# Keep the framework browser-fixture feature and locked test dependency versions
-# aligned with the standalone Pages projects in the Enterprise workspace.
-reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
-  "e2e",
+reinhardt-test = { version = "=0.4.0-alpha.24", default-features = false, features = [
   "msw",
 ] }
-tokio-stream = { version = "0.1", features = ["net"] }
 # Test-only Provider Credential write port and fake-provider constructors
 # (ADR 0006). Never enable these features in [dependencies].
 aidash-application = { workspace = true, features = ["test-support"] }
@@ -170,7 +148,6 @@ jsonwebtoken = { version = "11.1", default-features = false, features = [
 ] }
 reinhardt = { workspace = true, features = ["test", "testcontainers"] }
 rstest = "0.26.1"
-toml = "1.1"
 tokio = { version = "1", features = ["test-util"] }
 
 # These fixtures link the server library, which its own unit tests do not need. A build of
@@ -181,55 +158,9 @@ aidash-server-test-support.workspace = true
 [features]
 default = []
 commands-shell = ["reinhardt/commands-shell"]
-capability-runtime-tests = []
 # Deterministic integration-test scheduling seams; never enabled by default.
 test-support = []
 
-# Consolidated partition integration binaries + four process-isolated targets (ADR 0269).
-# Application-owned test source files remain under `server/src/apps/.../tests/`.
-
 [[test]]
-name = "identity"
-path = "tests/identity.rs"
-
-[[test]]
-name = "execution"
-path = "tests/execution.rs"
-
-[[test]]
-name = "persistence"
-path = "tests/persistence.rs"
-
-[[test]]
-name = "collaboration"
-path = "tests/collaboration.rs"
-
-[[test]]
-name = "federation"
-path = "tests/federation.rs"
-
-[[test]]
-name = "knowledge_marketplace"
-path = "tests/knowledge_marketplace.rs"
-
-# Process-isolated integration targets that mutate process-global state (ADR 0269):
-# - `authority_changes`: sets `AIDASH_POLICY_WAIT_SECONDS`
-# - `provider_credentials`: installs a `#[ctor::ctor]` global `tracing` subscriber
-# - `execution_pods`: sets `AIDASH_CAPABILITY_PROFILE`
-# - `page_reading`: enables process-global `aidash_server::research::configure`
-
-[[test]]
-name = "authority_changes"
-path = "src/apps/identity/tests/authority_changes.rs"
-
-[[test]]
-name = "provider_credentials"
-path = "src/apps/identity/tests/provider_credentials.rs"
-
-[[test]]
-name = "execution_pods"
-path = "src/apps/execution/capabilities/tests/execution_pods.rs"
-
-[[test]]
-name = "page_reading"
-path = "src/apps/execution/tests/page_reading.rs"
+name = "workspace"
+path = "tests/workspace.rs"

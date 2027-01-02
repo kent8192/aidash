@@ -26,7 +26,7 @@ async fn resolve(access: &KeylessAccess, endpoint: &str) -> Result<Access> {
 async fn private_address_literals_are_refused_without_a_permission(#[case] endpoint: &str) {
 	assert!(matches!(
 		resolve(&KeylessAccess::default(), endpoint).await,
-		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 }
 
@@ -51,7 +51,7 @@ async fn host_names_are_left_to_the_public_only_resolver() {
 }
 
 #[tokio::test]
-async fn keyless_access_still_refuses_tenant_sources() {
+async fn keyless_access_still_refuses_credential_sources() {
 	assert!(matches!(
 		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 			|_| {},
@@ -86,14 +86,14 @@ async fn a_fixture_permission_reaches_every_clone() {
 	assert_eq!(resolved.keyless, Some(Destination::Permitted));
 	assert!(matches!(
 		resolve(&runtime_copy, "http://127.0.0.1:8080/v1").await,
-		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 }
 
 #[tokio::test]
-async fn keyless_data_protection_distinguishes_tenant_endpoints_from_deployment_origins() {
+async fn keyless_data_protection_distinguishes_workspace_endpoints_from_deployment_origins() {
 	use aidash_domain::data_protection::{DataProtection, Level};
-	// The Tenant switch, not the level, forbids Keyless endpoints (#962).
+	// The Workspace switch, not the level, forbids Keyless endpoints (#962).
 	for level in [Level::NoRestriction, Level::ZeroDataRetention] {
 		let context = Context {
 			data_protection: DataProtection {

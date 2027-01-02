@@ -1,4 +1,4 @@
-//! Fixed-catalog Provider Credential key validation.
+//! Fixed-catalog Provider Credential validation and authenticated key storage.
 use aidash_application::{
 	Error, Result,
 	provider_credentials::{KeyValidator, Validation},
@@ -9,12 +9,16 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use std::time::Duration;
 
+mod encryption;
+pub use encryption::{ALGORITHM, CredentialKey, SealedVersion};
+
 pub struct OpenRouterKeyValidator {
 	pub client: reqwest::Client,
 }
 #[async_trait]
 impl KeyValidator for OpenRouterKeyValidator {
 	async fn validate(&self, provider: Provider, key: &SecretString) -> Result<Validation> {
+		provider.require_credential()?;
 		self.validate_at(&format!("{}/key", provider.base_url()), key)
 			.await
 	}

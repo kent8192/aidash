@@ -9,12 +9,12 @@ const CEILINGS: ReadCeilings = ReadCeilings {
 };
 
 #[test]
-fn subnode_file_reads_are_not_batched_with_the_creators_working_area() {
+fn a_file_selector_cannot_change_the_workspace() {
 	let input = json!({
 		"file_id": uuid::Uuid::new_v4(),
 		"representation": "text",
-		"thread_id": uuid::Uuid::new_v4(),
-		"area_id": uuid::Uuid::new_v4()
+
+		"workspace_id": uuid::Uuid::new_v4()
 	});
 	assert!(core_call("file_read", &input, CEILINGS).is_none());
 }
@@ -34,14 +34,16 @@ fn only_exclusive_access_to_the_same_resource_conflicts(
 		claim(Resource::PinnedSkills, first).conflicts(&claim(Resource::PinnedSkills, second)),
 		conflict
 	);
-	assert!(!claim(Resource::PinnedSkills, first).conflicts(&claim(Resource::WorkingArea, second)));
+	assert!(
+		!claim(Resource::PinnedSkills, first).conflicts(&claim(Resource::WorkspaceFiles, second))
+	);
 }
 
 #[rstest]
 #[case("file_read", json!({"path": "notes.txt"}), true)]
-#[case("file_read", json!({"file_id": uuid::Uuid::nil()}), false)]
+#[case("file_read", json!({"scope":"workspace_files","file_id": uuid::Uuid::nil()}), false)]
 #[case("file_search", json!({"scope": "scratch"}), true)]
-#[case("file_search", json!({"scope": "thread"}), false)]
+#[case("file_search", json!({"scope": "artifacts"}), false)]
 #[case("apply_patch", json!({}), true)]
 #[case("process_list", json!({}), true)]
 #[case("process_log", json!({"operation_id": "p1"}), true)]
@@ -57,75 +59,22 @@ fn only_tools_that_wait_on_the_pod_release_the_authority(
 
 #[test]
 fn only_provider_verified_reads_declare_shared_read() {
-	let mut shared = Vec::new();
-	let mut memory_edits = Vec::new();
-	for name in [
-		"task_create",
-		"task_assign",
-		"task_delegate",
-		"deliverable_note",
-		"workspace_message",
-		"memory_list",
-		"memory_grep",
-		"memory_read",
-		"memory_amend",
-		"human_request",
-		"agent_discover",
-		"workspace_read",
-		"workspace_observe",
-		"workspace_wait",
-		"file_read",
-		"file_search",
-		"shell",
-		"shell_poll",
-		"shell_cancel",
-		"code_interpreter",
-		"python_poll",
-		"python_cancel",
-		"apply_patch",
-		"file_share",
-		"outbound_get",
-	] {
+	for tool in crate::tool::BuiltinTool::ALL {
+		let name = tool.name();
 		let behavior = builtin_contract(name).unwrap().behavior;
-		match behavior.concurrency {
-			Concurrency::SharedRead => {
-				assert!(
-					batchable(&behavior),
-					"{name} declares shared reads without a batchable behavior"
-				);
-				shared.push(name);
-			}
-			Concurrency::MemoryEdit => {
-				assert!(
-					batchable(&behavior) && matches!(behavior.effect, ToolEffect::Idempotent(_)),
-					"{name} declares memory edit without an idempotent batchable behavior"
-				);
-				memory_edits.push(name);
-			}
-			Concurrency::Sequential => {
-				assert!(
-					!batchable(&behavior),
-					"{name} is sequential but marked batchable"
-				);
-			}
-		}
+		assert_eq!(
+			batchable(&behavior),
+			matches!(name, "file_read" | "file_search" | "memory_lookup"),
+			"{name}"
+		);
 	}
-	assert_eq!(
-		shared,
-		[
-			"memory_list",
-			"memory_grep",
-			"memory_read",
-			"file_read",
-			"file_search"
-		]
-	);
-	assert_eq!(memory_edits, ["memory_amend"]);
+	assert!(core_call("memory_lookup", &json!({"query":"invoice"}), CEILINGS).is_some());
+	assert!(core_call("memory_lookup", &json!({"scope":"foreign"}), CEILINGS).is_none());
 }
 
 #[test]
 fn sequential_contracts_keep_their_pinned_serialization() {
-	let mut behavior = builtin_contract("workspace_read").unwrap().behavior;
+	let mut behavior = builtin_contract("message_read").unwrap().behavior;
 	assert!(
 		serde_json::to_value(&behavior)
 			.unwrap()
@@ -155,20 +104,23 @@ fn restrictions_only_lower_concurrency(
 }
 
 #[rstest]
-#[case(json!({"file_id":"00000000-0000-0000-0000-000000000001","representation":"text"}), Some(16384))]
-#[case(json!({"file_id":"00000000-0000-0000-0000-000000000001","representation":"text","max_bytes":64}), Some(64))]
-#[case(json!({"file_id":"00000000-0000-0000-0000-000000000001","representation":"text","max_bytes":1_000_000}), Some(16384))]
-#[case(json!({"file_id":"00000000-0000-0000-0000-000000000001","representation":"metadata"}), Some(0))]
-#[case(json!({"file_id":"00000000-0000-0000-0000-000000000001","representation":"model_input","expected_digest":"d"}), None)]
-#[case(json!({"file_id":"not-a-uuid","representation":"text"}), None)]
-fn file_reads_are_bounded_by_the_node_ceiling_and_media_stays_sequential(
+#[case(json!({"scope":"workspace_files","file_id":"00000000-0000-0000-0000-000000000001","representation":"text"}), Some(16384))]
+#[case(json!({"scope":"workspace_files","file_id":"00000000-0000-0000-0000-000000000001","representation":"text","max_bytes":64}), Some(64))]
+#[case(json!({"scope":"workspace_files","file_id":"00000000-0000-0000-0000-000000000001","representation":"text","max_bytes":1_000_000}), Some(16384))]
+#[case(json!({"scope":"workspace_files","file_id":"00000000-0000-0000-0000-000000000001","representation":"metadata"}), Some(0))]
+#[case(json!({"scope":"workspace_files","file_id":"00000000-0000-0000-0000-000000000001","representation":"model_input","expected_digest":"d"}), None)]
+#[case(json!({"scope":"workspace_files","file_id":"not-a-uuid","representation":"text"}), None)]
+fn file_reads_are_bounded_by_the_byte_ceiling_and_media_stays_sequential(
 	#[case] input: Value,
 	#[case] bound: Option<usize>,
 ) {
 	let call = core_call("file_read", &input, CEILINGS);
 	assert_eq!(call.as_ref().map(|call| call.output_bytes), bound);
 	if let Some(call) = call {
-		assert_eq!(call.claims, [ResourceClaim::shared(Resource::WorkingArea)]);
+		assert_eq!(
+			call.claims,
+			[ResourceClaim::shared(Resource::WorkspaceFiles)]
+		);
 	}
 }
 
@@ -176,7 +128,7 @@ fn file_reads_are_bounded_by_the_node_ceiling_and_media_stays_sequential(
 fn file_search_reserves_its_json_ceiling() {
 	let search = core_call(
 		"file_search",
-		&json!({"query":"x","mode":"literal","scope":"working"}),
+		&json!({"query":"x","mode":"literal","scope":"workspace_files"}),
 		CEILINGS,
 	)
 	.unwrap();
@@ -188,7 +140,7 @@ fn file_search_reserves_its_json_ceiling() {
 fn undeclared_operations_have_no_concurrent_derivation() {
 	for operation in [
 		"skill_read",
-		"workspace_read",
+		"message_read",
 		"outbound_get",
 		"shell",
 		"apply_patch",
@@ -198,10 +150,10 @@ fn undeclared_operations_have_no_concurrent_derivation() {
 }
 
 #[rstest]
-#[case::search("file_search", json!({"query":"x","mode":"literal","scope":"working"}), true)]
-#[case::read("file_read", json!({"file_id":"00000000-0000-0000-0000-000000000000","representation":"text"}), true)]
-#[case::media("file_read", json!({"file_id":"00000000-0000-0000-0000-000000000000","representation":"model_input"}), false)]
-#[case::write("file_write", json!({}), false)]
+#[case::search("file_search", json!({"query":"x","mode":"literal","scope":"workspace_files"}), true)]
+#[case::read("file_read", json!({"scope":"workspace_files","file_id":"00000000-0000-0000-0000-000000000000","representation":"text"}), true)]
+#[case::media("file_read", json!({"scope":"workspace_files","file_id":"00000000-0000-0000-0000-000000000000","representation":"model_input"}), false)]
+#[case::write("file_save", json!({}), false)]
 fn only_calls_sharing_every_resource_take_shared_locks(
 	#[case] operation: &str,
 	#[case] input: Value,

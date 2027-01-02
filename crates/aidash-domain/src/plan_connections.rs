@@ -1,8 +1,14 @@
-//! Plan Connections (ADR 0007, ADR 0031): one subject's Sign in with ChatGPT
+//! Plan Connections (ADR 0007, ADR 0031): one person's Sign in with ChatGPT
 //! grant and the pure rules of OpenAI's plan-usage contract. Plan Tokens never
 //! appear here; they stay in the Secret Store.
+//!
+//! A plan serves every Workspace of its person's Personal Tenant. A Shared
+//! Tenant whose own Connections fail never falls back to it (ADR 0285).
+use crate::ids::{IdentityId, TenantId};
 use crate::provider_credentials::Provider;
-use crate::{Error, Result};
+use crate::tenant::Tenant;
+use crate::workspace::Workspace;
+use crate::{Error, ForbiddenReason, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -43,7 +49,7 @@ pub fn refresh_lifetime() -> Duration {
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "PlanConnectionState")]
 pub enum State {
-	/// Usable by Runs whose delegation chain starts at the owner.
+	/// Usable by Runs of the owner's Personal Tenant.
 	Active,
 	/// A refresh was rejected, or OpenAI confirmed that the grant ended. The
 	/// owner must connect again; the Plan Tokens are already discarded.
@@ -56,12 +62,8 @@ pub enum State {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanConnection {
 	pub id: Uuid,
-	pub tenant: String,
-	/// The user subject that owns the connection. Nobody else's Runs use it.
-	pub subject: String,
-	/// The External Identity that connected it, re-recorded by a reconnection.
-	/// Another identity mapped to the same subject never uses it.
-	pub identity_id: Uuid,
+	pub tenant_id: TenantId,
+	pub owner_identity_id: IdentityId,
 	pub provider: Provider,
 	/// OpenAI's issued client ID, bound to one ChatGPT account and thread.
 	/// It is not secret, but it is reused only for this connection.
@@ -82,60 +84,59 @@ pub struct PlanConnection {
 	pub refreshed_at: Option<DateTime<Utc>>,
 	pub revision: i64,
 }
-/// What a Run's admission pinned: one connection, as the identity it served
-/// then. A pin never follows the connection to another identity.
+/// The right to use one person's ChatGPT plan. Only [`Scope::of`] makes one, and it has no
+/// deserializer, so no call can use a plan from a Shared Tenant or for somebody else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scope {
+	tenant_id: TenantId,
+	owner_identity_id: IdentityId,
+}
+impl Scope {
+	/// The scope of `person`'s plan: their Personal Tenant and nothing else.
+	pub fn of(tenant: &Tenant, person: IdentityId) -> Result<Self> {
+		tenant.require_personal_account()?;
+		if tenant.owner_identity_id != person {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		Ok(Self {
+			tenant_id: tenant.id,
+			owner_identity_id: person,
+		})
+	}
+	pub fn tenant_id(self) -> TenantId {
+		self.tenant_id
+	}
+	pub fn owner_identity_id(self) -> IdentityId {
+		self.owner_identity_id
+	}
+	/// Whether the plan may pay for a Run in `workspace`: any one of the Tenant.
+	pub fn require_workspace(self, workspace: &Workspace) -> Result<()> {
+		if workspace.tenant_id == self.tenant_id {
+			Ok(())
+		} else {
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		}
+	}
+}
+/// What a Run's admission pinned: one connection to one ChatGPT account. A pin never follows a
+/// reconnection to another account.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pin {
 	pub connection: Uuid,
-	pub identity: Uuid,
+	pub account: String,
 }
-/// An External Identity that holds an enabled Mapping to a subject.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MappedIdentity {
-	pub id: Uuid,
-	/// Identity Disablement keeps the Mapping; it only pauses what the
-	/// identity holds.
-	pub disabled: bool,
-}
-
-/// The identity that may connect or use a Plan Connection of the subject
-/// these identities are mapped to: the only one that is not disabled. A
-/// subject shared by several has none (ADR 0007).
-pub fn sole_identity(mapped: &[MappedIdentity]) -> Option<Uuid> {
-	let mut active = mapped.iter().filter(|identity| !identity.disabled);
-	match (active.next(), active.next()) {
-		(Some(identity), None) => Some(identity.id),
-		_ => None,
-	}
-}
-
 impl PlanConnection {
-	/// Whether the identity that connected this is the only active one mapped
-	/// to its subject. Restoring another identity mapped there while the owner
-	/// is disabled never hands it the owner's plan.
-	pub fn serves(&self, mapped: &[MappedIdentity]) -> bool {
-		sole_identity(mapped) == Some(self.identity_id)
-	}
 	/// The pin an admission records for this connection now.
 	pub fn pin(&self) -> Pin {
 		Pin {
 			connection: self.id,
-			identity: self.identity_id,
+			account: self.account.clone(),
 		}
 	}
-	/// Whether `pin` still names this connection as the identity it serves.
-	/// A pin read before a reconnection by another identity then fails,
-	/// however late its call reaches the owner's lock.
-	pub fn holds(&self, pin: Pin) -> bool {
-		self.pin() == pin
-	}
-	/// Whether the identity that connected this still holds an enabled
-	/// Mapping to its subject, even while disabled. Once it does not, the
-	/// owner lost access and the connection is retired.
-	pub fn owner_mapped(&self, mapped: &[MappedIdentity]) -> bool {
-		mapped
-			.iter()
-			.any(|identity| identity.id == self.identity_id)
+	/// Whether `pin` still names this connection and its account, however late its call reaches
+	/// the owner's lock.
+	pub fn holds(&self, pin: &Pin) -> bool {
+		self.pin() == *pin
 	}
 	pub fn check_revision(&self, expected: i64) -> Result<()> {
 		if self.revision != expected {
@@ -144,7 +145,14 @@ impl PlanConnection {
 		Ok(())
 	}
 	/// The pinned Store version of a connection that may serve a call now.
-	pub fn require_usable(&self, now: DateTime<Utc>) -> std::result::Result<&str, Failure> {
+	pub fn require_usable(
+		&self,
+		scope: Scope,
+		now: DateTime<Utc>,
+	) -> std::result::Result<&str, Failure> {
+		if (scope.tenant_id, scope.owner_identity_id) != (self.tenant_id, self.owner_identity_id) {
+			return Err(Failure::NotConnected);
+		}
 		match self.state {
 			State::Active if self.refresh_expires_at > now => self
 				.pinned_version
@@ -211,15 +219,13 @@ pub enum Failure {
 	#[error(transparent)]
 	Unavailable(#[from] Unavailable),
 	#[error(
-		"the subject that started this Run has no usable ChatGPT Plan Connection; connect your ChatGPT plan in personal settings"
+		"this Personal Tenant has no usable ChatGPT Plan Connection; connect your ChatGPT plan in its settings"
 	)]
 	NotConnected,
+	#[error("a ChatGPT plan serves only its owner's Personal Tenant")]
+	PersonalTenantOnly,
 	#[error(
-		"Plan Connections serve only Runs that their owner admits directly; this Run was admitted through Federation, by a Deployment Administrator or for maintenance"
-	)]
-	NotAdmitted,
-	#[error(
-		"the ChatGPT Plan Connection needs reconnection; reconnect your ChatGPT plan in personal settings"
+		"the ChatGPT Plan Connection needs reconnection; reconnect your ChatGPT plan in the Personal Tenant's settings"
 	)]
 	NeedsReconnection,
 	#[error("the ChatGPT plan or thread is not eligible for use in Aidash")]

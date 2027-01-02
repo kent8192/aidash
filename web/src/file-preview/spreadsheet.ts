@@ -7,13 +7,21 @@ import type {
 } from "./spreadsheet-types.ts";
 
 /** Entry point shared by the Web Worker and the unit tests. */
-export async function parseSpreadsheet(
+export const parseSpreadsheet = async (
   kind: SpreadsheetKind,
   bytes: ArrayBuffer,
   fileName: string,
   limits?: SpreadsheetLimits,
-): Promise<SpreadsheetWorkbook> {
-  return kind === "csv"
-    ? parseCsv(bytes, { fileName, limits })
-    : parseXlsx(bytes, { limits });
-}
+): Promise<SpreadsheetWorkbook> => {
+  switch (kind) {
+    case "csv":
+      return parseCsv(bytes, { fileName, limits });
+    case "tsv":
+      return {
+        ...parseCsv(bytes, { fileName, limits, delimiter: "\t" }),
+        kind,
+      };
+    case "xlsx":
+      return parseXlsx(bytes, { limits });
+  }
+};

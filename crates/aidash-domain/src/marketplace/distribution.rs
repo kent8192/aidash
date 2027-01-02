@@ -1,4 +1,5 @@
 //! Product-independent Agent Plugin distribution contracts and validation.
+use crate::ids::WorkspaceId;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -168,18 +169,19 @@ impl Entitlement {
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum LibraryOwner {
 	Account(Uuid),
-	Tenant {
+	Workspace {
 		deployment_id: String,
-		tenant_id: String,
+		workspace_id: WorkspaceId,
 	},
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Connection {
 	pub id: Uuid,
 	pub account_id: Uuid,
 	pub deployment_id: String,
-	/// Only a pre-provisioned administrator enrollment can bind a Tenant.
-	pub tenant_id: Option<String>,
+	/// An account connection can use a Workspace library only when bound to that Workspace.
+	pub workspace_id: Option<WorkspaceId>,
 	pub credential_digest: String,
 	pub revoked: bool,
 }
@@ -191,3 +193,6 @@ pub struct Recall {
 	pub reason: String,
 	pub recalled_at: DateTime<Utc>,
 }
+
+#[cfg(test)]
+mod tests;

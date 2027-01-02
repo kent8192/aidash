@@ -1,7 +1,7 @@
 //! Protocol proof at the real HTTP boundary, shared by Registry and Agent Plugin MCP.
 use super::*;
 use aidash_application::ports::tools::{PluginServer, PluginSessions};
-use aidash_application::tenant_secrets::{BearerSource, ConnectionRecord};
+use aidash_application::workspace_secrets::{BearerSource, ConnectionRecord};
 use aidash_domain::agent_plugin::{RemoteServer, schema_digest};
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, UrlMatcher, rest};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -13,6 +13,9 @@ struct Tokens {
 }
 #[async_trait]
 impl BearerSource for Tokens {
+	fn tenant_id(&self) -> aidash_domain::TenantId {
+		TENANT
+	}
 	async fn bearer(&self) -> Result<SecretString> {
 		Ok(format!("token-{}", self.generation.load(SeqCst)).into())
 	}
@@ -31,15 +34,35 @@ fn connection(endpoint: &str, source: Arc<Tokens>) -> CallSecret {
 		source,
 	}
 }
+#[tokio::test]
+async fn a_connections_bearer_cannot_cross_tenants() {
+	let upstream = upstream("none", 401, false, false).await;
+	let endpoint = format!("{}/mcp", upstream.url());
+	let auth = connection(&endpoint, Arc::new(Tokens::default()));
+	let tools = HttpTools::new(
+		aidash_domain::TenantId::new(uuid::Uuid::new_v4()),
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
+	let config = config(endpoint);
+	let value = aidash_application::OutsideTx::test_root(async |outside| {
+		tools
+			.invoke(outside, &config, json!({}), "key", Some(&auth))
+			.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(value["error"]["kind"], "outbound_policy");
+	upstream.calls_to("/mcp").assert_not_called();
+}
+
 fn config(endpoint: String) -> ToolConfig {
 	ToolConfig::Mcp {
+		schema_digest: object_schema(),
 		endpoint,
 		tool_name: "lookup".into(),
-		replay: "idempotent".into(),
+		replay: aidash_domain::tool::Replay::ReadOnly,
 		idempotency_argument: Some("request_id".into()),
-		secret: None,
-		scopes: None,
-		secret_owner: Default::default(),
 	}
 }
 async fn upstream(
@@ -93,7 +116,7 @@ async fn upstream_auth(
 			"server/discover" if modern => json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"}),
 			"server/discover" => return MockResponse::json(json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"legacy server"}})).with_status(400),
 			"initialize" => json!({"protocolVersion":message["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"msw","version":"1"}}),
-			"tools/list" => json!({"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}),
+			"tools/list" => json!({"tools":[{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}),
 			"tools/call" if modern => json!({"resultType":"complete","content":[{"type":"text","text":"authenticated"}]}),
 			"tools/call" => json!({"content":[{"type":"text","text":"authenticated"}]}),
 			_ => return MockResponse::empty().with_status(202),
@@ -108,7 +131,7 @@ async fn upstream_auth(
 #[case::read("read_only", Some(true), true)]
 #[case::changed_hint("read_only", Some(false), false)]
 #[case::missing_hint("read_only", None, false)]
-#[case::approved_effect("unsafe", None, true)]
+#[case::changed_schema("changed", Some(true), false)]
 #[tokio::test]
 async fn preinstalled_reads_require_a_positive_hint_before_dispatch(
 	#[case] replay: &str,
@@ -147,17 +170,19 @@ async fn preinstalled_reads_require_a_positive_hint_before_dispatch(
 	);
 	server.start().await;
 	let endpoint = format!("{}/mcp", server.url());
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap())
-		.with_preinstalled(true);
+	let tools = HttpTools::new(
+		TENANT,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	)
+	.with_preinstalled(true);
 	let mut config = config(endpoint);
-	if let ToolConfig::Mcp {
-		replay: policy,
-		idempotency_argument,
-		..
-	} = &mut config
+	if let ToolConfig::Mcp { schema_digest, .. } = &mut config
+		&& replay == "changed"
 	{
-		*policy = replay.into();
-		*idempotency_argument = None;
+		*schema_digest = aidash_domain::agent_plugin::schema_digest(
+			&json!({"type":"object","required":["new"]}),
+		);
 	}
 
 	let result =
@@ -182,6 +207,10 @@ async fn preinstalled_reads_require_a_positive_hint_before_dispatch(
 	assert_eq!(calls, usize::from(dispatched));
 	if dispatched {
 		assert_eq!(result.unwrap()["content"][0]["text"], "remote result");
+	} else if replay == "changed" {
+		assert!(
+			matches!(result, Err(Error::ToolRefused(refusal)) if matches!(OutsideRefusal::named(&refusal),Some(OutsideRefusal::CapabilityChanged {..})))
+		);
 	} else {
 		assert!(matches!(
 			result,
@@ -204,7 +233,11 @@ async fn registry_mcp_challenges_are_typed_refusals(
 ) {
 	let server = upstream(phase, status, true, false).await;
 	let endpoint = format!("{}/mcp", server.url());
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+	let tools = HttpTools::new(
+		TENANT,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
 	let error =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -250,7 +283,11 @@ async fn registry_mcp_refreshes_once_and_restarts_the_call(
 	let endpoint = format!("{}/mcp", server.url());
 	let source = Arc::new(Tokens::default());
 	let auth = connection(&endpoint, source.clone());
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+	let tools = HttpTools::new(
+		TENANT,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
 	let result =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -305,7 +342,7 @@ async fn plugin_cached_session_reads_the_current_bearer_for_every_request(#[case
 		permitting([endpoint.as_str()]),
 		ToolClients::new().unwrap(),
 	)
-	.scoped("fixture");
+	.scoped(TENANT, WORKSPACE);
 	let run = uuid::Uuid::new_v4();
 	let identity = PluginServer {
 		plugin: "demo".to_owned().try_into().unwrap(),
@@ -402,7 +439,7 @@ async fn plugin_mcp_auth_challenges_preserve_context_and_retry_only_one_refused_
 		permitting([endpoint.as_str()]),
 		ToolClients::new().unwrap(),
 	)
-	.scoped("fixture");
+	.scoped(TENANT, WORKSPACE);
 	let run = uuid::Uuid::new_v4();
 	let identity = PluginServer {
 		plugin: "demo".to_owned().try_into().unwrap(),
@@ -461,6 +498,9 @@ async fn revoked_consent_before_sending_is_a_structured_error_without_invalidati
 	struct Revoked;
 	#[async_trait]
 	impl BearerSource for Revoked {
+		fn tenant_id(&self) -> aidash_domain::TenantId {
+			TENANT
+		}
 		async fn bearer(&self) -> Result<SecretString> {
 			Err(Error::Invalid("connection_required".into()))
 		}
@@ -478,7 +518,11 @@ async fn revoked_consent_before_sending_is_a_structured_error_without_invalidati
 		},
 		source: Arc::new(Revoked),
 	};
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+	let tools = HttpTools::new(
+		TENANT,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
 	assert_connection(
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -508,7 +552,11 @@ async fn a_connection_cannot_send_its_bearer_to_another_resource() {
 	let server = upstream("never", 401, false, false).await;
 	let endpoint = format!("{}/mcp", server.url());
 	let auth = connection("https://other.example/mcp", Arc::new(Tokens::default()));
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+	let tools = HttpTools::new(
+		TENANT,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
 	// The refusal is a Failed Call the model reads (ADR 0106); nothing was sent.
 	assert_eq!(
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -559,7 +607,7 @@ async fn plugin_auth_refusal_after_an_accepted_input_round_is_not_replayed(#[cas
 		permitting([endpoint.as_str()]),
 		ToolClients::new().unwrap(),
 	)
-	.scoped("fixture");
+	.scoped(TENANT, WORKSPACE);
 	let run = uuid::Uuid::new_v4();
 	let identity = PluginServer {
 		plugin: "demo".to_owned().try_into().unwrap(),
@@ -655,9 +703,13 @@ struct BrokerTokens {
 	invalidations: AtomicUsize,
 }
 #[async_trait]
-impl aidash_application::tenant_secrets::SecretRouteSource for BrokerTokens {
-	async fn route(&self) -> Result<aidash_application::tenant_secrets::SecretRoute> {
-		Ok(aidash_application::tenant_secrets::SecretRoute {
+impl aidash_application::workspace_secrets::SecretRouteSource for BrokerTokens {
+	fn tenant_id(&self) -> aidash_domain::TenantId {
+		TENANT
+	}
+	async fn route(&self) -> Result<aidash_application::workspace_secrets::SecretRoute> {
+		Ok(aidash_application::workspace_secrets::SecretRoute {
+			tenant_id: TENANT,
 			base: self.base.clone(),
 			token: format!("token-{}", self.generation.load(SeqCst)).into(),
 		})
@@ -676,7 +728,7 @@ async fn brokered_call(
 	if plugin {
 		let sessions =
 			crate::plugin_sessions::McpPluginSessions::new(access, ToolClients::new().unwrap())
-				.scoped("fixture");
+				.scoped(TENANT, WORKSPACE);
 		let run = uuid::Uuid::new_v4();
 		let identity = PluginServer {
 			plugin: "demo".to_owned().try_into().unwrap(),
@@ -730,7 +782,7 @@ async fn brokered_call(
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
 			async |outside| {
-				HttpTools::new(access, ToolClients::new().unwrap())
+				HttpTools::new(TENANT, access, ToolClients::new().unwrap())
 					.invoke(
 						outside,
 						&config(endpoint.into()),
@@ -870,13 +922,14 @@ async fn http_connection_refusals_come_from_status_never_from_a_success_body(#[c
 				),
 		),
 	);
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+	let tools = HttpTools::new(
+		TENANT,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
 	let configuration = ToolConfig::Http {
-		oauth_connection: None,
 		endpoint: endpoint.clone(),
-		replay: "unsafe".into(),
-		secret: None,
-		secret_owner: Default::default(),
+		replay: aidash_domain::tool::Replay::ReadOnly,
 	};
 	let result =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -911,8 +964,11 @@ async fn http_connection_refusals_come_from_status_never_from_a_success_body(#[c
 /// A route source whose broker refuses to mint a token: the grant ended at refresh.
 struct EndedGrant(&'static str);
 #[async_trait]
-impl aidash_application::tenant_secrets::SecretRouteSource for EndedGrant {
-	async fn route(&self) -> Result<aidash_application::tenant_secrets::SecretRoute> {
+impl aidash_application::workspace_secrets::SecretRouteSource for EndedGrant {
+	fn tenant_id(&self) -> aidash_domain::TenantId {
+		TENANT
+	}
+	async fn route(&self) -> Result<aidash_application::workspace_secrets::SecretRoute> {
 		Err(Error::Invalid(self.0.into()))
 	}
 	async fn invalidate(&self) {}
@@ -920,7 +976,7 @@ impl aidash_application::tenant_secrets::SecretRouteSource for EndedGrant {
 
 fn brokered_connection(
 	endpoint: &str,
-	source: Arc<dyn aidash_application::tenant_secrets::SecretRouteSource>,
+	source: Arc<dyn aidash_application::workspace_secrets::SecretRouteSource>,
 ) -> CallSecret {
 	let resource = aidash_domain::oauth_connections::canonical_resource(endpoint).unwrap();
 	CallSecret::BrokeredConnection {
@@ -930,9 +986,9 @@ fn brokered_connection(
 			host: "127.0.0.1".into(),
 		},
 		source,
-		rest: aidash_application::tenant_secrets::connection_forward_rest(
+		rest: aidash_application::workspace_secrets::connection_forward_rest(
 			&resource,
-			&aidash_application::tenant_secrets::endpoint_destination(endpoint).unwrap(),
+			&aidash_application::workspace_secrets::endpoint_destination(endpoint).unwrap(),
 		)
 		.unwrap(),
 	}
@@ -940,11 +996,8 @@ fn brokered_connection(
 
 fn http_config(endpoint: &str) -> ToolConfig {
 	ToolConfig::Http {
-		oauth_connection: None,
 		endpoint: endpoint.into(),
-		replay: "unsafe".into(),
-		secret: None,
-		secret_owner: Default::default(),
+		replay: aidash_domain::tool::Replay::ReadOnly,
 	}
 }
 
@@ -979,7 +1032,7 @@ async fn brokered_http_refusals_come_from_status_never_from_a_success_body(#[cas
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
 			async |outside| {
-				HttpTools::new(permitting([endpoint]), ToolClients::new().unwrap())
+				HttpTools::new(TENANT, permitting([endpoint]), ToolClients::new().unwrap())
 					.invoke(
 						outside,
 						&http_config(endpoint),
@@ -1020,7 +1073,7 @@ async fn a_broker_that_ended_the_grant_is_a_typed_refusal_before_any_request(
 ) {
 	let endpoint = "http://127.0.0.1:9/tool";
 	let auth = brokered_connection(endpoint, Arc::new(EndedGrant(code)));
-	let tools = HttpTools::new(permitting([endpoint]), ToolClients::new().unwrap());
+	let tools = HttpTools::new(TENANT, permitting([endpoint]), ToolClients::new().unwrap());
 	let result = if mcp {
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -1064,13 +1117,13 @@ async fn a_broker_that_ended_the_grant_is_a_typed_refusal_before_any_request(
 
 fn pasted() -> CallSecret {
 	CallSecret::Value {
-		record: aidash_application::tenant_secrets::SecretRecord {
+		record: aidash_application::workspace_secrets::SecretRecord {
 			id: uuid::Uuid::now_v7(),
 			version: "1".into(),
 			host: "127.0.0.1".into(),
 		},
 		value: SecretString::from("wrong-secret".to_owned()),
-		attach: aidash_capability::tenant_secret::Attach::Bearer,
+		attach: aidash_capability::workspace_secret::Attach::Bearer,
 	}
 }
 
@@ -1087,7 +1140,11 @@ async fn a_registry_mcp_tool_whose_pasted_secret_is_refused_answers_secret_rejec
 ) {
 	let server = upstream(phase, status, true, false).await;
 	let endpoint = format!("{}/mcp", server.url());
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+	let tools = HttpTools::new(
+		TENANT,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
 
 	let value =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -1122,8 +1179,12 @@ async fn preinstalled_anonymous_429_becomes_sign_in_refusal(
 ) {
 	let server = upstream("tools/call", 429, true, false).await;
 	let endpoint = format!("{}/mcp", server.url());
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap())
-		.with_preinstalled(preinstalled);
+	let tools = HttpTools::new(
+		TENANT,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	)
+	.with_preinstalled(preinstalled);
 	let source = Arc::new(Tokens::default());
 	let auth = authenticated.then(|| connection(&endpoint, source));
 	let error =
@@ -1143,6 +1204,17 @@ async fn preinstalled_anonymous_429_becomes_sign_in_refusal(
 		))
 		.await
 		.unwrap_err();
+	assert_eq!(
+		server
+			.all_calls()
+			.iter()
+			.filter(|call| {
+				call.body_json::<Value>()
+					.is_ok_and(|body| body["method"] == "tools/call")
+			})
+			.count(),
+		1
+	);
 	if expects_connection {
 		assert_connection(error, "connection_required", &endpoint, None);
 	} else {
@@ -1172,7 +1244,11 @@ async fn an_http_tool_whose_pasted_secret_is_refused_answers_secret_rejected(#[c
 	);
 	server.start().await;
 	let endpoint = format!("{}/tool", server.url());
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+	let tools = HttpTools::new(
+		TENANT,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
 
 	let value =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(

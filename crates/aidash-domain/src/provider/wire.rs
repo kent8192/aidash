@@ -793,11 +793,21 @@ pub fn build_chat_wire_body(
 	Ok(writer.finish())
 }
 
+/// Who serves a Responses request. Each takes fields that the others refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponsesRoute {
+	/// OpenAI, billed to a person's ChatGPT plan.
+	Plan,
+	/// OpenAI, billed to the Tenant's API key.
+	Openai,
+	OpenRouter,
+}
+
 /// Top-level Responses wire parameters assembled without cloning `ModelRequest`.
 pub struct ResponsesWireControls<'a> {
 	pub model: &'a str,
 	pub salt: Option<&'a str>,
-	pub is_plan: bool,
+	pub route: ResponsesRoute,
 	pub provider_tools: &'a [PinnedTool],
 	pub reasoning_passback: bool,
 	pub reasoning_effort: Option<crate::model::ReasoningEffort>,
@@ -831,13 +841,14 @@ impl ResponsesItem {
 	}
 }
 
-/// Build single-source streaming wire segments for ChatGPT Plan Responses
-/// and OpenRouter Responses without cloning `ModelRequest` or media bytes.
+/// Build streaming wire segments for OpenAI and OpenRouter Responses
+/// without cloning `ModelRequest` or media bytes.
 pub fn build_responses_wire_body(
 	request: &ModelRequest,
 	controls: &ResponsesWireControls<'_>,
 ) -> Result<WireBody> {
-	if controls.is_plan
+	let openrouter = controls.route == ResponsesRoute::OpenRouter;
+	if !openrouter
 		&& request.content_parts.iter().any(|part| match part {
 			ContentPart::Audio { .. } => true,
 			ContentPart::Handle(h) => h.is_audio(),
@@ -845,11 +856,11 @@ pub fn build_responses_wire_body(
 		}) {
 		return Err(Error::Invalid("unsupported Responses input".into()));
 	}
-	// Plan usage has no cache markers; its adapter refuses such a request.
-	let breakpoints = !controls.is_plan && request.cache_breakpoints && request.context.caches();
-	let namespaced = controls.is_plan;
-	let replay_activity = !controls.is_plan;
-	let inline_tool_media = controls.is_plan;
+	// OpenAI itself has no cache markers; its adapters refuse such a request.
+	let breakpoints = openrouter && request.cache_breakpoints && request.context.caches();
+	let namespaced = controls.route == ResponsesRoute::Plan;
+	let replay_activity = openrouter;
+	let inline_tool_media = !openrouter;
 
 	let mut messages: Vec<FramedMessage> = Vec::new();
 	match &request.context {
@@ -957,7 +968,7 @@ pub fn build_responses_wire_body(
 					.and_then(Value::as_array)
 				{
 					for item in items {
-						if controls.is_plan
+						if !openrouter
 							&& item["type"] == "reasoning"
 							&& item["encrypted_content"]
 								.as_str()
@@ -1036,7 +1047,7 @@ pub fn build_responses_wire_body(
 	if let Some(cap) = request.max_output_tokens {
 		fields.insert("max_output_tokens".into(), json!(cap));
 	}
-	if controls.is_plan {
+	if !openrouter {
 		fields.insert("store".into(), json!(false));
 		fields.insert("stream".into(), json!(true));
 		if controls.reasoning_passback {
@@ -1097,12 +1108,21 @@ pub fn build_responses_wire_body(
 					ResponsesItem::Json(v) => writer.push_json_value(v)?,
 					ResponsesItem::Message { role, content } => {
 						writer.push_raw(br#"{"content":"#);
-						write_framed_content_responses(
-							&mut writer,
-							content,
-							&request.content_parts,
-							request.cache_ttl,
-						)?;
+						// OpenAI accepts assistant history as a string. OpenRouter
+						// needs the parts to carry its cache breakpoints.
+						if !openrouter
+							&& role == "assistant"
+							&& let FramedContent::Text(text) = content
+						{
+							writer.push_json_str(text)?;
+						} else {
+							write_framed_content_responses(
+								&mut writer,
+								content,
+								&request.content_parts,
+								request.cache_ttl,
+							)?;
+						}
 						writer.push_raw(br#","role":"#);
 						writer.push_json_str(role)?;
 						writer.push_raw(b"}");
@@ -1136,6 +1156,8 @@ pub fn build_responses_wire_body(
 	Ok(writer.finish())
 }
 
+#[cfg(test)]
+mod run_requests;
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1225,7 +1247,7 @@ mod tests {
 									page_image: sha.clone(),
 									page: 1,
 									source_digest: sha.clone(),
-									origin: crate::media::PageImageOrigin::Reference {
+									source: crate::media::DocumentSource { scope:crate::capabilities::operations::FileScope::WorkspaceFiles, file_id:uuid::Uuid::from_u128(8), version:1,
 										path: "doc.pdf".into(),
 									},
 								}),
@@ -1257,7 +1279,7 @@ mod tests {
 							page_image: sha.clone(),
 							page: 1,
 							source_digest: sha,
-							origin: crate::media::PageImageOrigin::Reference {
+							source: crate::media::DocumentSource { scope:crate::capabilities::operations::FileScope::WorkspaceFiles, file_id:uuid::Uuid::from_u128(8), version:1,
 								path: "doc.pdf".into(),
 							},
 						}),
@@ -1269,7 +1291,7 @@ mod tests {
 			],
 			media_anchors: anchors,
 			cache_scope: Some(CacheScope {
-				tenant: "tenant-a".into(),
+				workspace_id: uuid::Uuid::from_u128(1).into(),
 				key_version: 1,
 			}),
 			cache_breakpoints: true,
@@ -1304,13 +1326,14 @@ mod tests {
 			let parsed: Value = serde_json::from_slice(&chat_bytes).unwrap();
 			assert_eq!(parsed["model"], "example/model");
 
-			for is_plan in [true, false] {
+			for route in [ResponsesRoute::Plan, ResponsesRoute::OpenRouter] {
+				let is_plan = route == ResponsesRoute::Plan;
 				let resp = build_responses_wire_body(
 					&request,
 					&ResponsesWireControls {
 						model: "example/responses",
 						salt: Some("aidash-cache-scope:v1:0123456789abcdef0123456789abcdef\n"),
-						is_plan,
+						route,
 						provider_tools: &[],
 						reasoning_passback: is_plan,
 						reasoning_effort: None,
@@ -1343,7 +1366,7 @@ mod tests {
 			&ResponsesWireControls {
 				model: "example/responses",
 				salt: None,
-				is_plan: false,
+				route: ResponsesRoute::OpenRouter,
 				provider_tools: &[],
 				reasoning_passback: false,
 				reasoning_effort: None,
@@ -1541,7 +1564,7 @@ mod tests {
 			&ResponsesWireControls {
 				model: "example/responses",
 				salt: None,
-				is_plan: true,
+				route: ResponsesRoute::Plan,
 				provider_tools: &[],
 				reasoning_passback: true,
 				reasoning_effort: None,
@@ -1602,7 +1625,7 @@ mod tests {
 		let scope = request.cache_scope.as_ref().unwrap();
 		let expected_cache = crate::registry::rules::digest(&json!({
 			"projection_version": request.context.projection_version(),
-			"tenant": scope.tenant,
+			"workspace_id": scope.workspace_id,
 			"key_version": scope.key_version,
 			"instructions": request.instructions,
 			"tools": request.tools,

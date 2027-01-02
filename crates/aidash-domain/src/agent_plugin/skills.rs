@@ -204,3 +204,9 @@ fn skill_file(relative: &str, bytes: &[u8]) -> SkillFile {
 		},
 	}
 }
+
+pub(crate) fn standalone(text: &str) -> crate::Result<(String, String, Option<String>)> {
+	let front = frontmatter(text).map_err(|e| crate::Error::Invalid(e.detail))?;
+	check_rules(&front.name, &front).map_err(|e| crate::Error::Invalid(e.detail))?;
+	Ok((front.name, front.description, front.license))
+}

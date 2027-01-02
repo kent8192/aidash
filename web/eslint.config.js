@@ -6,11 +6,13 @@ import globals from "globals";
 export default tseslint.config(
   {
     ignores: [
-      "dist/**",
+      "**/dist/**",
       "**/generated/**",
-      "node_modules/**",
-      "test-results/**",
-      "playwright-report/**",
+      "**/node_modules/**",
+      "**/test-results/**",
+      "**/playwright-report/**",
+      // Pinned third-party bundles.
+      "**/vendor/**",
     ],
   },
   {
@@ -30,8 +32,6 @@ export default tseslint.config(
     },
     rules: {
       ...hooks.configs.recommended.rules,
-      // React Compiler is not enabled; TanStack Table/Virtual use mutable instances.
-      "react-hooks/incompatible-library": "off",
       ...jsxA11y.configs.recommended.rules,
     },
   },
@@ -41,9 +41,30 @@ export default tseslint.config(
     languageOptions: { globals: globals.node },
   },
   {
-    // The scripts that apps serve run in the browser (#1658).
-    files: ["apps/**/static/**/*.js"],
-    languageOptions: { globals: globals.browser },
+    files: ["**/*.cjs"],
+    extends: [js.configs.recommended],
+    languageOptions: { sourceType: "commonjs", globals: globals.node },
+  },
+  {
+    // `scripts/arrow_functions_codemod.mjs` rewrites what this reports.
+    files: ["**/*.{ts,tsx,js,mjs,cjs}"],
+    rules: {
+      "func-style": ["error", "expression", { allowArrowFunctions: true }],
+      "prefer-arrow-callback": "error",
+      "no-restricted-syntax": [
+        "error",
+        // A method is a FunctionExpression too, and stays one.
+        ...[
+          ':not(MethodDefinition, Property[method=true], Property[kind!="init"]) > FunctionExpression[generator=false]',
+          // `func-style` leaves a default export alone.
+          "ExportDefaultDeclaration > FunctionDeclaration",
+        ].map((selector) => ({
+          selector,
+          message:
+            "Use an arrow function expression (`const name = (...) => { ... }`) instead of `function`.",
+        })),
+      ],
+    },
   },
   {
     // The preview renderer supplies these two constants to its browser template.

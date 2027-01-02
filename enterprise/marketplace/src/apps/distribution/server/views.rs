@@ -3,11 +3,16 @@
 // See enterprise/LICENSE.
 
 //! Standalone public catalog and protected distribution operations.
+use super::{
+	super::serializers,
+	library::{Connection, Entitlement, LibraryOwner},
+};
 use crate::{
 	Error, Marketplace, Result,
 	auth::{self, Session},
 	json, store,
 };
+use aidash_domain::TenantId;
 use aidash_domain::marketplace::distribution::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -52,14 +57,17 @@ struct Publish {
 struct Download {
 	connection_id: Uuid,
 	owner_account_id: Uuid,
-	owner_tenant_id: Option<String>,
+	/// The name on the wire is older than Tenants.
+	#[serde(rename = "owner_workspace_id")]
+	owner_tenant_id: Option<TenantId>,
 	plugin_id: Uuid,
 	version: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Enrollment {
 	deployment_id: String,
-	tenant_id: Option<String>,
+	tenant_id: Option<TenantId>,
 	#[serde(default = "enrollment_expiry")]
 	expires_at: chrono::DateTime<Utc>,
 }
@@ -126,9 +134,8 @@ fn entitlement_key(owner: &LibraryOwner, plugin: Uuid) -> String {
 			deployment_id,
 			tenant_id,
 		} => format!(
-			"entitlement:tenant:{}:{}:{plugin}",
-			auth::hash(deployment_id),
-			auth::hash(tenant_id)
+			"entitlement:tenant:{}:{tenant_id}:{plugin}",
+			auth::hash(deployment_id)
 		),
 	}
 }
@@ -204,9 +211,15 @@ impl Marketplace {
 				return self.create_connection(&request, &session).await;
 			}
 			("GET", "/api/marketplace/connections") => {
-				return json(
-					value!({"connections":self.store.all::<Connection>("connection").await?.into_iter().filter(|c|c.account_id==session.account_id).map(|c|value!({"id":c.id,"deployment_id":c.deployment_id,"tenant_id":c.tenant_id,"revoked":c.revoked})).collect::<Vec<_>>()}),
-				);
+				let connections = self
+					.store
+					.all::<Connection>("connection")
+					.await?
+					.into_iter()
+					.filter(|c| c.account_id == session.account_id)
+					.map(serializers::Connection::from)
+					.collect();
+				return json(serializers::Connections { connections });
 			}
 			_ => {}
 		}
@@ -554,19 +567,17 @@ impl Marketplace {
 	async fn download_connection(&self, r: &Request) -> Result<Response> {
 		let i: Download = input(r)?;
 		let c = self.connection(r).await?;
-		if c.id != i.connection_id || c.account_id != i.owner_account_id {
+		if c.id != i.connection_id
+			|| c.account_id != i.owner_account_id
+			|| c.tenant_id != i.owner_tenant_id
+		{
 			return Err(Error::Forbidden);
 		}
-		let owner = match i.owner_tenant_id {
-			Some(id) => {
-				if c.tenant_id.as_deref() != Some(id.as_str()) {
-					return Err(Error::Forbidden);
-				}
-				LibraryOwner::Tenant {
-					deployment_id: c.deployment_id.clone(),
-					tenant_id: id,
-				}
-			}
+		let owner = match c.tenant_id {
+			Some(tenant_id) => LibraryOwner::Tenant {
+				deployment_id: c.deployment_id,
+				tenant_id,
+			},
 			None => LibraryOwner::Account(c.account_id),
 		};
 		json(
@@ -612,7 +623,7 @@ impl Marketplace {
 			})
 			.await?;
 		json(
-			value!({"connection":{"id":connection.id,"deployment_id":connection.deployment_id,"tenant_id":connection.tenant_id},"credential":credential}),
+			value!({"connection": serializers::Connection::from(connection), "credential": credential}),
 		)
 	}
 	async fn revoke_connection(&self, s: &Session, id: Uuid) -> Result<Response> {
@@ -637,10 +648,7 @@ impl Marketplace {
 		enrollment.expires_at = enrollment_expiry();
 		if enrollment.deployment_id.is_empty()
 			|| enrollment.deployment_id.len() > 200
-			|| enrollment
-				.tenant_id
-				.as_ref()
-				.is_some_and(|t| t.is_empty() || t.len() > 200)
+			|| enrollment.tenant_id.is_some_and(|id| id.get().is_nil())
 		{
 			return Err(Error::Invalid("invalid enrollment scope"));
 		}

@@ -1,18 +1,93 @@
-//! External services are immutable Tenant Registry capabilities (ADR 0054).
+//! Network use is fenced by the current Run lease. Accounting follows the Run
+//! across changes of Worker (ADRs 0286 and 0289).
+use crate::consent::{ExactCall, WorkspaceConnection};
+use crate::ids::{ExecutionGeneration, RunId, WorkspaceId};
+use crate::task::{RunAuthority, TaskRun};
 use crate::{Error, Result, registry::Entry};
+use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// The identity used to account for one Scratch Space's traffic.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The identity used to account for one Run's private Scratch Space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScopeId {
-	pub tenant: String,
-	pub node: String,
-	pub scratch_space: uuid::Uuid,
+	pub workspace_id: WorkspaceId,
+	pub run_id: RunId,
 }
 
-/// Hosts a Scratch Space may reach by default (#845): each ecosystem's official,
+/// The gateway reads this row and the Run again before forwarding traffic,
+/// including on open streams. The grant alone authorizes no destination or action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressGrant {
+	pub workspace_id: WorkspaceId,
+	pub run_id: RunId,
+	pub execution_generation: ExecutionGeneration,
+	pub created_at: DateTime<Utc>,
+	pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl EgressGrant {
+	pub fn issue(run: &TaskRun, authority: &RunAuthority, now: DateTime<Utc>) -> Result<Self> {
+		run.admits(authority, now)?;
+		if run.paused_at.is_some() || authority.generation == ExecutionGeneration::FIRST {
+			return Err(Error::Conflict(OPERATION_INACTIVE.into()));
+		}
+		Ok(Self {
+			workspace_id: authority.workspace_id,
+			run_id: authority.run_id,
+			execution_generation: authority.generation,
+			created_at: now,
+			revoked_at: None,
+		})
+	}
+
+	/// On refusal, stop forwarding and settle bytes already transferred.
+	pub fn admit(
+		&self,
+		run: &TaskRun,
+		authority: &RunAuthority,
+		now: DateTime<Utc>,
+	) -> Result<ScopeId> {
+		run.admits(authority, now)?;
+		if run.paused_at.is_some()
+			|| self.revoked_at.is_some()
+			|| self.workspace_id != authority.workspace_id
+			|| self.run_id != authority.run_id
+			|| self.execution_generation == ExecutionGeneration::FIRST
+			|| self.execution_generation != authority.generation
+		{
+			return Err(Error::Conflict(OPERATION_INACTIVE.into()));
+		}
+		Ok(ScopeId {
+			workspace_id: self.workspace_id,
+			run_id: self.run_id,
+		})
+	}
+
+	/// Recheck the Connection for an already authorized call, on an open stream as well: it can be
+	/// revoked, or closed to this Workspace, at any time. Consent to dispatch is checked separately
+	/// by [`crate::external_operations::ExternalOperation`].
+	pub fn admit_transfer(
+		&self,
+		run: &TaskRun,
+		authority: &RunAuthority,
+		connection: WorkspaceConnection<'_>,
+		call: &ExactCall,
+		now: DateTime<Utc>,
+	) -> Result<ScopeId> {
+		let scope = self.admit(run, authority, now)?;
+		if connection.workspace_id() != scope.workspace_id {
+			return Err(Error::ForbiddenBecause(crate::ForbiddenReason::WrongScope));
+		}
+		connection.scope().covers(call)?;
+		Ok(scope)
+	}
+}
+
+/// The package sources a Scratch Space may reach where the operator permits no
+/// all-host access (#845): each ecosystem's official,
 /// anonymously readable package sources and the delivery hosts they send
 /// downloads to, and the hosts a tool fetches itself or its runtime from. No
 /// unofficial mirrors, no new general-purpose content hosts, and nothing whose
@@ -82,44 +157,85 @@ pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
 	"cdn.quay.io",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// How many hosts one Workspace can list.
+pub const MAX_ALLOWED_HOSTS: usize = 512;
+
+/// The public hosts that what runs in a Workspace can connect to. The Egress gateway refuses
+/// private, loopback, link-local and metadata addresses whatever this says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AllowedHosts {
+	/// Host names such as `api.example.com`, or `*.example.com` for all names below one. With
+	/// `allow_all` false, an empty list blocks every connection.
 	pub hosts: Vec<String>,
+	/// Whether every public host is allowed, listed or not.
 	pub allow_all: bool,
-	/// The hosts the Home of a remote Run lets its commands reach (ADR 0139, decision 21). A
-	/// host must pass the Space's own list and one of these patterns. `None` puts no further
-	/// limit, for every Run that no other Home started; an empty list reaches nothing.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub home_ceiling: Option<Vec<crate::federation::tool_lists::HostPattern>>,
 }
 impl Default for AllowedHosts {
+	/// Every public host.
 	fn default() -> Self {
+		Self {
+			hosts: Vec::new(),
+			allow_all: true,
+		}
+	}
+}
+impl AllowedHosts {
+	/// No host at all.
+	pub fn none() -> Self {
+		Self {
+			hosts: Vec::new(),
+			allow_all: false,
+		}
+	}
+
+	/// The [`DEFAULT_ALLOWED_HOSTS`] and nothing else.
+	pub fn package_sources() -> Self {
 		Self {
 			hosts: DEFAULT_ALLOWED_HOSTS
 				.iter()
 				.map(|host| (*host).to_owned())
 				.collect(),
 			allow_all: false,
-			home_ceiling: None,
 		}
 	}
-}
-impl AllowedHosts {
-	/// Whether `host` may be reached: the Space's list admits it and, for a remote Run, so
-	/// does the Home's Request.
+
+	/// The same hosts as they are stored: trimmed, in lower case and each of them once.
+	pub fn normalized(self) -> Result<Self> {
+		let mut hosts: Vec<String> = Vec::new();
+		for entry in &self.hosts {
+			let host = entry.trim().to_ascii_lowercase();
+			if !is_host_name(host.strip_prefix("*.").unwrap_or(&host)) {
+				return Err(Error::Invalid(format!(
+					"{entry:?} is not a host name or a *.domain wildcard"
+				)));
+			}
+			if !hosts.contains(&host) {
+				hosts.push(host);
+			}
+			if hosts.len() > MAX_ALLOWED_HOSTS {
+				return Err(Error::Invalid(format!(
+					"a Workspace lists at most {MAX_ALLOWED_HOSTS} hosts"
+				)));
+			}
+		}
+		Ok(Self {
+			hosts,
+			allow_all: self.allow_all,
+		})
+	}
+
+	/// All-host access also requires the operator's permission. Without it, a Workspace that
+	/// allows all hosts reaches the package sources and the hosts it lists. Host access never
+	/// proves a call read-only.
 	pub fn permits(&self, host: &str, operator_allows_all: bool) -> bool {
 		if host.is_empty() || !host.is_ascii() {
 			return false;
 		}
-		if let Some(ceiling) = &self.home_ceiling
-			&& !ceiling.iter().any(|pattern| pattern.matches(host))
-		{
-			return false;
-		}
-		if self.allow_all && operator_allows_all {
+		let host = host.to_ascii_lowercase();
+		if self.allow_all && (operator_allows_all || DEFAULT_ALLOWED_HOSTS.contains(&&*host)) {
 			return true;
 		}
-		let host = host.to_ascii_lowercase();
 		self.hosts.iter().any(|pattern| {
 			let pattern = pattern.to_ascii_lowercase();
 			if let Some(suffix) = pattern.strip_prefix("*.") {
@@ -132,6 +248,18 @@ impl AllowedHosts {
 			}
 		})
 	}
+}
+
+fn is_host_name(name: &str) -> bool {
+	name.len() <= 253
+		&& name.split('.').all(|label| {
+			matches!(label.len(), 1..=63)
+				&& !label.starts_with('-')
+				&& !label.ends_with('-')
+				&& label
+					.bytes()
+					.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+		})
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +292,7 @@ impl Default for AnomalyRule {
 	}
 }
 
-pub const DISCLOSURE: &str = "Sandboxed code may send this External service anything it can read, including Tenant data in the Scratch Space. Individual requests are not approved. Aidash's zero data retention and Usage Record guarantees do not apply to these calls.";
+pub const DISCLOSURE: &str = "Sandboxed code may send this External service anything it can read, including Workspace data in the Run's Scratch Space. New disclosures, changes and uncertain actions require consent. Aidash's zero data retention and Usage Record guarantees do not apply to these calls.";
 pub const UNAVAILABLE: &str = "EGRESS_UNAVAILABLE";
 /// A budget counter reached its limit: the gateway stops the stream.
 pub const LIMIT_EXCEEDED: &str = "egress_limit_exceeded";
@@ -176,21 +304,28 @@ pub const OPERATION_INACTIVE: &str = "operation_inactive";
 /// over plain HTTP through its proxy: `http://services.aidash.internal/<service>/<path>`.
 /// `.internal` is reserved for private use, so no public host can take it (#738).
 pub const SERVICES_HOST: &str = "services.aidash.internal";
-/// The host that code in an Execution Pod sends Script SDK / App API requests to,
+/// The host that code in an Execution Pod sends Script SDK requests to,
 /// over plain HTTP through its proxy: `http://api.aidash.internal/...`.
 /// `.internal` is reserved for private use, so no public host can take it (#1657).
 pub const API_HOST: &str = "api.aidash.internal";
-/// The service is not on the Scratch Space, or no such External service exists.
+/// The Workspace has no available Connection for this service.
 pub const SERVICE_NOT_AVAILABLE: &str = "external_service_not_available";
 /// The Script tool that asked does not declare `external:<service>` (#1657).
 pub const SERVICE_NOT_DECLARED: &str = "external_service_not_declared";
-/// No Catalog Approval covers the service on the Scratch Space's Node.
-pub const SERVICE_NOT_APPROVED: &str = "external_service_not_approved";
-/// The only Catalog Approvals there are limited to certain subjects or Agents,
-/// which code in a shared Execution Pod cannot be held to (#738).
-pub const SERVICE_APPROVAL_LIMITED: &str = "external_service_approval_limited";
 /// The service does not allow the request's method.
 pub const SERVICE_METHOD_FORBIDDEN: &str = "external_service_method_forbidden";
+/// Opaque tunnels are refused when the Tenant requires download inspection before install.
+pub const INSPECTION_REQUIRED: &str = "egress_inspection_required";
+/// A package download was blocked by dependency policy.
+pub const PACKAGE_REFUSED: &str = "package_refused";
+/// Download inspection did not finish within the request wait budget; clients may retry.
+pub const INSPECTION_PENDING: &str = "package_inspection_pending";
+/// Download inspection is required but no inspector is available (fails closed).
+pub const INSPECTION_UNAVAILABLE: &str = "package_inspection_unavailable";
+/// Download exceeds the maximum size permitted for inspection.
+pub const PACKAGE_TOO_LARGE: &str = "package_too_large";
+/// A host is outside the dependency policy's allowed package sources.
+pub const SOURCE_FORBIDDEN: &str = "egress_source_forbidden";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -356,13 +491,13 @@ impl ExternalService {
 		if let Some(resource) = &self.oauth_connection {
 			crate::oauth_connections::validate_destination(resource, &self.base_url)?;
 			if self.secret.is_some() || self.authentication != Authentication::Bearer {
-				return Err(Error::Invalid("OAuth Connections require bearer authentication and cannot also specify a Tenant Secret.".into()));
+				return Err(Error::Invalid("OAuth Connections require bearer authentication and cannot also specify a Tenant secret.".into()));
 			}
 		}
 		if let Some(secret) = &self.secret {
-			crate::tenant_secrets::validate_name(secret)?;
+			crate::workspace_secrets::validate_name(secret)?;
 		}
-		if !crate::tenant_secrets::header_valid(self.authentication.header()) {
+		if !crate::workspace_secrets::header_valid(self.authentication.header()) {
 			return Err(Error::Invalid(
 				"invalid External service credential header".into(),
 			));
@@ -383,9 +518,6 @@ pub fn definition(entry: &Entry) -> Result<ExternalService> {
 	Ok(service)
 }
 
-#[cfg(test)]
-mod tests;
-
 fn operation_via() -> String {
 	"operation".into()
 }
@@ -393,8 +525,9 @@ fn operation_via() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RequestRecord {
 	pub id: uuid::Uuid,
-	pub tenant: String,
-	pub run_id: uuid::Uuid,
+	pub workspace_id: WorkspaceId,
+	pub run_id: RunId,
+	pub execution_generation: ExecutionGeneration,
 	/// `None` for a request made with a Live preview's session token.
 	pub operation_id: Option<uuid::Uuid>,
 	pub service: String,
@@ -417,15 +550,18 @@ pub struct RequestRecord {
 	#[serde(default = "operation_via")]
 	pub via: String,
 	pub error: Option<String>,
-	/// The Tenant Secret and pinned version a call carried, and the host it
-	/// went to. Absent for a service without a Tenant Secret (ADR 0095).
+	/// The Tenant secret and pinned version a call carried, and the host it
+	/// went to. Absent for a service without a Tenant secret (ADR 0095).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub secret_id: Option<uuid::Uuid>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub secret_version: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub secret_host: Option<String>,
-	pub created_at: chrono::DateTime<chrono::Utc>,
+	pub created_at: DateTime<Utc>,
 }
 
 pub mod price;
+
+#[cfg(test)]
+mod tests;

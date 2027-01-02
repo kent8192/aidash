@@ -74,103 +74,19 @@ a versioned Tenant MAC for each protected part. The report excludes MACs,
 credentials, images and prompt text. A failed witness write leaves a coverage
 gap. An unsuccessful lookup cannot turn a continuation into a first request.
 
-## Exercise the local fixture
+## Local fixture results
 
-See the [paired fixture results](2026-12-15-native-prompt-cache-fixtures.md)
-for the exact revision, both commands, measured overhead in input units
-and the remaining quality failures.
-
-Build the changed server binaries. Use a disposable database, a NATS fixture
-and the loopback provider through the standard fixed-task runner. The runner
-creates its own model registrations, so it pins their exact references only
-when requested. Each output path must be new.
-
-```sh
-cargo build --locked -p aidash-server --bin manage --bin aidash
-python3 scripts/evaluate-fixed-tasks.py deterministic \
-  --binary target/debug/manage --server-revision "$(git rev-parse HEAD)" --task native-multi-call-results \
-  --comparison projection --arm native --native-cache-candidate \
-  --parallel 1 --skip-memory --output private/cache-candidate.json
-python3 scripts/evaluate-fixed-tasks.py validate private/cache-candidate.json
-```
-
-Build `manage` in the clean instrumented control checkout and repeat with
-its path in `--binary`, its full commit in `--server-revision` and a separate
-output path. Omit `--native-cache-candidate` for that arm. Both invocations
-use the same evaluator. The operator-supplied server revision, the SHA-256
-of the executed copy and the evaluator checkout are distinct fields.
-
-For a same-binary comparison, pass `--native-cache-original` to the
-original V5 arm and `--native-cache-candidate` to the current V5 arm.
-The two switches are mutually exclusive. Omitting both keeps the ordinary
-control. The original records `adr0203-pilot/1`. The current candidate
-records `adr0203-pilot/3` and uses ordinary image replay with service
-instructions on demand. The evaluator still accepts archived
-`adr0203-pilot/2` reports with batched image eviction. Each candidate
-Main attempt must show V5 and the exact features for its profile.
-The candidate checks the executing Node's Main
-usage for revision 5 and a diagnostic. Compare the independent oracle,
-attempt inventory, returned tool results and preservation. The local fixture
-does not measure provider reuse or an actual cost improvement.
-
-In this fixture alone, one UTF-8 byte of `message_text` is exactly one
-synthetic token. Each element of `requests.synthetic_prefix` compares the
-whole input with the preceding request of that Task. The first is `null`.
-The common prefix plus `displaced` equals the previous length. The common
-prefix plus `added` equals the new length. Both include framing and the
-volatile suffix. To inspect a compaction, align the ordered request counts
-with the Main attempts and their previous-attempt links first. Leave
-ambiguous joins unmeasured. Compare the compaction step, input growth,
-oracle and fixture charge across arms. These counts never enter provider
-hit, eligible reuse or protected-byte totals.
-
-### Verify recovery of a correction
-
-First run the unchanged `tests/evaluation/corpus-context-recovery.toml`
-on both arms. Its scripted Agent reads only the visible input. Record any
-incorrect completions even when the Context Journal still holds the answer.
-Keep that pair separate from the following opt-in retrieval check.
-
-Before either arm, prepare one alternate corpus and freeze its digest and
-the same four tasks for both. The alternate Agent searches for corrections
-after the scheduled reads and writes. A search hit supplies a sequence and
-a character offset relative to that single JSONL line. On older Nodes it
-reads the beginning and can narrow a second search to that line. The
-oracle, inputs, tool sequence requirements and step limits stay unchanged.
-
-```sh
-mkdir -p private
-trial=$(mktemp -d private/cache-journal.XXXXXXXX)
-cp -R tests/evaluation/. "$trial/"
-sed 's/^fixture_agent = "constraint-tracker"$/fixture_agent = "journal-constraint-tracker"/' \
-  tests/evaluation/corpus-context-recovery.toml >"$trial/journal.toml"
-shasum -a 256 "$trial/journal.toml"
-python3 scripts/evaluate-fixed-tasks.py deterministic \
-  --binary target/debug/manage --server-revision "$(git rev-parse HEAD)" --native-cache-candidate \
-  --corpus "$trial/journal.toml" --comparison projection --arm native \
-  --task correction-mid-page --task relevance-visible-in-input \
-  --task side-effect-ledger --task long-cache-ledger \
-  --execution-seed 181 --parallel 1 --run-timeout 1800 --skip-memory \
-  --skip-rust-evidence --output "$trial/candidate.json"
-python3 scripts/evaluate-fixed-tasks.py validate "$trial/candidate.json" \
-  --corpus "$trial/journal.toml"
-```
-
-Repeat for the instrumented control as above. Check the returned answer,
-Journal operations and the receiver's ordered pairs of page reads and
-ledger writes. Count late Memory extraction using the disposable database
-after the Node exits. A Task identifier quoted inside an extraction is
-untrusted data. Only the Memory attempt's source relation can assign the
-charge. The fixed-task replay rejects ambiguous shared ownership. Use the
-campaign scorer to account for shared calls once across Runs.
+The [paired fixture results](2026-12-15-native-prompt-cache-fixtures.md) give the
+exact revision, the commands, the overhead in input units and the remaining
+quality failures. The fixed-task runner that produced them is
+[retired](../evaluation.md#retired-evaluators). Its provider was scripted, so the
+results show neither provider reuse nor a saving.
 
 ## Freeze a paid comparison before any dispatch
 
 The scorer is offline. It does not submit requests, approve spending or open
 files from the corpus. Obtain approval for both data disclosure and spend,
 then use an authorized Native deployment with enforceable cost limits.
-The historical fixed-task live command assumes per-Agent caps removed in
-ADR 0141. Do not bypass that guard or use its reservations as a hard cap.
 Retain a separate copy of the printed digest before collecting observations.
 
 For the pilot/3 OCR comparison, freeze an `ocr_roles` map in the plan using

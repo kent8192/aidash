@@ -1,5 +1,5 @@
 //! Where a Keyless endpoint may connect (ADR 0036). A Keyless endpoint carries no
-//! grant, so this rule is what keeps a Tenant's definition away from the
+//! grant, so this rule is what keeps a Workspace's definition away from the
 //! Deployment's private network.
 use crate::{Error, Result, capabilities::outbound::public_ip};
 use std::{collections::BTreeSet, net::IpAddr};
@@ -61,7 +61,8 @@ impl PermittedOrigins {
 }
 
 /// How one Keyless endpoint may connect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Destination {
 	/// Its origin is permitted, so it may reach whatever address its host resolves to.
 	Permitted,

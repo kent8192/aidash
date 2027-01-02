@@ -1,680 +1,816 @@
-//! Small registered Binding graphs for portable adapter and lifecycle tests.
+//! Transactional adapters for downstream contract tests. No process-global state.
 use crate::{
-	Error, Result,
-	ports::bindings::{BindingCatalog, ProviderCatalog, StoredAgentPlugin},
+	Error, OutsideTx, Result,
+	configurator::{
+		AuthorKind, ConfiguratorMessage, ConfiguratorRepository, ConfiguratorSession, Conversation,
+		Entry, Person, Turn,
+	},
+	coordination::{Spending, WorkspaceState},
+	ports::{TenantRepository, WorkerScan, WorkspaceRepository},
+	provider_access::ConfiguratorTurn,
+	registry::INFERENCE,
+	tenants::{TenantDirectory, TenantState},
 };
-use aidash_domain::ForbiddenReason;
 use aidash_domain::{
-	agent_plugin::{AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile},
-	registry::{
-		Entry, Projection,
-		bindings::{BindingSnapshot, QualifiedRef},
-	},
-	tool::{
-		ToolContract,
-		providers::{ToolDescriptor, core_descriptor, core_provider},
+	AgentEngine, RunAuthority, Tenant, TenantAccess, TenantId, TenantKind, TenantMembership,
+	TenantSlug, Workspace, WorkspaceId, WorkspaceSlug,
+	ids::{ConnectionId, IdentityId},
+	model::ModelConfig,
+	task::{AgentRef, GoalText, NewTask, TaskLimits, specialist::NewSpecialist},
+};
+use chrono::{DateTime, Duration, Utc};
+use serde_json::json;
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	sync::{
+		Arc, Mutex, MutexGuard,
+		atomic::{AtomicUsize, Ordering},
 	},
 };
-use async_trait::async_trait;
-use futures_util::FutureExt;
-use serde_json::json;
+use uuid::Uuid;
 
-pub(crate) fn entry(id: &str, kind: &str, config: serde_json::Value) -> Entry {
-	serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{"type":"object"},"config":config})).unwrap()
-}
-pub(crate) fn agent(id: &str) -> Entry {
-	entry(
-		id,
-		"agent",
-		json!({"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Do the task.","exposure":{"version":"deferred@1"},"bindings":[],"remove_default":[]}),
-	)
-}
-pub(crate) const PLUGIN_SOURCE: &str =
-	"https://github.com/acme/tools/tree/0123456789abcdef0123456789abcdef01234567";
-
-/// A plugin copy named `name` with a remote server, a skipped server and one Skill per
-/// `(directory, body)`.
-pub(crate) fn stored_plugin(name: &str, skills: &[(&str, &str)]) -> StoredAgentPlugin {
-	stored_plugin_with_servers(
-		name,
-		json!({
-			"docs": {"type": "streamable-http", "url": "https://docs.example.com/mcp"},
-			"legacy": {"type": "sse", "url": "https://legacy.example.com/sse"},
-		}),
-		skills,
-	)
+/// Tenants and Workspaces under one lock. Each transaction sees what the others have committed and
+/// writes only what it may write in its scope.
+pub struct MemoryRepository {
+	inner: Mutex<Rows>,
+	exclusive: AtomicUsize,
 }
 
-/// A plugin copy named `name` whose `mcp.json` holds exactly `servers`.
-pub(crate) fn stored_plugin_with_servers(
-	name: &str,
-	servers: serde_json::Value,
-	skills: &[(&str, &str)],
-) -> StoredAgentPlugin {
-	let file = |path: String, content: String| PluginFile {
-		path,
-		bytes: content.into_bytes(),
+struct Rows {
+	tenants: BTreeMap<TenantId, TenantState>,
+	workspaces: BTreeMap<WorkspaceId, WorkspaceState>,
+	conversations: BTreeMap<Uuid, Conversation>,
+	people: BTreeMap<IdentityId, Person>,
+	/// The Workspace that the repository was made with.
+	first: Option<WorkspaceId>,
+	now: DateTime<Utc>,
+}
+
+impl Rows {
+	fn spending(&self, tenant: TenantId) -> Spending {
+		let configurator = self
+			.conversations
+			.values()
+			.filter(|conversation| conversation.session.tenant_id == tenant)
+			.map(|conversation| conversation.spending(self.now));
+		self.workspaces
+			.values()
+			.filter(|state| state.workspace.tenant_id == tenant)
+			.map(|state| state.spending(self.now))
+			.chain(configurator)
+			.fold(Spending::default(), Spending::and)
+	}
+
+	fn tenant(&self, id: TenantId) -> Result<TenantState> {
+		let mut state = self
+			.tenants
+			.get(&id)
+			.cloned()
+			.ok_or_else(|| Error::NotFound("Tenant".into()))?;
+		state.spending = self.spending(id);
+		state.workspaces = self
+			.workspaces
+			.values()
+			.filter(|state| state.workspace.tenant_id == id)
+			.map(|state| (state.workspace.id, state.workspace.clone()))
+			.collect();
+		Ok(state)
+	}
+
+	fn commit_tenant(&mut self, mut state: TenantState) {
+		for workspace in std::mem::take(&mut state.workspaces).into_values() {
+			let stored = self.workspaces.entry(workspace.id).or_insert_with(|| {
+				let mut ws = WorkspaceState::new(state.tenant.clone(), workspace.clone());
+				ws.isolation = state.isolation;
+				ws
+			});
+			assert_eq!(
+				stored.workspace, workspace,
+				"a Tenant transaction changes no existing Workspace"
+			);
+		}
+		for member in std::mem::take(&mut state.joined) {
+			self.workspaces
+				.get_mut(&member.workspace_id)
+				.expect("the joined Workspace")
+				.members
+				.insert(member.identity_id, member);
+		}
+		self.tenants.insert(state.tenant.id, state);
+	}
+
+	fn workspace(&self, id: WorkspaceId) -> Result<WorkspaceState> {
+		let mut state = self
+			.workspaces
+			.get(&id)
+			.cloned()
+			.ok_or_else(|| Error::NotFound("Workspace".into()))?;
+		let tenant = self.tenant(state.workspace.tenant_id)?;
+		state.tenant = Arc::new(tenant.tenant);
+		state.tenant_members = Arc::new(tenant.members);
+		state.registry = Arc::new(tenant.registry);
+		state.offering = tenant.offering;
+		state.isolation = tenant.isolation;
+		Ok(state)
+	}
+}
+
+impl MemoryRepository {
+	pub fn new(state: WorkspaceState) -> Self {
+		let repository = Self::empty(state.workspace.created_at);
+		let tenant = tenant_of(&state);
+		{
+			let mut rows = repository.rows();
+			rows.first = Some(state.workspace.id);
+			rows.workspaces.insert(state.workspace.id, state);
+			rows.commit_tenant(tenant);
+		}
+		repository
+	}
+
+	/// Without anybody in it yet.
+	pub fn empty(now: DateTime<Utc>) -> Self {
+		Self {
+			inner: Mutex::new(Rows {
+				tenants: BTreeMap::new(),
+				workspaces: BTreeMap::new(),
+				conversations: BTreeMap::new(),
+				people: BTreeMap::new(),
+				first: None,
+				now,
+			}),
+			exclusive: AtomicUsize::new(0),
+		}
+	}
+
+	/// With one Tenant and its Workspaces.
+	pub fn of_tenant(state: TenantState) -> Self {
+		let repository = Self::empty(state.tenant.created_at);
+		repository.rows().commit_tenant(state);
+		repository
+	}
+
+	fn rows(&self) -> MutexGuard<'_, Rows> {
+		self.inner.lock().expect("repository")
+	}
+
+	/// How many transactions would have locked a Tenant in the database. A look at a Workspace or a
+	/// Tenant is none.
+	pub fn exclusive_transactions(&self) -> usize {
+		self.exclusive.load(Ordering::SeqCst)
+	}
+
+	/// The Workspace that the repository was made with.
+	pub fn snapshot(&self) -> WorkspaceState {
+		let rows = self.rows();
+		rows.workspace(rows.first.expect("a first Workspace"))
+			.expect("the first Workspace")
+	}
+
+	pub fn workspace(&self, id: WorkspaceId) -> Result<WorkspaceState> {
+		self.rows().workspace(id)
+	}
+
+	pub fn tenant(&self, id: TenantId) -> Result<TenantState> {
+		self.rows().tenant(id)
+	}
+
+	/// A Configurator session as it is stored.
+	pub fn conversation(&self, id: Uuid) -> Conversation {
+		self.rows().conversations[&id].clone()
+	}
+
+	pub fn set_time(&self, now: DateTime<Utc>) {
+		self.rows().now = now;
+	}
+
+	pub fn introduce(&self, id: IdentityId, person: Person) {
+		self.rows().people.insert(id, person);
+	}
+}
+
+#[async_trait::async_trait]
+impl WorkspaceRepository for MemoryRepository {
+	async fn transact<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		outside
+			.exclusive(async move || {
+				self.exclusive.fetch_add(1, Ordering::SeqCst);
+				let mut rows = self.rows();
+				let mut next = rows.workspace(workspace)?;
+				let given = (
+					Arc::clone(&next.tenant),
+					Arc::clone(&next.tenant_members),
+					Arc::clone(&next.registry),
+				);
+				let before = next.clone();
+				let result = change(&mut next, rows.now)?;
+				next.note_phase_changes(&before, rows.now);
+				if next.workspace.id != workspace {
+					return Err(Error::Conflict("Workspace identity changed".into()));
+				}
+				assert!(
+					Arc::ptr_eq(&given.0, &next.tenant)
+						&& Arc::ptr_eq(&given.1, &next.tenant_members)
+						&& Arc::ptr_eq(&given.2, &next.registry),
+					"a Workspace transaction changes nothing of its Tenant"
+				);
+				rows.workspaces.insert(workspace, next);
+				Ok(result)
+			})
+			.await
+	}
+
+	async fn read_workspace<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		outside
+			.exclusive(async move || {
+				let rows = self.rows();
+				let mut state = rows.workspace(workspace)?;
+				state.leave_out_conversations();
+				inspect(&state, rows.now)
+			})
+			.await
+	}
+
+	async fn package_history(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		limit: usize,
+	) -> Result<(Vec<aidash_domain::OsPackageChange>, u32)> {
+		self.read_workspace(outside, auth.workspace_id, move |state, now| {
+			state.admit(auth, now)?;
+			let mut all: Vec<_> = state
+				.task(auth.task_id)?
+				.package_events
+				.iter()
+				.filter(|(run_id, _)| *run_id == auth.run_id)
+				.map(|(_, change)| change.clone())
+				.collect();
+			if all.len() > limit {
+				let omitted = all.len() - limit;
+				all.drain(..omitted);
+				Ok((all, u32::try_from(omitted).unwrap_or(u32::MAX)))
+			} else {
+				Ok((all, 0))
+			}
+		})
+		.await
+	}
+}
+
+#[async_trait::async_trait]
+impl TenantRepository for MemoryRepository {
+	async fn transact_tenant<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		change: impl for<'a> FnOnce(&'a mut TenantState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		outside
+			.exclusive(async move || {
+				self.exclusive.fetch_add(1, Ordering::SeqCst);
+				let mut rows = self.rows();
+				let mut next = rows.tenant(tenant)?;
+				let result = change(&mut next, rows.now)?;
+				rows.commit_tenant(next);
+				Ok(result)
+			})
+			.await
+	}
+
+	async fn read_tenant<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		inspect: impl for<'a> FnOnce(&'a TenantState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		outside
+			.exclusive(async move || {
+				let rows = self.rows();
+				inspect(&rows.tenant(tenant)?, rows.now)
+			})
+			.await
+	}
+}
+
+#[async_trait::async_trait]
+impl ConfiguratorRepository for MemoryRepository {
+	async fn sessions(
+		&self,
+		outside: &mut OutsideTx,
+		by: TenantAccess,
+	) -> Result<Vec<ConfiguratorSession>> {
+		outside
+			.exclusive(async move || {
+				Ok(self
+					.rows()
+					.conversations
+					.values()
+					.map(|conversation| conversation.session.clone())
+					.filter(|session| session.tenant_id == by.tenant_id())
+					.collect())
+			})
+			.await
+	}
+
+	async fn people(
+		&self,
+		outside: &mut OutsideTx,
+		by: TenantAccess,
+	) -> Result<BTreeMap<IdentityId, Person>> {
+		outside
+			.exclusive(async move || {
+				let rows = self.rows();
+				let members = rows.tenant(by.tenant_id())?.members;
+				Ok(rows
+					.people
+					.iter()
+					.filter(|(id, _)| members.contains_key(id))
+					.map(|(id, person)| (*id, person.clone()))
+					.collect())
+			})
+			.await
+	}
+
+	async fn open_session(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		open: impl for<'a> FnOnce(&'a TenantState, DateTime<Utc>) -> Result<ConfiguratorSession> + Send,
+	) -> Result<ConfiguratorSession> {
+		outside
+			.exclusive(async move || {
+				let mut rows = self.rows();
+				let session = open(&rows.tenant(tenant)?, rows.now)?;
+				rows.conversations.insert(
+					session.id,
+					Conversation {
+						session: session.clone(),
+						messages: Vec::new(),
+					},
+				);
+				Ok(session)
+			})
+			.await
+	}
+
+	async fn transact_session<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		session: Uuid,
+		change: impl for<'a> FnOnce(
+			&'a mut TenantState,
+			&'a mut Conversation,
+			DateTime<Utc>,
+		) -> Result<T>
+		+ Send,
+	) -> Result<T> {
+		outside
+			.exclusive(async move || {
+				let mut rows = self.rows();
+				let mut next = rows.tenant(tenant)?;
+				let mut conversation = rows
+					.conversations
+					.get(&session)
+					.filter(|conversation| conversation.session.tenant_id == tenant)
+					.cloned()
+					.ok_or_else(|| Error::NotFound("Configurator session".into()))?;
+				let result = change(&mut next, &mut conversation, rows.now)?;
+				rows.conversations.insert(session, conversation);
+				rows.commit_tenant(next);
+				Ok(result)
+			})
+			.await
+	}
+}
+
+#[async_trait::async_trait]
+impl TenantDirectory for MemoryRepository {
+	async fn identity_tenants(
+		&self,
+		outside: &mut OutsideTx,
+		person: IdentityId,
+	) -> Result<Vec<(Tenant, TenantMembership)>> {
+		outside
+			.exclusive(async move || {
+				Ok(self
+					.rows()
+					.tenants
+					.values()
+					.filter_map(|state| {
+						let member = state.members.get(&person)?;
+						Some((state.tenant.clone(), member.clone()))
+					})
+					.collect())
+			})
+			.await
+	}
+
+	async fn tenant_workspaces(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		person: IdentityId,
+	) -> Result<Vec<(Workspace, bool)>> {
+		outside
+			.exclusive(async move || {
+				let rows = self.rows();
+				let by = rows.tenant(tenant)?.access(person)?;
+				let mut known = Vec::new();
+				for id in rows.tenant(tenant)?.workspaces.into_keys() {
+					let state = rows.workspace(id)?;
+					let is_member = state.access(person).is_ok();
+					if is_member || by.role().administrates() {
+						known.push((state.workspace, is_member));
+					}
+				}
+				Ok(known)
+			})
+			.await
+	}
+
+	async fn workspace_tenant(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+	) -> Result<Option<TenantId>> {
+		outside
+			.exclusive(async move || {
+				Ok(self
+					.rows()
+					.workspaces
+					.get(&workspace)
+					.map(|state| state.workspace.tenant_id))
+			})
+			.await
+	}
+
+	async fn invitation_tenant(
+		&self,
+		outside: &mut OutsideTx,
+		token_hash: [u8; 32],
+	) -> Result<Option<TenantId>> {
+		outside
+			.exclusive(async move || {
+				Ok(self
+					.rows()
+					.tenants
+					.values()
+					.find(|state| {
+						state
+							.invitations
+							.values()
+							.any(|record| record.token_hash == token_hash)
+					})
+					.map(|state| state.tenant.id))
+			})
+			.await
+	}
+
+	async fn create_tenant(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: Tenant,
+		owner: TenantMembership,
+		first: Workspace,
+	) -> Result<(Tenant, Workspace)> {
+		outside
+			.exclusive(async move || {
+				let mut rows = self.rows();
+				let existing = rows.tenants.values().find(|state| {
+					tenant.kind == TenantKind::Personal
+						&& state.tenant.kind == TenantKind::Personal
+						&& state.tenant.owner_identity_id == tenant.owner_identity_id
+				});
+				if let Some(existing) = existing {
+					let state = rows.tenant(existing.tenant.id)?;
+					let oldest = state
+						.workspaces
+						.into_values()
+						.min_by_key(|workspace| (workspace.created_at, workspace.id))
+						.expect("a Personal Tenant has a Workspace");
+					return Ok((state.tenant, oldest));
+				}
+				assert_eq!(owner, tenant.owner_membership());
+				let mut state = TenantState::new(tenant.clone());
+				state.workspaces.insert(first.id, first.clone());
+				rows.commit_tenant(state);
+				Ok((tenant, first))
+			})
+			.await
+	}
+
+	async fn delete_workspace(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		id: WorkspaceId,
+		person: IdentityId,
+	) -> Result<()> {
+		outside
+			.exclusive(async move || {
+				let mut rows = self.rows();
+				rows.tenant(tenant)?
+					.require_workspace_deletion(person, id)?;
+				rows.workspaces.remove(&id);
+				Ok(())
+			})
+			.await
+	}
+
+	async fn delete_tenant(
+		&self,
+		outside: &mut OutsideTx,
+		id: TenantId,
+		person: IdentityId,
+	) -> Result<()> {
+		outside
+			.exclusive(async move || {
+				let mut rows = self.rows();
+				rows.tenant(id)?.require_deletion(person)?;
+				rows.tenants.remove(&id);
+				rows.workspaces
+					.retain(|_, state| state.workspace.tenant_id != id);
+				rows.conversations
+					.retain(|_, conversation| conversation.session.tenant_id != id);
+				Ok(())
+			})
+			.await
+	}
+}
+
+#[async_trait::async_trait]
+impl WorkerScan for MemoryRepository {
+	async fn demand(
+		&self,
+		outside: &mut OutsideTx,
+	) -> Result<Vec<aidash_domain::scaling::ActionableUnits>> {
+		outside
+			.exclusive(async move || {
+				let rows = self.rows();
+				rows.workspaces
+					.keys()
+					.map(|id| rows.workspace(*id)?.actionable_units(rows.now))
+					.collect()
+			})
+			.await
+	}
+}
+
+pub fn tenant(id: TenantId, kind: TenantKind, owner: IdentityId, now: DateTime<Utc>) -> Tenant {
+	let slug = TenantSlug::parse("example").unwrap();
+	Tenant::new(id, kind, owner, slug, "Example", now).unwrap()
+}
+
+pub fn shared_tenant(id: TenantId, owner: IdentityId) -> Tenant {
+	tenant(id, TenantKind::Shared, owner, Utc::now())
+}
+
+/// What the Owner of a Shared Tenant may do in it.
+pub fn tenant_owner(id: TenantId) -> TenantAccess {
+	let tenant = shared_tenant(id, Uuid::from_u128(100).into());
+	TenantAccess::read(&tenant, Some(&tenant.owner_membership())).unwrap()
+}
+
+/// A Workspace that is open to everyone in `tenant`, made by its Owner.
+pub fn open_workspace(tenant: &Tenant, slug: &str, now: DateTime<Utc>) -> Workspace {
+	let by = TenantAccess::read(tenant, Some(&tenant.owner_membership())).unwrap();
+	let slug = WorkspaceSlug::parse(slug).unwrap();
+	Workspace::new(Uuid::new_v4().into(), by, slug, "Example", now).unwrap()
+}
+
+/// A model server that asks for no key.
+pub fn keyless_model() -> ModelConfig {
+	serde_json::from_value(json!({
+		"model_id": "local",
+		"provider": "openai_compatible",
+		"endpoint": "http://127.0.0.1:11434/v1",
+		"modalities": ["text"],
+		"context_window": 128_000,
+		"provider_max_output_tokens": 16_384,
+		"cost": {},
+	}))
+	.unwrap()
+}
+
+fn tenant_of(state: &WorkspaceState) -> TenantState {
+	TenantState {
+		members: (*state.tenant_members).clone(),
+		workspaces: BTreeMap::from([(state.workspace.id, state.workspace.clone())]),
+		registry: (*state.registry).clone(),
+		offering: state.offering,
+		isolation: state.isolation,
+		..TenantState::new((*state.tenant).clone())
+	}
+}
+
+/// Change the Tenant around `state` and let the Workspace take it in, as
+/// [`change_tenant`](crate::tenants::change_tenant) does it over a repository.
+pub fn in_tenant<T>(
+	state: &mut WorkspaceState,
+	now: DateTime<Utc>,
+	change: impl FnOnce(&mut TenantState) -> Result<T>,
+) -> Result<T> {
+	let mut tenant = tenant_of(state);
+	let result = change(&mut tenant)?;
+	state.tenant = Arc::new(tenant.tenant);
+	state.tenant_members = Arc::new(tenant.members);
+	state.registry = Arc::new(tenant.registry);
+	let joined = tenant
+		.joined
+		.into_iter()
+		.filter(|member| member.workspace_id == state.workspace.id)
+		.map(|member| (member.identity_id, member));
+	state.members.extend(joined);
+	state.apply_tenant_changes(now)?;
+	Ok(result)
+}
+
+/// Put `role` for a new person into the Tenant around `state`.
+pub fn add_person(
+	state: &mut WorkspaceState,
+	role: aidash_domain::TenantRole,
+	now: DateTime<Utc>,
+) -> IdentityId {
+	let person = IdentityId::from(Uuid::new_v4());
+	Arc::make_mut(&mut state.tenant_members).insert(
+		person,
+		TenantMembership {
+			tenant_id: state.tenant.id,
+			identity_id: person,
+			role,
+			joined_at: now,
+		},
+	);
+	person
+}
+
+/// Add a Connection that has its key, for all Workspaces.
+pub fn connect(
+	state: &mut WorkspaceState,
+	provider: &str,
+	destinations: &[&str],
+	operations: &[&str],
+	now: DateTime<Utc>,
+) -> ConnectionId {
+	let owner = state.tenant.owner_identity_id;
+	let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+	in_tenant(state, now, |tenant| {
+		let (id, _) = tenant.draft_connection(
+			owner,
+			crate::registry::ConnectionDraft {
+				name: format!("{provider} {}", tenant.registry.connections.len() + 1),
+				provider: provider.into(),
+				destinations: Some(names(destinations)),
+				operations: Some(names(operations)),
+				workspace_scope: None,
+			},
+			now,
+		)?;
+		tenant.connect(owner, id, None, now)?;
+		Ok(id)
+	})
+	.unwrap()
+}
+
+/// Add a Connection for model calls and a Model whose calls it pays.
+pub fn connect_model(state: &mut WorkspaceState, now: DateTime<Utc>) -> (ConnectionId, Uuid) {
+	let connection = connect(state, "openrouter", &["openrouter.ai"], &[INFERENCE], now);
+	let owner = state.tenant.owner_identity_id;
+	let model = in_tenant(state, now, |tenant| {
+		let draft = crate::registry::ModelDraft {
+			slug: "example/model".into(),
+			label: format!("Paid {}", tenant.registry.models.len() + 1),
+			source: crate::registry::ModelSource::Connection {
+				connection_id: connection,
+			},
+		};
+		tenant.save_model(owner, &draft, now)
+	})
+	.unwrap();
+	(connection, model.id)
+}
+
+/// `count` Runs of the Agent `reader@1.0.0`, each held by the Worker `worker`. Their Model asks for
+/// no key.
+pub fn participants(count: u16, now: DateTime<Utc>) -> (WorkspaceState, Vec<RunAuthority>) {
+	let requester = Uuid::new_v4().into();
+	let tenant = tenant(Uuid::new_v4().into(), TenantKind::Shared, requester, now);
+	let workspace = open_workspace(&tenant, "example", now);
+	let workspace_id = workspace.id;
+	let mut state = WorkspaceState::new(tenant, workspace);
+	let agent = AgentRef {
+		agent_id: "reader".into(),
+		agent_version: "1.0.0".into(),
 	};
-	let mut files = vec![
-		file(
-			"plugin.json".into(),
-			json!({"$schema": PLUGIN_SCHEMA, "name": name, "version": "1.0.0"}).to_string(),
-		),
-		file(
-			"mcp.json".into(),
-			json!({"$schema": MCP_SCHEMA, "mcpServers": servers}).to_string(),
-		),
-	];
-	for (directory, body) in skills {
-		files.push(file(
-			format!("skills/{directory}/SKILL.md"),
-			format!("---\nname: {directory}\ndescription: Does {directory}.\n---\n\n{body}\n"),
-		));
-	}
-	StoredAgentPlugin {
-		source: PLUGIN_SOURCE.into(),
-		plugin: aidash_domain::agent_plugin::load(&files).expect("the fixture plugin loads"),
-	}
-}
-
-pub(crate) fn plugin_reference(stored: &StoredAgentPlugin) -> AgentPluginRef {
-	AgentPluginRef::of(&stored.plugin, &stored.source)
-}
-
-struct Catalog {
-	node: String,
-	entries: Vec<Entry>,
-	plugins: Vec<StoredAgentPlugin>,
-}
-#[async_trait]
-impl BindingCatalog for Catalog {
-	async fn agent_plugin(&mut self, digest: &str) -> Result<Option<StoredAgentPlugin>> {
-		Ok(self
-			.plugins
-			.iter()
-			.find(|stored| stored.plugin.digest == digest)
-			.cloned())
-	}
-	async fn definition(&mut self, reference: &QualifiedRef) -> Result<Entry> {
-		if reference.registry_deployment != self.node {
-			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
-		}
-		if let Some(entry) = self
-			.entries
-			.iter()
-			.find(|entry| entry.id == reference.id && entry.version == reference.version)
-		{
-			return Ok(entry.clone());
-		}
-		if reference.id
-			== aidash_domain::registry::bindings::source_defaults::WORKSPACE_OBSERVATION_ID
-			&& reference.version
-				== aidash_domain::registry::bindings::source_defaults::WORKSPACE_OBSERVATION_VERSION
-		{
-			return Ok(
-				aidash_domain::registry::bindings::source_defaults::workspace_observation()?,
-			);
-		}
-		if let Some(entry) = aidash_domain::registry::bindings::memory_defaults::definitions()?
-			.into_iter()
-			.find(|entry| entry.id == reference.id && entry.version == reference.version)
-		{
-			return Ok(entry);
-		}
-		if let Some(operation) = reference.id.strip_prefix("aidash.")
-			&& core_provider(operation).is_some()
-		{
-			let mut definition = entry(
-				&reference.id,
-				"tool",
-				serde_json::to_value(core_descriptor(&self.node, operation)?)?,
-			);
-			definition.version = reference.version.clone();
-			return Ok(definition);
-		}
-		Err(Error::NotFound(reference.id.clone()))
-	}
-	async fn installation(&mut self, _: &Projection) -> Result<()> {
-		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
-	}
-	async fn source(&mut self, _: &Entry) -> Result<()> {
-		Ok(())
-	}
-}
-struct Providers;
-impl ProviderCatalog for Providers {
-	fn decision_implementation(
-		&self,
-		config: &aidash_domain::decision::DeciderConfig,
-	) -> Result<String> {
-		config.validate()?;
-		Ok("fixture-decider".into())
-	}
-	fn contract(
-		&self,
-		descriptor: &ToolDescriptor,
-		identity: &QualifiedRef,
-	) -> Result<ToolContract> {
-		Ok(descriptor.declared_contract(identity.clone())?)
-	}
-	fn implementation(&self, descriptor: &ToolDescriptor) -> Result<String> {
-		Ok(format!("{}:portable-test", descriptor.provider))
-	}
-}
-pub(crate) fn resolve(
-	node: &str,
-	root: &Entry,
-	remote: bool,
-	extras: Vec<Entry>,
-) -> BindingSnapshot {
-	resolve_with_plugins(node, root, remote, extras, vec![])
-}
-pub(crate) fn resolve_with_plugins(
-	node: &str,
-	root: &Entry,
-	remote: bool,
-	extras: Vec<Entry>,
-	plugins: Vec<StoredAgentPlugin>,
-) -> BindingSnapshot {
-	try_resolve_with_plugins(node, root, remote, extras, plugins).unwrap()
-}
-/// [`resolve`] that returns the admission error instead of panicking.
-pub(crate) fn try_resolve(
-	node: &str,
-	root: &Entry,
-	remote: bool,
-	extras: Vec<Entry>,
-) -> crate::Result<BindingSnapshot> {
-	try_resolve_with_plugins(node, root, remote, extras, vec![])
-}
-fn try_resolve_with_plugins(
-	node: &str,
-	root: &Entry,
-	remote: bool,
-	extras: Vec<Entry>,
-	plugins: Vec<StoredAgentPlugin>,
-) -> crate::Result<BindingSnapshot> {
-	let mut entries = extras;
-	if !entries.iter().any(|entry| entry.kind == "model") {
-		let model = &root.config["model"];
-		let mut model_entry = entry(
-			model["id"].as_str().unwrap(),
-			"model",
-			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://fixture.invalid","context_window":200000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}),
-		);
-		model_entry.version = model["version"].as_str().unwrap().into();
-		entries.push(model_entry);
-	}
-	crate::registry::bindings::resolve(
-		&mut Catalog {
-			node: node.into(),
-			entries,
-			plugins,
+	in_tenant(&mut state, now, |tenant| {
+		let model = tenant.register_model(requester, "Local".into(), keyless_model(), None, now)?;
+		let definition = NewSpecialist {
+			agent: agent.clone(),
+			name: "Reader".into(),
+			instructions: "Check the pages.".into(),
+			engine: AgentEngine::InternalModel { model_id: model.id },
+			uses: Default::default(),
+		};
+		tenant.register_agent(requester, definition, now)
+	})
+	.unwrap();
+	let task = NewTask {
+		id: Uuid::new_v4().into(),
+		workspace_id,
+		requester,
+		title: "Read the report".into(),
+		goal: GoalText::parse("List the missing pages").unwrap(),
+		limits: TaskLimits {
+			initial_participants: count,
+			max_concurrency: count.max(8),
+			..Default::default()
 		},
-		&Providers,
-		QualifiedRef {
-			registry_deployment: node.into(),
-			id: root.id.clone(),
-			version: root.version.clone(),
-		},
-		root,
-		remote,
-	)
-	.now_or_never()
-	.expect("fixture catalog never performs I/O")
-}
-pub(crate) fn snapshot(node: &str, id: &str) -> BindingSnapshot {
-	resolve(node, &agent(id), true, vec![])
-}
-
-/// An explicitly authored integration descriptor; publisher replay labels remain facts-free.
-pub(crate) fn http_tool(node: &str, id: &str, alias: &str) -> Entry {
-	entry(
-		id,
-		"tool",
-		json!({"registry_deployment":node,"provider":"integration.http@1","operation":"invoke","default_alias":alias,"tier":"integration","transport":{"transport":"http","endpoint":"https://production.example/rpc","replay":"unsafe"}}),
-	)
-}
-pub(crate) fn builtin_entries(node: &str) -> Vec<Entry> {
-	let mut entries: Vec<Entry> = crate::registry::system::operations()
-		.chain(
-			aidash_domain::tool::preinstalled::MemoryGroup::ALL
-				.into_iter()
-				.flat_map(aidash_domain::tool::preinstalled::MemoryGroup::operations)
-				.copied(),
-		)
-		.map(|name| {
-			let mut entry = entry(
-				&format!("aidash.{name}"),
-				"tool",
-				json!(core_descriptor(node, name).unwrap()),
-			);
-			entry.version = QualifiedRef::builtin(node, name).version;
-			entry
+		duty_event_id: None,
+	};
+	let id = state.start_task(task, &[agent], now).unwrap();
+	let runs: Vec<_> = state.tasks[&id].runs.keys().copied().collect();
+	let leases = runs
+		.into_iter()
+		.map(|run| {
+			state
+				.acquire(id, run, "worker", Duration::hours(1), now)
+				.unwrap()
 		})
 		.collect();
-	let mut current = entries
-		.iter()
-		.find(|entry| entry.id == "aidash.workspace_read")
-		.unwrap()
-		.clone();
-	current.version = "1.1.0".into();
-	entries.push(current);
-	entries
-		.push(aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap());
-	entries.extend(aidash_domain::registry::bindings::memory_defaults::definitions().unwrap());
-	// Built-in Skills are default Bindings of every Agent (#1355), so a
-	// fixture that resolves an Agent's defaults must be able to load them.
-	entries.extend(crate::registry::system::skills::definitions().unwrap());
-	entries
-}
-pub(crate) fn binding(kind: &str, node: &str, id: &str) -> serde_json::Value {
-	json!({"kind":kind,"target":{"registry_deployment":node,"id":id,"version":"1.0.0"},"narrow":{}})
+	(state, leases)
 }
 
-pub(crate) fn native_memory_entries() -> Vec<Entry> {
-	let reference = |id: &str| json!({"id":id,"version":"1.0.0"});
-	let zero = json!({"input_per_million":0,"output_per_million":0});
-	vec![
-		entry(
-			"native-embedding",
-			"embedding",
-			json!({"provider":"openai_compatible","endpoint":"https://embedding.invalid","model":"fixture","model_version":"1","dimensions":3}),
-		),
-		entry("native-reranker", "reranker", json!({"provider":"rrf"})),
-		entry(
-			"native-tokenizer",
-			"tokenizer",
-			json!({"provider":"utf8_upper_bound"}),
-		),
-		entry(
-			"native",
-			"memory",
-			json!({"engine":"hindsight_rust","policy":{
-            "extraction":reference("fixture-model"),"derivation":reference("fixture-model"),"reflection":reference("fixture-model"),"embedding":reference("native-embedding"),"reranker":reference("native-reranker"),"tokenizer":reference("native-tokenizer"),
-            "prices":{"extraction":zero,"derivation":zero,"reflection":zero,"embedding":zero,"reranker":zero},
-            "retention":{"unit_max_age_days":null,"candidate_days":7,"history_days":30,"history_versions":16,"model_result_days":7,"backup_days":7,"purge_after_seconds":60,"purge_batch":32,"max_unit_records":128,"max_model_operations":1024},
-            "bounds":{"max_unit_bytes":8192,"max_input_bytes":8192,"max_units":16,"max_candidates":8,"max_entities":8,"max_evidence":8,"max_links":8,"max_graph_hops":3,"max_graph_visits":32,"max_results":4,"max_context_tokens":8192,"max_model_calls":4,"max_retries":2,"max_call_seconds":30},
-            "semantic_link_min_similarity_millionths":700000,"learn_from_runs":false,"maintain_observations":false,"refresh_mental_models":false}}),
-		),
-	]
-}
-pub(crate) fn migrated_develop_seed() -> Vec<Entry> {
-	let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-		"../../../tests/fixtures/builtin_seed_develop_7abdf5.json"
-	))
-	.unwrap();
-	rows.into_iter()
-		.map(|mut row| {
-			let metadata = row.as_object_mut().unwrap();
-			let skills = metadata.remove("skills").unwrap_or_default();
-			let mut tags = metadata
-				.remove("tags")
-				.unwrap_or_default()
-				.as_array()
-				.cloned()
-				.unwrap_or_default();
-			for skill in skills.as_array().into_iter().flatten() {
-				if !tags.contains(skill) {
-					tags.push(skill.clone());
-				}
-			}
-			metadata.insert("tags".into(), json!(tags));
-			serde_json::from_value(row).unwrap()
-		})
+/// The Connections that `state` could use for `operation` now.
+pub fn usable_connections(state: &WorkspaceState) -> BTreeSet<ConnectionId> {
+	state
+		.registry
+		.connections
+		.keys()
+		.copied()
+		.filter(|id| state.connection(*id).is_ok())
 		.collect()
 }
 
-pub(crate) const PLUGIN_NODE: &str = "aidash://test";
-
-/// A valid snapshot of an Agent taking in `plugins`, with `settings` as its
-/// `agent_plugin_settings` (JSON null for none).
-pub(crate) fn plugin_snapshot(
-	plugins: Vec<StoredAgentPlugin>,
-	settings: serde_json::Value,
-) -> BindingSnapshot {
-	plugin_snapshot_with(plugins, settings, vec![], |_| {})
-}
-
-/// [`plugin_snapshot`] over a root Agent that `adjust` may change and Registry entries `extras`.
-pub(crate) fn plugin_snapshot_with(
-	plugins: Vec<StoredAgentPlugin>,
-	settings: serde_json::Value,
-	extras: Vec<Entry>,
-	adjust: impl FnOnce(&mut Entry),
-) -> BindingSnapshot {
-	let mut root = agent("agent");
-	root.config["agent_plugins"] = json!(plugins.iter().map(plugin_reference).collect::<Vec<_>>());
-	if !settings.is_null() {
-		root.config["agent_plugin_settings"] = settings;
-	}
-	adjust(&mut root);
-	resolve_with_plugins(PLUGIN_NODE, &root, false, extras, plugins)
-}
-
-/// An unassigned Task with no dependencies, goal, or outcome.
-pub(crate) fn open_task(
-	created_by: String,
-	created_at: chrono::DateTime<chrono::Utc>,
-) -> aidash_domain::Task {
-	aidash_domain::Task {
-		id: uuid::Uuid::from_u128(2),
-		thread_id: uuid::Uuid::from_u128(3),
-		title: String::new(),
-		description: String::new(),
-		status: aidash_domain::TaskStatus::Open,
-		goal: None,
-		outcome: None,
-		outcome_reason: None,
-		requirements: json!({}),
-		owner: None,
-		created_by,
-		dependencies: vec![],
-		parent_id: None,
-		task_model: None,
-		started_by_duty: None,
-		revision: 0,
-		created_at,
-	}
-}
-
-/// A ready Run before its first step, with no lease or control history.
-pub(crate) fn ready_run_metadata(
-	updated_at: chrono::DateTime<chrono::Utc>,
-) -> aidash_domain::RunMetadata {
-	aidash_domain::RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
-		id: uuid::Uuid::from_u128(1),
-		task_id: uuid::Uuid::from_u128(2),
-		thread_id: uuid::Uuid::from_u128(3),
-		home_node: "aidash://home/brave-otter-k3m9q2xa".into(),
-		agent_id: "agent".into(),
-		agent_version: "1".into(),
-		phase: aidash_domain::RunPhase::Ready,
-		control: aidash_domain::RunControl::Active,
-		step: 0,
-		revision: 0,
-		observed_input_seq: 0,
-		ledger_worker_ready: false,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at,
-	}
-}
-
-/// A Run bound to `snapshot`.
-pub(crate) fn run_of(snapshot: BindingSnapshot) -> aidash_domain::Run {
-	use aidash_domain::{ReadyState, RecoveryState, RunControl, RunState, StateVersion};
-	aidash_domain::Run {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
-		id: uuid::Uuid::new_v4(),
-		task_id: uuid::Uuid::new_v4(),
-		thread_id: uuid::Uuid::new_v4(),
-		home_node: format!(
-			"{}/brave-otter-k3m9q2xa",
-			snapshot.agent.registry_deployment
-		),
-		agent_id: snapshot.agent.id.clone(),
-		agent_version: snapshot.agent.version.clone(),
-		state_version: StateVersion::default(),
-		state: RunState::Ready(ReadyState::default()),
-		recovery: RecoveryState::default(),
-		control: RunControl::Active,
-		context: aidash_domain::context::Context {
-			binding_snapshot: Some(snapshot.into()),
-			..Default::default()
-		},
-		step: 0,
-		revision: 0,
-		observed_input_seq: 0,
-		ledger_worker_ready: true,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: "2026-10-02T00:00:00Z".parse().unwrap(),
-	}
-}
-
-/// A tool as a server lists it.
-pub(crate) fn listed_tool(name: &str) -> aidash_domain::agent_plugin::ListedTool {
-	aidash_domain::agent_plugin::ListedTool {
-		name: name.into(),
-		description: Some(format!("Does {name}.")),
-		input_schema: json!({
-			"type": "object",
-			"properties": {"q": {"type": "string"}},
-			"required": ["q"],
-			"additionalProperties": false,
-		}),
-	}
-}
-
-/// What a scripted server does when listed.
-pub(crate) enum Listed {
-	Connection(aidash_domain::agent_plugin::ConnectionCause),
-	Tools(Vec<aidash_domain::agent_plugin::ListedTool>),
-	Forbidden,
-	Failed(crate::ports::tools::ListFailure),
-	Invalid,
-	/// An error whose text carries what a finding must never show.
-	Leaky(String),
-	/// The server's named secret could not be resolved; with `Some(name)` the definition
-	/// required the person's own secret of that name.
-	SecretUnavailable(Option<&'static str>),
-	/// The server refused the pasted secret the listing carried.
-	SecretRejected,
-	Hang,
-}
-
-/// One `tools/call` as the fake sessions saw it.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SessionCall {
-	pub run: uuid::Uuid,
-	pub server: crate::ports::tools::PluginServer,
-	pub url: String,
-	pub tool: String,
-	pub schema_digest: String,
-	pub arguments: serde_json::Value,
-	pub key: String,
-}
-
-/// Sessions with scripted servers. A server nobody scripted refuses its destination.
-#[derive(Default)]
-pub(crate) struct FakeSessions {
-	stdio: Option<std::sync::Arc<dyn crate::ports::tools::StdioPluginSessions>>,
-	servers: std::sync::Mutex<
-		std::collections::BTreeMap<String, (std::time::Duration, std::sync::Arc<Listed>)>,
-	>,
-	listings: std::sync::Mutex<Vec<(uuid::Uuid, crate::ports::tools::PluginServer)>>,
-	calls: std::sync::Mutex<Vec<SessionCall>>,
-	closed: std::sync::Mutex<Vec<uuid::Uuid>>,
-	replies: std::sync::Mutex<std::collections::VecDeque<Result<serde_json::Value>>>,
-	in_flight: std::sync::atomic::AtomicUsize,
-	peak: std::sync::atomic::AtomicUsize,
-}
-impl FakeSessions {
-	pub(crate) fn with_stdio(
-		mut self,
-		stdio: std::sync::Arc<dyn crate::ports::tools::StdioPluginSessions>,
-	) -> Self {
-		self.stdio = Some(stdio);
-		self
-	}
-
-	pub(crate) fn script(&self, server: &str, listed: Listed) -> &Self {
-		self.script_after(server, std::time::Duration::ZERO, listed)
-	}
-	pub(crate) fn script_after(
-		&self,
-		server: &str,
-		delay: std::time::Duration,
-		listed: Listed,
-	) -> &Self {
-		self.servers
-			.lock()
-			.unwrap()
-			.insert(server.into(), (delay, std::sync::Arc::new(listed)));
-		self
-	}
-	/// The answer of the next `call`; without one, a call answers `{"content":[]}`.
-	pub(crate) fn reply(&self, reply: Result<serde_json::Value>) {
-		self.replies.lock().unwrap().push_back(reply);
-	}
-	pub(crate) fn listings(&self) -> Vec<(uuid::Uuid, crate::ports::tools::PluginServer)> {
-		self.listings.lock().unwrap().clone()
-	}
-	pub(crate) fn calls(&self) -> Vec<SessionCall> {
-		self.calls.lock().unwrap().clone()
-	}
-	/// The Runs whose sessions were ended, in order.
-	pub(crate) fn closed(&self) -> Vec<uuid::Uuid> {
-		self.closed.lock().unwrap().clone()
-	}
-	/// The most listings that ran at the same time.
-	pub(crate) fn peak(&self) -> usize {
-		self.peak.load(std::sync::atomic::Ordering::SeqCst)
-	}
-}
-#[async_trait]
-impl crate::ports::tools::PluginSessions for FakeSessions {
-	async fn list(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		run: uuid::Uuid,
-		server: &crate::ports::tools::PluginServer,
-		_: &aidash_domain::agent_plugin::RemoteServer,
-		_auth: Option<&crate::tenant_secrets::CallSecret>,
-	) -> Result<Vec<aidash_domain::agent_plugin::ListedTool>> {
-		use std::sync::atomic::Ordering::SeqCst;
-		self.listings.lock().unwrap().push((run, server.clone()));
-		let now = self.in_flight.fetch_add(1, SeqCst) + 1;
-		self.peak.fetch_max(now, SeqCst);
-		let scripted = self
-			.servers
-			.lock()
-			.unwrap()
-			.get(server.server.as_str())
-			.cloned();
-		let result = match scripted {
-			None => Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)),
-			Some((delay, listed)) => {
-				tokio::time::sleep(delay).await;
-				match &*listed {
-					Listed::Tools(tools) => Ok(tools.clone()),
-					Listed::Forbidden => {
-						Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
-					}
-					Listed::Failed(failure) => Err((*failure).into()),
-					Listed::Invalid => Err(Error::Invalid("not a tool list".into())),
-					Listed::Connection(cause) => Err(Error::Connection(cause.clone())),
-					Listed::Leaky(text) => Err(Error::upstream(
-						crate::upstream::Service::Mcp,
-						"list tools",
-						text.clone(),
-					)),
-					Listed::SecretUnavailable(None) => Err(Error::Invalid(
-						aidash_domain::tenant_secrets::UNAVAILABLE.into(),
-					)),
-					Listed::SecretRejected => {
-						Err(aidash_domain::tool::outside::OutsideRefusal::SecretRejected
-							.error()
-							.into())
-					}
-					Listed::SecretUnavailable(Some(name)) => {
-						Err(crate::tenant_secrets::personal_required(name))
-					}
-					Listed::Hang => std::future::pending().await,
-				}
-			}
-		};
-		self.in_flight.fetch_sub(1, SeqCst);
-		result
-	}
-	async fn call(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		run: uuid::Uuid,
-		server: &crate::ports::tools::PluginServer,
-		config: &aidash_domain::agent_plugin::RemoteServer,
-		tool: &str,
-		schema_digest: &str,
-		_replay_safe: bool,
-		arguments: serde_json::Value,
-		key: &str,
-		_auth: Option<&crate::tenant_secrets::CallSecret>,
-	) -> Result<serde_json::Value> {
-		self.calls.lock().unwrap().push(SessionCall {
-			run,
-			server: server.clone(),
-			url: config.url.to_string(),
-			tool: tool.into(),
-			schema_digest: schema_digest.into(),
-			arguments,
-			key: key.into(),
-		});
-		self.replies
-			.lock()
-			.unwrap()
-			.pop_front()
-			.unwrap_or_else(|| Ok(json!({"content": []})))
-	}
-	async fn close(&self, _outside: &mut crate::OutsideTx, run: uuid::Uuid) {
-		self.closed.lock().unwrap().push(run);
-	}
-	fn stdio(&self) -> Option<std::sync::Arc<dyn crate::ports::tools::StdioPluginSessions>> {
-		self.stdio.clone()
-	}
-}
-
-/// A Node of another Deployment, as its sender's Node Registration pins it.
-pub(crate) fn foreign_route(target: &str) -> aidash_domain::federation::route::Route {
-	use aidash_domain::{
-		federation::route::Route,
-		nodes::{
-			DeploymentKeyId, NodeAddress,
-			registration::{Counterpart, PinnedKey},
-		},
+/// An answer that the Configurator is making for `person`, in a session of its own.
+pub async fn unfinished_answer(
+	repository: &impl ConfiguratorRepository,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	person: IdentityId,
+) -> Result<ConfiguratorTurn> {
+	let turn = ConfiguratorTurn {
+		session: Uuid::new_v4(),
+		message: Uuid::new_v4(),
 	};
-	let target = if target
-		.strip_prefix("aidash://")
-		.unwrap_or(target)
-		.contains('/')
-	{
-		target.to_owned()
-	} else {
-		format!("{target}/calm-heron-ab12cd34")
-	};
-	Route {
-		tenant: aidash_domain::tenancy::TenantName::new("tenant").unwrap(),
-		sender: NodeAddress::parse("aidash://home/quiet-otter-cd34ef56").unwrap(),
-		subject: None,
-		target: NodeAddress::parse(&target).unwrap(),
-		counterpart: Counterpart::OtherDeployment {
-			endpoint: "https://foreign.invalid".into(),
-			key: PinnedKey {
-				key_id: DeploymentKeyId::parse(&"a".repeat(43)).unwrap(),
-				public_key_pem: "pem".into(),
+	repository
+		.open_session(outside, tenant, move |_, now| {
+			Ok(ConfiguratorSession {
+				id: turn.session,
+				tenant_id: tenant,
+				title: String::new(),
+				created_by: person,
+				approved_payers: BTreeSet::new(),
+				created_at: now,
+				updated_at: now,
+			})
+		})
+		.await?;
+	repository
+		.transact_session(
+			outside,
+			tenant,
+			turn.session,
+			move |_, conversation, now| {
+				conversation.messages.push(Entry {
+					message: ConfiguratorMessage {
+						id: turn.message,
+						session_id: turn.session,
+						sequence: 0,
+						author_kind: AuthorKind::Configurator,
+						author_id: Some(person),
+						engine: None,
+						body: String::new(),
+						tool_calls: Vec::new(),
+						diffs: Vec::new(),
+						action_cards: Vec::new(),
+						created_at: now,
+					},
+					turn: Some(Turn::default()),
+				});
+				Ok(turn)
 			},
-		},
-		atomic_transactions: true,
-	}
-}
-
-/// Simulate a Run saved before exposure was required, after normal admission.
-pub(crate) fn omit_exposure(snapshot: &mut BindingSnapshot) {
-	let root = snapshot
-		.definitions
-		.iter_mut()
-		.find(|item| item.identity == snapshot.agent)
-		.unwrap();
-	root.definition
-		.config
-		.as_object_mut()
-		.unwrap()
-		.remove("exposure");
-	root.digest =
-		aidash_domain::registry::rules::digest(&serde_json::to_value(&root.definition).unwrap());
+		)
+		.await
 }

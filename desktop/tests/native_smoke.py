@@ -1,5 +1,6 @@
 """Exercise the packaged Tauri binary using real Linux WebKitGTK and Secret Service.
 The HTTP/OIDC broker is a deterministic fixture; Google's service is not used.
+The API replays the responses that `desktopScene()` in scene.mjs wrote down.
 """
 
 import base64
@@ -17,6 +18,9 @@ import uuid
 
 ARTIFACTS = Path(__file__).resolve().parents[1] / "artifacts"
 SCENE = json.loads((ARTIFACTS / "scene.json").read_text())
+# The English words of the interface that this suite looks for.
+LABELS = json.loads(Path(__file__).with_name("labels.json").read_text())
+ACCOUNT = f'button[aria-label="{LABELS["account"]}"]'
 SERVERS = []
 
 
@@ -34,10 +38,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin in ("tauri://localhost", "http://tauri.localhost"):
             self.send_header("Access-Control-Allow-Origin", origin)
-        self.send_header(
-            "Access-Control-Allow-Headers",
-            "authorization,content-type,x-aidash-context,last-event-id",
-        )
+        self.send_header("Access-Control-Allow-Headers", "authorization,content-type")
         self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
         for name, value in (extra or {}).items():
             if name != "Content-Type":
@@ -121,75 +122,32 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 },
             )
             return
+        authorization = self.headers.get("Authorization")
+        signed_in = (
+            self.server.access is not None
+            and authorization == "Bearer " + self.server.access
+        )
         self.server.requests.append(
             {
-                "path": path.path,
-                "cursor": self.headers.get("Last-Event-ID"),
-                "context": self.headers.get("X-Aidash-Context"),
+                "path": self.path,
                 "cookie": self.headers.get("Cookie"),
-                "origin": self.headers.get("Origin"),
+                # A credential that another server or an earlier login gave.
+                "foreign": authorization is not None and not signed_in,
             }
         )
-        if (
-            not self.server.access
-            or self.headers.get("Authorization") != "Bearer " + self.server.access
-        ):
+        if not signed_in:
             self.reply(401, {})
-            return
-        if path.path == "/auth/session":
-            self.reply(
-                value={
-                    "id": f"session-{self.server.server_port}",
-                    "deployment_administrator": True,
-                    "mappings": [{"id": "alice", "tenant": "acme", "subject": "alice"}],
-                }
-            )
-        elif path.path == "/auth/registration":
-            self.reply(value=None)
-        elif path.path == "/api/session":
-            self.reply(
-                value={
-                    "access": SCENE["data"]["access"],
-                    "node_id": SCENE["data"]["deployment"]["id"],
-                }
-            )
-        elif path.path == "/api/state":
-            self.reply(value=SCENE["data"])
-        elif path.path == "/api/tenants/acme/nodes":
-            self.reply(value=[SCENE["node"]])
-        elif path.path == f"/api/nodes/{SCENE['node']['name']}/kanban":
-            self.reply(value=SCENE["kanban"])
-        elif path.path == "/api/capabilities/approvals":
-            self.reply(value={"items": [], "next_cursor": None})
-        elif path.path == "/api/discover":
-            self.reply(value=SCENE["discovery"])
-        elif path.path.endswith("/message-history"):
-            self.reply(value={"messages": [], "next_before": None})
-        elif path.path == "/api/events/stream":
-            self.server.streams.append(self.headers.get("Last-Event-ID"))
-            self.reply(
-                body=f"id: {self.server.server_port}\ndata: {{}}\n\n".encode(),
-                extra={"Content-Type": "text/event-stream"},
-            )
-        elif path.path == "/api/threads/product-lab":
-            data = SCENE["data"]
-            self.reply(
-                value={
-                    "thread": data["threads"][0],
-                    "tasks": data["tasks"],
-                    "events": data["events"],
-                    "messages": [],
-                }
-            )
+        elif self.path in SCENE:
+            self.reply(value=SCENE[self.path])
         else:
-            self.reply(value=[])
+            self.reply(404, {})
 
 
 def fixture(port):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Fixture)
     server.pending, server.codes = {}, {}
     server.access = None
-    server.refresh, server.requests, server.streams = set(), [], []
+    server.refresh, server.requests = set(), []
     server.logins = server.renewals = server.revocations = 0
     server.refresh_requests = server.revoke_requests = 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -260,6 +218,9 @@ class Browser:
     def text(self):
         return self.js("return document.body.innerText")
 
+    def wait_for(self, text):
+        wait(lambda: text in self.text(), text)
+
     def button(self, text):
         wait(
             lambda: self.js(
@@ -267,6 +228,16 @@ class Browser:
                 text,
             ),
             "button " + text,
+        )
+
+    def open(self, selector, text):
+        wait(
+            lambda: self.js(
+                "const e=[...document.querySelectorAll(arguments[0])].find(e=>e.textContent.includes(arguments[1])); if(e){e.click(); return true} return false",
+                selector,
+                text,
+            ),
+            f"{selector} with {text}",
         )
 
     def invoke(self, command, **args):
@@ -287,11 +258,81 @@ class Browser:
         (ARTIFACTS / name).write_bytes(base64.b64decode(image))
 
 
-def select(browser, id):
-    browser.js(
-        'const s=document.querySelector("select[aria-label=Connection]"); s.value=arguments[0];s.dispatchEvent(new Event("change",{bubbles:true}));',
-        id,
+def click(browser, selector):
+    wait(
+        lambda: browser.js(
+            "const e=document.querySelector(arguments[0]); if(e && !e.disabled){e.click(); return true} return false",
+            selector,
+        ),
+        selector,
     )
+
+
+def connect(browser, name):
+    """Servers are chosen in the account menu, and beside the sign-in before it."""
+    server = f'button[aria-label="{LABELS["connectTo"]}{name}"]'
+    ways = f'{ACCOUNT}, button[aria-label="{LABELS["switchServer"]}"]'
+    way = wait(
+        lambda: browser.js(
+            "return document.querySelector(arguments[0])?.ariaLabel ?? (document.querySelector(arguments[1]) && 'here')",
+            ways,
+            server,
+        ),
+        "a way to the servers",
+    )
+    if way != "here":
+        click(browser, ways)
+    if way == LABELS["account"]:
+        browser.button(LABELS["manageServers"])
+    click(browser, server)
+
+
+def sign_in(browser):
+    browser.button(LABELS["signIn"])
+    wait(
+        lambda: browser.js(
+            """return !!document.querySelector('nav a[href$="/tasks"]')"""
+        ),
+        "signed-in dashboard",
+    )
+
+
+KINDS = tuple(
+    LABELS[kind]
+    for kind in (
+        "claim",
+        "announcement",
+        "finding",
+        "progress",
+        "handover",
+        "question",
+        "candidate",
+        "defect",
+    )
+)
+
+
+def open_board(browser):
+    """Opens the shared Task's Board and returns the kinds of its entries."""
+    browser.open(f'button[aria-label^="{LABELS["changeWorkspace"]}"]', "")
+    browser.open("a", "Research")
+    browser.open("a", "Compare three papers")
+    board = f'[aria-label="{LABELS["filterView"]}"] button:last-child'
+    click(browser, board)
+    wait(
+        lambda: browser.js(
+            "return document.querySelector(arguments[0]).ariaPressed === 'true'", board
+        ),
+        "the Board to be shown",
+    )
+
+    def kinds():
+        board = browser.js(
+            """return document.querySelector('[role="log"]').innerText"""
+        )
+        return list(KINDS) if all(kind in board for kind in KINDS) else None
+
+    return wait(kinds, "every kind of entry on the Board")
 
 
 def run():
@@ -299,61 +340,26 @@ def run():
     browser = Browser()
     print("Native session started", flush=True)
     try:
-        wait(lambda: "Aidash" in browser.text(), "bundled startup")
+        browser.wait_for("Aidash")
         browser.js(
-            'localStorage.setItem("aidash-locale","en-US"); history.replaceState({},"","/kanban"); location.reload()'
+            'localStorage.setItem("aidash-locale","en-US"); history.replaceState({},"","/"); location.reload()'
         )
-        wait(lambda: "Connect to Aidash" in browser.text(), "connections UI")
+        browser.wait_for(LABELS["connectTitle"])
         # Invoke the restricted profile command; all subsequent lifecycle UI uses
         # the production adapter and native runtime, without mocked IPC.
-        first = browser.invoke(
-            "save_connection", name="First", origin="http://127.0.0.1:19081"
-        )
+        browser.invoke("save_connection", name="First", origin="http://127.0.0.1:19081")
         browser.js("location.reload()")
-        wait(
-            lambda: browser.js(
-                'return document.querySelectorAll("select[aria-label=Connection] option").length'
-            )
-            == 2,
-            "saved connection",
-        )
-        select(browser, first["id"])
+        connect(browser, "First")
         print("First profile selected", flush=True)
-        browser.button("Sign in with Google")
-        browser.button("acme / alice")
-        wait(
-            lambda: one.streams and str(one.server_port) in one.streams,
-            "SSE reconnect cursor",
-        )
-        assert one.streams[0] == "-1", one.streams
-        wait(
-            lambda: browser.js(
-                """const b=document.querySelector('button[aria-label="Kanban"]'); if (b) { b.click(); return true; }"""
-            ),
-            "Kanban navigation",
-        )
-        columns = wait(
-            lambda: browser.js(
-                """return [...document.querySelectorAll("section[aria-labelledby^='column-'] h2")].map(h=>h.textContent)"""
-            ),
-            "Kanban columns",
-        )
-        assert columns == ["Planning", "Your turn", "Doing", "Stuck", "Ended"], columns
-        card = wait(
-            lambda: browser.js(
-                """return document.querySelector("section[aria-labelledby='column-ended'] li")?.innerText"""
-            ),
-            "ended Card",
-        )
-        for fact in ("T-1", "Product Lab", "Completed", "Requester · Ryota"):
-            assert fact in card, card
-        browser.screenshot("linux-webkitgtk-kanban.png")
-        print("Kanban and SSE verified", flush=True)
+        sign_in(browser)
+        kinds = open_board(browser)
+        browser.screenshot("linux-webkitgtk-board.png")
+        print("Shared Task and Board verified", flush=True)
         # Loopback HTTP sessions are intentionally not restored across a process
         # restart: the broker only issues Bearer credentials, never cookies.
         browser.close()
         browser = Browser()
-        wait(lambda: "Sign in with Google" in browser.text(), "interactive HTTP login")
+        browser.wait_for(LABELS["signInTitle"])
         print("Process restart required another HTTP login", flush=True)
         assert one.logins == 1 and one.renewals == one.revocations == 0, (
             one.logins,
@@ -361,32 +367,29 @@ def run():
             one.revocations,
         )
         assert one.refresh_requests == one.revoke_requests == 0
-        second = browser.invoke(
+        browser.invoke(
             "save_connection", name="Second", origin="http://127.0.0.1:19082"
         )
         browser.js("location.reload()")
-        wait(
-            lambda: browser.js(
-                'return document.querySelectorAll("select[aria-label=Connection] option").length'
-            )
-            == 3,
-            "second profile",
-        )
+        connect(browser, "Second")
         print("Second profile ready", flush=True)
-        select(browser, second["id"])
-        browser.button("Sign in with Google")
-        browser.button("acme / alice")
-        wait(lambda: len(two.streams) >= 2, "second SSE")
-        assert two.streams[0] == "-1", two.streams
-        assert str(one.server_port) not in two.streams, two.streams
-        assert not any(r["cookie"] for s in SERVERS for r in s.requests), (
-            "desktop leaked cookies"
+        browser.wait_for(LABELS["signInTitle"])
+        left = len(one.requests)
+        sign_in(browser)
+        open_board(browser)
+        polled = "/api/inbox"
+        wait(
+            lambda: [r["path"] for r in two.requests].count(polled) >= 3,
+            "second server's Inbox refresh",
         )
-        select(browser, first["id"])
-        wait(lambda: "Sign in with Google" in browser.text(), "profile-change login")
-        browser.button("Sign in with Google")
-        browser.button("acme / alice")
+        assert len(one.requests) == left, "the server left behind was still asked"
+        connect(browser, "First")
+        browser.wait_for(LABELS["signInTitle"])
+        sign_in(browser)
         assert one.logins == 2, "switching HTTP connections must require login"
+        for server in SERVERS:
+            assert not any(r["cookie"] for r in server.requests), "leaked cookies"
+            assert not any(r["foreign"] for r in server.requests), "foreign token"
         # The native window cannot navigate to a remote document.
         before = browser.js("return location.href")
         browser.js('location.href="https://example.com/"')
@@ -398,17 +401,12 @@ def run():
             pass
         else:
             raise AssertionError("generic opener IPC was permitted")
-        wait(
-            lambda: browser.js(
-                """const b=document.querySelector('button[aria-label="Account settings"]'); if (b) { b.click(); return true; }"""
-            ),
-            "account settings",
-        )
-        browser.button("Log out on this device")
-        wait(lambda: "Sign in with Google" in browser.text(), "current-device logout")
+        click(browser, ACCOUNT)
+        browser.button(LABELS["signOut"])
+        browser.wait_for(LABELS["signInTitle"])
         browser.close()
         browser = Browser()
-        wait(lambda: "Sign in with Google" in browser.text(), "logout survives restart")
+        browser.wait_for(LABELS["signInTitle"])
         assert one.renewals == one.revocations == 0
         assert one.refresh_requests == one.revoke_requests == 0
         report = {
@@ -418,8 +416,8 @@ def run():
             "no_http_refresh_or_revoke": True,
             "connection_switch": True,
             "current_device_logout_persists": True,
-            "sse_last_event_id": [one.streams, two.streams],
-            "kanban": {"columns": columns, "card": card},
+            "previous_server_left_alone": True,
+            "board_kinds": kinds,
             "remote_navigation_blocked": True,
             "generic_native_opener_denied": True,
             "google_live": False,

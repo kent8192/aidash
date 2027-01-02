@@ -2,57 +2,38 @@
 //! The caller provisions the mounts, network rules, and process containment.
 
 use std::{
+	collections::HashSet,
 	ffi::OsString,
 	io,
-	net::SocketAddr,
 	path::{Path, PathBuf},
 	process::Stdio,
 	sync::{Arc, Mutex},
 	time::Duration,
 };
 
+use aidash_runner_protocol::job::{
+	AcpTurnUsage, DELEGATED_EXEC_SOCKET_PATH, DELEGATED_EXEC_TOKEN_PATH, OAuthRefreshGrant,
+};
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, time::Instant};
 
-pub use crate::GatewayConfig;
 use crate::{
-	AuthenticationMethod, CancellationToken, ExternalAgentRecord, Outcome, PermissionBroker,
-	Request, StopReason, TurnError, TurnEvent, capture::CapturedHistory, exchange_with_permissions,
+	AuthenticationMethod, CancellationToken, ExternalAgentRecord, McpServer, Observation, Outcome,
+	PermissionBroker, Provisions, Recorder, Request, SkippedServer, StopReason, TurnError,
+	TurnEvent, UpdateSource,
+	capture::CapturedHistory,
+	delegated::DEFAULT_FORWARD_BIN_DIR,
+	exchange_with,
+	usage::{TranscriptSnapshot, add_usage},
 };
+pub use crate::{GatewayConfig, harness::Harness};
+use agent_client_protocol::v1::schema::ToolCallId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Harness {
-	ClaudeCode,
-	Codex,
-	Antigravity,
-}
+/// Where the image keeps the programs an adapter and a Plugin may start.
+pub(crate) const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
-impl Harness {
-	fn as_str(self) -> &'static str {
-		match self {
-			Self::ClaudeCode => "claude_code",
-			Self::Codex => "codex",
-			Self::Antigravity => "antigravity",
-		}
-	}
-
-	fn account_method(self) -> &'static str {
-		match self {
-			Self::ClaudeCode => "claude-ai-login",
-			Self::Codex => "chat-gpt",
-			Self::Antigravity => "oauth-personal",
-		}
-	}
-
-	fn command(self) -> (&'static str, &'static [&'static str]) {
-		match self {
-			Self::ClaudeCode => ("claude-agent-acp", &[]),
-			Self::Codex => ("codex-acp", &[]),
-			Self::Antigravity => ("agy", &["acp"]),
-		}
-	}
-}
+/// The longest closing message kept for [`Report::final_text`].
+const MAX_FINAL_TEXT: usize = 128 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +49,13 @@ pub struct Job {
 	/// minutes. The job's own deadline cuts it shorter.
 	#[serde(default)]
 	pub permission_wait_seconds: Option<u64>,
+	/// Run `Harness::Antigravity` in 2-container delegated sandbox mode using
+	/// personal-subscription OAuth without a model gateway (ADR 0298).
+	#[serde(default)]
+	pub delegated_sandbox: bool,
+	/// Whether `search_web` is allowed during a delegated sandbox turn (ADR 0298).
+	#[serde(default)]
+	pub allow_search_web: bool,
 }
 
 /// How long a permission request waits when the server names no limit.
@@ -80,11 +68,12 @@ impl Job {
 	}
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobRequest {
 	InspectAuthentication,
 	Authenticate,
+	Renew,
 	Prompt {
 		session: Option<String>,
 		text: String,
@@ -96,12 +85,10 @@ pub enum JobRequest {
 }
 
 impl JobRequest {
-	fn into_request(self, harness: Harness) -> Request {
+	fn into_request(self) -> Request {
 		match self {
 			Self::InspectAuthentication => Request::InspectAuthentication,
-			Self::Authenticate => Request::Authenticate {
-				method: harness.account_method().into(),
-			},
+			Self::Authenticate | Self::Renew => unreachable!("login is a separate CLI operation"),
 			JobRequest::Prompt {
 				session,
 				text,
@@ -118,8 +105,9 @@ impl JobRequest {
 	}
 }
 
+/// What became of a job.
 #[derive(Serialize)]
-pub struct Reply {
+pub struct Report {
 	#[serde(flatten)]
 	pub outcome: JobOutcome,
 	pub session: Option<String>,
@@ -128,6 +116,18 @@ pub struct Reply {
 	pub model: Option<String>,
 	pub prompt_queued: bool,
 	pub authentication_methods: Vec<AuthenticationMethod>,
+	/// What the agent said after its last tool call, cut at 128 KiB.
+	pub final_text: Option<String>,
+	/// Token and prompt-cache usage accumulated during this turn (ADR 0298).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub usage: Option<AcpTurnUsage>,
+}
+
+/// A report with the records of the exchange.
+#[derive(Serialize)]
+pub struct Reply {
+	#[serde(flatten)]
+	pub report: Report,
 	pub records: Vec<ExternalAgentRecord>,
 	pub history_truncated: bool,
 }
@@ -148,6 +148,16 @@ pub enum JobOutcome {
 		#[serde(skip_serializing_if = "Option::is_none")]
 		retry_after_secs: Option<u64>,
 	},
+}
+
+impl Report {
+	pub fn failed(reason: &str) -> Self {
+		Progress::default().report(JobOutcome::Failed {
+			reason: reason.into(),
+			resets_at_unix: None,
+			retry_after_secs: None,
+		})
+	}
 }
 
 impl From<Result<Outcome, TurnError>> for JobOutcome {
@@ -186,6 +196,9 @@ struct Progress {
 	model: Option<String>,
 	prompt_queued: bool,
 	authentication_methods: Vec<AuthenticationMethod>,
+	tool_calls: HashSet<ToolCallId>,
+	final_text: String,
+	acp_usage: Option<AcpTurnUsage>,
 }
 
 impl Progress {
@@ -201,15 +214,54 @@ impl Progress {
 			}
 			TurnEvent::ModelReported(model) => self.model = Some(model.0.to_string()),
 			TurnEvent::PromptQueued => self.prompt_queued = true,
+			TurnEvent::Usage(delta) => add_usage(&mut self.acp_usage, delta),
+			TurnEvent::Update {
+				source: UpdateSource::Live,
+				update,
+			} => self.follow(update),
 			_ => {}
+		}
+	}
+
+	/// Keep what the agent says until it starts another tool call.
+	fn follow(&mut self, update: Observation) {
+		match update {
+			Observation::Message(text) => {
+				let room = MAX_FINAL_TEXT.saturating_sub(self.final_text.len());
+				self.final_text
+					.push_str(&text[..text.floor_char_boundary(room)]);
+			}
+			Observation::Tool { id, .. } => {
+				if self.tool_calls.insert(id) {
+					self.final_text.clear();
+				}
+			}
+			_ => {}
+		}
+	}
+
+	fn report(&mut self, outcome: JobOutcome) -> Report {
+		self.report_with_usage(outcome, None)
+	}
+
+	fn report_with_usage(&mut self, outcome: JobOutcome, usage: Option<AcpTurnUsage>) -> Report {
+		let progress = std::mem::take(self);
+		Report {
+			outcome,
+			session: progress.session,
+			agent_name: progress.agent_name,
+			agent_version: progress.agent_version,
+			model: progress.model,
+			prompt_queued: progress.prompt_queued,
+			authentication_methods: progress.authentication_methods,
+			final_text: Some(progress.final_text).filter(|text| !text.is_empty()),
+			usage: usage.or(progress.acp_usage),
 		}
 	}
 }
 
-/// Paths come from the supervisor. The profile belongs to the requesting
-/// person and one harness. Work contains only this job's authorized materials.
-/// During sign-in, the supervisor supplies a private file path where the
-/// `$BROWSER` hook records the vendor's OAuth authorization challenge.
+/// The supervisor provisions a fresh HOME and the live workspace for a turn.
+/// A separate sign-in Pod supplies the browser challenge file.
 #[derive(Clone, Copy)]
 pub struct Mounts<'a> {
 	pub adapters: &'a Path,
@@ -217,15 +269,11 @@ pub struct Mounts<'a> {
 	pub work: &'a Path,
 	/// Optional job-scoped directory for XDG state and cache. May be disjoint
 	/// from `work` or a dedicated subdirectory inside `work`.
-	///
-	/// This does not separate ACP sessions from credentials. `HOME` stays on
-	/// the profile, and a harness that keeps its sessions under `HOME` ignores
-	/// the XDG variables. The Runner therefore never sets this directory and
-	/// does not advertise profile snapshots.
 	pub session: Option<&'a Path>,
 	pub authentication_challenge_file: Option<&'a Path>,
-	/// A Deployment-owned CONNECT proxy selected outside the model request.
-	pub proxy: Option<SocketAddr>,
+	/// The address of the CONNECT proxy, with any credential it takes. It comes from the
+	/// supervisor and never from the model request.
+	pub proxy: Option<&'a str>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -238,6 +286,27 @@ pub enum ProcessError {
 	InvalidGateway,
 	#[error("could not launch the configured ACP adapter")]
 	Launch(#[source] io::Error),
+}
+
+/// What the host adds to a job.
+#[derive(Default)]
+pub struct Host {
+	/// Consumed only by the login CLI in a renewal Pod.
+	pub refresh: Option<OAuthRefreshGrant>,
+	/// Set when an Antigravity renewal Pod staged a `LocalAuthBundleGrant` into `HOME`
+	/// before spawning `agy` (ADR 0298).
+	pub auth_bundle_generation: Option<i64>,
+	/// Context directory passed to `AIDASH_ACP_CONTEXT_DIR` in delegated sandbox turns.
+	pub context_dir: Option<PathBuf>,
+	/// Operation ID passed to `AIDASH_ACP_OPERATION_ID` in delegated sandbox turns.
+	pub operation_id: Option<String>,
+	/// Answers permission requests. Without a broker every one is rejected.
+	pub permissions: Option<Arc<dyn PermissionBroker>>,
+	pub mcp_servers: Vec<McpServer>,
+	/// Servers the host left out. The turn records each one.
+	pub skipped_servers: Vec<SkippedServer>,
+	/// Numbers the records. A clone lets the host add its own.
+	pub records: Recorder,
 }
 
 /// Launch the chosen adapter with the mounted profile and no inherited
@@ -260,8 +329,8 @@ pub async fn run_observed(
 	run_with_permissions(mounts, job, cancel, accepted, None).await
 }
 
-/// As [`run_observed`], asking `permissions` about each permission request of
-/// the root session. Without one, every request is rejected.
+/// As [`run_observed`], asking `permissions` about each permission request.
+/// Without one, every request is rejected.
 pub async fn run_with_permissions(
 	mounts: Mounts<'_>,
 	job: Job,
@@ -269,8 +338,52 @@ pub async fn run_with_permissions(
 	accepted: impl Fn(&ExternalAgentRecord) + Send + Sync + 'static,
 	permissions: Option<Arc<dyn PermissionBroker>>,
 ) -> Result<Reply, ProcessError> {
+	let recovering_history = matches!(job.request, JobRequest::RecoverHistory { .. });
+	let history = Arc::new(CapturedHistory::default());
+	let captured = Arc::clone(&history);
+	let host = Host {
+		permissions,
+		..Host::default()
+	};
+	let report = run_streaming(mounts, job, cancel, host, move |record| {
+		captured.capture(record, &accepted);
+	})
+	.await?;
+	let (records, too_large) = history.take();
+	let cut_short = recovering_history
+		&& matches!(report.outcome, JobOutcome::Failed { .. })
+		&& !records.is_empty();
+	Ok(Reply {
+		report,
+		records,
+		history_truncated: too_large || cut_short,
+	})
+}
+
+/// Run the job and hand on every record as it happens, keeping none.
+pub async fn run_streaming(
+	mounts: Mounts<'_>,
+	job: Job,
+	cancel: CancellationToken,
+	host: Host,
+	stream: impl Fn(ExternalAgentRecord) + Send + Sync + 'static,
+) -> Result<Report, ProcessError> {
 	if !matches!(job.timeout_seconds, 1..=3_600) {
 		return Err(ProcessError::InvalidDeadline);
+	}
+	let turn = matches!(
+		job.request,
+		JobRequest::Prompt { .. } | JobRequest::RecoverHistory { .. }
+	);
+	let delegated_sandbox = job.delegated_sandbox
+		|| std::env::var_os("AIDASH_ACP_DELEGATED_SANDBOX").is_some_and(|v| v == "1");
+	let delegated_antigravity = delegated_sandbox && job.harness == Harness::Antigravity;
+	let guest = std::env::var_os("AIDASH_ACP_GUEST_EXEC").is_some();
+	if (turn && job.gateway.is_none() && !delegated_antigravity)
+		|| (delegated_sandbox && turn && job.harness != Harness::Antigravity)
+		|| (guest && !turn)
+	{
+		return Err(ProcessError::InvalidGateway);
 	}
 	let gateway_host = job
 		.gateway
@@ -290,72 +403,112 @@ pub async fn run_with_permissions(
 		std::fs::create_dir_all(session_dir.join("state")).map_err(ProcessError::Launch)?;
 		std::fs::create_dir_all(session_dir.join("cache")).map_err(ProcessError::Launch)?;
 	}
-	let history = Arc::new(CapturedHistory::default());
 	let mut progress = Progress::default();
 	if let JobRequest::RecoverHistory { session } = &job.request {
 		progress.session = Some(session.clone());
 	}
-	let recovering_history = progress.session.is_some();
 	let progress = Arc::new(Mutex::new(progress));
 	let timeout = Duration::from_secs(job.timeout_seconds);
 	let deadline = Instant::now() + timeout;
-	let gateway_rejected = job.gateway.is_some()
-		&& (job.harness != Harness::ClaudeCode || matches!(job.request, JobRequest::Authenticate));
-	let requires_login = !cancel.is_cancelled()
-		&& !gateway_rejected
-		&& job.gateway.is_none()
-		&& job.harness == Harness::ClaudeCode
-		&& matches!(job.request, JobRequest::Prompt { .. })
-		&& claude_login_required(
-			&adapters,
-			&profile,
-			mounts.proxy,
-			(timeout / 4).min(Duration::from_secs(3)),
-			&cancel,
-		)
-		.await;
+	let login = matches!(job.request, JobRequest::Authenticate | JobRequest::Renew);
+	let is_renew = matches!(job.request, JobRequest::Renew);
+	let mut transcript_usage: Option<AcpTurnUsage> = None;
 	let result = if cancel.is_cancelled() {
 		Err(TurnError::CancelledBeforePrompt)
-	} else if gateway_rejected {
-		Err(TurnError::AuthenticationUnavailable)
-	} else if requires_login {
-		Err(TurnError::AuthenticationRequired)
-	} else if job.harness == Harness::ClaudeCode && matches!(job.request, JobRequest::Authenticate)
+	} else if login
+		&& (job.gateway.is_some()
+			|| !matches!(job.harness, Harness::ClaudeCode | Harness::Antigravity)
+			|| (job.harness == Harness::ClaudeCode && is_renew != host.refresh.is_some())
+			|| (job.harness == Harness::Antigravity
+				&& is_renew != host.auth_bundle_generation.is_some()))
 	{
+		Err(TurnError::AuthenticationUnavailable)
+	} else if login && job.harness == Harness::ClaudeCode {
 		claude_account_login(
-			&adapters,
-			&profile,
-			&work,
-			mounts.authentication_challenge_file,
-			mounts.proxy,
+			mounts,
+			host.refresh,
+			deadline.saturating_duration_since(Instant::now()),
+			&cancel,
+		)
+		.await?
+	} else if login && job.harness == Harness::Antigravity {
+		antigravity_account_auth(
+			mounts,
+			is_renew,
 			deadline.saturating_duration_since(Instant::now()),
 			&cancel,
 		)
 		.await?
 	} else {
-		let (program, default_args) = job.harness.command();
-		let args: &[&str] = if job.harness == Harness::ClaudeCode && job.gateway.is_some() {
-			&["--hide-claude-auth"]
-		} else {
-			default_args
-		};
-		let auth = match job.request {
-			JobRequest::Authenticate => mounts
-				.authentication_challenge_file
-				.map(|file| (job.harness, file)),
-			_ => None,
-		};
+		let transcript_snapshot = (turn && job.harness == Harness::Antigravity)
+			.then(|| TranscriptSnapshot::capture(&profile));
+		let (program, args) = job
+			.harness
+			.command_for(job.gateway.is_some(), delegated_antigravity);
+		let asks = host.permissions.is_some();
+		let mut environment: Vec<(&'static str, String)> = asks
+			.then(|| job.harness.asking_environment())
+			.flatten()
+			.into_iter()
+			.chain(
+				job.gateway
+					.iter()
+					.flat_map(|gateway| job.harness.gateway_environment(gateway)),
+			)
+			.collect();
+		let forward_bin = delegated_antigravity.then(|| {
+			std::env::var("AIDASH_ACP_FORWARD_BIN")
+				.ok()
+				.filter(|v| !v.is_empty())
+				.unwrap_or_else(|| DEFAULT_FORWARD_BIN_DIR.to_owned())
+		});
+		if let Some(ref forward_bin) = forward_bin {
+			let exec_socket = std::env::var("AIDASH_ACP_EXEC_SOCKET")
+				.ok()
+				.filter(|v| !v.is_empty())
+				.unwrap_or_else(|| DELEGATED_EXEC_SOCKET_PATH.to_owned());
+			let exec_token_file = std::env::var("AIDASH_ACP_EXEC_TOKEN_FILE")
+				.ok()
+				.filter(|v| !v.is_empty())
+				.unwrap_or_else(|| DELEGATED_EXEC_TOKEN_PATH.to_owned());
+			let context_dir = host
+				.context_dir
+				.as_ref()
+				.map(|p| p.to_string_lossy().into_owned())
+				.or_else(|| std::env::var("AIDASH_ACP_CONTEXT_DIR").ok())
+				.unwrap_or_else(|| "/context".to_owned());
+			environment.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1".to_owned()));
+			environment.push(("AGY_CLI_DISABLE_AUTO_UPDATE", "1".to_owned()));
+			environment.push(("SHELL", format!("{forward_bin}/bash")));
+			environment.push(("AIDASH_ACP_EXEC_SOCKET", exec_socket));
+			environment.push(("AIDASH_ACP_EXEC_TOKEN_FILE", exec_token_file));
+			environment.push((
+				"AIDASH_ACP_ALLOW_SEARCH_WEB",
+				if job.allow_search_web { "1" } else { "0" }.to_owned(),
+			));
+			environment.push(("AIDASH_ACP_WORK_DIR", work.to_string_lossy().into_owned()));
+			environment.push(("AIDASH_ACP_CONTEXT_DIR", context_dir));
+			if let Some(operation_id) = host
+				.operation_id
+				.or_else(|| std::env::var("AIDASH_ACP_OPERATION_ID").ok())
+				.filter(|v| !v.trim().is_empty())
+			{
+				environment.push(("AIDASH_ACP_OPERATION_ID", operation_id));
+			}
+		}
 		let mut child = command(
 			&adapters,
 			&profile,
 			&work,
 			session_dir.as_deref(),
 			program,
-			auth,
+			None,
 			mounts.proxy,
 			gateway_host.as_deref(),
+			forward_bin.as_deref(),
 		)
 		.args(args)
+		.envs(environment)
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::null())
@@ -364,28 +517,26 @@ pub async fn run_with_permissions(
 		.map_err(ProcessError::Launch)?;
 		let stdin = child.stdin.take().expect("piped adapter stdin");
 		let stdout = child.stdout.take().expect("piped adapter stdout");
-		let observed_history = Arc::clone(&history);
-		let observed_progress = Arc::clone(&progress);
-		let result = exchange_with_permissions(
+		let observed = Arc::clone(&progress);
+		let provisions = Provisions {
+			cwd: if guest { "/work".into() } else { work },
+			gateway: job.gateway,
+			mode: asks.then(|| job.harness.asking_mode()),
+			permissions: host.permissions,
+			mcp_servers: host.mcp_servers,
+			skipped_servers: host.skipped_servers,
+			records: host.records,
+		};
+		let result = exchange_with(
 			stdin,
 			stdout,
-			work,
-			job.request.into_request(job.harness),
-			job.gateway,
-			permissions,
+			job.request.into_request(),
+			provisions,
 			deadline.saturating_duration_since(Instant::now()),
 			cancel,
-			move |event| {
-				observed_history.observe(
-					event,
-					|event| {
-						observed_progress
-							.lock()
-							.expect("ACP job progress")
-							.observe(event);
-					},
-					&accepted,
-				);
+			move |event| match event {
+				TurnEvent::ExternalAgent(record) => stream(record),
+				event => observed.lock().expect("ACP job progress").observe(event),
 			},
 		)
 		.await;
@@ -393,89 +544,110 @@ pub async fn run_with_permissions(
 		// The provisioned job contains any descendants until its own teardown.
 		let _ = child.start_kill();
 		let _ = child.wait().await;
+		if let Some(snapshot) = transcript_snapshot {
+			transcript_usage = snapshot.collect_delta();
+		}
 		result
 	};
 	let mut progress = progress.lock().expect("ACP job progress");
-	let (records, history_truncated) = history.take();
-	let history_truncated =
-		history_truncated || recovering_history && result.is_err() && !records.is_empty();
-	Ok(Reply {
-		outcome: result.into(),
-		session: progress.session.take(),
-		agent_name: progress.agent_name.take(),
-		agent_version: progress.agent_version.take(),
-		model: progress.model.take(),
-		prompt_queued: progress.prompt_queued,
-		authentication_methods: std::mem::take(&mut progress.authentication_methods),
-		records,
-		history_truncated,
-	})
+	Ok(progress.report_with_usage(result.into(), transcript_usage))
 }
 
-/// The Claude adapter can accept session/new before discovering that it
-/// needs authentication. Check the native profile before submitting work.
-async fn claude_login_required(
-	adapters: &Path,
-	profile: &Path,
-	proxy: Option<SocketAddr>,
-	timeout: Duration,
-	cancel: &CancellationToken,
-) -> bool {
-	#[derive(Deserialize)]
-	struct AuthStatus {
-		#[serde(rename = "loggedIn")]
-		logged_in: bool,
-	}
-
-	let (program, _) = Harness::ClaudeCode.command();
-	let mut status = command(adapters, profile, profile, None, program, None, proxy, None);
-	status
-		.args(["--cli", "auth", "status", "--json"])
-		.stdin(Stdio::null())
-		.stderr(Stdio::null())
-		.kill_on_drop(true);
-	let output = tokio::select! {
-		result = tokio::time::timeout(timeout, status.output()) => result.ok().and_then(Result::ok),
-		_ = cancel.cancelled() => None,
-	};
-	output
-		.and_then(|output| serde_json::from_slice::<AuthStatus>(&output.stdout).ok())
-		.is_some_and(|status| !status.logged_in)
-}
-
-/// Run Claude Code's documented subscription OAuth loopback flow without a
-/// terminal or stdin input; the `$BROWSER` hook captures the authorization URL
-/// and the supervisor delivers the single-use loopback HTTP callback.
+/// The only process allowed to receive a refresh token is the renewal CLI.
 async fn claude_account_login(
-	adapters: &Path,
-	profile: &Path,
-	work: &Path,
-	challenge_file: Option<&Path>,
-	proxy: Option<SocketAddr>,
+	mounts: Mounts<'_>,
+	refresh: Option<OAuthRefreshGrant>,
 	timeout: Duration,
 	cancel: &CancellationToken,
 ) -> Result<Result<Outcome, TurnError>, ProcessError> {
-	let Some(challenge_file) = challenge_file else {
-		return Ok(Err(TurnError::InteractiveAuthenticationRequired));
+	let challenge = if refresh.is_none() {
+		let Some(file) = mounts.authentication_challenge_file else {
+			return Ok(Err(TurnError::InteractiveAuthenticationRequired));
+		};
+		Some((file, Harness::ClaudeCode))
+	} else {
+		None
 	};
-	let (program, _) = Harness::ClaudeCode.command();
-	let mut child = command(
-		adapters,
-		profile,
-		work,
+	let (program, _) = Harness::ClaudeCode.command(false);
+	let mut login = command(
+		mounts.adapters,
+		mounts.profile,
+		mounts.work,
 		None,
 		program,
-		Some((Harness::ClaudeCode, challenge_file)),
-		proxy,
+		challenge,
+		mounts.proxy,
 		None,
-	)
-	.args(["--cli", "auth", "login", "--claudeai"])
-	.stdin(Stdio::null())
-	.stdout(Stdio::null())
-	.stderr(Stdio::null())
-	.kill_on_drop(true)
-	.spawn()
-	.map_err(ProcessError::Launch)?;
+		None,
+	);
+	if let Some(grant) = refresh {
+		login
+			.env("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", grant.refresh_token)
+			.env("CLAUDE_CODE_OAUTH_SCOPES", grant.scopes.join(" "));
+	}
+	let mut child = login
+		.args(["--cli", "auth", "login", "--claudeai"])
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.kill_on_drop(true)
+		.spawn()
+		.map_err(ProcessError::Launch)?;
+	wait_auth_child(&mut child, timeout, cancel).await
+}
+
+/// Run `agy acp --login` (interactive sign-in) or `agy login --status` (out-of-band
+/// token refresh using `agy`'s built-in Google OAuth2 refresh flow) against
+/// `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` (ADR 0298).
+async fn antigravity_account_auth(
+	mounts: Mounts<'_>,
+	is_renew: bool,
+	timeout: Duration,
+	cancel: &CancellationToken,
+) -> Result<Result<Outcome, TurnError>, ProcessError> {
+	let challenge = if !is_renew {
+		let Some(file) = mounts.authentication_challenge_file else {
+			return Ok(Err(TurnError::InteractiveAuthenticationRequired));
+		};
+		Some((file, Harness::Antigravity))
+	} else {
+		None
+	};
+	let (program, _) = Harness::Antigravity.command(false);
+	let mut login = command(
+		mounts.adapters,
+		mounts.profile,
+		mounts.work,
+		None,
+		program,
+		challenge,
+		mounts.proxy,
+		None,
+		None,
+	);
+	login
+		.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+		.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+	if is_renew {
+		login.args(["login", "--status"]);
+	} else {
+		login.args(["acp", "--login"]);
+	}
+	let mut child = login
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.kill_on_drop(true)
+		.spawn()
+		.map_err(ProcessError::Launch)?;
+	wait_auth_child(&mut child, timeout, cancel).await
+}
+
+async fn wait_auth_child(
+	child: &mut tokio::process::Child,
+	timeout: Duration,
+	cancel: &CancellationToken,
+) -> Result<Result<Outcome, TurnError>, ProcessError> {
 	let outcome = tokio::select! {
 		status = tokio::time::timeout(timeout, child.wait()) => match status {
 			Ok(Ok(status)) if status.success() => Ok(Outcome::Authenticated),
@@ -499,11 +671,33 @@ fn command(
 	work: &Path,
 	session: Option<&Path>,
 	program: &str,
-	auth: Option<(Harness, &Path)>,
-	proxy: Option<SocketAddr>,
+	auth: Option<(&Path, Harness)>,
+	proxy: Option<&str>,
 	gateway_host: Option<&str>,
+	forward_bin: Option<&str>,
 ) -> Command {
-	let mut command = Command::new(adapters.join(program));
+	let helper = std::env::var_os("AIDASH_ACP_GUEST_EXEC");
+	let mut command = if let Some(helper) = &helper {
+		let mut cmd = Command::new(helper);
+		cmd.args([
+			"guest-exec",
+			"normal",
+			"/scratch-system/image-root/rootfs",
+			".",
+		])
+		.arg(Path::new("/.aidash-acp/opt/aidash/adapters/node_modules/.bin").join(program));
+		cmd
+	} else {
+		Command::new(adapters.join(program))
+	};
+	let (profile, session) = if helper.is_some() {
+		(
+			Path::new("/var/lib/aidash-acp/home"),
+			Some(Path::new("/var/lib/aidash-acp/session")),
+		)
+	} else {
+		(profile, session)
+	};
 	command.env_clear().env("HOME", profile).current_dir(work);
 	if let Some(session) = session {
 		command
@@ -519,17 +713,16 @@ fn command(
 		_ => "localhost,127.0.0.1,::1".to_owned(),
 	};
 	if let Some(proxy) = proxy {
-		let endpoint = format!("http://{proxy}");
 		command
-			.env("HTTPS_PROXY", &endpoint)
-			.env("HTTP_PROXY", endpoint)
+			.env("HTTPS_PROXY", proxy)
+			.env("HTTP_PROXY", proxy)
 			.env("NO_PROXY", &no_proxy)
 			.env("NODE_USE_ENV_PROXY", "1");
 	} else if gateway_host.is_some() {
 		command.env("NO_PROXY", &no_proxy);
 	}
 	let mut path = OsString::new();
-	if let Some((harness, challenge_file)) = auth {
+	if let Some((challenge_file, harness)) = auth {
 		let browser = adapters.join("login");
 		path.push(browser.as_os_str());
 		path.push(":");
@@ -537,14 +730,18 @@ fn command(
 			.env("BROWSER", browser.join("xdg-open"))
 			.env("AIDASH_ACP_AUTH_CHALLENGE_FILE", challenge_file)
 			.env("AIDASH_ACP_AUTH_HARNESS", harness.as_str());
-		if harness == Harness::Antigravity {
-			// Antigravity checks for a display variable before invoking xdg-open;
-			// no X server runs because the hook captures the OAuth URL directly.
-			command.env("DISPLAY", ":99");
-		}
 	}
-	path.push(adapters.as_os_str());
-	path.push(":/usr/local/bin:/usr/bin:/bin");
+	if let Some(forward_bin) = forward_bin {
+		path.push(forward_bin);
+		path.push(":");
+	}
+	if helper.is_some() {
+		path.push("/.aidash-acp/opt/aidash/adapters/node_modules/.bin:/.aidash-acp/usr/local/bin");
+	} else {
+		path.push(adapters.as_os_str());
+	}
+	path.push(":");
+	path.push(SYSTEM_PATH);
 	command.env("PATH", path);
 	command
 }

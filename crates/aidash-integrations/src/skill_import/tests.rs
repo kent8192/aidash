@@ -9,6 +9,8 @@ use std::sync::{
 	atomic::{AtomicBool, Ordering},
 };
 
+mod refusals;
+
 const FIXTURE_COMMIT_SHA: &str = "0123456789012345678901234567890123456789";
 
 #[derive(Clone)]
@@ -504,11 +506,15 @@ fn rejects_github_instructions_that_registry_cannot_store() {
 async fn github_cli_receives_only_allowlisted_environment() {
 	use std::os::unix::fs::PermissionsExt;
 	if std::env::var_os("AIDASH157_GH_ENV_SENTINEL").is_some() {
+		let url = "https://api.github.com/repos/fixture/project";
+		assert!(super::github_token("https://api.github.com.example/").is_none());
+		assert!(super::github_token("http://127.0.0.1/").is_none());
 		let output = super::gh_api(
-			"https://api.github.com/repos/fixture/project",
+			url,
 			4096,
 			"application/json",
-			super::Refusal::Unauthorized,
+			super::Refusal::RateLimited,
+			&super::github_token(url).unwrap(),
 		)
 		.await
 		.unwrap()
@@ -516,14 +522,14 @@ async fn github_cli_receives_only_allowlisted_environment() {
 		let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
 		assert_eq!(
 			value,
-			serde_json::json!({"sentinel":"absent","master":"absent","fingerprint":"absent","host":"github.com","token":"fixture-token","proxy":"fixture-proxy"})
+			serde_json::json!({"sentinel":"absent","master":"absent","fingerprint":"absent","host":"github.com","token":"fixture-token","cli_token":"fixture-token","proxy":"fixture-proxy"})
 		);
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
 	let gh = dir.path().join("gh");
 	std::fs::write(&gh, r#"#!/bin/sh
-printf '{"sentinel":"%s","master":"%s","fingerprint":"%s","host":"%s","token":"%s","proxy":"%s"}' "${AIDASH157_GH_ENV_SENTINEL-absent}" "${AIDASH_PROVIDER_STORE_MASTER_KEY-absent}" "${AIDASH_PROVIDER_FINGERPRINT_KEY-absent}" "$GH_HOST" "$GITHUB_TOKEN" "$https_proxy"
+printf '{"sentinel":"%s","master":"%s","fingerprint":"%s","host":"%s","token":"%s","cli_token":"%s","proxy":"%s"}' "${AIDASH157_GH_ENV_SENTINEL-absent}" "${AIDASH_PROVIDER_STORE_MASTER_KEY-absent}" "${AIDASH_PROVIDER_FINGERPRINT_KEY-absent}" "$GH_HOST" "$GITHUB_TOKEN" "$GH_TOKEN" "$https_proxy"
 "#).unwrap();
 	std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
 	let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -538,6 +544,7 @@ printf '{"sentinel":"%s","master":"%s","fingerprint":"%s","host":"%s","token":"%
 		.env("AIDASH_PROVIDER_FINGERPRINT_KEY", "fixture-fingerprint")
 		.env("GH_HOST", "override.invalid")
 		.env("GITHUB_TOKEN", "fixture-token")
+		.env("GH_TOKEN", "different-account")
 		.env("https_proxy", "fixture-proxy")
 		.status()
 		.unwrap();
@@ -545,7 +552,6 @@ printf '{"sentinel":"%s","master":"%s","fingerprint":"%s","host":"%s","token":"%
 }
 
 #[rstest::rstest]
-#[tokio::test]
 #[case::primary_limit(403, &[("x-ratelimit-remaining", "0")], "", Some(Refusal::RateLimited))]
 #[case::secondary_limit(403, &[("retry-after", "60")], "", Some(Refusal::RateLimited))]
 #[case::too_many(429, &[], "", Some(Refusal::RateLimited))]
@@ -569,6 +575,7 @@ printf '{"sentinel":"%s","master":"%s","fingerprint":"%s","host":"%s","token":"%
 )]
 #[case::unauthorized(401, &[], "", Some(Refusal::Unauthorized))]
 #[case::server_error(500, &[], "", None)]
+#[tokio::test]
 async fn github_refusals_name_their_cause(
 	#[case] status: u16,
 	#[case] headers: &[(&str, &str)],
@@ -594,4 +601,92 @@ fn missing_cli_reports_the_refusal_not_a_rate_limit() {
 			.to_string()
 			.contains("GITHUB_TOKEN")
 	);
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn registry_pages_import_through_the_download_api_and_invalid_selections_never_fetch() {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+	let server = MockServiceWorker::new();
+	server.handle(
+		rest::get("/api/download/example/tools/notes").respond(MockResponse::json(
+			serde_json::json!({
+				"files":[
+					{"path":"references/a.md","contents":"attachment"},
+					{"path":"SKILL.md","contents":"Read references/a.md"}
+				]
+			}),
+		)),
+	);
+	server.handle(
+		rest::get("/api/download/example/tools/broken").respond(MockResponse::text("not JSON")),
+	);
+	server.start().await;
+	struct Restore;
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			test_support::route_public_sources(None);
+		}
+	}
+	let _restore = Restore;
+	test_support::route_public_sources(Some(Url::parse(&server.url()).unwrap()));
+
+	let import = async |url: &str, path: Option<&str>| {
+		let request = ImportRequest {
+			url: url.into(),
+			skill_path: path.map(str::to_owned),
+		};
+		OutsideTx::test_root(async |outside| PublicSkillSource.import(outside, request).await).await
+	};
+	let page = "https://skills.sh/example/tools/notes";
+	let selection = import(page, Some("SKILL.md"))
+		.await
+		.unwrap()
+		.selected
+		.unwrap();
+	assert_eq!(selection.source, page);
+	assert_eq!(selection.instructions, "Read references/a.md");
+	assert_eq!(selection.files[0].content, "attachment");
+	for (url, path) in [
+		(page, Some("other/SKILL.md")),
+		("https://skills.sh/example/tools/notes?file=other", None),
+		("https://skills.sh/example/tools/notes/extra", None),
+		("https://skills.sh/p/pack", None),
+		("https://skills.sh/example/tools/no%74es", None),
+		("https://other.example/example/tools/notes", None),
+	] {
+		assert!(
+			matches!(import(url, path).await, Err(Error::Invalid(_))),
+			"{url}"
+		);
+	}
+	server
+		.calls_to("/api/download/example/tools/notes")
+		.assert_count(1);
+	let error = import("https://www.skills.sh/example/tools/broken", None)
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::Invalid(message) if message.contains("invalid Skill snapshot")));
+}
+
+#[rstest::rstest]
+#[case::repeated("references/a.md", "copy")]
+#[case::invalid_path("../parent", "file")]
+#[case::invalid_text("another.md", "before\0after")]
+fn registry_rejects_ambiguous_or_unrepresentable_files(#[case] path: &str, #[case] contents: &str) {
+	let snapshot = SkillsShSnapshot {
+		files: [
+			("SKILL.md", "body"),
+			("references/a.md", "original"),
+			(path, contents),
+		]
+		.into_iter()
+		.map(|(path, contents)| SkillsShFile {
+			path: path.into(),
+			contents: contents.into(),
+		})
+		.collect(),
+	};
+	let error = imported_snapshot("https://skills.sh/example/tools/notes", snapshot).unwrap_err();
+	assert!(matches!(error, Error::Invalid(message) if message.contains("invalid file path")));
 }

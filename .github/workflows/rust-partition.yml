@@ -27,14 +27,12 @@ jobs:
   test:
     name: Rust tests (${{ inputs.partition }}, ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
-    # Identity reached 57/87 serial scoped_remote_execution cases at 180 min
-    # in run 49480695102.
-    timeout-minutes: ${{ inputs.partition == 'identity' && 270 || 180 }}
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        # Keep in step with SHARD_COUNTS in scripts/rust-test-partitions.py.
-        shard: ${{ fromJSON(inputs.partition == 'collaboration' && '[1, 2, 3, 4, 5, 6]' || '[1, 2]') }}
+        # Keep in step with `shards` in scripts/rust-test-partitions.py.
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,12 +58,6 @@ jobs:
             '${{ inputs.partition }}' \
             '${{ github.sha }}' \
             '${{ inputs.coverage }}'
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
-        # core_capabilities runs the shipped Reports app and its Script tools.
-        if: inputs.partition == 'execution'
-        with:
-          # The version the App Pod image runs.
-          deno-version: 2.9.8
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         if: inputs.partition != 'foundation'
         with:

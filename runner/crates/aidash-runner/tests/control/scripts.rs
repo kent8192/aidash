@@ -13,6 +13,12 @@ fn golden() -> Value {
 pub(super) fn frame(index: usize) -> String {
 	golden()["frames"][index]["stdout"].as_str().unwrap().into()
 }
+fn expected_payload(name: &str, operation: &str) -> Value {
+	let mut payload: Value =
+		serde_json::from_str(golden()[format!("{name}_payload")].as_str().unwrap()).unwrap();
+	payload["operation_id"] = json!(operation);
+	payload
+}
 fn sent(name: &str) -> (String, Value) {
 	let case = request(name);
 	(case["path"].as_str().unwrap().into(), case["body"].clone())
@@ -149,10 +155,9 @@ async fn a_script_starts_once_and_its_credential_is_never_kept() {
 	// The launcher gets the payload it is tested with, and its digest.
 	let folder = format!("/tmp/aidash-script-{operation}");
 	let staged = rig.cluster.staged.lock().unwrap()[&folder].clone();
-	let payload = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap();
 	assert_eq!(
-		payload(&staged),
-		payload(golden()["run_payload"].as_str().unwrap().as_bytes())
+		serde_json::from_slice::<Value>(&staged).unwrap(),
+		expected_payload("run", &operation)
 	);
 	let commands = supervised(&rig.cluster, &operation);
 	assert_eq!(commands.len(), 1);
@@ -284,6 +289,9 @@ async fn a_script_that_cannot_be_trusted_does_not_start() {
 		artifact(&mut bad, key, value);
 		rig.refused(&path, &bad, 400, "invalid_request").await;
 	}
+	let mut bundled = body.clone();
+	bundled["program"]["bundled_app"] = json!(true);
+	rig.refused(&path, &bundled, 400, "invalid_request").await;
 	let mut other_image = body.clone();
 	other_image["program"]["image"] = json!(format!("test/image@sha256:{}", "d".repeat(64)));
 	rig.refused(&path, &other_image, 409, "settings_mismatch")
@@ -319,6 +327,11 @@ async fn a_stop_ends_the_script_and_keeps_a_late_one_from_starting() {
 	assert_eq!(rig.receipt(&path, &body).await, stopped);
 	assert_eq!(supervised(&rig.cluster, &operation).len(), 1);
 	assert!(rig.cluster.staged.lock().unwrap().is_empty());
+	assert!(rig.cluster.commands.lock().unwrap().iter().any(|cmd| {
+		cmd.get(1).is_some_and(|s| s == "fenced-exec")
+			&& cmd.iter().any(|s| s == r#"rm -rf -- "$1""#)
+			&& serde_json::from_str::<Value>(&cmd[2]).unwrap() == body["placement"]
+	}));
 
 	let (_, late, operation) = call();
 	stop["operation_id"] = json!(operation);
@@ -400,8 +413,8 @@ async fn an_example_test_runs_once_in_an_isolated_pod() {
 		panic!("{} example tests ran", launched.len())
 	};
 	assert_eq!(
-		std::str::from_utf8(payload).unwrap(),
-		golden()["test_payload"].as_str().unwrap()
+		serde_json::from_slice::<Value>(payload).unwrap(),
+		expected_payload("test", &operation)
 	);
 	// The deny-all NetworkPolicy selects this label.
 	let pod = serde_json::to_value(pod).unwrap();

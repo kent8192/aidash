@@ -11,6 +11,22 @@
 {{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag -}}
 {{- with .Values.image.digest -}}{{- $image = printf "%s@%s" $.Values.image.repository . -}}{{- end -}}
 {{- $groups := merge (dict "shared" (dict "clusterIP" $e.clusterIP)) $e.ipGroups -}}
+{{- if and .Values.workloadCertificates.environmentRelease (not .Values.workloadCertificates.natsService) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: {{ .Release.Name }}-egress-nats }
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Values.workloadCertificates.environmentRelease | quote }}
+      aidash.run/dependency: nats
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: {{ toJson $selector }} }
+      ports: [{ protocol: TCP, port: 4222 }]
+{{- end }}
 {{- range $group, $settings := $groups }}
 {{- $name := printf "%s-egress" $.Release.Name }}
 {{- if ne $group "shared" }}
@@ -81,6 +97,7 @@ spec:
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           command: {{ include "aidash.enrolCommand" (dict "root" $ "role" "egress-gateway") }}
           args: [aidash, "egress-gateway"]
+          lifecycle: { {{ include "aidash.outlastService" $ }} }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -88,15 +105,31 @@ spec:
           env:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" "aidash_egress") | quote }} }
             {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" "aidash_egress") | nindent 12 }}
-            - { name: AIDASH_DEPLOYMENT_ID, value: {{ $.Values.deployment.id | quote }} }
+            - { name: AIDASH_DEPLOYMENT_ID, value: {{ include "aidash.deploymentId" $ | quote }} }
+            - { name: AIDASH_CELL, value: {{ $.Values.workloadCertificates.cell | quote }} }
+            - { name: AIDASH_ACTIVATION_NAMESPACE, value: {{ $.Values.activation.namespace | quote }} }
+            - { name: NATS_URL, value: {{ include "aidash.workloadNatsURL" $ | quote }} }
             - { name: AIDASH_SECRET_ATTACHER_HOST, value: {{ printf "%s-backend" $.Release.Name | quote }} }
-            # Script tools reach the App API through the gateway (#1657).
-            - { name: AIDASH_APP_API_URL, value: {{ printf "http://%s-backend:8080/" $.Release.Name | quote }} }
-            {{- include "aidash.appApiKeyEnv" $ | nindent 12 }}
+            - { name: AIDASH_ENDPOINT, value: {{ printf "http://%s-backend:8080" $.Release.Name | quote }} }
             - { name: AIDASH_EGRESS_IP_GROUP, value: {{ $group | quote }} }
+            - { name: AIDASH_EGRESS_ALLOW_ALL, value: {{ $e.allowAllHosts | toString | quote }} }
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
             {{- include "aidash.telemetryEnv" (dict "root" $ "service" "aidash-egress" "metricExportIntervalMs" $.Values.telemetry.metricExportIntervalMs) | nindent 12 }}
             - { name: AIDASH_DATABASE_STATEMENT_TIMEOUT_SECONDS, value: {{ $.Values.database.statementTimeoutSeconds | int64 | toString | quote }} }
+            {{- $egressSecret := $.Values.server.existingSecret | default $.Values.existingSecret }}
+            {{- $hasFingerprintKey := false }}
+            {{- if eq (toJson $.Values.providerCredentials.settings) `"postgres"` }}
+            {{- $hasFingerprintKey = true }}
+            {{- else if and (kindIs "map" $.Values.providerCredentials.settings) (not (kindIs "invalid" $.Values.providerCredentials.settings.fingerprint_key)) }}
+            {{- $hasFingerprintKey = true }}
+            {{- end }}
+            {{- if and $egressSecret $hasFingerprintKey }}
+            - name: AIDASH_PROVIDER_FINGERPRINT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $egressSecret | quote }}
+                  key: AIDASH_PROVIDER_FINGERPRINT_KEY
+            {{- end }}
             {{- if $provider }}
             - { name: AIDASH_PROVIDER_CREDENTIAL_SETTINGS, value: /etc/aidash/provider-credentials/settings.json }
             {{- end }}

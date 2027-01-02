@@ -86,6 +86,8 @@ fn ready(p: &Pod) -> bool {
 }
 
 fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
+	let runtime = crate::runtime::configured(config).map_err(anyhow::Error::msg)?;
+	let class = runtime.class(false).map_err(anyhow::Error::msg)?;
 	let journal = matches!(profile, Profile::Query { .. });
 	let security = json!({"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,
     "runAsNonRoot":true,"runAsUser":10000,"runAsGroup":10000,
@@ -160,7 +162,7 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
     "env":[{"name":"HOME","value":"/tmp/home"},{"name":"OPENBLAS_NUM_THREADS","value":"1"}]}),
 	);
 	let mut pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":format!("operation-{id}"),"labels":labels},
-        "spec":{"runtimeClassName":config["runtime_class"],"resources":{"limits":limits},
+        "spec":{"runtimeClassName":class,"resources":{"limits":limits},
         "restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,
         "hostNetwork":false,"hostPID":false,"hostIPC":false,"shareProcessNamespace":false,
         "dnsPolicy":"None","dnsConfig":{"nameservers":["127.0.0.1"]},"securityContext":{"fsGroup":10000},
@@ -329,12 +331,12 @@ fn shortfall<P: serde::Serialize>(peer: &Manifest<P>, required: &[&str]) -> Stri
 	)
 }
 
-fn verify_isolation(report: &V, e: &Resources) -> Result<()> {
+fn verify_isolation(config: &V, report: &V, e: &Resources) -> Result<()> {
 	ensure!(
 		report["protocol"] == "aidash-admission-probe/2"
-			&& report["kernel"]
-				.as_str()
-				.is_some_and(|k| k.to_ascii_lowercase().contains("gvisor"))
+			&& crate::runtime::configured(config)
+				.map_err(anyhow::Error::msg)?
+				.verify_kernel(report)
 			&& report["uid"] == 10000
 			&& report["process_limit"] == e.processes
 			&& report["guest_capacity_verified"] == e.processes.saturating_sub(16).max(1)
@@ -672,7 +674,7 @@ impl Controller {
 					cfg["temporary_bytes"].to_string(),
 				]);
 				let report = execute(kube, name, "execution", command, vec![], 1 << 20, 60).await?;
-				verify_isolation(&serde_json::from_slice(&report)?, &resources)?;
+				verify_isolation(cfg, &serde_json::from_slice(&report)?, &resources)?;
 				verify_freeze(kube, name, guard).await?;
 				Ok(limits)
 			}
@@ -897,7 +899,7 @@ mod tests {
             "root_read_only":true,"service_account_absent":true,"host_sockets_absent":true,"fork_denied":true,
             "egress_denied":{"1.1.1.1":true,"169.254.169.254":true},
             "disk_enforced":{"/work":true,"/tmp":true}});
-		assert!(verify_isolation(&report, &resources).is_ok());
+		assert!(verify_isolation(&json!({}), &report, &resources).is_ok());
 		for (key, value) in [
 			("egress_denied", json!({})),
 			("egress_denied", json!({"1.1.1.1":true})),
@@ -907,7 +909,10 @@ mod tests {
 		] {
 			let mut invalid = report.clone();
 			invalid[key] = value;
-			assert!(verify_isolation(&invalid, &resources).is_err(), "{key}");
+			assert!(
+				verify_isolation(&json!({}), &invalid, &resources).is_err(),
+				"{key}"
+			);
 		}
 	}
 

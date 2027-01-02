@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "link": "ln -sfn ../../web/node_modules node_modules",
-    "generate:api": "mkdir -p ../../openapi && cargo run --locked --quiet --manifest-path ../Cargo.toml -p aidash-enterprise-server --bin aidash -- openapi > ../../openapi/aidash.json && npm run generate:api --prefix ../../web",
+    "generate:api": "mkdir -p ../../openapi && AIDASH_DEPLOYMENT_SETTINGS=../server/openapi-settings.json cargo run --locked --quiet --manifest-path ../Cargo.toml -p aidash-enterprise-server --bin aidash -- openapi > ../../openapi/aidash.json && npm run generate:api --prefix ../../web",
     "pretypecheck": "npm run link",
     "typecheck": "tsc -p .",
     "prebuild": "npm run link",

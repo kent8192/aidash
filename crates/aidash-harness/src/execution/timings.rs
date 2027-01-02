@@ -117,37 +117,21 @@ impl Step {
 		Some(match phase {
 			_ if self.tool.calls > 0 => "tool_execution",
 			RunPhase::Ready => "prepare_run",
-			RunPhase::Waiting => "wait_or_resume",
-			RunPhase::ToolCall => "process_tool_result",
-			RunPhase::Thinking => "before_inference",
-			RunPhase::Completed | RunPhase::Failed | RunPhase::Cancelled => "terminal",
+			RunPhase::WaitingForOperation | RunPhase::WaitingForHuman => "wait_or_resume",
+
+			RunPhase::Running => "before_inference",
+			RunPhase::Completed | RunPhase::Failed | RunPhase::Stopped | RunPhase::Retired => {
+				"terminal"
+			}
 		})
 	}
 }
 
-/// The step the current task works for, to hand to its child tasks (ADR 0234).
-/// Parent and children time into the same step, so overlapping calls count
-/// once and a child that is aborted keeps what it measured.
-pub(crate) struct Share(Option<Arc<Mutex<Step>>>);
-
-pub(crate) fn share() -> Share {
-	Share(CURRENT.try_with(Arc::clone).ok())
-}
-
-impl Share {
-	pub(crate) async fn during<T>(self, work: impl Future<Output = T>) -> T {
-		match self.0 {
-			Some(step) => CURRENT.scope(step, work).await,
-			None => work.await,
-		}
-	}
-}
-
-pub(super) async fn record(
+pub(super) async fn record<T>(
 	phase: RunPhase,
-	step: i32,
-	work: impl Future<Output = Result<()>>,
-) -> Result<()> {
+	step: u64,
+	work: impl Future<Output = Result<T>>,
+) -> Result<T> {
 	let shared = Arc::<Mutex<Step>>::default();
 	CURRENT
 		.scope(shared.clone(), async {

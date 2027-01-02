@@ -1,72 +1,78 @@
 //! Business models, authorization rules, and state invariants.
+mod text;
+
 pub mod accounts;
+pub mod agent_engine;
 pub mod agent_plugin;
 pub mod agent_result;
-pub mod app_api;
-pub mod approval_rules;
-pub mod apps;
+pub mod artifact;
+pub mod audit;
 pub mod browser;
 pub mod budgets;
+pub mod candidate;
+pub mod capabilities;
 pub mod capacity;
-pub mod catalog;
 pub mod collections;
-pub mod conductor_request;
-pub mod conductor_wait;
+pub mod configuration;
+pub mod consent;
 pub mod context;
-pub mod coordination;
+pub mod custom_image;
 pub mod data_protection;
-pub mod decision;
-pub mod deliverable;
+pub mod dependency_policy;
 pub mod deployment;
 pub mod digest;
-pub mod drive;
 pub mod duties;
-pub mod entities;
+pub mod egress;
+pub mod execution_pod;
 pub mod exposure;
 pub mod external_agent;
+pub mod external_operations;
 pub mod forbidden;
-pub mod goal;
-pub mod human_requests;
+pub mod harness_contract;
 pub mod identity;
-pub mod intervention;
+pub mod ids;
+pub mod invocation;
+pub mod judgment;
 pub mod keyless;
-pub mod lost_call;
+pub mod marketplace;
 pub mod media;
 pub mod memory;
-pub mod merge;
+pub mod message;
 pub mod model;
 pub mod model_call;
-pub mod nodes;
+pub mod notice;
 pub mod oauth_connections;
 pub mod offering;
 pub mod outages;
+pub mod package_download;
+pub mod peer_wait;
 pub mod plan_connections;
-pub mod playbook;
-pub mod policy;
 pub mod preview;
 pub mod projection;
-pub mod provenance;
 pub mod provider;
 pub mod provider_credentials;
+pub mod refusal;
+pub mod registry;
+pub mod research;
 pub mod retry;
 pub mod rotation;
+pub mod run_activity;
+pub mod run_alert;
+pub mod run_environment;
 pub mod run_input;
-pub mod run_state;
-pub mod safety_stop;
+pub mod scaling;
 pub mod scratch;
-pub mod site_signins;
-pub mod subnodes;
-pub mod unassigned;
+pub mod standing_instructions;
+pub mod task;
+pub mod tenant;
+pub mod tool;
 pub mod uploads;
+pub mod work_claims;
+pub mod workload;
+pub mod workspace;
+pub mod workspace_files;
+pub mod workspace_secrets;
 
-pub mod semantic;
-pub mod setting_requests;
-pub mod settlement;
-pub mod tenancy;
-pub mod tenant_secrets;
-pub mod unconfirmed;
-
-pub use entities::*;
 pub use forbidden::ForbiddenReason;
 
 /// An invariant rejected before any external effect is performed.
@@ -114,41 +120,53 @@ impl From<serde_json::Error> for Error {
 		Self::Invalid(error.to_string())
 	}
 }
-
-pub mod registry;
-pub mod research;
-pub mod tool;
-
-pub mod capabilities;
-pub mod federation;
-
-pub mod configuration;
-
-pub mod threads;
-pub mod topology;
-
-pub mod marketplace;
-
-pub mod generation;
-
-pub mod harness_contract;
-
-pub mod role_prompts;
-pub mod standing_instructions;
-
-pub mod invocation;
-
-pub mod transactions;
-
-pub mod activation;
-pub mod card_settlement;
-
-pub mod egress;
-
-pub mod workload;
-
-pub mod wait;
-pub use wait::{
-	BoundedWaitSeconds, HandoffOutcome, TeamActionOutcome, TeamWaitCause, ToolContinuation,
-	ToolOutcome, WaitContinuation, WaitFilter, WaitReceipt, WorkReturnOutcome,
+pub use agent_engine::AgentEngine;
+pub use artifact::{Artifact, ArtifactVersionRef};
+pub use audit::{AuditAction, AuditActor, AuditEvent};
+pub use candidate::{CandidateStatus, CompletionCandidate};
+pub use consent::{
+	AdvanceConsent, ConnectionScope, ConnectionWorkspaceScope, Consent, ExactCall,
+	WorkspaceConnection,
 };
+pub use custom_image::{
+	Architecture, HoldReason, ImageApproval, ImageChoice, ImageDecisionSummary, ImageDigest,
+	ImageName, ImagePlatform, ImageSource, ImageStanding, ImageStatus, ImageUse, PinnedImage,
+	ReplacedImage, TenantImage, Withdrawal, WithdrawalKind,
+};
+pub use duties::Duty;
+pub use execution_pod::{
+	AcceleratorRequest, Attach, PodLeave, PodNeeds, PodReason, RunPod, RunPodState, RuntimeKind,
+};
+pub use external_operations::ExternalOperation;
+pub use identity::mcp_clients::{McpAnswerSource, McpClientProvenance};
+pub use ids::{ArtifactId, CandidateId, ExecutionGeneration, RunId, TaskId, TenantId, WorkspaceId};
+pub use judgment::JudgmentAttempt;
+pub use message::{BoardEntry, BoardEntryKind, Message};
+pub use notice::{
+	Notice, NoticeDeliveryState, NoticePriority, RunInbox, TurnNoticeBudget, UrgentIndicator,
+};
+pub use peer_wait::{
+	PeerWait, PeerWaitCondition, PeerWaitOutcome, PeerWaitRefusal, PeerWaitRegistration,
+	PeerWaitResolution,
+};
+pub use run_activity::{HarnessKind, RunActivity, RunActivityContent, RunActivityKind};
+pub use run_alert::{RunAlert, RunAlertKind, RunAlertTracker, RunCondition, RunWaitDetail};
+pub use run_environment::{
+	EnvironmentEvent, EnvironmentPodState, ImageIdentity, OsPackageChange, OsPackageManager,
+	PackageChangeKind, RunEnvironment,
+};
+pub use scratch::{
+	CheckpointLedger, CheckpointPolicy, CheckpointPurpose, CheckpointRecord, RecoveryReport,
+	SaveFailure, SaveFailureKind, ScratchSettling, ScratchSpace, SettlingReason, StoredArchive,
+};
+pub use task::{RunAuthority, RunKind, RunPhase, Task, TaskRun, TaskStatus, WaitReason};
+pub use tenant::{
+	Tenant, TenantAccess, TenantInvitation, TenantKind, TenantMembership, TenantRole, TenantSlug,
+};
+pub use work_claims::WorkClaim;
+pub use workspace::{Workspace, WorkspaceAccessMode, WorkspaceMembership, WorkspaceSlug};
+
+pub use agent_plugin::{PluginData, PluginSource, PromotedArtifact, TenantPlugin};
+pub use memory::{Note, NoteContent};
+pub use oauth_connections::{ConnectionState, OAuthConnection};
+pub use workspace_secrets::WorkspaceSecret;

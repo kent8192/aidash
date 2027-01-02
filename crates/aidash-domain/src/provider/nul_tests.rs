@@ -22,20 +22,29 @@ fn a_shell_command_a_file_path_and_a_message_body_are_quarantined() {
 				json!({"command": "for p in /proc/[0-9]*; do tr '\u{0}' ' ' < \"$p/cmdline\"; done"}),
 			),
 			call(
-				"file_write",
+				"file_save",
 				json!({"path": "/scratch/\u{0}report.txt", "content": "ok"}),
 			),
 			call(
-				"thread_post",
+				"message_post",
 				json!({"body": "build finished\u{0}\nnext step"}),
 			),
+			call("custom", json!({"bo\0dy": "ok"})),
 		],
 		..Default::default()
 	};
-	assert_eq!(response.sanitize_for_storage(), 3);
+	assert_eq!(response.sanitize_for_storage(), 4);
 	assert!(!response.text.contains('\0'));
-	assert!(!serde_json::to_string(&response).unwrap().contains('\0'));
-	for (call, field) in response.tool_calls.iter().zip(["command", "path", "body"]) {
+	assert!(
+		!serde_json::to_string(&response)
+			.unwrap()
+			.contains(r"\u0000")
+	);
+	for (call, field) in response
+		.tool_calls
+		.iter()
+		.zip(["command", "path", "body", "bo\u{fffd}dy"])
+	{
 		assert_eq!(
 			call.arguments[NUL_ARGUMENTS_MARKER],
 			json!([field]),

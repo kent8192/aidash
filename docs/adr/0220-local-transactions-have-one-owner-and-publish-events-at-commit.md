@@ -61,7 +61,7 @@ refresh the relevant state. A new request requires a new user action.
 
 ## One publication rule for all event writers
 
-Extend [ADR 0215](0215-work-queues-can-start-items-in-smaller-groups.md)
+Extend [ADR 0215](deprecated/0215-work-queues-can-start-items-in-smaller-groups.md)
 to every writer of the shared event stream. That decision continues to
 govern Queue admission and delivery.
 Finish business decisions and secure the rows needed for publication
@@ -87,8 +87,8 @@ writer has left the referenced rows unprotected.
 
 ## Related decisions
 
-- [Pod placement and item slots](0209-each-work-queue-item-runs-its-own-internal-topology.md) separate contention from a shortage.
+- [Pod placement and item slots](deprecated/0209-each-work-queue-item-runs-its-own-internal-topology.md) separate contention from a shortage.
 - [Authority Changes](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md) govern what can outlive the original checks.
 - [Authorization Decisions](0116-a-repeated-check-adds-no-audit-row-and-what-a-run-has-read-is-rechecked-on-its-own-schedule.md) retain evidence across worker failures.
-- [Drive indexing and model changes](0160-deliverables-live-in-node-drives.md) separate paid work from publication.
+- [Drive indexing and model changes](deprecated/0160-deliverables-live-in-node-drives.md) separate paid work from publication.
 - [Provider calls](0224-the-server-never-calls-a-model-or-embedding-provider-while-a-database-transaction-is-open.md) leave every transaction before they start.

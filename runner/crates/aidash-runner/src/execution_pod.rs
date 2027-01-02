@@ -1,5 +1,8 @@
 //! UID-fenced execution and durable command receipts.
+mod acp;
 mod control;
+mod suspend;
+use crate::runtime::SandboxRuntime;
 use crate::{
 	Controller, Failure, Reply, bad,
 	journal::{read, save},
@@ -12,7 +15,7 @@ use crate::{
 use aidash_runner_proof::{request_identity, verify_receipt};
 use aidash_runner_protocol::{
 	CommandRequest, CommandResult, PodReceipt,
-	task::Stopped,
+	task::{DELEGATED_AUTH_CPU_MILLIS, DELEGATED_AUTH_MEMORY_BYTES, Stopped},
 	version::{HelperManifest, HelperProtocolVersion},
 };
 use axum::http::StatusCode;
@@ -24,6 +27,7 @@ use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+pub(crate) use suspend::discarded;
 use uuid::Uuid;
 
 mod script;
@@ -32,15 +36,22 @@ const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
 const BASE: &str = "/opt/aidash/aidash-pod-helper";
 /// What a helper must offer before its Pod runs work, one name for each family
 /// of operations the Runner calls.
-const HELPER_OPERATIONS: [&str; 11] = [
+const HELPER_OPERATIONS: [&str; 18] = [
+	"acp-control",
 	"bootstrap",
 	"checkpoint",
 	"files",
 	"guest-exec",
 	"mcp_session",
 	"network-canary",
+	"packages",
+	"scratch-archive",
+	"scratch-fingerprint",
+	"scratch-restore",
 	"prepare",
 	"probe",
+	"rebind-task",
+	"terminate-all",
 	"stop",
 	"stop-command",
 	"supervise",
@@ -106,6 +117,48 @@ pub(crate) const CLAIM_WAIT: Duration = Duration::from_secs(5);
 fn fail(code: &str) -> Failure {
 	crate::refusal(StatusCode::CONFLICT, code.into(), &code.replace('_', " "))
 }
+pub(crate) fn settings_mismatch() -> Failure {
+	fail("settings_mismatch")
+}
+pub(crate) fn request_digest(b: &Value) -> String {
+	request_identity(b)
+}
+pub(crate) fn validate_tenant(tenant: &str) -> Reply<&str> {
+	named(tenant)
+}
+pub(crate) fn has_acp_auth_container(pod: &Pod) -> bool {
+	pod.spec
+		.as_ref()
+		.is_some_and(|spec| spec.containers.iter().any(|c| c.name == "acp-auth"))
+}
+
+pub(crate) fn settings_hash(b: &Value, claim_name: &str, tenant: &Value) -> Reply<String> {
+	let image = field(b, "image")?;
+	let docker = b["docker_enabled"].as_bool().ok_or_else(bad)?;
+	let memory = b["memory_bytes"].as_u64().ok_or_else(bad)?;
+	let cpu = b["cpu_millis"]
+		.as_u64()
+		.or_else(|| b["cpu"].as_u64()?.checked_mul(1000))
+		.ok_or_else(bad)?;
+	let delegated_auth = b["delegated_auth"].as_bool().unwrap_or(false);
+	let mut key = json!({
+		"image": image,
+		"docker": docker,
+		"memory": memory,
+		"cpu": cpu,
+		"tenant": tenant,
+		"claim": claim_name,
+	});
+	if let Some([arch]) = b["architectures"].as_array().map(Vec::as_slice) {
+		key["arch"] = arch.clone();
+	}
+	if delegated_auth {
+		key["delegated_auth"] = json!(true);
+		key["delegated_auth_cpu_millis"] = json!(DELEGATED_AUTH_CPU_MILLIS);
+		key["delegated_auth_memory_bytes"] = json!(DELEGATED_AUTH_MEMORY_BYTES);
+	}
+	Ok(request_identity(&key))
+}
 fn field<'a>(b: &'a Value, key: &str) -> Reply<&'a str> {
 	named(b[key].as_str().unwrap_or_default())
 }
@@ -152,16 +205,21 @@ fn holds_pod(r: &Value) -> bool {
 fn unproven(r: &Value) -> bool {
 	matches!(r["status"].as_str(), Some("queued" | "running"))
 }
-/// Refuse a Pod object that is no longer the running incarnation `uid`.
-fn live_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
-	if pod.metadata.uid.as_deref() != Some(uid) {
-		return Err(fail("stale_generation"));
+/// Check identity and terminal phases even while the Pod is pending.
+fn check_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
+	if pod_uid(pod)? != uid || crate::task_pods::live::ended(pod) {
+		return Err(discarded());
 	}
 	if pod.metadata.deletion_timestamp.is_some() {
 		return Err(fail("termination_unconfirmed"));
 	}
+	Ok(())
+}
+
+fn live_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
+	check_incarnation(pod, uid)?;
 	if pod.status.as_ref().and_then(|s| s.phase.as_deref()) != Some("Running") {
-		return Err(fail("stale_generation"));
+		return Err(unavailable());
 	}
 	Ok(())
 }
@@ -287,12 +345,15 @@ enum Look {
 	/// Only the end of the Pod still ends its process.
 	Unconfirmed(Value),
 }
-fn verify_guest(report: &Value, docker: bool, limit: u64) -> Reply<()> {
+fn verify_guest(
+	runtime: &dyn SandboxRuntime,
+	report: &Value,
+	docker: bool,
+	limit: u64,
+) -> Reply<()> {
 	let failed = || fail("admission_failed");
 	if report["uid"] != 0
-		|| !report["kernel"]
-			.as_str()
-			.is_some_and(|s| s.to_ascii_lowercase().contains("gvisor"))
+		|| !runtime.verify_kernel(report)
 		|| report["no_new_privs"] != 1
 		|| report["raw_socket"] != docker
 		|| [
@@ -300,6 +361,7 @@ fn verify_guest(report: &Value, docker: bool, limit: u64) -> Reply<()> {
 			"service_account_absent",
 			"user_namespace_blocked",
 			"proc_root_blocked",
+			"control_environ_blocked",
 			"helpers_read_only",
 		]
 		.iter()
@@ -316,7 +378,7 @@ fn verify_guest(report: &Value, docker: bool, limit: u64) -> Reply<()> {
 	{
 		return Err(failed());
 	}
-	let control = (1 << 6) | (1 << 7) | (1 << 19) | (1 << 24);
+	let control = (1 << 19) | (1 << 24);
 	let special = (1 << 12) | (1 << 13) | (1 << 21);
 	for key in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
 		let caps = report["caps"][key].as_u64().ok_or_else(failed)?;
@@ -336,8 +398,9 @@ fn token() -> String {
 }
 /// The credentials the server issues to commands and sessions in a Task Pod, all
 /// written as `KIND.space.tenant.id.random` (its `egress_credentials`).
-const POD_CREDENTIALS: [&str; 5] = [
+const POD_CREDENTIALS: [&str; 6] = [
 	"aidash-run-v1",
+	"aidash-harness-v1",
 	"aidash-preparation-v1",
 	"aidash-browser-v1",
 	"aidash-script-v1",
@@ -400,6 +463,7 @@ impl Controller {
 		let p = &body["placement"];
 		if !p.is_null() {
 			let id = canonical(field(p, "pod_id")?)?;
+			scope.journal_lock = self.pod_lock(id)?;
 			scope.root = self
 				.global_root
 				.join("task-pods")
@@ -423,6 +487,9 @@ impl Controller {
 	/// operation starts. Existing supervisors still allow result and stop calls.
 	pub(crate) fn fence_exec(&self, command: Vec<String>) -> Reply<Vec<String>> {
 		let (placement, deadline) = self.open_lease()?;
+		if self.read_deadline.is_none() {
+			self.require_running(placement)?;
+		}
 		let mut guarded = vec![
 			BASE.into(),
 			"fenced-exec".into(),
@@ -445,6 +512,12 @@ impl Controller {
 	fn open_lease(&self) -> Reply<(&Value, u64)> {
 		let stale = || fail("stale_generation");
 		let placement = self.placement.as_ref().ok_or_else(stale)?;
+		if let Some(deadline) = self.read_deadline {
+			if deadline <= now() as u64 {
+				return Err(stale());
+			}
+			return Ok((placement, deadline));
+		}
 		let dir = self.root.parent().ok_or_else(stale)?;
 		let generation = placement["pod_generation"].as_u64().ok_or_else(stale)?;
 		let deadline = read(&dir.join(format!("lease-{generation}.json")))
@@ -486,6 +559,14 @@ impl Controller {
 		self.root
 			.join("execution-v2-spaces")
 			.join(format!("{pod}.json"))
+	}
+	/// Task operation journals are scoped to an incarnation. Allocation receipts
+	/// are shared with the other Pod families and use the Runner's global index.
+	fn allocation_owner(&self) -> Self {
+		let mut owner = self.clone();
+		owner.root.clone_from(&self.global_root);
+		owner.placement = None;
+		owner
 	}
 	fn guard_file(&self, uid: &str) -> PathBuf {
 		let key = hex::encode(Sha256::digest(uid.as_bytes()));
@@ -689,6 +770,39 @@ impl Controller {
 		}
 		serde_json::from_slice(&result.stdout.data).map_err(|_| unavailable())
 	}
+	/// Terminate every process inside the `acp-auth` container and verify
+	/// its memory-backed credential directories were wiped (ADR 0298 Q8).
+	pub(super) async fn terminate_acp_auth(&self, pod: &str) -> Reply<u32> {
+		let result = tokio::time::timeout(
+			Duration::from_secs(15),
+			self.kube.exec(Exec {
+				pod: pod.into(),
+				container: "acp-auth".into(),
+				command: vec!["/usr/local/bin/aidash-acp".into(), "terminate-all".into()],
+				input: vec![],
+				cap: 1024 * 1024,
+				deadline: Duration::from_secs(15),
+			}),
+		)
+		.await
+		.map_err(|_| fail("stop_failed"))?;
+		if !matches!(result.outcome, Outcome::Remote(s) if s.status.as_deref() == Some("Success"))
+			|| result.stdout.truncated
+		{
+			return Err(fail("stop_failed"));
+		}
+		let receipt: Value =
+			serde_json::from_slice(&result.stdout.data).map_err(|_| fail("stop_failed"))?;
+		let count = receipt["terminated"]
+			.as_u64()
+			.and_then(|n| u32::try_from(n).ok())
+			.ok_or_else(|| fail("stop_failed"))?;
+		if receipt["confirmed"] != true {
+			return Err(fail("stop_failed"));
+		}
+		Ok(count)
+	}
+
 	async fn pod(&self, name: &str) -> Reply<Option<Pod>> {
 		self.kube.get(name).await.map_err(|_| unavailable())
 	}
@@ -699,9 +813,9 @@ impl Controller {
 	/// operation then carries it out, also after the Runner restarts.
 	///
 	/// A lock of its own lets one caller at a time settle an operation, because
-	/// its Pod can take seconds to answer. `execution_lock` is held only to
+	/// its Pod can take seconds to answer. `journal_lock` is held only to
 	/// write the journal, or to stop the Pod. The locks are taken in this
-	/// order: a cell, its session, `execution_lock`.
+	/// order: a cell, its session, `journal_lock`.
 	pub(crate) async fn settle(&self, id: &str, stop: Option<Stop<'_>>) -> Reply<Value> {
 		if let Some(stop) = stop {
 			self.amend(id, |r| {
@@ -725,17 +839,16 @@ impl Controller {
 			Some(session) if aborted => self.stop_interpreter(session).await.is_ok(),
 			_ => true,
 		};
-		// Look::Ended proves the command ended. Even a failed or interrupted
-		// shell may have written outside the Fold Scope before it exited.
-		if ended["background"] == false && ended["kind"] == "shell" {
-			self.fold_notice(&mut ended).await;
-		}
 		if ended["status"] != "completed"
 			&& let Some(folder) = ended["staged"].as_str()
 		{
-			self.unstage(field(&ended, "pod")?, folder).await;
+			// A stop or monitor may only have the journal. Fence cleanup with
+			// the placement that staged the files, even after a Runner restart.
+			self.execution_scope(&ended)?
+				.unstage(field(&ended, "pod")?, folder)
+				.await;
 		}
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.journal_lock.lock().await;
 		let current = self.record(id)?;
 		if !active(&current) {
 			return Ok(current);
@@ -812,6 +925,7 @@ impl Controller {
 				.await?;
 			return Ok(Look::Recorded(lost));
 		}
+		let delegated_acp = record["kind"] == "acp" && record["delegated_auth"] == true;
 		let mut asked = true;
 		if stop {
 			// It may reach more by now, or the operation ended with its Pod.
@@ -822,20 +936,45 @@ impl Controller {
 			// A command shares its supervisor with what it leaves running, which a
 			// `stop` always ends. Only the supervisor knows whether the command still
 			// runs, so a stop of the command alone is for it to decide.
-			let operation = if record["background"] == true || record["stop_left"] == true {
-				"stop"
-			} else {
-				"stop-command"
-			};
+			let operation =
+				if delegated_acp || record["background"] == true || record["stop_left"] == true {
+					"stop"
+				} else {
+					"stop-command"
+				};
 			// It also fails for a process that has just ended by itself.
 			asked = self.helper(&pod, &[operation, id, &uid]).await.is_ok();
+			if delegated_acp {
+				if self.terminate_acp_auth(&pod).await.is_err() {
+					return Ok(Look::Unconfirmed(record));
+				}
+				record = self
+					.amend(id, |r| {
+						r["acp_auth_stopped"] = json!(true);
+						self.persist(r)
+					})
+					.await?;
+			}
 		}
 		let proof = match self.helper(&pod, &["result", id]).await {
 			Ok(result) => proof(&record, result),
 			Err(_) => Proof::Missing,
 		};
 		match proof {
-			Proof::Ended(receipt) => Ok(Look::Ended { record, receipt }),
+			Proof::Ended(receipt) => {
+				if delegated_acp && record["acp_auth_stopped"] != true {
+					if self.terminate_acp_auth(&pod).await.is_err() {
+						return Ok(Look::Unconfirmed(record));
+					}
+					record = self
+						.amend(id, |r| {
+							r["acp_auth_stopped"] = json!(true);
+							self.persist(r)
+						})
+						.await?;
+				}
+				Ok(Look::Ended { record, receipt })
+			}
 			Proof::Unconfirmed => Ok(Look::Unconfirmed(record)),
 			Proof::Missing if asked => Ok(Look::Recorded(record)),
 			Proof::Missing => Err(fail("stop_failed")),
@@ -893,7 +1032,7 @@ impl Controller {
 			field(r, "pod")?.to_owned(),
 			field(r, "operation_id")?.to_owned(),
 		);
-		if r["isolated_tests"] == true {
+		if r["isolated_tests"] == true || r["kind"] == "acp" {
 			// Never persist or forward streams, error text or a surviving process.
 			if !receipt["left_running"].is_null() {
 				return Err(fail("runner_protocol_mismatch"));
@@ -987,7 +1126,7 @@ impl Controller {
 	/// stdout, which grows at its end alone, so that a reader can go on from
 	/// where it stopped. A record without it says nothing about the output.
 	pub(crate) async fn show_output(&self, r: &mut Value) -> Reply<()> {
-		if !unproven(r) || r["kind"] != "shell" {
+		if !unproven(r) || r["kind"] != "shell" || r["isolated_tests"] == true {
 			return Ok(());
 		}
 		let (pod, id) = (field(r, "pod")?, field(r, "operation_id")?);
@@ -1039,7 +1178,7 @@ impl Controller {
 	}
 	/// Track the processes an ended command left behind as an operation of its
 	/// own. It takes over a stop that must reach them, so the stop outlives the
-	/// Runner. Runs under `execution_lock`.
+	/// Runner. Runs under `journal_lock`.
 	fn adopt_left(&self, r: &Value) -> Reply<()> {
 		let Some(left) = r["left_running"].as_str() else {
 			return Ok(());
@@ -1090,18 +1229,28 @@ impl Controller {
 		if unproven(r) {
 			// Nobody saw how the command ended (ADR 0136, ADR 0181).
 			r["outcome"] = json!("unknown");
-			if self.ran_out_of_memory(r)? {
-				// But Kubernetes saw what ended every process of the Pod.
-				r["status"] = json!("failed");
-				r["exit_code"] = json!(137);
-				r["stop_reason"] = json!("pod_oom");
-				r["error_code"] = json!("memory_limit_exceeded");
-				r["message"] = json!(OUT_OF_MEMORY);
-			} else {
-				r["status"] = json!("interrupted");
-				r["stop_reason"] = json!("pod_lost");
+			match self.lost_stop_reason(r)?.as_deref() {
+				Some("pod_oom") => {
+					// But Kubernetes saw what ended every process of the Pod.
+					r["status"] = json!("failed");
+					r["exit_code"] = json!(137);
+					r["stop_reason"] = json!("pod_oom");
+					r["error_code"] = json!("memory_limit_exceeded");
+					r["message"] = json!(OUT_OF_MEMORY);
+				}
+				Some("pod_evicted") => {
+					r["status"] = json!("interrupted");
+					r["stop_reason"] = json!("pod_evicted");
+				}
+				_ => {
+					r["status"] = json!("interrupted");
+					r["stop_reason"] = json!("pod_lost");
+				}
 			}
-			if let Some(seen) = self.printed()?.remove(field(r, "operation_id")?) {
+			let seen = self.printed()?.remove(field(r, "operation_id")?);
+			if r["isolated_tests"] != true
+				&& let Some(seen) = seen
+			{
 				r["stdout"] = json!(STANDARD.encode(seen));
 				r["truncated"] = json!(true);
 			}
@@ -1109,15 +1258,37 @@ impl Controller {
 		r["pod_stop_confirmed"] = json!(true);
 		self.finish(r)
 	}
-	/// Whether Kubernetes said, before the Pod of this record went away, that
-	/// its memory limit ended it.
-	fn ran_out_of_memory(&self, r: &Value) -> Reply<bool> {
+	/// Confirmed terminal stop reason (`pod_oom` / `pod_evicted`) observed for the exact
+	/// `pod_uid` of `r` before it went away (ADR 0295 M-R2-02).
+	fn lost_stop_reason(&self, r: &Value) -> Reply<Option<String>> {
 		let path = self.space_file(field(r, "pod")?);
 		if !path.try_exists().map_err(|_| unavailable())? {
-			return Ok(false);
+			return Ok(None);
 		}
 		let state = read(&path).map_err(|_| unavailable())?;
-		Ok(state["pod_uid"] == r["pod_uid"] && state["out_of_memory"] == true)
+		if state["pod_uid"] != r["pod_uid"] {
+			return Ok(None);
+		}
+		if state["out_of_memory"] == true
+			|| matches!(
+				state["terminal_reason"].as_str(),
+				Some("pod_oom" | "out_of_memory")
+			) || matches!(
+			state["stop_reason"].as_str(),
+			Some("pod_oom" | "out_of_memory")
+		) {
+			return Ok(Some("pod_oom".into()));
+		}
+		if matches!(
+			state["terminal_reason"].as_str(),
+			Some("pod_evicted" | "evicted")
+		) || matches!(
+			state["stop_reason"].as_str(),
+			Some("pod_evicted" | "evicted")
+		) {
+			return Ok(Some("pod_evicted".into()));
+		}
+		Ok(None)
 	}
 	fn finish(&self, r: &mut Value) -> Reply<()> {
 		self.printed()?.remove(field(r, "operation_id")?);
@@ -1129,7 +1300,7 @@ impl Controller {
 	/// Let `change` write a record that is still active. Its operation may have
 	/// ended with its Pod since the caller read it.
 	async fn amend(&self, id: &str, change: impl FnOnce(&mut Value) -> Reply<()>) -> Reply<Value> {
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.journal_lock.lock().await;
 		let mut record = self.record(id)?;
 		if active(&record) {
 			change(&mut record)?;
@@ -1137,7 +1308,7 @@ impl Controller {
 		Ok(record)
 	}
 	/// Accept a command for the Pod `name` and start it, or answer for the one
-	/// already accepted under its id. Runs under `execution_lock`.
+	/// already accepted under its id. Runs under `journal_lock`.
 	// An admission predating this Runner may cover fewer operations.
 	// The helper is immutable for a Pod UID. Older receipts need a
 	// manifest read, never another guest resource probe. When a real
@@ -1154,10 +1325,8 @@ impl Controller {
 		let is_compatible = serde_json::from_value::<HelperManifest>(manifest.clone())
 			.is_ok_and(|m| compatible_helper(&m));
 		if !cached {
-			let current = self.pod(name).await?;
-			if current.as_ref().and_then(|p| p.metadata.uid.as_deref()) != Some(uid) {
-				return Err(fail("stale_generation"));
-			}
+			let current = self.pod(name).await?.ok_or_else(discarded)?;
+			live_incarnation(&current, uid)?;
 		}
 		if is_compatible {
 			if !cached && state["pod_uid"] == uid {
@@ -1229,7 +1398,89 @@ impl Controller {
 		Ok(())
 	}
 
+	async fn admit_operation(
+		&self,
+		name: &str,
+		allocation: &str,
+		run: &str,
+		kind: &str,
+		background: bool,
+	) -> Reply<(Value, String, u64)> {
+		let mut state = read(&self.space_file(name)).map_err(|_| fail("admission_unverified"))?;
+		let pod = self
+			.pod(name)
+			.await?
+			.ok_or_else(|| fail("pod_unavailable"))?;
+		let uid = pod.metadata.uid.ok_or_else(unavailable)?;
+		if state["pod_uid"] == uid
+			&& state["compatible"] == false
+			&& state["unconfirmed_stop"] != true
+			&& pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
+		{
+			return Err(fail("runner_protocol_mismatch"));
+		}
+		if state["pod_uid"] != uid
+			|| state["admitted"] != true
+			|| state["unconfirmed_stop"] == true
+			|| pod.status.and_then(|s| s.phase).as_deref() != Some("Running")
+		{
+			return Err(fail("admission_unverified"));
+		}
+		self.require_current_helper(name, &uid, &mut state).await?;
+		let fence = self.run_fence(allocation, run);
+		if fence.try_exists().map_err(|_| unavailable())?
+			&& (matches!(kind, "python_cell" | "python_session" | "mcp_session")
+				|| read(&fence).map_err(|_| unavailable())?["all_commands"] == true)
+		{
+			return Err(fail("command_refused"));
+		}
+		let room = self
+			.helper(name, &["room", &uid])
+			.await
+			.map_err(|_| fail("admission_unverified"))?;
+		if room["pod_uid"] != uid {
+			return Err(fail("admission_unverified"));
+		}
+		let busy = |resource: &str, used: u64, limit: u64| {
+			crate::refusal(
+				StatusCode::CONFLICT,
+				"queue_full".into(),
+				&format!("Scratch Space busy: {resource} {used}/{limit}"),
+			)
+		};
+		// The guard's ceiling was verified by the guest probe for this Pod UID.
+		// PID 1's own rlimit does not describe commands in the guest.
+		for (resource, ceiling) in [
+			("memory_bytes", &room["memory_limit"]),
+			("threads", &state["guard"]["guest_processes"]),
+		] {
+			let used = room[resource]
+				.as_u64()
+				.ok_or_else(|| fail("admission_unverified"))?;
+			let limit = ceiling
+				.as_u64()
+				.filter(|&n| n > 0)
+				.ok_or_else(|| fail("admission_unverified"))?;
+			if u128::from(used) * 5 >= u128::from(limit) * 4 {
+				return Err(busy(resource, used, limit));
+			}
+		}
+		let slots = state["command_slots"].as_u64().unwrap_or(8);
+		if !background {
+			let running = self
+				.records()?
+				.iter()
+				.filter(|r| r["pod_uid"] == uid && active(r) && r["background"] == false)
+				.count() as u64;
+			if running >= slots {
+				return Err(busy("commands", running, slots));
+			}
+		}
+		Ok((state, uid, slots))
+	}
+
 	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
+		self.require_running(self.placement.as_ref().ok_or_else(bad)?)?;
 		let Start {
 			kind,
 			client_digest,
@@ -1279,76 +1530,15 @@ impl Controller {
 		{
 			return Err(bad());
 		}
-		let mut state = read(&self.space_file(name)).map_err(|_| fail("admission_unverified"))?;
-		let pod = self
-			.pod(name)
-			.await?
-			.ok_or_else(|| fail("pod_unavailable"))?;
-		let uid = pod.metadata.uid.ok_or_else(unavailable)?;
-		if state["pod_uid"] == uid
-			&& state["compatible"] == false
-			&& state["unconfirmed_stop"] != true
-			&& pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
-		{
-			return Err(fail("runner_protocol_mismatch"));
-		}
-		if state["pod_uid"] != uid
-			|| state["admitted"] != true
-			|| state["unconfirmed_stop"] == true
-			|| pod.status.and_then(|s| s.phase).as_deref() != Some("Running")
-		{
-			return Err(fail("admission_unverified"));
-		}
-		self.require_current_helper(name, &uid, &mut state).await?;
-		let fence = self.run_fence(&req.scratch_space_id, &req.run_id);
-		if fence.try_exists().map_err(|_| unavailable())?
-			&& (matches!(kind, "python_cell" | "python_session" | "mcp_session")
-				|| read(&fence).map_err(|_| unavailable())?["all_commands"] == true)
-		{
-			return Err(fail("command_refused"));
-		}
-		let room = self
-			.helper(name, &["room", &uid])
-			.await
-			.map_err(|_| fail("admission_unverified"))?;
-		if room["pod_uid"] != uid {
-			return Err(fail("admission_unverified"));
-		}
-		let busy = |resource: &str, used: u64, limit: u64| {
-			crate::refusal(
-				StatusCode::CONFLICT,
-				"queue_full".into(),
-				&format!("Scratch Space busy: {resource} {used}/{limit}"),
+		let (state, uid, slots) = self
+			.admit_operation(
+				name,
+				&req.scratch_space_id,
+				&req.run_id,
+				kind,
+				req.background,
 			)
-		};
-		// The guard's ceiling was verified by the guest probe for this Pod UID.
-		// PID 1's own rlimit does not describe commands in the guest.
-		for (resource, ceiling) in [
-			("memory_bytes", &room["memory_limit"]),
-			("threads", &state["guard"]["guest_processes"]),
-		] {
-			let used = room[resource]
-				.as_u64()
-				.ok_or_else(|| fail("admission_unverified"))?;
-			let limit = ceiling
-				.as_u64()
-				.filter(|&n| n > 0)
-				.ok_or_else(|| fail("admission_unverified"))?;
-			if u128::from(used) * 5 >= u128::from(limit) * 4 {
-				return Err(busy(resource, used, limit));
-			}
-		}
-		let slots = state["command_slots"].as_u64().unwrap_or(8);
-		if !req.background {
-			let running = self
-				.records()?
-				.iter()
-				.filter(|r| r["pod_uid"] == uid && active(r) && r["background"] == false)
-				.count() as u64;
-			if running >= slots {
-				return Err(busy("commands", running, slots));
-			}
-		}
+			.await?;
 		let proof = token();
 		let docker = state["docker_enabled"] == true;
 		if isolated
@@ -1363,9 +1553,6 @@ impl Controller {
 		if isolated {
 			r["isolated_tests"] = json!(true);
 		}
-		if let Some(thread) = req.duty_thread_id {
-			r["duty_thread_id"] = json!(thread);
-		}
 		if r["time_limited"] == true {
 			// A base update waits for this process until then.
 			r["deadline"] = json!(now() + f64::from(timeout));
@@ -1378,6 +1565,7 @@ impl Controller {
 		}
 		let mut private_files = None;
 		if let Some(staged) = staged {
+			r["placement"] = json!(self.placement);
 			r["staged"] = json!(staged.folder);
 			r["image_digest"] = json!(staged.image);
 			private_files = staged.private_files.then_some(staged.folder);
@@ -1425,6 +1613,9 @@ impl Controller {
 			command.push("proxy-stdin".into());
 			input.push_str(&proxy(&self.config, &c.0)?);
 			input.push('\n')
+		}
+		if req.inspect_downloads {
+			command.push("inspect-downloads".into());
 		}
 		if let Some(folder) = private_files {
 			command.extend(["private-files".into(), folder]);
@@ -1576,7 +1767,7 @@ impl Controller {
 		// Under the lock, a command that has ended is never read without what it
 		// left running.
 		let mut found = {
-			let _lock = self.execution_lock.lock().await;
+			let _lock = self.journal_lock.lock().await;
 			self.records()?
 		};
 		while let Some(r) = found.pop() {
@@ -1654,7 +1845,13 @@ impl Controller {
 			serde_json::from_slice(&result.stdout.data).map_err(|_| unavailable())?;
 		Ok(report)
 	}
-	async fn guarded(&self, p: &Pod, settings: &Value, init: bool) -> Reply<(String, Value)> {
+	async fn guarded(
+		&self,
+		runtime: &dyn SandboxRuntime,
+		p: &Pod,
+		settings: &Value,
+		init: bool,
+	) -> Reply<(String, Value)> {
 		let node = p
 			.spec
 			.as_ref()
@@ -1694,19 +1891,37 @@ impl Controller {
 			.node_memory(node)
 			.await
 			.map_err(|_| unavailable())?;
-		let mut input = json!({"action":"v2_limits","node_allocatable_bytes":allocatable,"cluster_node":node,"operation_id":area,"protocol":"aidash-runner/2","area_id":area,"pod_uid":p.metadata.uid,"pod_name":pod,"epoch":epoch,"container_name":container,"container_id":cid,"image":image,"cpu":settings["cpu"],"cpu_millis":settings["cpu_millis"],"memory_bytes":settings["memory_bytes"],"capacity_bytes":settings["capacity_bytes"]});
-		let report = self.guard_call(&guard, &input).await?;
-		let guest = report["guest_processes"].as_u64().ok_or_else(unavailable)?;
-		if guest == 0
-			|| report["swap_bytes"] != 0
-			|| report["host_tasks"]
+		let delegated_auth = settings["delegated_auth"].as_bool().unwrap_or(false);
+		let (v2_cpu, v2_cpu_millis, v2_memory_bytes) = if delegated_auth {
+			let base_cpu = settings["cpu_millis"]
 				.as_u64()
-				.unwrap_or_default()
-				.saturating_sub(64)
-				/ 3 != guest
-		{
-			return Err(fail("admission_unverified"));
-		}
+				.or_else(|| settings["cpu"].as_u64()?.checked_mul(1000))
+				.ok_or_else(bad)?;
+			let total_cpu = base_cpu
+				.checked_add(u64::from(DELEGATED_AUTH_CPU_MILLIS))
+				.ok_or_else(bad)?;
+			let base_memory = settings["memory_bytes"].as_u64().ok_or_else(bad)?;
+			let total_memory = base_memory
+				.checked_add(DELEGATED_AUTH_MEMORY_BYTES)
+				.ok_or_else(bad)?;
+			if total_memory > allocatable {
+				return Err(fail("admission_failed"));
+			}
+			(
+				json!(total_cpu as f64 / 1000.0),
+				json!(total_cpu),
+				json!(total_memory),
+			)
+		} else {
+			(
+				settings["cpu"].clone(),
+				settings["cpu_millis"].clone(),
+				settings["memory_bytes"].clone(),
+			)
+		};
+		let mut input = json!({"action":"v2_limits","node_allocatable_bytes":allocatable,"cluster_node":node,"operation_id":area,"protocol":"aidash-runner/2","area_id":area,"pod_uid":p.metadata.uid,"pod_name":pod,"epoch":epoch,"container_name":container,"container_id":cid,"image":image,"cpu":v2_cpu,"cpu_millis":v2_cpu_millis,"memory_bytes":v2_memory_bytes,"capacity_bytes":settings["capacity_bytes"]});
+		let report = self.guard_call(&guard, &input).await?;
+		let guest = runtime.guest_processes(&report)?;
 		input["guest_processes"] = json!(guest);
 		if init {
 			input["action"] = json!("v2_ready");
@@ -1714,9 +1929,54 @@ impl Controller {
 				return Err(fail("admission_unverified"));
 			}
 		}
+		input["runtime"] = json!(runtime.kind());
 		input["host_evidence"] = report;
 		Ok((guard, input))
 	}
+	/// The startup admission Pod has a read-only root. Prove installation in
+	/// the first writable guest of each runtime class before admitting work.
+	async fn verify_packages(
+		&self,
+		name: &str,
+		runtime: &dyn SandboxRuntime,
+		docker: bool,
+	) -> Reply<()> {
+		let class = runtime.class(docker)?;
+		if self
+			.package_runtimes
+			.lock()
+			.map_err(|_| unavailable())?
+			.contains(class)
+		{
+			return Ok(());
+		}
+		// Concurrent first admissions can each prove their own guest. Never
+		// make an unrelated Pod wait for this exec.
+		let mode = if docker { "docker" } else { "normal" };
+		let report = self
+			.helper(
+				name,
+				&[
+					"probe",
+					mode,
+					"/scratch-system/image-root/rootfs",
+					"packages",
+				],
+			)
+			.await?;
+		if ["installed", "user_created", "user_switch"]
+			.iter()
+			.any(|&key| report[key] != true)
+		{
+			return Err(fail("admission_failed"));
+		}
+		self.package_runtimes
+			.lock()
+			.map_err(|_| unavailable())?
+			.insert(class.to_owned());
+		Ok(())
+	}
+
 	/// Start the Pod `b` describes with a Pod-owned CSI Generic Ephemeral Volume
 	/// (or size-bounded disk `emptyDir` fallback when no storage class is
 	/// configured, ADR 0278), or prove the one that already runs.
@@ -1724,17 +1984,28 @@ impl Controller {
 		&self,
 		b: &Value,
 		volume: &crate::task_pods::Volume,
+		runtime: &dyn SandboxRuntime,
+		lease: Option<u64>,
 	) -> Reply<PodReceipt> {
 		if !self.admitted() {
 			return Err(fail("admission_unverified"));
 		}
 		let name = pod_name(b)?;
 		let resolved_source = self.image_source()?.to_owned();
-		let settings = manifest(&self.config, b, &resolved_source)?;
+		let settings = manifest(&self.config, b, &resolved_source, runtime)?;
 		self.kube
 			.apply_policy(&serde_json::from_value(policy(&self.config)?).map_err(|_| bad())?)
 			.await
 			.map_err(|_| fail("admission_unverified"))?;
+		if b["delegated_auth"] == true {
+			self.kube
+				.apply_policy(
+					&serde_json::from_value(delegated_auth_policy(&self.config)?)
+						.map_err(|_| bad())?,
+				)
+				.await
+				.map_err(|_| fail("admission_unverified"))?;
+		}
 		let claim = field(&settings, "claim_name")?;
 		let uses_csi = settings["uses_csi"] == true;
 		let image = field(b, "image")?;
@@ -1749,6 +2020,14 @@ impl Controller {
 			self.open_lease().map(|_| ())
 		};
 		let existing_pod = self.pod(&name).await?;
+		if let Some(deadline) = lease
+			&& existing_pod.is_none()
+		{
+			if !self.space_record(placement)?["pod_uid"].is_null() {
+				return Err(discarded());
+			}
+			self.renew_lease(placement, deadline).await?;
+		}
 		let existing_claim = if uses_csi {
 			self.kube
 				.get_claim(claim)
@@ -1762,20 +2041,64 @@ impl Controller {
 		} else {
 			volume.admit_ephemeral(existing_pod.as_ref())?;
 		}
+		// A Pod that does not run yet took no command, so its journal can still begin.
+		let unused = existing_pod.as_ref().is_none_or(|pod| {
+			let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+			matches!(phase, None | Some("Pending"))
+		});
 		let mut pod = match existing_pod {
 			Some(p) => p,
 			None => {
 				open()?;
+				let mut pod: Pod =
+					serde_json::from_value(settings["pod"].clone()).map_err(|_| bad())?;
+				if let Some(tenant) = b["tenant_id"].as_str() {
+					let origin = crate::allocation::Origin {
+						tenant: named(tenant)?.into(),
+						digest: request_identity(b),
+					};
+					origin.mark(
+						Uuid::parse_str(field(placement, "pod_id")?).map_err(|_| bad())?,
+						&mut pod,
+					);
+					pod.metadata.annotations.get_or_insert_default().insert(
+						"aidash/epoch".into(),
+						placement["pod_generation"].to_string(),
+					);
+				}
 				self.kube
-					.create(&serde_json::from_value(settings["pod"].clone()).map_err(|_| bad())?)
+					.create(&pod)
 					.await
 					.map_err(|_| fail("startup_failed"))?
 			}
 		};
-		let uid = pod.metadata.uid.clone().ok_or_else(unavailable)?;
-		if pod.metadata.deletion_timestamp.is_some() {
+		let uid = pod_uid(&pod)?.to_owned();
+		let path = self.space_file(&name);
+		let mut state = if path.try_exists().map_err(|_| unavailable())? {
+			read(&path).map_err(|_| unavailable())?
+		} else {
+			json!({})
+		};
+		if state["unconfirmed_stop"] == true {
 			return Err(fail("termination_unconfirmed"));
 		}
+		if !state["pod_uid"].is_null() && state["pod_uid"] != uid {
+			return Err(discarded());
+		}
+		// Remember this incarnation before waiting for CSI. Even if the
+		// initial ensure loses its response the UID cannot be issued twice.
+		if state["pod_uid"].is_null() {
+			state["journal_complete"] = json!(unused);
+			state["pod_uid"] = json!(uid);
+			state["pod"] = json!(name);
+			state["scratch_space_id"] = json!(allocation(b)?);
+			save(&path, &state).map_err(unwritten)?;
+		}
+		self.allocation_owner()
+			.register_allocation(&pod)
+			.await
+			.map_err(|_| unavailable())?;
+		check_incarnation(&pod, &uid)?;
 		let mounted = if uses_csi {
 			let claim_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
 			let found = loop {
@@ -1788,6 +2111,8 @@ impl Controller {
 					break v;
 				}
 				if tokio::time::Instant::now() >= claim_deadline {
+					let current = self.pod(&name).await?.ok_or_else(discarded)?;
+					check_incarnation(&current, &uid)?;
 					return Err(fail("volume_unprovisionable"));
 				}
 				tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1807,18 +2132,6 @@ impl Controller {
 		} else {
 			Some(format!("ephemeral-{uid}"))
 		};
-		let path = self.space_file(&name);
-		let mut state = if path.try_exists().map_err(|_| unavailable())? {
-			read(&path).map_err(|_| unavailable())?
-		} else {
-			json!({})
-		};
-		if state["unconfirmed_stop"] == true {
-			return Err(fail("termination_unconfirmed"));
-		}
-		if !state["pod_uid"].is_null() && state["pod_uid"] != uid {
-			return Err(fail("stale_generation"));
-		}
 		let actual = pod
 			.spec
 			.as_ref()
@@ -1839,6 +2152,10 @@ impl Controller {
 			return Err(fail("settings_mismatch"));
 		}
 		let slots = b["command_slots"].as_u64().unwrap_or(32);
+		if let Some(deadline) = lease {
+			self.rebind_if_needed(&pod, placement, deadline, &mut state, runtime, slots)
+				.await?;
+		}
 		let running = pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running");
 		if !warm && running && state["pod_uid"] == uid && state["compatible"] == false {
 			return Err(fail("runner_protocol_mismatch"));
@@ -1848,14 +2165,13 @@ impl Controller {
 			// The Pod keeps its admission while its guest is busy, but a receipt
 			// promises that it can take a command now.
 			self.helper(&name, &["ready"]).await?;
+			self.verify_packages(&name, runtime, state["docker_enabled"] == true)
+				.await?;
 			let image_changed =
 				self.helper(&name, &["image-status", image]).await?["image_changed"]
 					.as_bool()
 					.ok_or_else(|| fail("image_status_unavailable"))?;
-			let current = self
-				.pod(&name)
-				.await?
-				.ok_or_else(|| fail("stale_generation"))?;
+			let current = self.pod(&name).await?.ok_or_else(discarded)?;
 			live_incarnation(&current, &uid)?;
 			let recorded = state.clone();
 			if state["command_slots"] != slots {
@@ -1875,15 +2191,15 @@ impl Controller {
 				&current,
 				mounted_uid,
 				image_changed,
+				// An already-admitted Pod incarnation is always reused (whether re-ensured
+				// within the same execution generation or rebound to a higher generation).
+				true,
 			);
 		}
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
-		state["pod_uid"] = json!(uid);
-		state["pod"] = json!(name);
 		state["claim"] = json!(claim);
 		state["claim_uid"] = json!(mounted_uid);
 		state["task_generation"] = b["placement"]["task_generation"].clone();
-		state["scratch_space_id"] = json!(allocation(b)?);
 		state["admitted"] = json!(false);
 		state
 			.as_object_mut()
@@ -1892,21 +2208,14 @@ impl Controller {
 		save(&path, &state).map_err(unwritten)?;
 		let mut prepared = false;
 		loop {
-			if pod.metadata.uid.as_ref() != Some(&uid) {
-				return Err(fail("stale_generation"));
-			}
-			if pod.metadata.deletion_timestamp.is_some() {
-				return Err(fail("termination_unconfirmed"));
-			}
+			check_incarnation(&pod, &uid)?;
 			if let Some(s) = pod.status.as_ref() {
 				match s.phase.as_deref() {
-					// Pool reconciliation holds the execution lock. Yield to leased Tasks
-					// while Kubernetes waits for capacity, keeping the spare for retry.
+					// Keep an unschedulable spare for retry.
 					Some("Pending") if warm && crate::task_pods::unschedulable(&pod) => {
 						return Err(unavailable());
 					}
 					Some("Running") => break,
-					Some("Failed" | "Succeeded") => return Err(fail("startup_failed")),
 					_ => {}
 				}
 				if !prepared
@@ -1929,7 +2238,7 @@ impl Controller {
 						if uses_csi {
 							self.confirm_mount(b, claim, mounted_uid.as_deref()).await?;
 						}
-						state["guard"] = self.guarded(&pod, b, true).await?.1;
+						state["guard"] = self.guarded(runtime, &pod, b, true).await?.1;
 						self.save_pod_guard(&uid, &state["guard"], false)?;
 						save(&path, &state).map_err(unwritten)?;
 						prepared = true
@@ -1940,9 +2249,9 @@ impl Controller {
 				return Err(fail("startup_timeout"));
 			}
 			tokio::time::sleep(Duration::from_millis(250)).await;
-			pod = self.pod(&name).await?.ok_or_else(unavailable)?;
+			pod = self.pod(&name).await?.ok_or_else(discarded)?;
 		}
-		let (guard, proof) = self.guarded(&pod, b, false).await?;
+		let (guard, proof) = self.guarded(runtime, &pod, b, false).await?;
 		state["guard"] = proof;
 		state["guard_terminated"] = json!(false);
 		self.save_pod_guard(&uid, &state["guard"], false)?;
@@ -2019,15 +2328,18 @@ impl Controller {
 			let root = "/scratch-system/image-root/rootfs";
 			let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 			while self.helper(&name, &["ready"]).await.is_err() {
+				let current = self.pod(&name).await?.ok_or_else(discarded)?;
+				live_incarnation(&current, &uid)?;
 				if tokio::time::Instant::now() >= deadline {
 					return Err(fail("startup_timeout"));
 				}
 				tokio::time::sleep(Duration::from_millis(250)).await;
 			}
 			let mut report = self.helper(&name, &["probe", mode, root, "user"]).await?;
-			verify_guest(&report, docker, limit)?;
+			verify_guest(runtime, &report, docker, limit)?;
 			if !docker && limit > 64 {
 				verify_guest(
+					runtime,
 					&self
 						.helper(&name, &["probe", mode, root, "user-fork"])
 						.await?,
@@ -2037,8 +2349,9 @@ impl Controller {
 				// A gVisor exec may share its limit set with the container.
 				// Check what the next exec inherits before opening admission.
 				report = self.helper(&name, &["probe", mode, root, "user"]).await?;
-				verify_guest(&report, false, limit)?;
+				verify_guest(runtime, &report, false, limit)?;
 			}
+			self.verify_packages(&name, runtime, docker).await?;
 			state["guard"]["user_evidence"] = report;
 			self.helper(&name, &["image-status", image]).await?["image_changed"]
 				.as_bool()
@@ -2058,16 +2371,29 @@ impl Controller {
 		map.extend(metadata.as_object().unwrap().clone());
 		map.extend(observation.as_object().unwrap().clone());
 		save(&path, &state).map_err(unwritten)?;
-		pod_receipt(name, claim, mounted.as_ref(), &pod, mounted_uid, changed)
+		pod_receipt(
+			name,
+			claim,
+			mounted.as_ref(),
+			&pod,
+			mounted_uid,
+			changed,
+			false,
+		)
 	}
-	/// Persist a closed command-admission gate under the same `execution_lock`
+	/// Persist a closed command-admission gate under the same `journal_lock`
 	/// used by `accept_command`, keeping new submissions refused through final
 	/// checkpoint capture (ADR 0278).
 	pub(crate) async fn close_command_admission(&self, pod: &str, uid: &str) -> Reply<()> {
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.journal_lock.lock().await;
 		let path = self.space_file(pod);
 		let mut state = read(&path).map_err(|_| unavailable())?;
-		if state["pod_uid"] == uid {
+		let placement = self.placement.as_ref().ok_or_else(bad)?;
+		if state["task_generation"] != placement["task_generation"] {
+			return Err(fail("stale_generation"));
+		}
+		// Suspension already closes writes. Keep the sandbox proof for reads.
+		if state["pod_uid"] == uid && state["suspended_generation"].is_null() {
 			state["admitted"] = json!(false);
 			if let Some(map) = state.as_object_mut() {
 				map.remove("admitted_pod_uid");
@@ -2142,7 +2468,15 @@ impl Controller {
 			return Err(fail("termination_unconfirmed"));
 		}
 		let guard = self.guard_name(field(&proof, "cluster_node")?).await?;
-		proof["action"] = json!("terminate");
+		// Only gVisor bindings predate the runtime field.
+		let kind = proof
+			.as_object_mut()
+			.and_then(|fields| fields.remove("runtime"))
+			.map(serde_json::from_value)
+			.transpose()
+			.map_err(|_| unavailable())?
+			.unwrap_or_default();
+		proof["action"] = json!(self.runtime(kind)?.stop_action());
 		if self.guard_call(&guard, &proof).await?["termination_confirmed"] != true {
 			return Err(fail("termination_unconfirmed"));
 		}
@@ -2170,7 +2504,7 @@ impl Controller {
 				state["guard_terminated"] = json!(true);
 			}
 		} else {
-			let _lock = self.execution_lock.lock().await;
+			let _lock = self.journal_lock.lock().await;
 			let path = self.space_file(pod);
 			if path.try_exists().map_err(|_| unavailable())? {
 				let mut state = read(&path).map_err(|_| unavailable())?;
@@ -2194,10 +2528,13 @@ impl Controller {
 			json!({"scratch_space_id":allocation(b)?})
 		};
 		let mut out_of_memory = false;
-		let uid = match self.pod(&name).await? {
+		let mut terminal_reason = None;
+		let held = self.pod(&name).await?;
+		let uid = match &held {
 			Some(pod) => {
-				out_of_memory = crate::task_pods::out_of_memory(&pod);
-				Some(pod.metadata.uid.ok_or_else(unavailable)?)
+				out_of_memory = crate::task_pods::out_of_memory(pod);
+				terminal_reason = crate::task_pods::terminal_reason(pod);
+				Some(pod.metadata.uid.clone().ok_or_else(unavailable)?)
 			}
 			None => None,
 		};
@@ -2226,6 +2563,20 @@ impl Controller {
 				// `closing` saves it before the Pod and its status go away.
 				state["out_of_memory"] = json!(true);
 			}
+			if let Some(terminal) = terminal_reason {
+				state["terminal_reason"] = json!(terminal);
+			}
+		}
+		if matches!(
+			b["reason"].as_str(),
+			Some("pod_oom" | "out_of_memory" | "pod_evicted" | "evicted")
+		) && state["terminal_reason"].is_null()
+			&& (b["pod_uid"].is_null() || state["pod_uid"] == b["pod_uid"])
+		{
+			state["terminal_reason"] = b["reason"].clone();
+		}
+		if !state["terminal_reason"].is_null() || state["out_of_memory"] == true {
+			save(&path, &state).map_err(unwritten)?;
 		}
 		if !state["guard"].is_null() && state["guard_terminated"] != true {
 			self.closing(&path, &mut state, b)?;
@@ -2239,31 +2590,61 @@ impl Controller {
 				.await?;
 			save(&path, &state).map_err(unwritten)?;
 		}
-		if let Some(uid) = uid {
+		if let Some(pod) = held {
 			self.closing(&path, &mut state, b)?;
-			self.kube
-				.delete(&name, &uid, Duration::from_secs(60))
+			self.allocation_owner()
+				.dispose(&pod, state["guard_terminated"] == true)
 				.await
-				.map_err(|_| fail("termination_unconfirmed"))?;
+				.map_err(|error| {
+					tracing::warn!(%error, %name, "Pod deletion or allocation release failed");
+					if crate::task_pods::live::ended(&pod) {
+						unavailable()
+					} else {
+						fail("termination_unconfirmed")
+					}
+				})?;
 		}
 		// Its generation never starts again. A Pod that already took over the name
 		// keeps its own commands; any older Pod's active commands settle only once
 		// that exact older UID's physical stop is proven by its own node guard.
-		let holder = json!(self.pod(&name).await?.and_then(|p| p.metadata.uid));
+		let holder = json!(self.pod(&name).await?.as_ref().map(pod_uid).transpose()?);
+		if let Some(uid) = state["pod_uid"].as_str() {
+			if holder == uid {
+				return Err(fail("termination_unconfirmed"));
+			}
+			if !b["placement"].is_null() {
+				self.allocation_owner()
+					.reconcile_absent_allocation(&name, uid, state["guard_terminated"] == true)
+					.await?;
+			}
+		}
 		for mut r in self.records()? {
-			if r["pod"] == name && active(&r) && (holder.is_null() || r["pod_uid"] != holder) {
+			if r["pod"] == name
+				&& (active(&r) || (r["status"] == "interrupted" && r["pod_stop_confirmed"] != true))
+				&& (holder.is_null() || r["pod_uid"] != holder)
+			{
 				let Some(record_uid) = r["pod_uid"].as_str().filter(|u| !u.is_empty()) else {
 					return Err(fail("termination_unconfirmed"));
 				};
 				self.confirm_uid_stopped(&name, record_uid, Some(&mut state))
 					.await?;
-				self.settle_lost(&mut r)?;
+				if active(&r) {
+					self.settle_lost(&mut r)?;
+				} else {
+					r["pod_stop_confirmed"] = json!(true);
+					self.persist(&r)?;
+				}
 			}
 		}
 		state["unconfirmed_stop"] = json!(false);
+		state["suspend_pending"] = json!(false);
 		state["stopped_at"] = json!(now());
 		if !b["placement"].is_null() {
-			let reason = b["reason"].as_str().unwrap_or("stopped");
+			let reason = if self.was_discarded(&b["placement"])? {
+				"termination_unconfirmed"
+			} else {
+				b["reason"].as_str().unwrap_or("stopped")
+			};
 			save(&self.root.join("stopped.json"), &json!({"reason":reason})).map_err(unwritten)?;
 		}
 		save(&path, &state).map_err(unwritten)
@@ -2271,7 +2652,9 @@ impl Controller {
 	/// Record that a stop began and why, so that `monitor_tasks` finishes it.
 	fn closing(&self, path: &std::path::Path, state: &mut Value, b: &Value) -> Reply<()> {
 		state["unconfirmed_stop"] = json!(true);
-		state["stop_reason"] = b["reason"].clone();
+		if state["stop_reason"] != "termination_unconfirmed" {
+			state["stop_reason"] = b["reason"].clone();
+		}
 		state["admitted"] = json!(false);
 		state
 			.as_object_mut()
@@ -2282,7 +2665,10 @@ impl Controller {
 	/// Stop the Pod of a Space from before Task Pods and delete its volume.
 	pub(crate) async fn purge_legacy_space(&self, space: &str) -> Reply<()> {
 		let b = json!({"scratch_space_id":canonical(space)?});
-		let _guard = self.execution_lock.lock().await;
+		let _guard = self
+			.session_lock(format!("legacy:{space}"))?
+			.lock_owned()
+			.await;
 		self.stop_pod(&b).await?;
 		let name = pod_name(&b)?;
 		let path = self.space_file(&name);
@@ -2361,10 +2747,16 @@ impl Controller {
 		pod_uid: &str,
 		placement: &Value,
 	) -> Reply<()> {
-		let active_ids: Vec<String> = self
+		let active_records: Vec<Value> = self
 			.records()?
 			.into_iter()
 			.filter(|r| r["pod"] == pod_name && active(r))
+			.collect();
+		let has_delegated_acp = active_records
+			.iter()
+			.any(|r| r["kind"] == "acp" && r["delegated_auth"] == true);
+		let active_ids: Vec<String> = active_records
+			.into_iter()
 			.filter_map(|r| r["operation_id"].as_str().map(str::to_owned))
 			.collect();
 		for id in &active_ids {
@@ -2379,6 +2771,14 @@ impl Controller {
 					"helper stop before final checkpoint failed"
 				);
 			}
+		}
+		if has_delegated_acp && let Err(err) = self.terminate_acp_auth(pod_name).await {
+			tracing::warn!(
+				code = ?err.code(),
+				message = err.message(),
+				pod = pod_name,
+				"acp-auth terminate-all before final checkpoint failed"
+			);
 		}
 		if active_ids.is_empty() {
 			return Ok(());
@@ -2400,6 +2800,14 @@ impl Controller {
 		}
 	}
 }
+fn pod_uid(pod: &Pod) -> Reply<&str> {
+	pod.metadata
+		.uid
+		.as_deref()
+		.filter(|uid| !uid.trim().is_empty())
+		.ok_or_else(unavailable)
+}
+
 /// What `pods/ensure` answers. The UID of the Pod-owned ephemeral volume and
 /// its Thread wipes identify the volume behind the Pod (#2188, ADR 0278).
 fn pod_receipt(
@@ -2409,6 +2817,7 @@ fn pod_receipt(
 	pod: &Pod,
 	claim_uid: Option<String>,
 	image_changed: bool,
+	reused: bool,
 ) -> Reply<PodReceipt> {
 	let clears = match volume {
 		Some(volume) => thread_clears(volume)?,
@@ -2418,6 +2827,14 @@ fn pod_receipt(
 		protocol: "aidash-runner/3".into(),
 		pod: pod_name,
 		claim: claim.into(),
+		pod_uid: pod_uid(pod)?.to_owned(),
+		node: pod
+			.spec
+			.as_ref()
+			.and_then(|spec| spec.node_name.clone())
+			.filter(|node| !node.trim().is_empty())
+			.ok_or_else(unavailable)?,
+		reused,
 		reset: false,
 		image_changed,
 		claim_uid,
@@ -2452,6 +2869,13 @@ fn policy(cfg: &Value) -> Reply<Value> {
 		}
 		egress.push(json!({"to":[peer("proxy_namespace","proxy_selector")?],"ports":[{"protocol":"TCP","port":address.port()}]}));
 	}
+	let acp = &cfg["external_agent_jobs"];
+	if acp["image"].is_string() {
+		egress.extend(crate::external_agent::turn_egress(
+			acp,
+			cfg["namespace"].as_str(),
+		)?);
+	}
 	if cfg["preview_port"].is_u64() {
 		let mut ports = vec![];
 		for k in ["preview_port", "handover_port"] {
@@ -2471,23 +2895,65 @@ fn policy(cfg: &Value) -> Reply<Value> {
 		json!({"metadata":{"name":"aidash-v2-egress"},"spec":{"podSelector":{"matchLabels":{"aidash-sandbox":"true","aidash-v2":"true"}},"policyTypes":["Ingress","Egress"],"ingress":ingress,"egress":egress}}),
 	)
 }
-fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
+fn delegated_auth_policy(cfg: &Value) -> Reply<Value> {
+	let acp = &cfg["external_agent_jobs"];
+	let egress =
+		crate::external_agent::delegated_turn_egress(None, acp, cfg["namespace"].as_str())?;
+	Ok(json!({
+		"metadata": {"name": "aidash-v2-delegated-auth-egress"},
+		"spec": {
+			"podSelector": {
+				"matchLabels": {
+					"aidash-sandbox": "true",
+					"aidash-v2": "true",
+					"aidash.run/delegated-auth": "true",
+				}
+			},
+			"policyTypes": ["Egress"],
+			"egress": egress,
+		}
+	}))
+}
+fn pinned_image(reference: &str) -> bool {
+	reference.rsplit_once("@sha256:").is_some_and(|(repo, d)| {
+		!repo.is_empty()
+			&& d.len() == 64
+			&& d.bytes()
+				.all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
+	})
+}
+fn manifest(
+	cfg: &Value,
+	b: &Value,
+	resolved_source: &str,
+	sandbox: &dyn SandboxRuntime,
+) -> Reply<Value> {
 	let name = pod_name(b)?;
 	let image = field(b, "image")?;
 	let base = cfg["pod_image"]
 		.as_str()
 		.or_else(|| cfg["helper_image"].as_str())
 		.ok_or_else(unavailable)?;
+	let delegated_auth = b["delegated_auth"].as_bool().unwrap_or(false);
+	let acp_image = cfg["external_agent_jobs"]["image"].as_str();
 	for i in [base, image] {
-		if !i.rsplit_once("@sha256:").is_some_and(|(repo, d)| {
-			!repo.is_empty()
-				&& d.len() == 64
-				&& d.bytes()
-					.all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
-		}) {
+		if !pinned_image(i) {
 			return Err(bad());
 		}
 	}
+	let delegated_acp_image = if delegated_auth {
+		let img = acp_image
+			.filter(|i| pinned_image(i))
+			.ok_or_else(unavailable)?;
+		Some(img)
+	} else {
+		if let Some(i) = acp_image
+			&& !pinned_image(i)
+		{
+			return Err(bad());
+		}
+		None
+	};
 	let placement = &b["placement"];
 	let layer = canonical(field(placement, "layer_id")?)?;
 	let space = canonical(field(placement, "scratch_space_id")?)?;
@@ -2514,11 +2980,24 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 		.as_u64()
 		.or_else(|| b["cpu"].as_u64()?.checked_mul(1000))
 		.ok_or_else(bad)?;
+	let total_cpu = if delegated_auth {
+		cpu.checked_add(u64::from(DELEGATED_AUTH_CPU_MILLIS))
+			.ok_or_else(bad)?
+	} else {
+		cpu
+	};
+	let total_memory = if delegated_auth {
+		memory
+			.checked_add(DELEGATED_AUTH_MEMORY_BYTES)
+			.ok_or_else(bad)?
+	} else {
+		memory
+	};
 	let slots = b["command_slots"].as_u64().unwrap_or(32);
 	if cpu == 0
-		|| cpu > cfg["max_cpu"].as_u64().unwrap_or(256).saturating_mul(1000)
+		|| total_cpu > cfg["max_cpu"].as_u64().unwrap_or(256).saturating_mul(1000)
 		|| memory == 0
-		|| memory > cfg["max_memory_bytes"].as_u64().unwrap_or(1 << 40)
+		|| total_memory > cfg["max_memory_bytes"].as_u64().unwrap_or(1 << 40)
 		|| storage == 0
 		|| cfg["max_capacity_bytes"]
 			.as_u64()
@@ -2571,29 +3050,76 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 		"KILL",
 	];
 	let mut selector = cfg.get("node_selector").cloned().unwrap_or(json!({}));
-	let runtime = if docker {
-		if cfg["allow_docker"] != true || cfg["docker_runtime_class"] == cfg["runtime_class"] {
-			return Err(fail("admission_unverified"));
+	if let Some(archs) = b.get("architectures").and_then(Value::as_array) {
+		for arch in archs {
+			if !matches!(arch.as_str(), Some("amd64" | "arm64")) {
+				return Err(bad());
+			}
 		}
+		if let [single] = archs.as_slice() {
+			selector["kubernetes.io/arch"] = single.clone();
+		}
+	}
+	let runtime = sandbox.class(docker)?;
+	if docker {
 		caps.extend(["NET_ADMIN", "NET_RAW"]);
 		selector["aidash.run/tenant"] = json!(format!(
 			"tenant-{}",
 			&hex::encode(Sha256::digest(field(b, "tenant_id")?))[..48]
 		));
-		field(cfg, "docker_runtime_class")?
-	} else {
-		field(cfg, "runtime_class")?
-	};
+	}
+	let base_reservation = crate::task_pods::base_reservation(b)?;
 	let reservation = crate::task_pods::reservation(b)?;
-	let capacity = json!({"cpu":format!("{cpu}m"),"memory":memory.to_string()});
+	let capacity = json!({"cpu":format!("{total_cpu}m"),"memory":total_memory.to_string()});
 	let requests = json!({"cpu":format!("{}m",reservation["start_cpu_millis"]),"memory":reservation["start_memory_bytes"].to_string()});
 	let mut env = vec![
 		json!({"name":"AIDASH_POD_UID","valueFrom":{"fieldRef":{"fieldPath":"metadata.uid"}}}),
 		json!({"name":"AIDASH_DOCKER_ENABLED","value":docker.to_string()}),
 		json!({"name":"AIDASH_IMAGE_ID","value":image}),
 	];
+	if cfg["proxy_endpoint"]
+		.as_str()
+		.is_some_and(|endpoint| !endpoint.is_empty())
+	{
+		env.push(json!({"name":"AIDASH_PROXY_ENABLED","value":"true"}));
+	}
 	let mut volumes = vec![scratch_volume];
 	let mut mounts = vec![json!({"name":"scratch","mountPath":"/scratch-system"})];
+	if delegated_auth {
+		volumes
+			.push(json!({"name":"acp-context","emptyDir":{"medium":"Memory","sizeLimit":"512Mi"}}));
+		volumes.push(json!({"name":"acp-exec","emptyDir":{"medium":"Memory","sizeLimit":"4Mi"}}));
+		volumes.push(
+			json!({"name":"acp-auth-state","emptyDir":{"medium":"Memory","sizeLimit":"16Mi"}}),
+		);
+		volumes.push(
+			json!({"name":"acp-auth-home","emptyDir":{"medium":"Memory","sizeLimit":"128Mi"}}),
+		);
+		volumes
+			.push(json!({"name":"acp-auth-tmp","emptyDir":{"medium":"Memory","sizeLimit":"64Mi"}}));
+		mounts.push(
+			json!({"name":"scratch","mountPath":"/run/aidash-acp-stage","subPath":"acp-stage"}),
+		);
+		mounts.push(json!({"name":"acp-context","mountPath":"/context","readOnly":true}));
+		mounts.push(json!({"name":"acp-exec","mountPath":"/run/aidash-acp-exec"}));
+	} else if let Some(bundle) = acp_image {
+		volumes.push(
+			json!({"name":"acp-tools","image":{"reference":bundle,"pullPolicy":"IfNotPresent"}}),
+		);
+		mounts.push(json!({"name":"acp-tools","mountPath":"/opt/aidash-acp","readOnly":true}));
+		// Mount points in the read-only trusted image. Bootstrap binds the
+		// live Scratch tree over /work. Each turn mounts fresh guest state.
+		for (key, dir) in [
+			("acp-state", "/run/aidash-acp"),
+			("acp-work", "/work"),
+			("acp-guest", "/var/lib/aidash-acp"),
+			("acp-bridge", "/tmp/aidash-acp"),
+			("acp-context", "/context"),
+		] {
+			volumes.push(json!({"name":key,"emptyDir":{"medium":"Memory","sizeLimit":"1Mi"}}));
+			mounts.push(json!({"name":key,"mountPath":dir}));
+		}
+	}
 	for (key, dir, limit) in [
 		("helpers", "/.aidash-helpers", 67108864),
 		("operations", "/scratch-system/operations", 67108864),
@@ -2639,16 +3165,87 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	let mut sec = security.clone();
 	sec["capabilities"]["add"] = json!(caps);
 	sec["readOnlyRootFilesystem"] = json!(true);
-	let helpers = json!({"name":"helpers","image":base,"command":[BASE,"prepare"],"securityContext":security,"volumeMounts":[{"name":"helpers","mountPath":"/helpers"},{"name":"scratch","mountPath":"/scratch-system"}]});
+	let mut helpers = json!({"name":"helpers","image":base,"command":[BASE,"prepare"],"securityContext":security,"volumeMounts":[{"name":"helpers","mountPath":"/helpers"},{"name":"scratch","mountPath":"/scratch-system"}]});
+	if !delegated_auth && acp_image.is_some() {
+		helpers["volumeMounts"]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({"name":"acp-tools","mountPath":"/opt/aidash-acp","readOnly":true}));
+	}
 	let init = json!({"name":"image-root","image":image,"command":[HELPER,"image-environment"],"securityContext":security,"volumeMounts":[{"name":"helpers","mountPath":"/.aidash-helpers","readOnly":true},{"name":"image-env","mountPath":"/run/aidash-image"}]});
-	let execution = json!({"name":"execution","image":base,"command":[BASE,"bootstrap"],"readinessProbe":{"exec":{"command":[BASE,"ready"]},"periodSeconds":2,"timeoutSeconds":5},"securityContext":sec,"env":env,"volumeMounts":mounts});
+	let mut execution = json!({"name":"execution","image":base,"command":[BASE,"bootstrap"],"readinessProbe":{"exec":{"command":[BASE,"ready"]},"periodSeconds":2,"timeoutSeconds":5},"securityContext":sec,"env":env,"volumeMounts":mounts});
+	let mut containers = Vec::new();
+	if let Some(acp_img) = delegated_acp_image {
+		execution["resources"] = json!({
+			"requests": {
+				"cpu": format!("{}m", base_reservation["start_cpu_millis"]),
+				"memory": base_reservation["start_memory_bytes"].to_string(),
+			},
+			"limits": {
+				"cpu": format!("{cpu}m"),
+				"memory": memory.to_string(),
+			},
+		});
+		containers.push(execution);
+		containers.push(json!({
+			"name": "acp-auth",
+			"image": acp_img,
+			"imagePullPolicy": "IfNotPresent",
+			"command": ["/usr/local/bin/aidash-acp", "idle"],
+			"resources": {
+				"requests": {
+					"cpu": format!("{DELEGATED_AUTH_CPU_MILLIS}m"),
+					"memory": DELEGATED_AUTH_MEMORY_BYTES.to_string(),
+				},
+				"limits": {
+					"cpu": format!("{DELEGATED_AUTH_CPU_MILLIS}m"),
+					"memory": DELEGATED_AUTH_MEMORY_BYTES.to_string(),
+				},
+			},
+			"securityContext": {
+				"runAsNonRoot": true,
+				"runAsUser": 10000,
+				"runAsGroup": 10000,
+				"allowPrivilegeEscalation": false,
+				"readOnlyRootFilesystem": true,
+				"capabilities": {"drop": ["ALL"]},
+				"seccompProfile": {"type": "RuntimeDefault"},
+			},
+			"volumeMounts": [
+				{"name": "scratch", "mountPath": "/work", "subPath": "scratch"},
+				{"name": "scratch", "mountPath": "/run/aidash-acp-stage", "subPath": "acp-stage"},
+				{"name": "acp-context", "mountPath": "/context"},
+				{"name": "acp-exec", "mountPath": "/run/aidash-acp-exec"},
+				{"name": "acp-auth-state", "mountPath": "/run/aidash-acp"},
+				{"name": "acp-auth-home", "mountPath": "/var/lib/aidash-acp"},
+				{"name": "acp-auth-tmp", "mountPath": "/tmp"},
+			],
+		}));
+		labels["aidash.run/delegated-auth"] = json!("true");
+	} else {
+		containers.push(execution);
+	}
 	labels["aidash-v2"] = json!("true");
 	labels["aidash-sandbox"] = json!("true");
-	let hash = request_identity(
-		&json!({"image":image,"docker":docker,"memory":memory,"cpu":cpu,"tenant":b["tenant_id"],"claim":claim_name}),
-	);
+	let hash = settings_hash(b, &claim_name, &b["tenant_id"])?;
 	let metadata = json!({"name":name,"labels":labels,"annotations":{"aidash.run/settings":hash,"aidash.run/task-reservation":reservation.to_string(),"aidash.run/epoch":(now() as u64).to_string(),"aidash.run/task-placement":placement.to_string()}});
-	let spec = json!({"runtimeClassName":runtime,"nodeSelector":selector,"tolerations":cfg["tolerations"],"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,"hostNetwork":false,"hostPID":false,"hostIPC":false,"volumes":volumes,"containers":[execution],"initContainers":[helpers,init],"resources":{"requests":requests,"limits":capacity}});
+	let mut spec = json!({"runtimeClassName":runtime,"nodeSelector":selector,"tolerations":cfg["tolerations"],"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,"hostNetwork":false,"hostPID":false,"hostIPC":false,"volumes":volumes,"containers":containers,"initContainers":[helpers,init],"resources":{"requests":requests,"limits":capacity}});
+	if delegated_auth {
+		spec["shareProcessNamespace"] = json!(false);
+	}
+	if let Some(secrets) = cfg
+		.get("image_pull_secrets")
+		.and_then(Value::as_array)
+		.filter(|s| !s.is_empty())
+	{
+		spec["imagePullSecrets"] = json!(secrets);
+	} else if let Some(secret) = cfg
+		.get("image_pull_secret")
+		.and_then(Value::as_str)
+		.filter(|s| !s.is_empty())
+	{
+		spec["imagePullSecrets"] = json!([{"name": secret}]);
+	}
 	Ok(
 		json!({"claim_name":claim_name,"claim_labels":claim_labels,"uses_csi":uses_csi,"pod":{"metadata":metadata,"spec":spec}}),
 	)
@@ -2674,6 +3271,55 @@ mod tests {
 			&json!({"pod_uid":"old","guard":{"pod_uid":"old"}}),
 			&record
 		));
+	}
+
+	#[test]
+	fn single_architecture_custom_image_sets_node_selector_and_deployment_pull_secret() {
+		let cfg = json!({
+			"pod_image": "registry.internal/pod-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			"image_pull_secret": "deployment-registry-pull",
+			"tolerations": [],
+			"runtime": "gvisor",
+			"gvisor_runtime_class": "aidash-gvisor",
+		});
+		let sandbox = crate::runtime::configured(&cfg).unwrap();
+		let make_req = |img: &str, archs: Value| {
+			json!({
+				"image": img,
+				"architectures": archs,
+				"tenant_id": "00000000-0000-0000-0000-000000000001",
+				"cpu_millis": 1000,
+				"memory_bytes": 1073741824u64,
+				"capacity_bytes": 2147483648u64,
+				"docker_enabled": false,
+				"placement": {
+					"pod_id": "00000000-0000-0000-0000-000000000010",
+					"pod_generation": 1,
+					"layer_id": "00000000-0000-0000-0000-000000000020",
+					"scratch_space_id": "00000000-0000-0000-0000-000000000030"
+				}
+			})
+		};
+		let custom_arm = make_req(
+			"registry.internal/tenants/t1/img1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			json!(["arm64"]),
+		);
+		let built_arm = manifest(&cfg, &custom_arm, "imageVolume", sandbox.as_ref()).unwrap();
+		assert_eq!(
+			built_arm["pod"]["spec"]["nodeSelector"]["kubernetes.io/arch"],
+			json!("arm64")
+		);
+		assert_eq!(
+			built_arm["pod"]["spec"]["imagePullSecrets"],
+			json!([{"name": "deployment-registry-pull"}])
+		);
+
+		let multi_arch = make_req(
+			"registry.internal/tenants/t1/img2@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			json!(["amd64", "arm64"]),
+		);
+		let built_multi = manifest(&cfg, &multi_arch, "imageVolume", sandbox.as_ref()).unwrap();
+		assert!(built_multi["pod"]["spec"]["nodeSelector"]["kubernetes.io/arch"].is_null());
 	}
 
 	#[tokio::test]

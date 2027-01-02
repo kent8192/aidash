@@ -33,11 +33,6 @@ PREVIEW_TLS_SECRET = "aidash-preview-tls"
 EDGE_TLS_SECRET = "aidash-edge-tls"
 PREVIEW_HOST = re.compile(r"[a-f0-9]{32}\.preview\.aidash\.run")
 PROTECTED_APPLICATION = "aidash"
-# Demo data: the structure ships in the image; the people come from a Secret
-# mounted only into the migration Job (ADR 0080).
-DEMO_STRUCTURE = "/app/deploy/demo-data/structure.json"
-DEMO_PEOPLE_DIR = "/run/aidash/demo-data"
-DEMO_SECRET = "app-demo-data"
 # Every standing Kubernetes workload is a stateless Deployment (ADR 0276).
 SERVER = "deployment/app-aidash-server"
 WORKER = "deployment/app-aidash-worker"
@@ -46,7 +41,6 @@ EDGE = "deployment/env-environment-edge"
 NATS = "deployment/env-environment-nats"
 BOOTSTRAP_ISSUER = "app-bootstrap-issuer"
 DRAIN_SECONDS = 300
-MEMORY_SCHEDULES = ("app-aidash-memory-backup", "app-aidash-memory-prune")
 LOAD_BALANCER = "env-environment-edge"
 WRITER_PODS = "app.kubernetes.io/instance=app,app.kubernetes.io/component in (server,worker)"
 MIGRATION = "app.kubernetes.io/instance=app,app.kubernetes.io/component=migration"
@@ -76,7 +70,6 @@ GCIP_KEYS = {
 IDENTITY_TOKENS = ("framework",)
 OWNER_ROLE = "aidash_owner"
 SERVER_ROLE = "aidash_server"
-MEMORY_ROLE = "aidash_memory_recovery"
 DATABASE = "aidash_a"
 
 
@@ -355,7 +348,7 @@ def provider_settings(descriptor, external):
     if broker is not None and (
         store is None
         or not isinstance(broker, dict)
-        or set(broker) != {"endpoint", "issuer", "audience", "kid"}
+        or set(broker) != {"endpoint", "issuer", "audience", "kid", "service_account"}
         or any(not isinstance(value, str) or not value for value in broker.values())
         or broker["audience"] != store["environment_id"]
     ):
@@ -364,7 +357,7 @@ def provider_settings(descriptor, external):
     if tenant_secret_broker is not None and (
         store is None
         or not isinstance(tenant_secret_broker, dict)
-        or set(tenant_secret_broker) != {"endpoint", "issuer", "audience", "kid"}
+        or set(tenant_secret_broker) != {"endpoint", "issuer", "audience", "kid", "service_account"}
         or any(not isinstance(value, str) or not value for value in tenant_secret_broker.values())
         or tenant_secret_broker["audience"] != f"{store['environment_id']}-tsec"
     ):
@@ -515,8 +508,6 @@ def materialize(cluster, identity, project, output, runtime):
                   # The gateways get this one and never the framework key.
                   AIDASH_APP_API_TOKEN_KEY=hashlib.sha256(
                       f"aidash-app-api-tokens:{tokens['framework']}".encode()).hexdigest())
-    if identity != PRODUCTION:
-        values["AIDASH_DEMO_DATA_ENABLED"] = "true"
     if common:
         values.update(AIDASH_OIDC_ISSUER=dashboard["oidc"]["issuer"], AIDASH_OIDC_PUBLIC_ORIGIN=dashboard["oidc"]["public_origin"])
     elif gcip is None:
@@ -577,17 +568,6 @@ def app_values(cluster, identity, output, release, sha, settings):
     capabilities_bucket = storage.get("capabilities_bucket") or f"aidash-{identity}-capabilities"
     memory_ledger_bucket = storage.get("memory_recovery_bucket") or f"aidash-{identity}-memory-ledger"
 
-    protection = output.get("memory_recovery", {"required": False})
-    if identity == PRODUCTION and not protection.get("required"):
-        raise Refused("Production requires independent Home ledger protection infrastructure")
-    recovery = {"required": bool(protection.get("required"))}
-    if recovery["required"]:
-        if not all(protection.get(key) for key in ("history_bucket", "archive_bucket", "backup_service_account", "prune_service_account")):
-            raise Refused("Home ledger protection infrastructure is incomplete")
-        recovery.update(historyBucket=protection["history_bucket"], archiveBucket=protection["archive_bucket"],
-                        backupServiceAccount={"annotations": {"iam.gke.io/gcp-service-account": protection["backup_service_account"]}},
-                        pruneServiceAccount={"annotations": {"iam.gke.io/gcp-service-account": protection["prune_service_account"]}})
-
     cloudsql = output.get("cloudsql") or {}
     database_values = {}
     workload_certs = {"environmentRelease": "env", "kmsVersion": output["workload_root"]["kms_version"]}
@@ -613,6 +593,36 @@ def app_values(cluster, identity, output, release, sha, settings):
             "iam.gke.io/gcp-service-account": output["preview_service_account"]
         }
 
+    execution_settings = settings.get("execution") or {}
+    pods = {"storageClassName": "standard-rwo"}
+    if "idleSeconds" in (execution_settings.get("pods") or {}):
+        pods["idleSeconds"] = execution_settings["pods"]["idleSeconds"]
+    execution = {
+        "sandboxNamespace": sandbox,
+        "trustedNamespace": trusted,
+        "installerNamespace": installer,
+        "createNamespaces": True,
+        "sandboxImage": image(release, "sandbox"),
+        "runtimeClass": {"create": True, "name": "aidash-gvisor-" + identity},
+        "installer": {"enabled": True, "image": control},
+        "guard": {"enabled": True, "image": control},
+        # GKE's own CSI class. Task Layers must not share a Node's 50 GB boot disk (ADR 0278).
+        "pods": pods,
+        "runner": {
+            "enabled": True,
+            "replicas": 2 if identity == PRODUCTION else 1,
+            "image": control,
+            "serviceAccount": {"annotations": runner_annotations},
+        },
+        "egress": egress(identity, settings["provider"], output),
+    }
+    if "runtime" in execution_settings:
+        execution["runtime"] = execution_settings["runtime"]
+    if "accelerators" in execution_settings:
+        execution["accelerators"] = execution_settings["accelerators"]
+    if "checkpoints" in execution_settings:
+        execution["checkpoints"] = dict(execution_settings["checkpoints"])
+
     values = {
         "image": {"repository": repository, "digest": digest},
         "deployment": {"id": "aidash://" + output["runtime_secret"], "endpoint": "https://" + output["hostname"],
@@ -622,7 +632,6 @@ def app_values(cluster, identity, output, release, sha, settings):
         "memoryRecovery": {
             "backend": "gcs",
             "bucket": memory_ledger_bucket,
-            "protection": recovery,
         },
         "capabilities": {"storage": {"type": "gcs", "bucket": capabilities_bucket}},
         "frontend": {"enabled": False},
@@ -637,25 +646,7 @@ def app_values(cluster, identity, output, release, sha, settings):
         "server": role(output["server_service_account"]),
         "worker": role(output["worker_service_account"]),
         "environment": {"nodeSelector": selector, "tolerations": tolerations},
-        "execution": {
-            "sandboxNamespace": sandbox,
-            "trustedNamespace": trusted,
-            "installerNamespace": installer,
-            "createNamespaces": True,
-            "sandboxImage": image(release, "sandbox"),
-            "runtimeClass": {"create": True, "name": "aidash-gvisor-" + identity},
-            "installer": {"enabled": True, "image": control},
-            "guard": {"enabled": True, "image": control},
-            # GKE's own CSI class. Task Layers must not share a Node's 50 GB boot disk (ADR 0278).
-            "pods": {"storageClassName": "standard-rwo"},
-            "runner": {
-                "enabled": True,
-                "replicas": 2 if identity == PRODUCTION else 1,
-                "image": control,
-                "serviceAccount": {"annotations": runner_annotations},
-            },
-            "egress": egress(identity, settings["provider"], output),
-        },
+        "execution": execution,
     }
     if database_values:
         values["database"] = database_values
@@ -780,14 +771,6 @@ def quiesce(cluster, identity):
     return True
 
 
-def memory_schedules(cluster, identity, suspended):
-    """Keep optional maintenance schedules behind database initialization and stop."""
-    namespace = namespace_of(identity)
-    for name in MEMORY_SCHEDULES:
-        if cluster.get("cronjob", name, namespace) is not None:
-            cluster.patch("cronjob", name, {"spec": {"suspend": suspended}}, namespace)
-
-
 def delete_bootstrap_issuer(cluster, identity):
     namespace = namespace_of(identity)
     if cluster.get("job", BOOTSTRAP_ISSUER, namespace) is not None:
@@ -807,7 +790,7 @@ def start_bootstrap_issuer(cluster, identity):
     spec.pop("affinity", None)
     spec.pop("initContainers", None)
     container = next(item for item in spec["containers"] if item["name"] == "aidash")
-    container["args"] = ["serve", "--issuer-only"]
+    container["args"] = ["issuer-only"]
     for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
         container.pop(probe, None)
     container["readinessProbe"] = {"httpGet": {"path": "/ready", "port": 8081}, "periodSeconds": 5}
@@ -818,7 +801,7 @@ def start_bootstrap_issuer(cluster, identity):
                              "template": {"metadata": {"labels": labels}, "spec": spec}}})
 
 
-def deploy(cluster, identity, output, release, sha, settings, demo_people=None, fork=False):
+def deploy(cluster, identity, output, release, sha, settings):
     """Install both releases with writers and edge stopped, start NATS and Runner, then migrate."""
     namespace = namespace_of(identity)
     cluster.upgrade(namespace, "app", APP_CHART, app_values(cluster, identity, output, release, sha, settings))
@@ -832,17 +815,14 @@ def deploy(cluster, identity, output, release, sha, settings, demo_people=None, 
     stop_egress(cluster, namespace)
     # Apply migrations (including execution/0347_runner_journal_schema) before
     # scaling and waiting on the database-backed Runner deployment.
-    migrate(cluster, identity, sha, demo_people, fork, output=output)
+    migrate(cluster, identity, sha, output=output)
     cluster.scale(namespace, RUNNER, runner_replicas)
     cluster.rollout(namespace, RUNNER)
-    memory_schedules(cluster, identity, False)
 
 
-def migrate(cluster, identity, sha, demo_people=None, fork=False, output=None):
+def migrate(cluster, identity, sha, output=None):
     """One-shot stateless Job copied from the server template using the migration identity."""
     namespace = namespace_of(identity)
-    demo = identity != PRODUCTION
-    people = demo_people if demo and not fork else None
     template = deepcopy(cluster.get("deployment", "app-aidash-server", namespace)["spec"]["template"])
     spec = template["spec"]
     spec["serviceAccountName"] = "app-aidash-migration"
@@ -876,9 +856,6 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False, output=None):
             "egress",
             "preview",
             "runner",
-            "memory_recovery",
-            "memoryRecovery",
-            "memoryRecoveryPrune",
         )
         role_maps = " ".join(
             f"--iam-role-map {role_key}={iam_user}"
@@ -890,20 +867,10 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False, output=None):
         # `aidash_*` roles, default privileges, and extensions before `migrate`.
         container["args"] = [
             f"aidash setup-roles --superuser-url \"$DATABASE_URL\" {role_maps} "
-            "&& aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"
+            "&& aidash migrate"
         ]
     else:
-        container["args"] = [
-            "aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"
-        ]
-    if demo:
-        container["args"][0] += f" && aidash demo-data --from {DEMO_STRUCTURE}"
-        if people is not None:
-            container["args"][0] += f" --people {DEMO_PEOPLE_DIR}/people.json"
-            spec.setdefault("volumes", []).append({"name": "demo-data", "secret": {"secretName": DEMO_SECRET}})
-            container.setdefault("volumeMounts", []).append(
-                {"name": "demo-data", "mountPath": DEMO_PEOPLE_DIR, "readOnly": True},
-            )
+        container["args"] = ["aidash migrate"]
     spec["restartPolicy"] = "Never"
     labels = {
         "app.kubernetes.io/instance": "app",
@@ -919,34 +886,21 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False, output=None):
         960,
     )
     name = f"migrate-{sha[:12]}-{secrets.token_hex(3)}"
-    if demo:
-        drop_demo_people(cluster, namespace)
-        if people is not None:
-            cluster.apply(secret(namespace, DEMO_SECRET, {"people.json": people}, environment=False))
-    try:
-        cluster.create({
-            "apiVersion": "batch/v1", "kind": "Job",
-            "metadata": {"name": name, "namespace": namespace, "labels": labels},
-            "spec": {
-                "backoffLimit": 0,
-                "activeDeadlineSeconds": 900,
-                "ttlSecondsAfterFinished": 3600,
-                "template": {
-                    "metadata": {"labels": labels},
-                    "spec": spec,
-                },
+    cluster.create({
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": name, "namespace": namespace, "labels": labels},
+        "spec": {
+            "backoffLimit": 0,
+            "activeDeadlineSeconds": 900,
+            "ttlSecondsAfterFinished": 3600,
+            "template": {
+                "metadata": {"labels": labels},
+                "spec": spec,
             },
-        })
-        if not wait_job(cluster, namespace, name, 900):
-            raise RuntimeError("Migration Job failed; the database was not replaced")
-    finally:
-        if demo:
-            drop_demo_people(cluster, namespace)
-
-
-def drop_demo_people(cluster, namespace):
-    if cluster.get("secret", DEMO_SECRET, namespace) is not None:
-        cluster.delete("secret", DEMO_SECRET, namespace)
+        },
+    })
+    if not wait_job(cluster, namespace, name, 900):
+        raise RuntimeError("Migration Job failed; the database was not replaced")
 
 
 # A table owned by another role predates the owner and server roles: the
@@ -983,7 +937,6 @@ def reload(cluster, identity, output, settings):
     cluster.scale(namespace, RUNNER, runner_replicas)
     cluster.rollout(namespace, RUNNER)
     start_writers(cluster, identity)
-    memory_schedules(cluster, identity, False)
 
 
 def health(cluster, identity):
@@ -1022,7 +975,6 @@ def stop(cluster, identity):
     if cluster.get("namespace", namespace) is None:
         return
     delete_bootstrap_issuer(cluster, identity)
-    memory_schedules(cluster, identity, True)
     stop_egress(cluster, namespace)
     for workload in (SERVER, WORKER, RUNNER, EDGE, NATS):
         if exists(cluster, namespace, workload):
@@ -1038,35 +990,3 @@ def destroy(cluster, identity):
         cluster.uninstall(names[0], release)
     for namespace in names:
         cluster.delete("namespace", namespace)
-
-
-def memory_role_sql(database=DATABASE):
-    """Read-only maintenance login, with column grants solely for FOR SHARE."""
-    return f"""
-DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{MEMORY_ROLE}')
- THEN CREATE ROLE {MEMORY_ROLE}; END IF; END $$;
-ALTER ROLE {MEMORY_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD NULL;
-GRANT CONNECT ON DATABASE {database} TO {MEMORY_ROLE};
-GRANT USAGE ON SCHEMA public TO {MEMORY_ROLE};
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO {MEMORY_ROLE};
-CREATE OR REPLACE FUNCTION public.aidash_memory_job_read_only() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
- IF current_user = '{MEMORY_ROLE}' THEN RAISE EXCEPTION 'memory recovery Jobs are read only' USING ERRCODE = '25006'; END IF;
- IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
- RETURN NEW;
-END $$;
-DO $$ DECLARE item record; BEGIN
- FOR item IN
-  SELECT c.relname, a.attname FROM pg_class c
-  JOIN pg_namespace n ON n.oid = c.relnamespace
-  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = (
-    SELECT min(first.attnum) FROM pg_attribute first WHERE first.attrelid = c.oid AND first.attnum > 0 AND NOT first.attisdropped)
-  WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
-   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
- LOOP
-  EXECUTE format('GRANT UPDATE (%I) ON TABLE public.%I TO {MEMORY_ROLE}', item.attname, item.relname);
-  EXECUTE format('DROP TRIGGER IF EXISTS aidash_memory_job_read_only ON public.%I', item.relname);
-  EXECUTE format('CREATE TRIGGER aidash_memory_job_read_only BEFORE INSERT OR UPDATE OR DELETE ON public.%I FOR EACH ROW EXECUTE FUNCTION public.aidash_memory_job_read_only()', item.relname);
- END LOOP;
-END $$;
-"""

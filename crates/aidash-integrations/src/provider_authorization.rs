@@ -51,6 +51,7 @@ impl Exchange for OpenRouterAuthorization {
 		code: &str,
 		verifier: &SecretString,
 	) -> Result<SecretString> {
+		provider.require_credential()?;
 		if code.is_empty() || code.len() > 1024 {
 			return Err(rejected());
 		}

@@ -39,25 +39,25 @@ fn observations_and_events_stay_within_the_configured_release() {
 	// Arrange
 	let inventory = DeploymentInventory {
 		pods: vec![
-			pod("tenant-a", "release-a", "own"),
-			pod("tenant-a", "release-b", "other-release"),
-			pod("tenant-b", "release-a", "other-namespace"),
+			pod("namespace-a", "release-a", "own"),
+			pod("namespace-a", "release-b", "other-release"),
+			pod("namespace-b", "release-a", "other-namespace"),
 		],
 		events: vec![
-			event("tenant-a", Some("own")),
-			event("tenant-a", Some("other-release")),
-			event("tenant-b", Some("own")),
-			event("tenant-a", None),
+			event("namespace-a", Some("own")),
+			event("namespace-a", Some("other-release")),
+			event("namespace-b", Some("own")),
+			event("namespace-a", None),
 		],
 		..Default::default()
 	};
 	// Act
-	let status = DeploymentStatus::snapshot("tenant-a", "release-a", inventory);
+	let status = DeploymentStatus::snapshot("namespace-a", "release-a", inventory);
 	// Assert
 	assert_eq!(status.pods.len(), 1);
 	assert_eq!(status.pods[0].name, "own");
 	assert_eq!(status.events.len(), 1);
-	assert_eq!(status.namespace.as_deref(), Some("tenant-a"));
+	assert_eq!(status.namespace.as_deref(), Some("namespace-a"));
 	assert_eq!(status.release.as_deref(), Some("release-a"));
 }
 

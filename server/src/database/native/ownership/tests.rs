@@ -1,7 +1,9 @@
 use super::*;
-use crate::apps::execution::test_database::{DatabaseFixture, database};
-use crate::database::fixture::PoolFixture as _;
-use crate::database::native;
+use crate::database::{
+	fixture::PoolFixture as _,
+	native,
+	test_database::{DatabaseFixture, database},
+};
 use rstest::rstest;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -40,7 +42,7 @@ async fn a_transaction_beside_a_held_one_refuses_its_locks(#[future] database: D
 			.await
 			.unwrap();
 	}
-	let scope = TenancyScope::NoTenant;
+	let scope = DatabaseScope::Global;
 	let mut held = pool.begin(&scope).await.unwrap();
 	native::query("SELECT id FROM beside_probe WHERE id = $1 FOR UPDATE")
 		.bind(row)

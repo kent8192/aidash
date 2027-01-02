@@ -1,4 +1,5 @@
-//! Tenant-owned Provider Credential metadata and the closed Provider Catalog.
+//! Provider Credentials of a Tenant and the closed Provider Catalog.
+use crate::ids::TenantId;
 use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -8,9 +9,9 @@ use uuid::Uuid;
 /// never falls back from one kind to the other (ADR 0007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grant {
-	/// A Tenant's Provider Credential, chosen by its Provider Credential Binding.
+	/// The Tenant's Provider Credential, chosen by its Provider Credential Binding.
 	ProviderCredential,
-	/// The Plan Connection of the subject at the root of the Run's delegation chain.
+	/// The ChatGPT plan of the person whose Personal Tenant the Run belongs to.
 	PlanConnection,
 }
 
@@ -20,42 +21,66 @@ pub enum Grant {
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
 	Openrouter,
-	/// OpenAI's Responses API billed to a subject's ChatGPT plan (#159).
+	/// OpenAI's Responses API billed to a person's ChatGPT plan (#159).
 	Chatgpt,
+	/// Anthropic's Messages API, billed to the API key of the Tenant.
+	Anthropic,
+	/// Google's Gemini API, billed to the API key of the Tenant.
+	Google,
+	/// OpenAI's Responses API, billed to the API key of the Tenant.
+	Openai,
 }
 impl Provider {
+	/// The model makers whose own API a pasted key calls, in the order in which Aidash prefers
+	/// them.
+	pub const DIRECT: [Self; 3] = [Self::Anthropic, Self::Google, Self::Openai];
+
+	/// Whether calls go to the maker of the model, with a key that a person pasted.
+	pub fn is_direct(self) -> bool {
+		Self::DIRECT.contains(&self)
+	}
 	pub fn id(self) -> &'static str {
 		match self {
 			Self::Openrouter => "openrouter",
 			Self::Chatgpt => "chatgpt",
+			Self::Anthropic => "anthropic",
+			Self::Google => "google",
+			Self::Openai => "openai",
 		}
 	}
 	pub fn base_url(self) -> &'static str {
 		match self {
 			Self::Openrouter => "https://openrouter.ai/api/v1",
-			Self::Chatgpt => "https://api.openai.com/v1",
+			Self::Chatgpt | Self::Openai => "https://api.openai.com/v1",
+			Self::Anthropic => "https://api.anthropic.com/v1",
+			Self::Google => "https://generativelanguage.googleapis.com/v1beta",
 		}
 	}
 	pub fn grant(self) -> Grant {
 		match self {
-			Self::Openrouter => Grant::ProviderCredential,
 			Self::Chatgpt => Grant::PlanConnection,
+			Self::Openrouter | Self::Anthropic | Self::Google | Self::Openai => {
+				Grant::ProviderCredential
+			}
 		}
 	}
 	/// The provider-hosted consent page: Provider Authorization (OAuth PKCE)
-	/// for Provider Credentials, Sign in with ChatGPT for Plan Connections.
-	pub fn authorization_url(self) -> &'static str {
+	/// for Provider Credentials, Sign in with ChatGPT for Plan Connections. A
+	/// direct provider has none: only a person can bring its key.
+	pub fn authorization_url(self) -> Option<&'static str> {
 		match self {
-			Self::Openrouter => "https://openrouter.ai/auth",
-			Self::Chatgpt => "https://auth.openai.com/api/accounts/authorize",
+			Self::Openrouter => Some("https://openrouter.ai/auth"),
+			Self::Chatgpt => Some("https://auth.openai.com/api/accounts/authorize"),
+			Self::Anthropic | Self::Google | Self::Openai => None,
 		}
 	}
 	/// The owner-only key-settings page for one issued key, addressed by
-	/// [`ProviderCredential::key_digest`]. Plan Connections hold no key.
+	/// [`ProviderCredential::key_digest`]. Plan Connections hold no key, and
+	/// direct providers have no page that a digest addresses.
 	pub fn key_settings_url(self, key_digest: &str) -> Option<String> {
 		match self {
 			Self::Openrouter => Some(format!("https://openrouter.ai/keys/{key_digest}")),
-			Self::Chatgpt => None,
+			Self::Chatgpt | Self::Anthropic | Self::Google | Self::Openai => None,
 		}
 	}
 	/// Any Provider Catalog entry.
@@ -63,8 +88,18 @@ impl Provider {
 		match value {
 			"openrouter" => Ok(Self::Openrouter),
 			"chatgpt" => Ok(Self::Chatgpt),
+			"anthropic" => Ok(Self::Anthropic),
+			"google" => Ok(Self::Google),
+			"openai" => Ok(Self::Openai),
 			_ => Err(Error::Invalid("unknown Provider Catalog entry".into())),
 		}
+	}
+	/// The Provider Catalog entry that `value` names, if its credential comes from the consent
+	/// page of the provider.
+	pub fn authorized(value: &str) -> Option<Self> {
+		Self::parse(value)
+			.ok()
+			.filter(|provider| provider.authorization_url().is_some())
 	}
 	/// A Provider Catalog entry served by Provider Credentials.
 	pub fn credential(value: &str) -> Result<Self> {
@@ -129,7 +164,7 @@ impl KeyOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderCredential {
 	pub id: Uuid,
-	pub tenant: String,
+	pub tenant_id: TenantId,
 	pub provider: Provider,
 	pub base_url: String,
 	/// Secret references are adapter metadata, never included in API projections.
@@ -171,7 +206,7 @@ impl ProviderCredential {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(rename = "ProviderCredentialBinding")]
 pub struct Binding {
-	pub tenant: String,
+	pub tenant_id: TenantId,
 	pub provider: Provider,
 	pub provider_credential_id: Option<Uuid>,
 	pub revision: i64,

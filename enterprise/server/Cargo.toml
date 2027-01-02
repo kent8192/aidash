@@ -27,61 +27,50 @@ path = "src/bin/manage.rs"
 
 [dependencies]
 aidash-application.workspace = true
+aidash-capability.workspace = true
 aidash-domain.workspace = true
 aidash-gcp = { workspace = true, features = ["cloud"] }
+aidash-integrations = { workspace = true, features = ["cloud-adapters"] }
 aidash-server.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
-# The ORM and route macros register through these.
+# The ORM model macros register through these.
 ctor = "0.6"
 linkme = "0.3"
+hmac = "0.12"
 http = "1"
-indexmap = "2"
 reinhardt.workspace = true
 reqwest = { version = "0.13", default-features = false, features = [
   "form",
   "json",
   "rustls",
 ] }
-schemars.workspace = true
+secrecy = "0.10"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tokio.workspace = true
-tracing = "0.1"
+toml = "1.1"
 url = "2"
 uuid.workspace = true
 
 [dev-dependencies]
 aidash-test-infra.workspace = true
-aidash-server-test-support.workspace = true
 aidash-broker = { workspace = true, features = ["test-support"] }
-# The Community server's test support needs the test-only ports (ADR 0006).
+# Broker tests use fake providers and the in-memory Workspace repository.
 aidash-application = { workspace = true, features = ["test-support"] }
-aidash-capability.workspace = true
 aidash-integrations = { workspace = true, features = ["test-support"] }
-# The shared NATS fixture connects over TLS to read the reported server user.
-async-nats = "0.46"
 axum = "0.8"
-base64 = "0.22"
-bytes = "1"
-futures-util.workspace = true
 jsonwebtoken = { version = "11.1", default-features = false, features = [
   "aws_lc_rs",
   "use_pem",
 ] }
-rcgen = { version = "0.14", features = ["x509-parser"] }
 regex = "1.12"
-secrecy = "0.10"
 reinhardt = { workspace = true, features = ["test", "testcontainers"] }
 rstest.workspace = true
 sqlx = { version = "0.8.6", default-features = false, features = [
   "runtime-tokio",
   "postgres",
 ] }
-sha2 = "0.10"
 tempfile = "3"
-tokio = { workspace = true, features = ["test-util"] }
-tokio-rustls = { version = "0.26", features = ["ring"] }
-toml = "1.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 zeroize = "1"

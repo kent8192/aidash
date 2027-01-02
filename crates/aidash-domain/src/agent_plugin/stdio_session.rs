@@ -1,6 +1,6 @@
 //! How a stdio MCP server of an Agent Plugin starts in the Execution Pod of its Run's Scratch
-//! Space, and which `${PLUGIN_DATA}` content may replace the saved version (ADR 0073 and its
-//! 2026-11-14 amendment). Pure: the application writes the files and talks to the Pod.
+//! Space, and which `${PLUGIN_DATA}` content can be saved (ADR 0073). Pure: the application writes
+//! the files and talks to the Pod.
 use super::{Command, Cwd, Executable, PluginFile, PluginName, StdioServer, expand};
 use crate::registry::EntityRef;
 use std::collections::BTreeMap;
@@ -39,8 +39,8 @@ pub fn mcp_stdio_operation() -> EntityRef {
 	}
 }
 
-/// The `mcp_stdio` group's bundle, whose Catalog Approval lets stdio servers run. It is read at
-/// every session start and every call.
+/// The `mcp_stdio` group's bundle in the Registry. It is read at every session start and every
+/// call.
 pub fn mcp_stdio_bundle() -> EntityRef {
 	EntityRef {
 		id: "aidash.bundle.mcp_stdio".into(),
@@ -62,8 +62,7 @@ pub struct Launch {
 	pub executable: Option<String>,
 }
 
-/// The tree of a plugin copy in one Run, relative to the Scratch Space root. Runs share the
-/// Execution Pod, so each has its own copy: preparing one never removes another's.
+/// The tree of a plugin copy in one Run, relative to the Scratch Space root.
 pub fn plugin_root(digest: &str, run: Uuid) -> String {
 	let name: String = digest
 		.chars()
@@ -81,14 +80,6 @@ pub fn run_plugins(run: Uuid) -> String {
 /// of the plugin in the Run shares it.
 pub fn plugin_data(run: Uuid, plugin: &PluginName) -> String {
 	format!("{DATA_DIR}/{run}/{}", plugin.as_str())
-}
-
-/// The Space Base directory holding this Agent's validated plugin snapshots.
-pub fn saved_data_directory(agent: &str) -> String {
-	format!(
-		".aidash/saved-plugin-data/{}",
-		Uuid::new_v5(&Uuid::NAMESPACE_OID, agent.as_bytes())
-	)
 }
 
 /// A path relative to the Scratch Space root, as processes in the Pod see it.

@@ -1,7 +1,7 @@
 //! All NATS users authenticate with the current Workload Certificate.
 use crate::{Error, Result};
 use async_nats::{Client, ConnectOptions};
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use x509_parser::prelude::*;
 
 use crate::workload_certificate::directory as material;
@@ -141,24 +141,6 @@ pub async fn connect_with(
 
 pub fn connection_lifetime() -> Duration {
 	Duration::from_secs(40 * 60 + (uuid::Uuid::new_v4().as_u128() % 901) as u64)
-}
-
-/// Stop the maintenance task when the last owner of its transport goes away.
-#[derive(Clone)]
-pub(super) struct Lifetime(#[allow(dead_code)] Arc<Timer>);
-struct Timer(tokio::task::JoinHandle<()>);
-impl Drop for Timer {
-	fn drop(&mut self) {
-		self.0.abort();
-	}
-}
-impl Lifetime {
-	pub(super) fn retire(client: Client) -> Self {
-		Self(Arc::new(Timer(tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_secs(3600)).await;
-			let _ = client.drain().await;
-		}))))
-	}
 }
 
 #[cfg(test)]

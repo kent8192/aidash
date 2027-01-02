@@ -14,8 +14,13 @@ fn manifest() -> serde_json::Value {
 		}),
 		capabilities: [
 			"manifest",
+			"packages",
+			"scratch-archive",
+			"scratch-fingerprint",
+			"scratch-restore",
 			"prepare",
 			"bootstrap",
+			"acp-control",
 			"guest-exec",
 			"guest_exec",
 			"rlimit_nproc_lock",
@@ -29,6 +34,8 @@ fn manifest() -> serde_json::Value {
 			"network-canary",
 			"network_canary",
 			"probe",
+			"rebind-task",
+			"terminate-all",
 			"sandbox_v2",
 			"stop",
 			"stop-command",
@@ -52,10 +59,14 @@ use std::{
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 mod changes;
+mod delegated;
 mod files;
 mod mcp;
 mod network;
 mod operations;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod package_env;
+mod scratch;
 mod supervise;
 
 fn pod(expected: &str) -> Result<()> {
@@ -77,6 +88,8 @@ mod checkpoint;
 mod filter;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(test, target_os = "linux"))]
+mod suspension;
 
 fn check(code: i32) -> io::Result<()> {
 	if code < 0 {
@@ -199,6 +212,12 @@ fn prepare(args: &[&str]) -> Result<()> {
 		0o755,
 		File::open(env::current_exe()?)?,
 	)?;
+	// OCI image volumes may be noexec. Publish the static supervisor through
+	// the same read-only executable mount as this helper.
+	let acp = Path::new("/opt/aidash-acp/usr/local/bin/aidash-acp");
+	if acp.try_exists()? {
+		atomic(&h.join("aidash-acp"), 0o755, regular(acp)?)?;
+	}
 	atomic(
 		&h.join("manifest.json"),
 		0o644,
@@ -228,6 +247,8 @@ fn prepare(args: &[&str]) -> Result<()> {
 	for name in ["scratch", "image-root"] {
 		mkdir(&v.join(name))?
 	}
+	delegated::ensure_delegated_dir(&v.join("acp-stage"))?;
+	delegated::ensure_delegated_dir(&v.join("acp-stage").join("manifests"))?;
 	if let Err(e) = reserve(&v.join(".space-reserve"))
 		&& !matches!(
 			e.raw_os_error(),
@@ -256,14 +277,24 @@ fn run(args: &[&str]) -> Result<()> {
 		["supervise", a @ ..] => supervise::run(a),
 		[
 			"command-result" | "result" | "results" | "output" | "log" | "running" | "claim"
-			| "forget" | "stop" | "stop-command" | "foldscope" | "room" | "python-check",
+			| "forget" | "stop" | "stop-command" | "room" | "python-check" | "delegated-ready"
+			| "finish-delegated",
 			..,
 		] => operations::run(args),
 		["prepare", rest @ ..] => prepare(rest),
 		["checkpoint", rest @ ..] => checkpoint::run(rest),
+		[
+			"scratch-fingerprint" | "scratch-archive" | "scratch-restore",
+			..,
+		] => scratch::run(args),
+		["packages", root] => scratch::packages(Path::new(root)),
 		["changes", offset, size] | ["system-changes", "read", offset, size] => {
 			changes::read_chunk(Path::new("/scratch-system"), offset.parse()?, size.parse()?)
 		}
+		#[cfg(target_os = "linux")]
+		["terminate-all"] => linux::terminate_all(),
+		#[cfg(target_os = "linux")]
+		["rebind-task", old, new] => linux::rebind(old, new),
 		#[cfg(target_os = "linux")]
 		_ => linux::run(args),
 		#[cfg(not(target_os = "linux"))]
@@ -301,7 +332,7 @@ fn main() -> std::process::ExitCode {
 fn reports_core() {
 	cli::check_commands(
 		"aidash-pod-helper",
-		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","isolated_tests_v1","manifest","mcp_session","network-canary","network_canary","prepare","probe","rlimit_nproc_lock","sandbox_v2","stop","stop-command","supervise","system_changes","task_layer_v2"],"protocol_version":"2.1.0"}"#,
+		r#"{"capabilities":["acp-control","bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","isolated_tests_v1","manifest","mcp_session","network-canary","network_canary","packages","prepare","probe","rebind-task","rlimit_nproc_lock","sandbox_v2","scratch-archive","scratch-fingerprint","scratch-restore","stop","stop-command","supervise","system_changes","task_layer_v2","terminate-all"],"protocol_version":"2.1.0"}"#,
 		true,
 	)
 }

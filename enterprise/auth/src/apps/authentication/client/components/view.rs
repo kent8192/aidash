@@ -182,17 +182,17 @@ fn sign_in(app: Rc<App>, state: State, context: LoginContext) -> Page {
 }
 
 fn sign_in_form(app: Rc<App>, state: State, context: LoginContext) -> Page {
-	let tenant_options = context
-		.tenant_ids
+	let pool_options = context
+		.pool_ids
 		.iter()
-		.map(|tenant| {
-			let tenant = tenant.clone();
-			let selected = tenant == context.selected_tenant_id;
+		.map(|pool| {
+			let pool = pool.clone();
+			let selected = pool == context.selected_pool_id;
 			page!({
 				option {
-					value: tenant.clone(),
+					value: pool.clone(),
 					selected: selected,
-					{ tenant }
+					{ pool }
 				}
 			})
 		})
@@ -223,7 +223,7 @@ fn sign_in_form(app: Rc<App>, state: State, context: LoginContext) -> Page {
 	let fields = app.credentials.fields.clone();
 	let validate = app.credentials.validate.clone();
 	page!({
-		if context.tenant_ids.len() > 1 && state.factor.is_none() {
+		if context.pool_ids.len() > 1 && state.factor.is_none() {
 			div {
 				class: "field",
 				label {
@@ -234,11 +234,11 @@ fn sign_in_form(app: Rc<App>, state: State, context: LoginContext) -> Page {
 					id: "signin-directory",
 					disabled: state.busy || !state.ready,
 					@change: move |event| {
-						if let Ok(tenant) = event.value() {
-							app.dispatch(Action::Tenant(tenant));
+						if let Ok(pool) = event.value() {
+							app.dispatch(Action::Pool(pool));
 						}
 					},
-					{ Page::fragment(tenant_options.clone()) }
+					{ Page::fragment(pool_options.clone()) }
 				}
 			}
 		}

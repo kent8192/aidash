@@ -115,30 +115,17 @@ jobs:
         if: steps.release_check.outputs.is_release == 'false'
         run: |
           python3 -m unittest scripts/test_static_checks.py
-          python3 scripts/test_bruno_contracts.py NativeCatalogProjectionTests.test_memory_typed_routes_never_fall_back_to_reviewed_transport_metadata
+          python3 scripts/test_bruno_contracts.py
           python3 -m unittest scripts/test_ci_scope.py scripts/test_ci_success_aggregate.py
       - name: Verify the offline Native cache protocol
         if: steps.release_check.outputs.is_release == 'false'
         run: python3 -m unittest discover -s scripts -p test_native_cache_evaluation.py
-      - name: Check the remote-memory provider fixture
+      - name: Check the offline transaction trial decisions
         if: steps.release_check.outputs.is_release == 'false'
-        run: python3 -m unittest discover -s scripts -p test_memory_provider_fixtures.py
-      - name: Check the transaction trial decisions and Work Queue fixture
-        if: steps.release_check.outputs.is_release == 'false'
-        run: |
-          python3 -m unittest discover -s scripts -p 'test_*transaction_trial*.py'
-          python3 -m unittest discover -s scripts -p test_e2e_work_queue_stop_settle.py
-      - name: Check migrations, crate boundaries, conductor journal rules and file rules without a build or database
+        run: python3 -m unittest discover -s scripts -p 'test_*transaction_trial*.py'
+      - name: Check Workspace isolation, retired subsystems, migrations and crate boundaries
         if: steps.release_check.outputs.is_release == 'false'
         run: python3 scripts/static_checks.py all --jobs 4
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
-        if: steps.scope.outputs.mode == 'full'
-        with:
-          # The version the App Pod image runs.
-          deno-version: 2.9.8
-      - name: Test the shipped apps and run the examples of their Script tools
-        if: steps.scope.outputs.mode == 'full'
-        run: python3 scripts/test_apps.py
   gcp-infrastructure:
     name: GCP infrastructure
     needs: scope
@@ -236,10 +223,10 @@ jobs:
             # Two compilers of the server exceed the runner's memory. The backend checks its library
             # and then its library tests on their own, so each can use every core (ADR 0280).
             targets=(--all-targets)
-            [[ '${{ matrix.workspace }}' == enterprise ]] || targets=("--test page_reading" --lib --all-targets)
+            [[ '${{ matrix.workspace }}' == enterprise ]] || targets=("--test workspace" --lib --all-targets)
             for target in "${targets[@]}"; do
               [[ ${#targets[@]} == 1 || "$target" != --all-targets ]] || export CARGO_BUILD_JOBS=2
-              # shellcheck disable=SC2086 # `--test page_reading` is two arguments.
+              # shellcheck disable=SC2086 # `--test workspace` is two arguments.
               mold -run scripts/measure-server-rustc.py cargo clippy --locked --profile test --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace $target ${{ matrix.features }} -- -D warnings
             done
           else
@@ -278,7 +265,7 @@ jobs:
           key: ${{ github.event_name == 'pull_request' && 'pr' || 'shipping' }}
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
-      - name: Build release aidash and manage binaries once for browser, federation, and Bruno jobs
+      - name: Build release aidash and manage binaries once for browser, acceptance, and Bruno jobs
         run: |
           mold -run scripts/measure-server-rustc.py scripts/build-ci-server-release.sh
           release=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/release")')
@@ -399,24 +386,12 @@ jobs:
               | jq -e '.protocol_version and (.capabilities | length > 0)'
           done
   isolated-runner:
-    name: Isolated Runner integration tests (${{ matrix.shard }}/${{ strategy.job-total }})
+    name: Run Environment scripted acceptance (kind)
     needs: scope
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_isolated_runner == 'true'
     runs-on: ubuntu-latest
-    # The tests take turns on one cluster, which took 107 minutes after an hour of setup and
-    # building. Each shard owns a cluster and runs half of them (ADR 0280).
+    # Keep timeout 300 until three measured runs of the 3-node scripted suite exist (ADR 0295).
     timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      # Only the server library is large here, and everything else that is large waits for
-      # it, so its compiler can use every core (ADR 0280).
-      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -424,66 +399,19 @@ jobs:
           fetch-depth: 2
       - run: scripts/free-ci-runner-disk.sh
       - run: scripts/setup-ci-swap.sh
-      - name: Install native gRPC prerequisite and mold linker
-        run: |
-          scripts/install-ci-protoc.sh
-          scripts/configure-ci-apt.sh
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold
-      - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-        with:
-          shared-key: isolated-runner
-          workspaces: |
-            . -> target
-            runner -> target
-      - name: Verify swap and disk reserve after cache restore
+      - name: Verify swap and disk reserve
         run: scripts/setup-ci-swap.sh --verify
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Prebuild disposable PostgreSQL test image with GHA layer cache
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: deploy/postgres/Dockerfile
-          target: test
-          tags: aidash-orm-test-postgres:17-pgvector-0.8.7
-          load: true
-          cache-from: type=gha,scope=aidash-test-postgres
-          cache-to: type=gha,mode=max,scope=aidash-test-postgres
-      - name: Repeat concurrent file calls during verification
-        if: github.event_name == 'pull_request' && matrix.shard == 1
-        env:
-          RUST_MIN_STACK: "33554432"
-          AIDASH_COMMAND_CLEANUP_TEST_TOKEN: aidash-command-cleanup-fixture
-        run: |
-          # Recheck the cross-database race when its fixture or blob writer changes.
-          if git diff --quiet HEAD^1 HEAD -- crates/aidash-server-test-support/src/fixtures.rs server/src/apps/execution/repositories/capability_objects.rs; then
-            exit 0
-          fi
-          scripts/build-test-postgres.sh
-          export AIDASH_CAPABILITY_PROFILE="$RUNNER_TEMP/attachment-copy-profile.json"
-          jq -n --arg storage "$RUNNER_TEMP/attachment-copy-storage" '{admission:true,storage:$storage}' > "$AIDASH_CAPABILITY_PROFILE"
-          export AIDASH_WORKER_SPOOL_DIR="$RUNNER_TEMP/attachment-copy-spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
-          mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
-          for attempt in {1..20}; do
-            echo "Concurrent attachment copies, pass $attempt"
-            cargo test --locked --test identity execution_authorization::subnode_end_waits_for_a_call_in_progress -- --test-threads=4
-          done
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
-        # core_capabilities runs the shipped Reports app and its Script tools.
-        with:
-          # The version the App Pod image runs.
-          deno-version: 2.9.8
-      - name: Run capability tests against an admitted kind Runner
+      - name: Run ADR 0295 scripted Run Environment acceptance on kind
         if: ${{ !cancelled() }}
         env:
-          AIDASH_TEST_POSTGRES_PREBUILT: "1"
-          AIDASH_RUST_TEST_SHARD: ${{ matrix.shard }}
-          AIDASH_RUST_TEST_SHARD_COUNT: ${{ strategy.job-total }}
-        run: mold -run scripts/measure-server-rustc.py scripts/test-capability-cluster.sh --core-capabilities
-      - name: Print setup and test failures
+          AIDASH_KIND_METADATA_SERVER_ABSENT: "true"
+        run: scripts/test-cluster.sh kubernetes run-environments
+      - name: Print acceptance report and pod logs on failure
         if: failure()
-        run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runner,runtime,recovery}.log || true
+        run: |
+          cat private/run-environment/*/report.json 2>/dev/null || true
+          tail -n 100 private/platform/*/*.log 2>/dev/null || true
   build-test-postgres:
     name: Build shared Rust test database image
     needs: scope
@@ -505,6 +433,8 @@ jobs:
           load: true
           cache-from: type=gha,scope=aidash-test-postgres
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
+      - name: Test how the PostgreSQL image starts in a Pod
+        run: python3 scripts/test_postgres_start.py
       - name: Export the disposable PostgreSQL image
         env:
           AIDASH_TEST_POSTGRES_PREBUILT: "1"
@@ -630,6 +560,9 @@ jobs:
         run: mold -run scripts/measure-server-rustc.py cargo test --locked --no-run --manifest-path enterprise/Cargo.toml --workspace
       # Enterprise web needs only this file, so it does not build the server again (ADR 0264).
       - name: Export the Enterprise API contract
+        env:
+          # The Enterprise build refuses to start without a Cloud or Dedicated Offering.
+          AIDASH_DEPLOYMENT_SETTINGS: enterprise/server/openapi-settings.json
         run: |
           mkdir -p openapi
           enterprise/target/debug/aidash openapi > openapi/aidash.json
@@ -927,7 +860,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s scripts -p test_transaction_cluster_acceptance.py
       - run: python3 -m unittest discover -s scripts -p test_oidc_fixture.py
       - run: python3 -m unittest discover -s scripts -p test_core_capability_evidence.py
       - run: python3 -m unittest discover -s scripts -p test_golden_path.py
@@ -944,10 +876,11 @@ jobs:
       # kind rig storage that survives an engine restart, and its preflight (#1832).
       - run: python3 -m unittest discover -s scripts -p test_kind_scratch_volumes.py
       - run: python3 -m unittest discover -s scripts -p test_check_rig_scratch_storage.py
-      # Fixed-task evaluator (#122): deterministic corpus, oracles and guard rails; no Docker or credentials.
-      - run: python3 -m unittest discover -s scripts -p test_fixed_task_evaluation.py
-      # Matched projection campaign import, statistical gates and shared limits (#181).
-      - run: python3 -m unittest discover -s scripts -p 'test_projection_*.py'
+      - run: python3 -m unittest discover -s scripts -p test_run_environment_acceptance.py
+      # Offline measures of the prompt cache and of message projections; no Docker or credentials.
+      - run: python3 -m unittest discover -s scripts -p test_usage_metrics.py
+      - run: python3 -m unittest discover -s scripts -p test_prompt_cache_route_probe.py
+      - run: python3 -m unittest discover -s scripts -p test_projection_summary_replay.py
       # Runner contracts include both unittest classes and pytest fixture tests.
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -983,7 +916,7 @@ jobs:
             python3 -I runner/crates/aidash-pod-helper/tests/test_exdev.py
       - name: Build and exercise the External Agent OAuth sign-in worker
         run: |
-          docker build -f runner/acp.Dockerfile -t aidash-acp-smoke .
+          docker build --target job -f runner/acp.Dockerfile -t aidash-acp-smoke .
           timeout 60s docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges \
             --tmpfs /profile:rw,nodev,nosuid,mode=0700,uid=10000,gid=10000 \
@@ -1060,7 +993,7 @@ jobs:
           path: ${{ runner.temp }}/licensing-inventory
           if-no-files-found: error
   acceptance:
-    name: Federation tests
+    name: Worker recovery and Task acceptance
     needs: [scope, build-server-release]
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_acceptance == 'true'
     runs-on: ubuntu-latest
@@ -1082,7 +1015,7 @@ jobs:
           node-version: "24.12.0"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Test scoped and legacy federation, Worker crashes and the Chromium golden path goal
+      - name: Test Worker recovery and the Task goal in Chromium
         env:
           AIDASH_RELEASE_DIR: ${{ github.workspace }}/ci-server-release
         run: scripts/test-acceptance.sh
@@ -1118,7 +1051,7 @@ jobs:
           node-version: "24.12.0"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Test the dashboard in Chromium against freshly set up Nodes
+      - name: Test the Workspace dashboard in Chromium
         env:
           AIDASH_RELEASE_DIR: ${{ github.workspace }}/ci-server-release
         run: scripts/test-acceptance.sh --browser-suite
@@ -1135,9 +1068,6 @@ jobs:
     name: Bruno API contracts
     needs: [scope, build-server-release]
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_bruno == 'true'
-    env:
-      COMPOSE_FILE: tests/fixtures/compose.yaml
-      COMPOSE_PROJECT_NAME: aidash-bruno
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -1154,18 +1084,7 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
-      - name: Render and validate every route, scenario and sanitized evidence requirement
-        run: |
-          python3 scripts/bruno_contracts.py
-          python3 scripts/test_bruno_contracts.py
-      - name: Start real PostgreSQL and JetStream fixtures
-        run: |
-          AIDASH_TEST_PKI="$(mktemp -d)"
-          export AIDASH_TEST_PKI
-          echo "AIDASH_TEST_PKI=$AIDASH_TEST_PKI" >> "$GITHUB_ENV"
-          python3 scripts/workload_fixture.py "$AIDASH_TEST_PKI"
-          docker compose up --build -d --wait postgres nats
-      - name: Run every HTTP scenario through the native management server
+      - name: Hold the real server to its API definition
         env:
           AIDASH_RELEASE_DIR: ${{ github.workspace }}/ci-server-release
         run: npm exec --yes --package=@usebruno/cli@3.1.3 -- scripts/test-bruno-api.sh
@@ -1176,9 +1095,6 @@ jobs:
           include-hidden-files: true
           path: private/bruno/
           if-no-files-found: error
-      - name: Stop owned verification services
-        if: always()
-        run: docker compose down -v
   success:
     name: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null) && 'CI No-op (metadata edit)' || 'CI Success' }}
     needs:

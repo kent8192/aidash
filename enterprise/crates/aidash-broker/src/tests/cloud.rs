@@ -7,15 +7,15 @@ use super::*;
 use aidash_application::{
 	ports::NoProgress,
 	provider_access::{
-		Context, Inference, KeylessAccess, MaintenancePurpose, Operation as CallOperation,
-		ProviderAccess, Source as AccessSource, TenantAccess,
+		ConfiguratorTurn, Context, CredentialAccess, Inference, KeylessAccess, MaintenancePurpose,
+		Operation as CallOperation, ProviderAccess, Source as AccessSource,
 	},
 	provider_credentials::{Claim, ClaimOutcome, Repository},
 };
 use aidash_domain::provider_credentials::{
 	Binding, Provider, ProviderCredential, State as CredentialState,
 };
-use aidash_gcp::capability::issuer::{CapabilityIssuer, WorkerConfiguration};
+use aidash_integrations::inference::{CapabilityIssuer, run_context};
 use base64::Engine;
 use uuid::Uuid;
 
@@ -29,7 +29,24 @@ struct Repo {
 }
 #[async_trait]
 impl Repository for Repo {
-	async fn get(&self, _tenant: &str, id: Uuid) -> aidash_application::Result<ProviderCredential> {
+	async fn check_run(
+		&self,
+		authority: aidash_domain::RunAuthority,
+	) -> aidash_application::Result<()> {
+		if authority == active_run() {
+			Ok(())
+		} else {
+			Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			))
+		}
+	}
+
+	async fn get(
+		&self,
+		_tenant_id: TenantId,
+		id: Uuid,
+	) -> aidash_application::Result<ProviderCredential> {
 		self.begins.fetch_add(1, Ordering::SeqCst);
 		self.rows
 			.lock()
@@ -38,40 +55,44 @@ impl Repository for Repo {
 			.cloned()
 			.ok_or_else(|| aidash_application::Error::NotFound("Provider Credential".into()))
 	}
-	async fn bindings(&self, _tenant: &str) -> aidash_application::Result<Vec<Binding>> {
+	async fn bindings(&self, _tenant_id: TenantId) -> aidash_application::Result<Vec<Binding>> {
 		Ok(self.bindings.lock().unwrap().clone())
 	}
 	async fn list(
 		&self,
-		_: &str,
+		_: TenantId,
 		_: usize,
 		_: usize,
 	) -> aidash_application::Result<Vec<ProviderCredential>> {
 		unreachable!()
 	}
-	async fn count(&self, _: &str) -> aidash_application::Result<usize> {
+	async fn count(&self, _: TenantId) -> aidash_application::Result<usize> {
 		unreachable!()
 	}
-	async fn acquire_claim(&self, _: &str, _: i64) -> aidash_application::Result<ClaimOutcome> {
+	async fn acquire_claim(&self, _: TenantId, _: i64) -> aidash_application::Result<ClaimOutcome> {
 		unreachable!()
 	}
-	async fn release_claim(&self, _: &str, _: Claim) -> aidash_application::Result<()> {
+	async fn release_claim(&self, _: TenantId, _: Claim) -> aidash_application::Result<()> {
 		unreachable!()
 	}
 	async fn get_fenced(
 		&self,
-		_: &str,
+		_: TenantId,
 		_: Claim,
 		_: Uuid,
 	) -> aidash_application::Result<ProviderCredential> {
 		unreachable!()
 	}
-	async fn bindings_fenced(&self, _: &str, _: Claim) -> aidash_application::Result<Vec<Binding>> {
+	async fn bindings_fenced(
+		&self,
+		_: TenantId,
+		_: Claim,
+	) -> aidash_application::Result<Vec<Binding>> {
 		unreachable!()
 	}
 	async fn insert_fenced(
 		&self,
-		_: &str,
+		_: TenantId,
 		_: Claim,
 		_: usize,
 		_: &ProviderCredential,
@@ -80,7 +101,7 @@ impl Repository for Repo {
 	}
 	async fn save_fenced(
 		&self,
-		_: &str,
+		_: TenantId,
 		_: Claim,
 		_: i64,
 		_: &ProviderCredential,
@@ -91,7 +112,7 @@ impl Repository for Repo {
 	}
 	async fn bind_fenced(
 		&self,
-		_: &str,
+		_: TenantId,
 		_: Claim,
 		_: i64,
 		_: &Binding,
@@ -101,6 +122,7 @@ impl Repository for Repo {
 	}
 	async fn reconciliation_candidates(
 		&self,
+		_: TenantId,
 		_after: Option<Uuid>,
 		_limit: usize,
 	) -> aidash_application::Result<Vec<ProviderCredential>> {
@@ -138,10 +160,11 @@ impl TokenSigner for Signer {
 }
 struct Cloud {
 	fixture: Fixture,
-	access: Arc<TenantAccess>,
+	access: Arc<CredentialAccess>,
 	repo: Repo,
 	signer: Arc<Signer>,
 	context: Context,
+	endpoint: String,
 	broker_calls: Arc<AtomicUsize>,
 	server: tokio::task::JoinHandle<()>,
 }
@@ -150,11 +173,21 @@ impl Drop for Cloud {
 		self.server.abort();
 	}
 }
-fn row(id: Uuid, tenant: &str, version: &str) -> ProviderCredential {
+fn active_run() -> aidash_domain::RunAuthority {
+	let run = test_run();
+	aidash_domain::RunAuthority {
+		workspace_id: run.workspace_id.into(),
+		task_id: run.task_id.into(),
+		run_id: run.run_id.into(),
+		generation: run.execution_generation.try_into().unwrap(),
+	}
+}
+
+fn row(id: Uuid, tenant_id: TenantId, version: &str) -> ProviderCredential {
 	let resource = format!("projects/byok/secrets/aidash-environment-cred-{id}");
 	ProviderCredential {
 		id,
-		tenant: tenant.into(),
+		tenant_id,
 		provider: Provider::Openrouter,
 		base_url: Provider::Openrouter.base_url().into(),
 		secret_resource: resource.clone(),
@@ -220,7 +253,16 @@ impl Cloud {
 		configuration.inference_deadline = deadline;
 		configuration.burst = burst;
 		configuration.requests_per_second = requests_per_second;
-		let mut broker = Broker::new(configuration, keys, source, fixture.logs.clone()).unwrap();
+		let mut broker = Broker::new(
+			configuration,
+			keys,
+			source,
+			fixture.logs.clone(),
+			fixture.authority.clone(),
+		)
+		.unwrap()
+		.with_configurator(configurator::signed_by(&fixture.server_signer))
+		.unwrap();
 		broker.catalog = catalog;
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let endpoint = format!("http://{}/api/v1", listener.local_addr().unwrap());
@@ -250,17 +292,11 @@ impl Cloud {
 		});
 		let repo = Repo::default();
 		let id = Uuid::now_v7();
-		repo.rows
-			.lock()
-			.unwrap()
-			.insert(id, row(id, "tenant-a", "1"));
+		repo.rows.lock().unwrap().insert(id, row(id, TENANT, "1"));
 		let issuer = CapabilityIssuer::new(
-			WorkerConfiguration {
-				endpoint,
-				issuer: "worker".into(),
-				audience: "environment".into(),
-				kid: signer.kid().into(),
-			},
+			endpoint.clone(),
+			"worker".into(),
+			"environment".into(),
 			"byok".into(),
 			signer.clone(),
 		)
@@ -275,24 +311,28 @@ impl Cloud {
 			.ascii_serialization()])
 			.unwrap(),
 		);
-		let access = Arc::new(TenantAccess {
+		let access = Arc::new(CredentialAccess {
 			keyless,
 			repository: Arc::new(repo.clone()),
 			reader: None,
 			issuer: Some(Arc::new(issuer)),
 		});
-		let context = Context {
-			tenant: "tenant-a".into(),
-			run: Some(Uuid::now_v7()),
-			provider_credential_id: Some(id),
-			..Default::default()
-		};
+		let context = run_context(
+			TENANT,
+			active_run(),
+			Uuid::now_v7().into(),
+			Some(id),
+			Context::default().data_protection,
+			"author/model",
+		)
+		.unwrap();
 		Self {
 			fixture,
 			access,
 			repo,
 			signer,
 			context,
+			endpoint,
 			broker_calls,
 			server,
 		}
@@ -344,17 +384,52 @@ impl Cloud {
 			input_format: Default::default(),
 		}
 	}
+	async fn embed(&self, context: &Context) {
+		let access = broker_root(async |outside| {
+			self.access
+				.resolve(
+					outside,
+					context,
+					Provider::Openrouter.base_url(),
+					&AccessSource::Tenant {
+						provider: "openrouter".into(),
+					},
+				)
+				.await
+		})
+		.await
+		.unwrap();
+		let response = reqwest::Client::new()
+			.post(format!("{}/embeddings", access.endpoint))
+			.bearer_auth(access.bearer.expose_secret())
+			.json(
+				&json!({"model":"author/model","input":"test","provider":{"zdr":true,"only":["vendor/route"]}}),
+			)
+			.send()
+			.await
+			.unwrap()
+			.error_for_status()
+			.unwrap()
+			.json::<Value>()
+			.await
+			.unwrap();
+		assert_eq!(response["data"][0]["embedding"], json!([1.0, 0.0]));
+	}
+
 	fn scoped(&self, operation: CallOperation) -> Context {
 		let mut context = self.context.clone();
 		context.inference = Some(Inference {
 			provider_tools: vec![],
 			model: "author/model".into(),
 			operations: vec![operation],
-			max_output_tokens: Some(10),
+			max_output_tokens: Some(if operation == CallOperation::Chat {
+				10
+			} else {
+				1
+			}),
 			cache_breakpoints: false,
 			extended_cache_ttl: false,
-			call: None,
-			hosts: vec![],
+			call: self.context.inference.as_ref().unwrap().call,
 		});
 		context
 	}
@@ -405,7 +480,7 @@ async fn cloud_chat_accepts_the_full_raw_media_allowance_after_base64_encoding()
 		.text,
 		"ok"
 	);
-	// The ZDR list may already be cached for this Tenant by another test.
+	// The ZDR list may already be cached for this Workspace by another test.
 	assert!((3..=4).contains(&c.broker_calls.load(Ordering::SeqCst)));
 	assert!(
 		c.fixture
@@ -480,7 +555,10 @@ async fn worker_distinguishes_the_broker_body_limit_and_delivers_only_the_reduce
 				source_digest: "version".into(),
 				page_image: format!("page-{page}"),
 				visual: None,
-				origin: aidash_domain::media::PageImageOrigin::Reference {
+				source: aidash_domain::media::DocumentSource {
+					file_id: Uuid::from_u128(17),
+					version: 1,
+					scope: aidash_domain::capabilities::operations::FileScope::ReferenceDocuments,
 					path: "book.pdf".into(),
 				},
 			}),
@@ -562,7 +640,7 @@ async fn worker_distinguishes_the_broker_body_limit_and_delivers_only_the_reduce
 }
 
 #[tokio::test]
-async fn transient_signing_failure_is_external_and_recovers_before_any_broker_call() {
+async fn transient_signing_failure_reports_unavailability_and_recovers_before_any_broker_call() {
 	let c = Cloud::new(false).await;
 	let provider = aidash_integrations::inference::provider(
 		clients(reqwest::Client::new()),
@@ -579,7 +657,7 @@ async fn transient_signing_failure_is_external_and_recovers_before_any_broker_ca
 		))
 		.await
 		.unwrap_err();
-	assert!(matches!(error, aidash_application::Error::Upstream(_)));
+	assert!(matches!(error, aidash_application::Error::Unavailable(_)));
 	assert_eq!(error.to_string(), "Capability Token signing unavailable");
 	assert_eq!(c.signer.claims.lock().unwrap().len(), 1);
 	assert_eq!(c.broker_calls.load(Ordering::SeqCst), 0);
@@ -595,8 +673,13 @@ async fn transient_signing_failure_is_external_and_recovers_before_any_broker_ca
 		.text,
 		"ok"
 	);
-	assert_eq!(c.signer.claims.lock().unwrap().len(), 2);
-	assert_eq!(c.broker_calls.load(Ordering::SeqCst), 1);
+	// The failed mint never reached the broker. Recovery resolves ZDR and
+	// chat separately for this credential.
+	let claims = c.signer.claims.lock().unwrap();
+	assert_eq!(claims.len(), 3);
+	assert_eq!(claims[1].ops, [Operation::Discovery]);
+	assert_eq!(claims[2].ops, [Operation::Chat]);
+	assert_eq!(c.broker_calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -661,34 +744,7 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 		.text,
 		"ok"
 	);
-	let embedding =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				aidash_integrations::semantic::embed(
-					outside,
-					c.access.as_ref(),
-					&c.context,
-					&clients(client.clone()),
-					&aidash_domain::semantic::EmbeddingConfig {
-						provider: "openrouter".into(),
-						endpoint: Provider::Openrouter.base_url().into(),
-						provider_credential: Some("openrouter".into()),
-						model: "author/model".into(),
-						model_version: "1".into(),
-						dimensions: 2,
-						inputs: [aidash_domain::semantic::EmbeddingInputKind::Text]
-							.into_iter()
-							.collect(),
-					},
-					"test",
-				)
-				.await
-			},
-		))
-		.await
-		.unwrap();
-	assert_eq!(embedding.vector, vec![1.0, 0.0]);
+	c.embed(&c.scoped(CallOperation::Embeddings)).await;
 	let access =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -709,6 +765,7 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 		.unwrap();
 	let mut body = chat();
 	body["stream"] = json!(true);
+	body["provider"]["only"] = json!(["vendor/route"]);
 	let mut response = client
 		.post(format!("{}/chat/completions", access.endpoint))
 		.bearer_auth(access.bearer.expose_secret())
@@ -727,13 +784,13 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 	c.fixture.provider.finish.notify_one();
 	assert!(response.text().await.unwrap().contains("prompt_tokens"));
 	let claims = c.signer.claims.lock().unwrap();
-	// One Discovery claim reads the media route catalog; another reads the
-	// ZDR list unless another test already cached it for this Tenant.
+	// Plain chat loads this credential's ZDR catalog. Media chat reads
+	// endpoint and retention evidence with two independent discovery grants.
 	let discoveries = claims
 		.iter()
 		.filter(|claim| claim.ops == vec![Operation::Discovery])
 		.count();
-	assert!((1..=2).contains(&discoveries));
+	assert_eq!(discoveries, 3);
 	assert_eq!(claims.len(), 4 + discoveries);
 	assert!(
 		claims
@@ -752,7 +809,12 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 			.len(),
 		claims.len()
 	);
-	assert!(claims.iter().all(|claim| matches!(&claim.sub,TokenSubject::Run{run,call} if run==&c.context.run.unwrap().to_string() && !call.is_nil())));
+	let expected = aidash_integrations::inference::run_subject(&c.context).unwrap();
+	assert!(
+		claims
+			.iter()
+			.all(|claim| claim.sub == TokenSubject::Run(expected))
+	);
 	assert!(
 		claims
 			.iter()
@@ -763,8 +825,7 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 			.iter()
 			.any(|claim| claim.ops == vec![Operation::Embeddings])
 	);
-	// The media route check reads the endpoint and ZDR catalogs; the ZDR-only
-	// read adds one call when the list was not cached.
+	// The broker also verifies the catalog on the first strict request.
 	assert_eq!(
 		c.fixture.provider.calls.load(Ordering::SeqCst),
 		5 + discoveries
@@ -813,15 +874,22 @@ impl Cloud {
 		config
 	}
 
+	fn context_for(&self, model: &str) -> Context {
+		let mut context = self.context.clone();
+		context.inference.as_mut().unwrap().model = model.to_owned();
+		context
+	}
+
 	fn provider(
 		&self,
 		config: aidash_domain::model::ModelConfig,
 	) -> Arc<dyn aidash_application::ports::ModelProvider> {
+		let context = self.context_for(&config.model_id);
 		aidash_integrations::inference::provider(
 			clients(reqwest::Client::new()),
 			config,
 			self.access.clone(),
-			self.context.clone(),
+			context,
 		)
 		.unwrap()
 	}
@@ -843,7 +911,7 @@ async fn cloud_responses_admit_the_breakpoint_wherever_the_history_ends(
 ) {
 	use aidash_domain::{
 		context::{Context as RunContext, ContextEvent},
-		media::{MediaReference, ModelFileSelection, ModelMedia},
+		media::{FileSelection, MediaReference, ModelMedia},
 		projection::native::{Envelope, NativeMessage, Source, Trust, native_context},
 		provider::{ContentPart, InputFormat, ModelContext, ToolCall},
 	};
@@ -874,11 +942,12 @@ async fn cloud_responses_admit_the_breakpoint_wherever_the_history_ends(
 		result: json!({"status":"completed"}),
 		media: media.then(|| {
 			Box::new(MediaReference {
-				selection: ModelMedia::File(ModelFileSelection {
+				selection: ModelMedia::File(FileSelection {
 					file_id: Uuid::new_v4(),
 					expected_digest: "digest".into(),
-					thread_id: None,
-					area_id: None,
+					scope: aidash_domain::capabilities::operations::FileScope::WorkspaceFiles,
+					version: 1,
+					wav: audio,
 				}),
 				name: "sample".into(),
 				audio,
@@ -1158,167 +1227,58 @@ async fn cloud_responses_deliver_signed_breakpoints_and_audio() {
 	}
 }
 
-/// Closing Extraction sends the last request of a finished Run again with one
-/// more message, or rebuilds it from the Journal (#2149). The issuer and the
-/// Broker must take both, on either API.
-#[rstest::rstest]
-#[case::chat(aidash_domain::model::WireApi::Chat)]
-#[case::responses(aidash_domain::model::WireApi::Responses)]
+/// The server signs for it, not the Worker, and only while the answer is still going on.
 #[tokio::test]
-async fn cloud_closing_extraction_passes_the_broker_replayed_or_rebuilt(
-	#[case] wire: aidash_domain::model::WireApi,
-) {
-	use aidash_application::ports::InferenceProgressSink;
-	use aidash_domain::{
-		context::{Context as RunContext, ContextEvent},
-		memory::closing::{ReplayRequest, WireRequest},
-		model::WireApi,
-		projection::native::native_context,
-		provider::{InputFormat, ModelContext, ToolCall, progress::InferenceProgress},
-	};
-
-	#[derive(Default)]
-	struct Closing {
-		retained: Option<WireRequest>,
-		rebuilt: Option<ReplayRequest>,
-	}
-	impl InferenceProgressSink for Closing {
-		fn offer(&self, _: InferenceProgress) {}
-		fn replay_request(
-			&self,
-			wire: WireApi,
-			provider: &str,
-			model: &str,
-		) -> aidash_application::Result<Option<ReplayRequest>> {
-			let Some(retained) = &self.retained else {
-				return Ok(None);
-			};
-			Ok(retained
-				.append_user(wire, provider, model, "extract facts")?
-				.map(|body| ReplayRequest {
-					body,
-					session: None,
-				}))
-		}
-		fn rebuilt_request(
-			&self,
-			_: WireApi,
-			_: &str,
-			_: &str,
-		) -> aidash_application::Result<Option<ReplayRequest>> {
-			Ok(self.rebuilt.clone())
-		}
-	}
-
-	// Arrange: one marked step that ends on a tool result.
+async fn the_tenants_openrouter_account_pays_for_an_answer_of_the_configurator() {
 	let c = Cloud::new(false).await;
-	let config = c.gpt_config(wire, "image", "image/png");
-	let provider = c.provider(config.clone());
-	let mut run = RunContext::default();
-	run.push(ContextEvent::Assistant {
-		epoch: 1,
-		calls: vec!["call-1".into()],
-		text: String::new(),
-		provider_activity: vec![],
-		reasoning: None,
+	let server = InMemorySigner::new(c.fixture.server_signer.kid().into(), [8; 32]);
+	let issuer = CapabilityIssuer::new(
+		c.endpoint.clone(),
+		"server".into(),
+		"environment".into(),
+		"byok".into(),
+		Arc::new(server),
+	)
+	.unwrap()
+	.for_configurator();
+	let access = Arc::new(CredentialAccess {
+		keyless: KeylessAccess::default(),
+		repository: Arc::new(c.repo.clone()),
+		reader: None,
+		issuer: Some(Arc::new(issuer)),
 	});
-	run.push(ContextEvent::Tool {
-		call: ToolCall {
-			id: "call-1".into(),
-			name: "file_read".into(),
-			arguments: json!({}),
-		},
-		result: json!({"status":"completed"}),
-		media: None,
-	});
-	let step = |cache_breakpoints| aidash_domain::provider::ModelRequest {
-		context: ModelContext::Native(native_context(&run, &Value::Null)),
-		input_format: InputFormat::for_model(&config),
-		max_output_tokens: None,
-		cache_breakpoints,
-		..Cloud::request()
+	let turn = ConfiguratorTurn {
+		session: Uuid::now_v7(),
+		message: Uuid::now_v7(),
 	};
-	let received = || {
-		let provider = &c.fixture.provider;
-		match wire {
-			WireApi::Chat => provider.chats.lock().unwrap().clone(),
-			WireApi::Responses => provider.responses.lock().unwrap().clone(),
-		}
+	let context = Context {
+		workspace_id: None,
+		run: None,
+		turn: Some(turn),
+		..c.context.clone()
 	};
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| provider.infer(outside, step(true), &NoProgress).await,
-	))
-	.await
-	.unwrap();
-	let sent = received().remove(0);
-	let retained = WireRequest {
-		provider: "openrouter".into(),
-		wire,
-		body: sent.to_string(),
-		session: None,
-	};
-	assert!(retained.has_tool_results(&["call-1"]), "{sent}");
-	let rebuilt = ReplayRequest {
-		body: aidash_integrations::inference::rebuilt_closing_body(
-			&config,
-			&step(false),
-			"extract facts",
-		)
-		.unwrap(),
-		session: None,
-	};
-
-	// Act
-	for progress in [
-		Closing {
-			retained: Some(retained),
-			rebuilt: None,
-		},
-		Closing {
-			retained: None,
-			rebuilt: Some(rebuilt),
-		},
-	] {
-		let answer =
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| provider.infer(outside, step(false), &progress).await,
-			))
+	let account = context.provider_credential_id.unwrap();
+	*c.fixture.authority.2.lock().unwrap() =
+		Some((turn.message, LentCredential::Connection(account)));
+	let clients = clients(reqwest::Client::new());
+	let provider =
+		aidash_integrations::inference::provider(clients, c.config(), access, context).unwrap();
+	let ask = async || {
+		broker_root(async |outside| provider.infer(outside, Cloud::request(), &NoProgress).await)
 			.await
-			.unwrap();
-		assert_eq!(answer.text, "ok");
-	}
-
-	// Assert: only the replayed prefix keeps, and signs, its markers.
-	let signed: Vec<bool> = c
-		.signer
-		.claims
-		.lock()
-		.unwrap()
-		.iter()
-		.filter(|claims| claims.ops == [Operation::Chat])
-		.map(|claims| claims.cache_breakpoints)
-		.collect();
-	assert_eq!(signed, [true, true, false]);
-	let received = received();
-	let (items, marker) = match wire {
-		WireApi::Chat => ("messages", "cache_control"),
-		WireApi::Responses => ("input", "prompt_cache_breakpoint"),
 	};
-	let prefix = sent[items].as_array().unwrap();
+	assert_eq!(ask().await.unwrap().text, "ok");
+	let bearers = c.fixture.provider.bearer.lock().unwrap().clone();
+	let key = format!("Bearer {CANARY}");
+	assert!(!bearers.is_empty() && bearers.iter().all(|bearer| *bearer == key));
+	assert!(c.signer.claims.lock().unwrap().is_empty());
+
+	*c.fixture.authority.2.lock().unwrap() = None;
+	ask().await.unwrap_err();
 	assert_eq!(
-		received[1][items].as_array().unwrap()[..prefix.len()],
-		prefix[..]
+		c.fixture.provider.bearer.lock().unwrap().len(),
+		bearers.len()
 	);
-	assert!(received[1].to_string().contains(marker));
-	assert!(!received[2].to_string().contains(marker));
-	for body in &received {
-		assert_eq!(body["prompt_cache_options"], json!({"mode":"explicit"}));
-	}
-	for body in &received[1..] {
-		assert!(body.to_string().contains("extract facts"));
-	}
 }
 
 #[tokio::test]
@@ -1333,7 +1293,7 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 	for change in 0..9 {
 		let mut record = original.clone();
 		match change {
-			0 => record.tenant = "foreign".into(),
+			0 => record.tenant_id = Uuid::now_v7().into(),
 			1 => record.state = CredentialState::Pending,
 			2 => record.state = CredentialState::Revoked,
 			3 => record.state = CredentialState::Deleted,
@@ -1368,9 +1328,9 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 		.rows
 		.lock()
 		.unwrap()
-		.insert(other, row(other, "tenant-a", "3"));
+		.insert(other, row(other, TENANT, "3"));
 	*c.repo.bindings.lock().unwrap() = vec![Binding {
-		tenant: "tenant-a".into(),
+		tenant_id: TENANT,
 		provider: Provider::Openrouter,
 		provider_credential_id: Some(other),
 		revision: 1,
@@ -1389,11 +1349,7 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 		c.signer.claims.lock().unwrap().last().unwrap().credential,
 		id
 	);
-	c.repo
-		.rows
-		.lock()
-		.unwrap()
-		.insert(id, row(id, "tenant-a", "2"));
+	c.repo.rows.lock().unwrap().insert(id, row(id, TENANT, "2"));
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
 		async |outside| {
@@ -1407,11 +1363,9 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 	assert_eq!(c.signer.claims.lock().unwrap().last().unwrap().version, "2");
 	for purpose in [
 		MaintenancePurpose::MemoryIndexing,
-		MaintenancePurpose::MemoryRetention,
-		MaintenancePurpose::MemoryReflection,
 		MaintenancePurpose::MemoryRetrieval,
 	] {
-		let mut maintenance = context.clone();
+		let mut maintenance = c.scoped(CallOperation::Embeddings);
 		maintenance.run = None;
 		maintenance.maintenance = Some(purpose);
 		// Maintenance carries no Run pin; it follows the current local binding.
@@ -1436,45 +1390,9 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 			other
 		);
 		assert!(
-			matches!(&c.signer.claims.lock().unwrap().last().unwrap().sub,TokenSubject::Maintenance{tenant,..} if tenant=="tenant-a")
+			matches!(&c.signer.claims.lock().unwrap().last().unwrap().sub,TokenSubject::Maintenance{workspace_id,..} if *workspace_id==WORKSPACE)
 		);
 	}
-	// A receiving node passes mapped local authority; remote metadata cannot select a key.
-	let local = Uuid::now_v7();
-	c.repo
-		.rows
-		.lock()
-		.unwrap()
-		.insert(local, row(local, "mapped-local", "1"));
-	*c.repo.bindings.lock().unwrap() = vec![Binding {
-		tenant: "mapped-local".into(),
-		provider: Provider::Openrouter,
-		provider_credential_id: Some(local),
-		revision: 1,
-	}];
-	let mut mapped = context;
-	mapped.run = None;
-	mapped.maintenance = Some(MaintenancePurpose::MemoryRetrieval);
-	mapped.provider_credential_id = None;
-	mapped.tenant = "mapped-local".into();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			c.access
-				.resolve(outside, &mapped, Provider::Openrouter.base_url(), &source)
-				.await
-		},
-	))
-	.await
-	.unwrap();
-	assert_eq!(
-		c.signer.claims.lock().unwrap().last().unwrap().tenant,
-		"mapped-local"
-	);
-	assert_eq!(
-		c.signer.claims.lock().unwrap().last().unwrap().credential,
-		local
-	);
 }
 
 #[tokio::test]
@@ -1506,175 +1424,11 @@ async fn expired_capability_is_non_retryable_without_remint_or_key_read() {
 }
 
 #[tokio::test]
-async fn an_observer_discovery_token_cannot_send_a_decision() {
-	let c = Cloud::new(false).await;
-	let id = c.context.provider_credential_id.unwrap();
-	*c.repo.bindings.lock().unwrap() = vec![Binding {
-		tenant: "tenant-a".into(),
-		provider: Provider::Openrouter,
-		provider_credential_id: Some(id),
-		revision: 1,
-	}];
-	let mut context = c.scoped(CallOperation::DecisionDiscovery);
-	context.run = None;
-	context.observation = Some(Uuid::from_u128(42));
-	let inference = context.inference.as_mut().unwrap();
-	inference.call = Some(Uuid::from_u128(43));
-	inference.max_output_tokens = None;
-	inference.hosts = vec!["vendor".into()];
-	let access =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				c.access
-					.resolve(
-						outside,
-						&context,
-						Provider::Openrouter.base_url(),
-						&AccessSource::Tenant {
-							provider: "openrouter".into(),
-						},
-					)
-					.await
-			},
-		))
-		.await
-		.unwrap();
-	let client = reqwest::Client::new();
-	let response = client
-		.get(format!("{}/endpoints/zdr", access.endpoint))
-		.bearer_auth(access.bearer.expose_secret())
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(response.status(), 200);
-	let claim = c.signer.claims.lock().unwrap().last().unwrap().clone();
-	assert_eq!(claim.ops, vec![Operation::Discovery]);
-	assert_eq!(claim.output_limit, None);
-	assert!(claim.hosts.is_empty());
-	assert_eq!(claim.max_output_tokens, Some(1));
-	let response = client
-		.post(format!("{}/systemone", access.endpoint))
-		.bearer_auth(access.bearer.expose_secret())
-		.json(&decision())
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(response.status(), 403);
-	assert_eq!(c.fixture.provider.calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn an_independent_observer_mints_and_relays_its_exact_decision_attempt() {
-	let c = Cloud::new(false).await;
-	let id = c.context.provider_credential_id.unwrap();
-	*c.repo.bindings.lock().unwrap() = vec![Binding {
-		tenant: "tenant-a".into(),
-		provider: Provider::Openrouter,
-		provider_credential_id: Some(id),
-		revision: 1,
-	}];
-	let observation = Uuid::from_u128(42);
-	let attempt = Uuid::from_u128(43);
-	let mut context = c.scoped(CallOperation::Decision);
-	context.run = None;
-	context.observation = Some(observation);
-	let inference = context.inference.as_mut().unwrap();
-	inference.model = "typesafe/jev-1.13".into();
-	inference.max_output_tokens = None;
-	inference.call = Some(attempt);
-	let source = AccessSource::Tenant {
-		provider: "openrouter".into(),
-	};
-	let access =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				c.access
-					.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
-					.await
-			},
-		))
-		.await
-		.unwrap();
-	let response = reqwest::Client::new()
-		.post(format!("{}/systemone", access.endpoint))
-		.bearer_auth(access.bearer.expose_secret())
-		.json(&decision())
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(response.status(), 200);
-	assert_eq!(
-		response.json::<Value>().await.unwrap()["answers"]["keep"]["noul"],
-		0.9
-	);
-	let claims = c.signer.claims.lock().unwrap().last().unwrap().clone();
-	assert_eq!(
-		claims.sub,
-		TokenSubject::ApprovalObservation {
-			observation,
-			tenant: "tenant-a".into(),
-			call: attempt,
-		}
-	);
-	assert_eq!(claims.ops, vec![Operation::Decision]);
-	assert_eq!(claims.output_limit, None);
-	assert_eq!(claims.max_output_tokens, Some(0));
-	assert_eq!(claims.credential, id);
-	for change in 0..4 {
-		let mut invalid = context.clone();
-		match change {
-			0 => invalid.run = c.context.run,
-			1 => invalid.maintenance = Some(MaintenancePurpose::MemoryIndexing),
-			2 => invalid.inference.as_mut().unwrap().call = None,
-			3 => {
-				let inference = invalid.inference.as_mut().unwrap();
-				inference.operations = vec![CallOperation::Chat];
-				inference.max_output_tokens = Some(10);
-			}
-			_ => unreachable!(),
-		}
-		assert!(
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| c
-					.access
-					.resolve(outside, &invalid, Provider::Openrouter.base_url(), &source)
-					.await
-			))
-			.await
-			.is_err(),
-			"change {change}"
-		);
-	}
-	assert_eq!(c.signer.claims.lock().unwrap().len(), 1);
-	let response = reqwest::Client::new()
-		.post(format!("{}/chat/completions", access.endpoint))
-		.bearer_auth(access.bearer.expose_secret())
-		.json(&chat())
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(response.status(), 403);
-	assert_eq!(c.fixture.provider.calls.load(Ordering::SeqCst), 1);
-	assert!(
-		c.fixture
-			.logs
-			.0
-			.lock()
-			.unwrap()
-			.iter()
-			.all(|line| !line.contains(CANARY))
-	);
-}
-
-#[tokio::test]
 async fn reference_maintenance_mints_only_the_embedding_operation() {
 	let c = Cloud::new(false).await;
 	let id = c.context.provider_credential_id.unwrap();
 	*c.repo.bindings.lock().unwrap() = vec![Binding {
-		tenant: "tenant-a".into(),
+		tenant_id: TENANT,
 		provider: Provider::Openrouter,
 		provider_credential_id: Some(id),
 		revision: 1,
@@ -1702,7 +1456,7 @@ async fn reference_maintenance_mints_only_the_embedding_operation() {
 	let claim = c.signer.claims.lock().unwrap().last().unwrap().clone();
 	assert_eq!(
 		serde_json::to_value(claim.sub).unwrap(),
-		json!({"maintenance":"reference_indexing","tenant":"tenant-a"})
+		json!({"maintenance":"reference_indexing","workspace_id":WORKSPACE})
 	);
 	assert_eq!(claim.ops, vec![aidash_capability::Operation::Embeddings]);
 }
@@ -1712,13 +1466,13 @@ async fn script_tool_inference_mints_its_own_subject_and_keeps_admitted_credenti
 	let c = Cloud::new(false).await;
 	let id = c.context.provider_credential_id.unwrap();
 	*c.repo.bindings.lock().unwrap() = vec![Binding {
-		tenant: "tenant-a".into(),
+		tenant_id: TENANT,
 		provider: Provider::Openrouter,
 		provider_credential_id: Some(id),
 		revision: 1,
 	}];
 	let mut context = c.context.clone();
-	context.asked_by = context.run.take();
+	context.run = None;
 	context.maintenance = Some(MaintenancePurpose::ScriptTool);
 	let provider = aidash_integrations::inference::provider(
 		clients(reqwest::Client::new()),
@@ -1747,12 +1501,11 @@ async fn script_tool_inference_mints_its_own_subject_and_keeps_admitted_credenti
 	for claim in claims.iter() {
 		assert_eq!(
 			serde_json::to_value(&claim.sub).unwrap(),
-			json!({"maintenance":"script_tool","tenant":"tenant-a"})
+			json!({"maintenance":"script_tool","workspace_id":WORKSPACE})
 		);
 		assert_eq!(claim.credential, id);
 		assert!(claim.provider_tools.is_empty());
 		assert!(!claim.cache_breakpoints);
-		assert!(claim.hosts.is_empty());
 		if claim.ops == [aidash_capability::Operation::Chat] {
 			assert_eq!(
 				claim.generative_limit(),
@@ -1771,42 +1524,24 @@ async fn runless_memory_inference_mints_exact_purposes_and_rebinds_per_call() {
 	let c = Cloud::new(false).await;
 	let id = c.context.provider_credential_id.unwrap();
 	*c.repo.bindings.lock().unwrap() = vec![Binding {
-		tenant: "tenant-a".into(),
+		tenant_id: TENANT,
 		provider: Provider::Openrouter,
 		provider_credential_id: Some(id),
 		revision: 1,
 	}];
 	for (purpose, expected) in [
 		(MaintenancePurpose::MemoryIndexing, "memory_indexing"),
-		(MaintenancePurpose::MemoryRetention, "memory_retention"),
-		(MaintenancePurpose::MemoryReflection, "memory_reflection"),
 		(MaintenancePurpose::MemoryRetrieval, "memory_retrieval"),
 	] {
-		let mut context = c.context.clone();
+		let mut context = c.scoped(CallOperation::Embeddings);
 		context.run = None;
 		context.maintenance = Some(purpose);
 		context.provider_credential_id = None;
-		let provider = aidash_integrations::inference::provider(
-			clients(reqwest::Client::new()),
-			c.config(),
-			c.access.clone(),
-			context,
-		)
-		.unwrap();
-		assert_eq!(
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| provider.infer(outside, Cloud::request(), &NoProgress).await
-			))
-			.await
-			.unwrap()
-			.text,
-			"ok"
-		);
+		c.embed(&context).await;
 		let claim = c.signer.claims.lock().unwrap().last().unwrap().clone();
 		assert_eq!(
 			serde_json::to_value(claim.sub).unwrap(),
-			json!({"maintenance":expected,"tenant":"tenant-a"})
+			json!({"maintenance":expected,"workspace_id":WORKSPACE})
 		);
 		assert_eq!(claim.credential, id);
 	}
@@ -1815,44 +1550,18 @@ async fn runless_memory_inference_mints_exact_purposes_and_rebinds_per_call() {
 		.rows
 		.lock()
 		.unwrap()
-		.insert(replacement, row(replacement, "tenant-a", "2"));
+		.insert(replacement, row(replacement, TENANT, "2"));
 	c.repo.bindings.lock().unwrap()[0].provider_credential_id = Some(replacement);
-	let mut context = c.context.clone();
+	let mut context = c.scoped(CallOperation::Embeddings);
 	context.run = None;
 	context.maintenance = Some(MaintenancePurpose::MemoryIndexing);
 	context.provider_credential_id = None;
-	let config = aidash_domain::semantic::EmbeddingConfig {
-		provider: "openrouter".into(),
-		endpoint: Provider::Openrouter.base_url().into(),
-		provider_credential: Some("openrouter".into()),
-		model: "author/model".into(),
-		model_version: "1".into(),
-		dimensions: 2,
-		inputs: [aidash_domain::semantic::EmbeddingInputKind::Text]
-			.into_iter()
-			.collect(),
-	};
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			aidash_integrations::semantic::embed(
-				outside,
-				c.access.as_ref(),
-				&context,
-				&clients(reqwest::Client::new()),
-				&config,
-				"test",
-			)
-			.await
-		},
-	))
-	.await
-	.unwrap();
+	c.embed(&context).await;
 	let claim = c.signer.claims.lock().unwrap().last().unwrap().clone();
 	assert_eq!(claim.credential, replacement);
 	assert_eq!(claim.version, "2");
 	assert_eq!(claim.ops, vec![Operation::Embeddings]);
-	assert_eq!(c.fixture.provider.calls.load(Ordering::SeqCst), 5);
+	assert_eq!(c.fixture.provider.calls.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]

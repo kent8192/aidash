@@ -1,11 +1,11 @@
-//! Broker-owned Tenant Secret failures and where a brokered call goes
+//! Broker-owned Workspace Secret failures and where a brokered call goes
 //! (ADR 0095). A response with `x-aidash-broker-error` is the broker speaking;
 //! every other status is the tool endpoint's, passed through unchanged.
 use aidash_application::upstream::Service;
 use aidash_application::{Error, Result};
 use reqwest::header::HeaderMap;
 
-/// The Tenant Secret Capability Token of one forwarded call.
+/// The Workspace Secret Capability Token of one forwarded call.
 pub(crate) const SECRET_CALL: &str = "x-aidash-secret-call";
 const BROKER_ERROR: &str = "x-aidash-broker-error";
 const CORRELATION: &str = "x-aidash-correlation";
@@ -49,7 +49,7 @@ pub(crate) struct BrokerFailure {
 impl BrokerFailure {
 	/// Read a broker-owned failure. The reason code is logged with its
 	/// correlation id for Deployment Administrators; it is never put in the error a
-	/// Tenant sees.
+	/// Workspace sees.
 	pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
 		let code = headers.get(BROKER_ERROR)?.to_str().ok()?;
 		let code = match code {
@@ -62,7 +62,7 @@ impl BrokerFailure {
 			other => {
 				tracing::warn!(
 					code = other,
-					"unknown Tenant Secret broker error code; treating it as a Deployment Administrator fault"
+					"unknown Workspace Secret broker error code; treating it as a Deployment Administrator fault"
 				);
 				BrokerCode::Unavailable
 			}
@@ -74,7 +74,7 @@ impl BrokerFailure {
 		tracing::warn!(
 			code = code.as_str(),
 			correlation = correlation.as_deref().unwrap_or(""),
-			"Tenant Secret broker refused a tool call"
+			"Workspace Secret broker refused a tool call"
 		);
 		Some(Self { code, correlation })
 	}
@@ -83,7 +83,7 @@ impl BrokerFailure {
 	pub(crate) fn connect_failure() -> Self {
 		tracing::warn!(
 			code = BROKER_UNAVAILABLE,
-			"Tenant Secret broker could not be reached"
+			"Workspace Secret broker could not be reached"
 		);
 		Self {
 			code: BrokerCode::Unavailable,
@@ -91,20 +91,7 @@ impl BrokerFailure {
 		}
 	}
 
-	pub(crate) fn is_upstream_or_rate_limited(&self) -> bool {
-		matches!(
-			self.code,
-			BrokerCode::UpstreamUnreachable | BrokerCode::RateLimited
-		)
-	}
-
-	pub(crate) fn is_repairable(&self) -> bool {
-		matches!(
-			self.code,
-			BrokerCode::SecretUnavailable | BrokerCode::DestinationRefused
-		)
-	}
-
+	#[cfg(test)]
 	pub(crate) fn code_str(&self) -> &'static str {
 		self.code.as_str()
 	}
@@ -126,14 +113,14 @@ impl BrokerFailure {
 			// upstream outage, as a direct call's connect failure is.
 			BrokerCode::UpstreamUnreachable => Error::upstream(
 				Service::Broker,
-				"call Tenant Secret broker",
-				"Tenant Secret broker could not reach the tool endpoint",
+				"call Workspace Secret broker",
+				"Workspace Secret broker could not reach the tool endpoint",
 			),
 			// No tool-level rate-limit retry policy exists; keep it an outage.
 			BrokerCode::RateLimited => Error::upstream(
 				Service::Broker,
-				"call Tenant Secret broker",
-				"Tenant Secret broker rate limited the call",
+				"call Workspace Secret broker",
+				"Workspace Secret broker rate limited the call",
 			),
 		}
 	}
@@ -150,5 +137,5 @@ pub(crate) fn forward_url(base: &reqwest::Url, rest: &str) -> Result<reqwest::Ur
 	raw.push('/');
 	raw.push_str(rest);
 	reqwest::Url::parse(&raw)
-		.map_err(|_| Error::Invalid("invalid Tenant Secret broker forward URL".into()))
+		.map_err(|_| Error::Invalid("invalid Workspace Secret broker forward URL".into()))
 }

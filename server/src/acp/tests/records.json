@@ -1,0 +1,170 @@
+[
+  {
+    "actor": "external_agent",
+    "source": "client",
+    "sequence": 1,
+    "observed_at_unix_ms": 1798627884525,
+    "session_id": "slide-session",
+    "method": "session/prompt",
+    "payload": {
+      "phase": "queued",
+      "prompt": [
+        {
+          "type": "text",
+          "text": "Draft slide three"
+        }
+      ]
+    }
+  },
+  {
+    "actor": "external_agent",
+    "source": "live",
+    "sequence": 2,
+    "observed_at_unix_ms": 1798627884526,
+    "session_id": "slide-session",
+    "method": "session/update",
+    "payload": {
+      "sessionUpdate": "agent_thought_chunk",
+      "content": {
+        "type": "text",
+        "text": "internal thought"
+      }
+    }
+  },
+  {
+    "actor": "external_agent",
+    "source": "live",
+    "sequence": 3,
+    "observed_at_unix_ms": 1798627884527,
+    "session_id": "slide-session",
+    "method": "session/update",
+    "payload": {
+      "sessionUpdate": "plan",
+      "entries": [
+        {
+          "content": "Export the slides",
+          "priority": "high",
+          "status": "in_progress"
+        }
+      ]
+    }
+  },
+  {
+    "actor": "external_agent",
+    "source": "live",
+    "sequence": 4,
+    "observed_at_unix_ms": 1798627884527,
+    "session_id": "slide-session",
+    "method": "session/update",
+    "payload": {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "usage",
+      "title": "/usage reads /profile/.credentials.json",
+      "kind": "read",
+      "rawInput": {
+        "path": "/profile/.credentials.json"
+      },
+      "status": "pending"
+    }
+  },
+  {
+    "actor": "external_agent",
+    "source": "live",
+    "sequence": 5,
+    "observed_at_unix_ms": 1798627884528,
+    "session_id": "slide-session",
+    "method": "session/update",
+    "payload": {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "export",
+      "title": "Export",
+      "kind": "other",
+      "status": "pending"
+    }
+  },
+  {
+    "actor": "external_agent",
+    "source": "live",
+    "sequence": 6,
+    "observed_at_unix_ms": 1798627884528,
+    "session_id": "slide-session",
+    "method": "session/request_permission",
+    "payload": {
+      "toolCall": {
+        "toolCallId": "export",
+        "title": "Export"
+      },
+      "options": [
+        {
+          "optionId": "allow",
+          "name": "Allow",
+          "kind": "allow_always"
+        },
+        {
+          "optionId": "deny",
+          "name": "Deny",
+          "kind": "reject_once"
+        }
+      ],
+      "response": {
+        "outcome": {
+          "outcome": "selected",
+          "optionId": "deny"
+        }
+      }
+    }
+  },
+  {
+    "actor": "external_agent",
+    "source": "live",
+    "sequence": 7,
+    "observed_at_unix_ms": 1798627884529,
+    "session_id": "slide-session",
+    "method": "session/update",
+    "payload": {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "export",
+      "status": "failed"
+    }
+  },
+  {
+    "actor": "external_agent",
+    "source": "live",
+    "sequence": 8,
+    "observed_at_unix_ms": 1798627884529,
+    "session_id": "slide-session",
+    "method": "session/update",
+    "payload": {
+      "sessionUpdate": "usage_update",
+      "used": 1200,
+      "size": 200000
+    }
+  },
+  {
+    "actor": "external_agent",
+    "source": "live",
+    "sequence": 9,
+    "observed_at_unix_ms": 1798627884529,
+    "session_id": "slide-session",
+    "method": "session/update",
+    "payload": {
+      "sessionUpdate": "agent_message_chunk",
+      "content": {
+        "type": "text",
+        "text": "Export was declined."
+      }
+    }
+  },
+  {
+    "actor": "external_agent",
+    "source": "live",
+    "sequence": 10,
+    "observed_at_unix_ms": 1798627884529,
+    "session_id": "slide-session",
+    "method": "session/prompt",
+    "payload": {
+      "phase": "response",
+      "stopReason": "end_turn"
+    }
+  }
+]

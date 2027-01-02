@@ -1,23 +1,20 @@
 //! Tool effects retain the execution identity and the original idempotency keys.
 use crate::Result;
-use crate::tenant_secrets::{CallSecret, SecretCall};
+use crate::workspace_secrets::CallSecret;
 use aidash_domain::{
-	HumanRequest, NewTask, Task,
-	agent_plugin::{ListedTool, PluginFile, PluginName, RemoteServer, ServerName, StdioServer},
-	exposure::DirectSkill,
-	provider::ToolSpec,
-	registry::{EntityRef, Search, SkillFile},
+	RunAuthority, TenantId, WorkspaceId,
+	agent_plugin::{ListedTool, PluginName, RemoteServer, ServerName, StdioServer},
 	tool::ToolConfig,
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
 #[async_trait]
 pub trait ToolTransport: Send + Sync {
-	/// `secret` is the person's OAuth Connection, or the named Tenant Secret already checked
+	/// Only for known reads. Mutations go through the exact-call operation port.
+	/// `secret` is the Tenant's OAuth Connection, or the named Workspace Secret already checked
 	/// against the endpoint's host. A self-hosted transport sends the value as
 	/// the bearer credential; a brokered one sends the call to the broker and
 	/// never reads a value.
@@ -81,7 +78,7 @@ pub trait McpMemoryShortage: Send + Sync {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("MCP session fair share is {share} sessions per Tenant while replica memory is short")]
+#[error("MCP session fair share is {share} sessions per Workspace while replica memory is short")]
 pub struct McpSessionMemoryShort {
 	pub share: usize,
 }
@@ -90,8 +87,9 @@ impl McpSessionMemoryShort {
 	pub const CODE: &str = "mcp_session_memory_short";
 }
 
+/// Bound by the host to one Workspace and execution generation, or a disposable test.
 /// A Run's MCP sessions with the remote servers of its Agent Plugins. `auth` carries the
-/// chain-root person's Connection; a cached session reads a fresh bearer per request.
+/// Tenant's Connection; a cached session reads a fresh bearer per request.
 /// Implementations keep one
 /// session per Run and server, reopen it when it is missing, and never fail a Run for its absence.
 ///
@@ -103,8 +101,8 @@ impl McpSessionMemoryShort {
 /// application error type. `replay_safe` comes from the Run's pinned tool contract.
 #[async_trait]
 pub trait PluginSessions: Send + Sync {
-	/// A view that attributes new sessions to the Tenant holding them.
-	fn for_tenant(&self, _tenant: &str) -> Option<Arc<dyn PluginSessions>> {
+	/// A view that attributes new sessions to the Workspace holding them.
+	fn for_workspace(&self, _workspace: WorkspaceId) -> Option<Arc<dyn PluginSessions>> {
 		None
 	}
 
@@ -183,6 +181,7 @@ pub trait PluginSessions: Send + Sync {
 /// Execution Pod of the Run's Scratch Space, started on first use (ADR 0073).
 #[async_trait]
 pub trait StdioPluginSessions: Send + Sync {
+	async fn close(&self, outside: &mut crate::OutsideTx) -> crate::Result<()>;
 	/// `tools/list` over the server's session, starting it when needed. An ordinary failure is
 	/// [`Error::Invalid`](crate::Error::Invalid) carrying a cause code.
 	async fn list(
@@ -212,49 +211,6 @@ pub trait StdioPluginSessions: Send + Sync {
 	) -> Result<Value>;
 }
 
-/// Stdio sessions use the Run's admitted Execution Pod.
-pub use crate::ports::capabilities::pod_operations::PodContext as StdioPod;
-
-/// What a Run's stdio sessions need from the Deployment, under the Run's authority.
-#[async_trait]
-pub trait StdioPluginHost: Send + Sync {
-	/// The Execution Pod of the Run's Scratch Space. `None` when this Deployment runs none.
-	async fn pod(&self, outside: &mut crate::OutsideTx) -> Result<Option<StdioPod>>;
-	/// Whether the Tenant approves the built-in `mcp_stdio` group on this Node.
-	async fn approved(&self, outside: &mut crate::OutsideTx) -> Result<bool>;
-	/// The gates a bound shell call passes at dispatch: capabilities admission, a writable
-	/// Subnode, `tool.invoke` for the Run's principals on the `mcp_stdio` operation, and the
-	/// Sandboxed tool usage gate. A refusal is
-	/// [`Error::Refused`](crate::Error::Refused) or [`Error::ForbiddenBecause`](crate::Error::ForbiddenBecause).
-	async fn admit_call(&self, outside: &mut crate::OutsideTx) -> Result<()>;
-	/// Recheck the Run, tool and Catalog approval without admitting usage twice.
-	async fn recheck_call(&self, outside: &mut crate::OutsideTx) -> Result<()>;
-	/// The files of the Tenant's stored plugin copy.
-	async fn plugin_files(
-		&self,
-		outside: &mut crate::OutsideTx,
-		digest: &str,
-	) -> Result<Vec<PluginFile>>;
-	/// The plugin's saved `${PLUGIN_DATA}`, paths relative to the data directory.
-	async fn load_data(
-		&self,
-		outside: &mut crate::OutsideTx,
-		pod: &StdioPod,
-		plugin: &PluginName,
-	) -> Result<Option<Vec<PluginFile>>>;
-	/// Replace the plugin's saved `${PLUGIN_DATA}` with checked content, all or nothing.
-	async fn save_data(
-		&self,
-		outside: &mut crate::OutsideTx,
-		pod: &StdioPod,
-		plugin: &PluginName,
-		files: Vec<PluginFile>,
-	) -> Result<()>;
-	/// Record in the Run's events that the plugin's data was not saved; the previous version
-	/// stays.
-	async fn data_not_saved(&self, plugin: &PluginName, cause: &str);
-}
-
 /// A legacy server may ask only while its logical call is open. An adapter
 /// rejects overlapping requests before it calls this port.
 #[async_trait]
@@ -266,447 +222,97 @@ pub trait PluginInputs: Send + Sync {
 	) -> Result<Value>;
 }
 
-/// Implementations bind one execution identity before any read or mutation.
-/// Memory and task operations must retain their policy locks and durable writes.
+/// One isolated stdio process for a Run or a disposable Plugin trial. The
+/// adapter fences *all* I/O by this scope, including the stop of a stale worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SessionScope {
+	Run(RunAuthority),
+	Trial { place: TrialPlace, id: Uuid },
+}
+
+/// Where a disposable trial belongs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrialPlace {
+	/// A package in the Registry. No Workspace has a part in it.
+	Tenant(TenantId),
+	Workspace(WorkspaceId),
+}
+
+impl SessionScope {
+	pub fn id(self) -> Uuid {
+		match self {
+			Self::Run(authority) => authority.run_id.get(),
+			Self::Trial { id, .. } => id,
+		}
+	}
+	pub fn place(self) -> TrialPlace {
+		match self {
+			Self::Run(authority) => TrialPlace::Workspace(authority.workspace_id),
+			Self::Trial { place, .. } => place,
+		}
+	}
+}
+
+#[derive(Clone, Debug)]
+pub struct StdioStart {
+	pub scope: SessionScope,
+	pub operation_id: Uuid,
+	pub server: PluginServer,
+	pub launch: aidash_domain::agent_plugin::stdio_session::Launch,
+}
+
+/// Operations of the Run's isolated Execution Pod. A trial has no access to
+/// persistent Plugin data. A run shares its private data area only with
+/// sessions of the exact same Plugin. Closing a session never publishes data.
+#[async_trait]
+pub trait StdioPluginHost: Send + Sync {
+	/// Recheck current access, package pin, execution generation and Egress.
+	/// With a call, also check the operation's dispatch right and exact input.
+	async fn admit(
+		&self,
+		outside: &mut crate::OutsideTx,
+		scope: SessionScope,
+		server: &PluginServer,
+		call: Option<StdioInvocation<'_>>,
+	) -> Result<()>;
+	/// Prepare the private tree from the given digest, refuse a mismatched
+	/// package or launch configuration, and start the process in isolation.
+	async fn start(&self, outside: &mut crate::OutsideTx, start: &StdioStart) -> Result<()>;
+	/// A transport error after a possible send must leave the effect unknown.
+	async fn exchange(
+		&self,
+		outside: &mut crate::OutsideTx,
+		scope: SessionScope,
+		operation_id: Uuid,
+		message: Value,
+		timeout_seconds: u32,
+	) -> Result<Value>;
+	/// Fence delayed starts and confirm process termination before returning.
+	async fn stop(
+		&self,
+		outside: &mut crate::OutsideTx,
+		scope: SessionScope,
+		operation_id: Uuid,
+	) -> Result<()>;
+}
+
+#[derive(Clone, Copy)]
+pub struct StdioInvocation<'a> {
+	pub tool: &'a str,
+	pub schema_digest: &'a str,
+	pub arguments: &'a Value,
+	pub operation_key: &'a str,
+}
+
+/// An adapter for tools already bound to a Run. Recheck its authority and
+/// access at each invocation. Only explicit calls can retrieve Workspace Memory.
 #[async_trait]
 pub trait ToolOperations: Send + Sync {
-	/// A receiving Node's executor may itself be a Work Queue recipient.
-	fn is_remote_receiver(&self) -> bool {
-		false
-	}
-	/// The Deployment executing the tool, which may differ from the Run's Home.
-	fn deployment(&self) -> aidash_domain::nodes::DeploymentId;
-
-	/// Execute one cell in this Run's isolated Journal Query session.
-	async fn journal_query(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_code: &str,
-		_target_run: Option<Uuid>,
-		_range: Option<(u64, u64)>,
-		_key: &str,
-	) -> Result<Value> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	/// Read this Run's resolved Journal, under its execution authority.
-	async fn journal(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_target_run: Option<Uuid>,
-		_range: Option<(u64, u64)>,
-	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	async fn subnode_command(
+	async fn invoke(
 		&self,
 		outside: &mut crate::OutsideTx,
+		authority: RunAuthority,
+		call: &aidash_domain::provider::ToolCall,
 		key: &str,
-		command: &crate::subnodes::Command,
 	) -> Result<Value>;
-	async fn subnode_create(
-		&self,
-		outside: &mut crate::OutsideTx,
-		key: &str,
-		input: &crate::subnodes::Create,
-	) -> Result<aidash_domain::subnodes::Subnode>;
-	/// A remote Run asks its Home to use personal authentication. `None` means
-	/// Home has no personal authentication and the local shared/anonymous path applies.
-	async fn connection_call(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_call: &aidash_domain::identity::commands::connections::ConnectionCall,
-	) -> Result<Option<Value>> {
-		Ok(None)
-	}
-
-	/// Cloud shares an anonymous allowance across unrelated Tenants.
-	fn allows_anonymous_preinstalled_calls(&self) -> bool {
-		true
-	}
-
-	/// Only locally owned Runs whose chain root is a person can request a connection.
-	async fn connection_person(&self, _outside: &mut crate::OutsideTx) -> Result<bool> {
-		Ok(false)
-	}
-	async fn registered_skills(&self) -> Result<Vec<EntityRef>>;
-	async fn skill_files(&self, reference: &EntityRef) -> Result<Vec<SkillFile>>;
-	async fn discover(
-		&self,
-		outside: &mut crate::OutsideTx,
-		search: &Search,
-		target: Option<&aidash_domain::nodes::NodeAddress>,
-	) -> Result<Value>;
-	async fn create_task(
-		&self,
-		outside: &mut crate::OutsideTx,
-		key: &str,
-		input: &NewTask,
-	) -> Result<Task>;
-	async fn assign(
-		&self,
-		outside: &mut crate::OutsideTx,
-		id: Uuid,
-		policy: &str,
-		reason: &str,
-		draft: Option<&aidash_domain::generation::policy::Draft>,
-	) -> Result<Value>;
-	async fn set_child_goal(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_key: &str,
-		_task: Uuid,
-		_goal: &str,
-	) -> Result<()> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	/// Check the separately bound delegation before a combined create and assign hands on a Task.
-	async fn authorize_delegation(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_call: &aidash_domain::provider::ToolCall,
-		_contract: &aidash_domain::tool::ToolContract,
-	) -> Result<()> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	async fn delegate_with_key(
-		&self,
-		outside: &mut crate::OutsideTx,
-		key: &str,
-		id: Uuid,
-		node: &str,
-		agent: &EntityRef,
-		_selection: Option<&aidash_domain::TaskModel>,
-	) -> Result<Value>;
-	async fn deliverable_note(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_key: &str,
-		_input: &aidash_domain::deliverable::OutsideVersion,
-	) -> Result<()> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	async fn message(&self, outside: &mut crate::OutsideTx, key: &str, content: &str)
-	-> Result<()>;
-	/// `descriptions` holds the Image Description of each attached image, by path.
-	/// Files sent to another Home return the bytes its Tenant storage has left
-	/// after taking them, when it has a limit (#1168 decision 11).
-	async fn message_with_files(
-		&self,
-		outside: &mut crate::OutsideTx,
-		key: &str,
-		content: &str,
-		files: &[String],
-		descriptions: &std::collections::BTreeMap<String, String>,
-	) -> Result<Option<u64>> {
-		let _ = descriptions;
-		if files.is_empty() {
-			self.message(outside, key, content).await.map(|()| None)
-		} else {
-			Err(crate::Error::Invalid(
-				"message attachments unavailable".into(),
-			))
-		}
-	}
-	async fn attachment(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_id: &str,
-		_model_input: bool,
-	) -> Result<Value> {
-		Err(crate::Error::Invalid("attachment reads unavailable".into()))
-	}
-	async fn attachment_copy(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_input: Value,
-	) -> Result<Value> {
-		Err(crate::Error::Invalid(
-			"attachment copying unavailable".into(),
-		))
-	}
-	async fn observation(
-		&self,
-		outside: &mut crate::OutsideTx,
-		offset: usize,
-		limit: usize,
-	) -> Result<Value>;
-	async fn read_record_chunk(
-		&self,
-		outside: &mut crate::OutsideTx,
-		kind: &str,
-		id: &str,
-		offset: usize,
-		maximum: usize,
-	) -> Result<Value>;
-	async fn read_subnode_record_chunk(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_thread: Uuid,
-		_kind: &str,
-		_id: &str,
-		_offset: usize,
-		_maximum: usize,
-	) -> Result<Value> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	/// Search the Run's Thread under its current authority.
-	async fn thread_search(&self, _outside: &mut crate::OutsideTx, _input: Value) -> Result<Value> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	/// Books the next event of a Duty Trigger for this Run (#1011, decision
-	/// B): the event then wakes this Run instead of starting a new Task.
-	async fn book_trigger(&self, _outside: &mut crate::OutsideTx, _trigger: Uuid) -> Result<Value> {
-		Err(crate::Error::Invalid(
-			"Duty events are unavailable to this Run".into(),
-		))
-	}
-	/// A Duty tool call (#1011, ADR 0134). The Home acts for the person at the
-	/// root of the Run's chain and refuses a federated Run and a Run whose
-	/// chain starts at no person.
-	async fn duty(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_key: &str,
-		_operation: &str,
-		_input: Value,
-	) -> Result<Value> {
-		Err(crate::Error::Invalid(
-			"Duties are unavailable to this Run".into(),
-		))
-	}
-	/// A Node tool call (#1012, ADR 0143). The Home acts for the person at the
-	/// root of the Run's chain and refuses a federated Run and a Run whose
-	/// chain starts at no person.
-	async fn conduct(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_operation: &str,
-		_input: Value,
-		_key: &str,
-	) -> Result<Value> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	/// Whether Aidash committed what the call `key` of a
-	/// [`RECORDED_CALLS`](aidash_domain::tool::conductor::RECORDED_CALLS) operation changes.
-	async fn conducted(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_operation: &str,
-		_input: Value,
-		_key: &str,
-	) -> Result<super::execution::CallRecord> {
-		Ok(super::execution::CallRecord::Unknown)
-	}
-	async fn configure(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_operation: &str,
-		_input: Value,
-	) -> Result<Value> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	async fn node(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_key: &str,
-		_operation: &str,
-		_input: Value,
-	) -> Result<Value> {
-		Err(crate::Error::Invalid(
-			"Nodes are unavailable to this Run".into(),
-		))
-	}
-	/// A Versioned Collections tool call (#1655). The Home enforces Tenant/Node
-	/// scope and collection permissions for the calling Run.
-	async fn collection(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_key: &str,
-		_name: &str,
-		_input: Value,
-	) -> Result<Value> {
-		Err(crate::Error::Invalid(
-			"Collections are unavailable to this Run".into(),
-		))
-	}
-	/// Runs a Script tool the Agent called, in this Run's own Execution Pod, and
-	/// waits for its answer (#1657 d9). `key` names the journaled tool call.
-	async fn script_tool(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_key: &str,
-		_tool: &EntityRef,
-		_input: Value,
-	) -> Result<Value> {
-		Err(crate::Error::Invalid(
-			"Script tools are unavailable to this Run".into(),
-		))
-	}
-	async fn memory_lookup(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_request: aidash_domain::memory::lookup::Lookup,
-		_ere: Option<aidash_domain::memory::ere::Ere>,
-	) -> Result<aidash_domain::memory::lookup::Data> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	async fn memory_amend(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_key: &str,
-		_edit: &aidash_domain::memory::edit::Amend,
-	) -> Result<Value> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	async fn ask_participant(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_participant: &str,
-		_kind: &str,
-		_prompt: &str,
-		_key: &str,
-	) -> Result<HumanRequest> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	/// Ask a person what became of tool call `call`, whose answer was lost.
-	async fn ask_lost_call(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_call: &str,
-		_prompt: &str,
-		_key: &str,
-	) -> Result<HumanRequest> {
-		Err(crate::Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::CapabilityUnapproved,
-		))
-	}
-	async fn human_request(
-		&self,
-		outside: &mut crate::OutsideTx,
-		kind: &str,
-		prompt: &str,
-		key: &str,
-	) -> Result<HumanRequest>;
-	/// Model-visible specifications of the Run's aliased tool Bindings, by alias,
-	/// exactly as dispatch advertises them (`bound_specification`).
-	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>>;
-	/// Constrain discovery to the same Run authority as dispatch.
-	async fn filter_exposure_specifications(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_specs: &mut BTreeMap<String, ToolSpec>,
-	) -> Result<()> {
-		Ok(())
-	}
-	/// Intrinsic tools present in this Run: Subnode coordination tools, and
-	/// Journal retrieval tools once the Run has offloaded material or a
-	/// handed Journal range.
-	async fn intrinsic_subnode_specifications(
-		&self,
-		_outside: &mut crate::OutsideTx,
-	) -> Result<BTreeMap<String, ToolSpec>> {
-		Ok(BTreeMap::new())
-	}
-	/// Direct Skills pinned for the Run. Empty when Skills are off, nothing is
-	/// pinned, or this placement has no local authority.
-	async fn direct_skills(&self, outside: &mut crate::OutsideTx) -> Result<Vec<DirectSkill>>;
-	/// Bytes of one file of a pinned direct Skill; `None` for a file declared
-	/// binary at pinning. A Skill digest other than the pinned one is
-	/// `Conflict("CAPABILITY_CHANGED")`.
-	async fn direct_skill_file(
-		&self,
-		outside: &mut crate::OutsideTx,
-		skill_id: Uuid,
-		digest: &str,
-		path: &str,
-	) -> Result<Option<Vec<u8>>>;
-	/// Encoded-byte cap of one Skill asset chunk: the resource profile's `read_bytes`.
-	fn skill_read_bytes(&self) -> Result<usize>;
-	/// The chain-root person's OAuth Connection, or `connection_required` when none applies.
-	async fn connection(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_resource: &str,
-		_call: SecretCall,
-		_key: &str,
-	) -> Result<CallSecret> {
-		Err(crate::Error::Invalid(
-			aidash_domain::oauth_connections::CONNECTION_REQUIRED.into(),
-		))
-	}
-
-	/// Resolve a Preinstalled service key, with absence distinct from a
-	/// registered key that cannot be used.
-	async fn preinstalled_secret(
-		&self,
-		outside: &mut crate::OutsideTx,
-		name: &str,
-		endpoint: &str,
-		owner: aidash_domain::tool::SecretOwner,
-		call: SecretCall,
-		key: &str,
-	) -> Result<Option<CallSecret>> {
-		self.tenant_secret_for(outside, name, endpoint, owner, call, key)
-			.await
-			.map(Some)
-	}
-
-	/// The Run's Tenant's Tenant Secret `name` for one call to `endpoint`.
-	/// `call` names the destination, methods and subject the broker must
-	/// authorize. A missing or deleted Tenant Secret, or one that does not
-	/// record the endpoint's host, is `secret_unavailable`. A placement with no
-	/// Secret Store of its own holds none. `key` is the invocation the call
-	/// records its Tenant Secret id, version and host on.
-	async fn tenant_secret(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_name: &str,
-		_endpoint: &str,
-		_call: SecretCall,
-		_key: &str,
-	) -> Result<CallSecret> {
-		Err(crate::Error::Invalid(
-			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
-		))
-	}
-	/// Resolve a named secret using the Run's chain-root person when one exists.
-	/// An ownerless adapter may use shared secrets only for `Any`.
-	async fn tenant_secret_for(
-		&self,
-		outside: &mut crate::OutsideTx,
-		name: &str,
-		endpoint: &str,
-		owner: aidash_domain::tool::SecretOwner,
-		call: SecretCall,
-		key: &str,
-	) -> Result<CallSecret> {
-		if owner == aidash_domain::tool::SecretOwner::Personal {
-			return Err(crate::tenant_secrets::personal_required(name));
-		}
-		self.tenant_secret(outside, name, endpoint, call, key).await
-	}
 }

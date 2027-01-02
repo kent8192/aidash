@@ -1,16 +1,9 @@
 """A private OIDC issuer and a headless browser session for acceptance scripts.
 
-Only the external OIDC provider is a protocol fixture. Aidash's `/auth/login`,
-`/auth/callback`, cookies, CSRF, Mapping selection and authorization stay real.
-
-A Deployment Administrator holds no Tenant authority (#484). Operations that
-administer a Tenant (Node creation, Node Registrations, Peer Mappings, other
-members' Subject Credentials) belong to a Tenant Administrator, which only a
-person acting through a browser Mapping can be. `tenant_administrator` plays
-that person: it logs in through the issuer, asks for a Mapping, has the
-Deployment Administrator approve it through the administered
-`/api/dashboard/registrations/{id}/approve` route, and then acts with the
-dashboard's cookie, CSRF token, Origin and Mapping context.
+Only the external OIDC provider is a protocol fixture. Aidash's `/auth/oidc/start`,
+`/auth/oidc/callback`, cookies, CSRF check and authorization stay real. A person's
+first request creates their personal Tenant and Workspace, as it does in the
+dashboard, so no operator has to admit them.
 
 Aidash accepts an HTTPS issuer or a loopback `http://127.0.0.1` one. Inside a
 Kubernetes namespace the issuer therefore runs as its own Pod (`python3
@@ -20,9 +13,11 @@ relay sidecar (`relay_container`), as `deploy/local-oidc/` does for Compose.
 
 import base64
 import hashlib
+import html
 import http.server
 import json
 import pathlib
+import re
 import secrets
 import subprocess
 import sys
@@ -34,6 +29,9 @@ import urllib.request
 
 CLIENT_ID = "aidash-bruno"
 DEFAULT_SUBJECT = "bruno-user"
+CALLBACK_PATH = "/auth/oidc/callback"
+DESKTOP_REDIRECT = "http://127.0.0.1:41234/callback"
+# Leave room for heavily loaded CI runners to serve authorized reads (#404).
 API_TIMEOUT = 60
 
 
@@ -152,6 +150,9 @@ class IdentityProvider:
                     "iat": now,
                     "exp": now + 600,
                     "sid": "bruno-provider-session",
+                    "name": subject,
+                    "email": f"{subject}@example.test",
+                    "email_verified": True,
                 },
                 separators=(",", ":"),
             ).encode()
@@ -212,8 +213,8 @@ class IdentityProvider:
                         return
                     redirect = query.get("redirect_uri", [""])[0]
                     if (
-                        not redirect.startswith("https://127.0.0.1:")
-                        or urllib.parse.urlsplit(redirect).path != "/auth/callback"
+                        not redirect.startswith(("https://127.0.0.1:", "http://127.0.0.1:"))
+                        or urllib.parse.urlsplit(redirect).path != CALLBACK_PATH
                     ):
                         self.respond(400, {"error": "invalid_redirect"})
                         return
@@ -272,27 +273,18 @@ class IdentityProvider:
         return Handler
 
 
-def oidc_environment(provider, browser_origin, idle_seconds=None):
-    """The server environment that points a Node at `provider`.
+def oidc_environment(provider, browser_origin):
+    """The server environment that signs people in at `provider`.
 
-    `browser_origin` is the HTTPS origin the dashboard is served from; the
-    fixture issuer accepts only a callback below `https://127.0.0.1:`. The
-    server itself stays on plain HTTP: the session cookies are `Secure`, so
-    `BrowserSession` carries them by hand. `idle_seconds` lengthens the session
-    for scripts whose browser phase runs long after the login.
+    `browser_origin` is the origin the dashboard is served from: HTTPS or plain
+    HTTP on `127.0.0.1`, which are the only ones the fixture issuer answers.
     """
-    environment = {
+    return {
         "AIDASH_OIDC_ISSUER": provider.issuer,
         "AIDASH_OIDC_CLIENT_ID": provider.client_id,
         "AIDASH_OIDC_CLIENT_SECRET": secrets.token_urlsafe(32),
         "AIDASH_OIDC_PUBLIC_ORIGIN": browser_origin,
     }
-    if idle_seconds:
-        environment["AIDASH_OIDC_SESSION_IDLE_SECONDS"] = str(idle_seconds)
-        environment["AIDASH_OIDC_SESSION_ABSOLUTE_SECONDS"] = str(
-            max(idle_seconds, 43200)
-        )
-    return environment
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -322,13 +314,12 @@ def _json(raw):
 
 
 class BrowserSession:
-    """A headless browser: a cookie jar over the server's real login flow.
+    """A headless browser: a cookie jar over the server's real sign-in.
 
-    `login` runs `/auth/login` -> the issuer's `/authorize` -> `/auth/callback`
-    exactly as Bruno's journeys 18-20 do. The session cookie is `Secure` and
-    the server listens on plain HTTP, so cookies are kept by hand and sent with
-    each request, together with the Origin the dashboard would send, the CSRF
-    token it reads from its cookie, and the `x-aidash-context` Mapping selector.
+    `login` runs `/auth/oidc/start` -> the issuer's `/authorize` ->
+    `/auth/oidc/callback` as the dashboard does. Each later request sends the
+    cookies, the dashboard's Origin and the CSRF token that it reads from its cookie.
+    `base` is where the server answers and `browser_origin` where people see it.
     """
 
     def __init__(self, base, browser_origin, provider):
@@ -336,8 +327,6 @@ class BrowserSession:
         self.browser_origin = browser_origin
         self.provider = provider
         self.cookies = {}
-        self.csrf = None
-        self.context = None
 
     def _take_cookies(self, headers):
         for header in headers.get_all("Set-Cookie") or []:
@@ -351,115 +340,81 @@ class BrowserSession:
     def _cookie_header(self):
         return "; ".join(f"{name}={value}" for name, value in self.cookies.items())
 
+    def _visit(self, method, path, body=None, content_type="application/json"):
+        """The status, headers and raw body of one request of this browser."""
+        headers = {**self.headers(), "Accept": "application/json"}
+        if body is not None:
+            headers["Content-Type"] = content_type
+        status, headers, raw = _send(
+            urllib.request.Request(self.base + path, data=body, headers=headers, method=method)
+        )
+        self._take_cookies(headers)
+        return status, headers, raw
+
     def login(self, subject=DEFAULT_SUBJECT):
         """Sign in as the person `subject` and keep the opaque session and CSRF token."""
         self.cookies.clear()
-        status, headers, _ = _send(
-            urllib.request.Request(
-                self.base + "/auth/login", headers={"Accept": "application/json"}
-            )
-        )
-        assert status == 307, f"/auth/login answered {status}"
-        authorization = headers["Location"]
+        status, _, raw = self._visit("POST", "/auth/oidc/start", json.dumps({"return_to": "/"}).encode())
+        assert status == 200, f"/auth/oidc/start answered {status}: {raw[:300]!r}"
+        authorization = json.loads(raw)["authorization_url"]
         assert authorization.startswith(self.provider.issuer), authorization
-        self._take_cookies(headers)
         # The issuer, not Aidash, answers /authorize; the hint names the person to sign in.
         hint = urllib.parse.urlencode({"login_hint": subject})
         status, headers, _ = _send(urllib.request.Request(f"{authorization}&{hint}"))
         assert status == 307, f"the issuer's authorize answered {status}"
         callback = headers["Location"]
-        assert callback.startswith(self.browser_origin + "/auth/callback?"), callback
-        status, headers, _ = _send(
-            urllib.request.Request(
-                self.base + callback[len(self.browser_origin) :],
-                headers={
-                    "Accept": "application/json",
-                    "Cookie": self._cookie_header(),
-                },
-            )
-        )
-        assert status == 303, f"/auth/callback answered {status}"
-        self._take_cookies(headers)
-        assert "__Host-aidash-session" in self.cookies, "login set no session cookie"
-        self.csrf = self.cookies["aidash-csrf"]
+        assert callback.startswith(self.browser_origin + CALLBACK_PATH + "?"), callback
+        status, _, raw = self._visit("GET", callback[len(self.browser_origin):])
+        assert status == 303, f"{CALLBACK_PATH} answered {status}: {raw[:300]!r}"
+        assert "aidash-session" in self.cookies, "login set no session cookie"
+        assert "aidash-login" not in self.cookies, "login kept its one-use cookie"
         return self
 
-    def headers(self, context=True):
-        """The headers the dashboard sends with a write: cookies, Origin, CSRF token and Mapping context.
-
-        Other processes (Playwright's request context) reuse the session
-        with them.
-        """
-        headers = {
-            "Cookie": self._cookie_header(),
-            "Origin": self.browser_origin,
-            "X-Aidash-CSRF": self.csrf,
-        }
-        if context and self.context:
-            headers["X-Aidash-Context"] = self.context
+    def headers(self):
+        """The headers the dashboard sends with a write: cookies, Origin and CSRF token."""
+        headers = {"Origin": self.browser_origin}
+        if self.cookies:
+            headers["Cookie"] = self._cookie_header()
+        if "aidash-csrf" in self.cookies:
+            headers["X-Aidash-CSRF"] = self.cookies["aidash-csrf"]
         return headers
 
-    def call(self, method, path, body=None, context=True):
-        """The status and parsed body of one dashboard request.
-
-        `context` sends the selected Mapping (see `select`) with the request.
-        """
-        headers = {"Accept": "application/json", **self.headers(context)}
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode()
-            headers["Content-Type"] = "application/json"
-        status, _, raw = _send(
-            urllib.request.Request(
-                self.base + path, data=data, headers=headers, method=method
-            )
-        )
+    def call(self, method, path, body=None):
+        """The status and parsed body of one dashboard request."""
+        status, _, raw = self._visit(method, path, None if body is None else json.dumps(body).encode())
         return status, _json(raw)
 
     def api(self, path, body=None):
-        """Like the scripts' `api_request`: POST `body` when given, else GET; raise on failure."""
+        """POST `body` when given, else GET; raise on failure."""
         status, parsed = self.call("GET" if body is None else "POST", path, body)
         if status >= 400:
             raise RuntimeError(f"{path} answered {status}: {parsed}")
         return parsed
 
-    def select(self, tenant):
-        """Act through this person's Mapping of `tenant`."""
-        status, session = self.call("GET", "/auth/session", context=False)
-        assert status == 200, f"/auth/session answered {status}"
-        mapping = next(m for m in session["mappings"] if m["tenant"] == tenant)
-        self.context = f"mapping:{tenant}:{mapping['id']}"
-        return mapping
+    def desktop_token(self):
+        """A bearer token of this person, granted as Aidash Desktop asks for it.
 
-
-def tenant_administrator(base, browser_origin, provider, administrator_token, tenant, subject, groups=None):
-    """A browser session acting as `subject` of `tenant`, a Tenant Administrator.
-
-    The person registers through the dashboard; the Deployment Administrator
-    approves the Mapping through the administered approve route and holds no
-    other Tenant authority. `subject` must exist in the Tenant's policy and be
-    allowed the administration it will exercise, unless `groups` is given: the
-    approval then creates `subject` in those groups. The person's External
-    Identity is unique to the Tenant and subject, so one Node can host many such
-    people.
-    """
-    session = BrowserSession(base, browser_origin, provider)
-    session.login(f"administrator-{tenant}-{subject}")
-    status, registration = session.call("POST", "/auth/registration", context=False)
-    assert status == 200 and registration["status"] == "pending", registration
-    request = urllib.request.Request(
-        base + f"/api/dashboard/registrations/{registration['id']}/approve",
-        data=json.dumps({"tenant": tenant, "subject": subject, **({"groups": groups} if groups else {})}).encode(),
-        headers={
-            "Authorization": f"Bearer {administrator_token}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    status, _, raw = _send(request)
-    assert status == 200, f"approving the Mapping answered {status}: {raw[:300]!r}"
-    session.select(tenant)
-    return session
+        It expires within minutes, so take a new one for each long step.
+        """
+        verifier, state = secrets.token_urlsafe(48), secrets.token_urlsafe(48)
+        started = self.api("/auth/desktop/start", {
+            "redirect_uri": DESKTOP_REDIRECT, "state": state,
+            "code_challenge": base64url(hashlib.sha256(verifier.encode()).digest()),
+        })
+        authorize = urllib.parse.urlsplit(started["authorization_url"])
+        status, _, page = self._visit("GET", f"{authorize.path}?{authorize.query}")
+        assert status == 200, f"the consent page answered {status}: {page[:300]!r}"
+        fields = {name: html.unescape(value) for name, value in
+                  re.findall(r'<input type="hidden" name="(\w+)" value="([^"]*)">', page.decode())}
+        status, headers, raw = self._visit("POST", authorize.path, urllib.parse.urlencode(fields).encode(),
+                                           "application/x-www-form-urlencoded")
+        assert status == 303, f"the consent answered {status}: {raw[:300]!r}"
+        callback = urllib.parse.urlsplit(headers["Location"])
+        answer = urllib.parse.parse_qs(callback.query)
+        assert headers["Location"].startswith(DESKTOP_REDIRECT + "?") and answer["state"] == [state], headers["Location"]
+        return self.api("/auth/desktop/exchange", {
+            "code": answer["code"][0], "state": state, "verifier": verifier, "redirect_uri": DESKTOP_REDIRECT,
+        })["access_token"]
 
 
 # A loopback TCP relay: `python3 -c RELAY <port> <host:port>` listens on

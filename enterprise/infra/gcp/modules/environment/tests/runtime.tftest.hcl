@@ -70,16 +70,18 @@ run "running_pool_and_workload_identities" {
     environment_id = "test"
     hostname       = "test.aidash.run"
     broker = {
-      endpoint = "https://broker.run.app/api/v1"
-      issuer   = "aidash"
-      audience = "test"
-      kid      = "kms-version"
+      endpoint        = "https://broker.run.app/api/v1"
+      issuer          = "aidash"
+      audience        = "test"
+      kid             = "kms-version"
+      service_account = "aidash-test-broker@aidash-fixture.iam.gserviceaccount.com"
     }
     tenant_secret_broker = {
-      endpoint = "https://tenant-broker.run.app"
-      issuer   = "aidash-server"
-      audience = "test-tsec"
-      kid      = "server-kms-version"
+      endpoint        = "https://tenant-broker.run.app"
+      issuer          = "aidash-server"
+      audience        = "test-tsec"
+      kid             = "server-kms-version"
+      service_account = "aidash-test-tsec@aidash-fixture.iam.gserviceaccount.com"
     }
     environment = {
       kind         = "test"
@@ -167,6 +169,16 @@ run "running_pool_and_workload_identities" {
   assert {
     condition     = output.gcip.runtime_service_account == output.server_service_account && output.runtime_secret == "aidash-test-aaaaaaaaaaaa-runtime"
     error_message = "GCIP tenant reads belong to the server identity."
+  }
+  assert {
+    condition = (
+      google_storage_bucket_iam_member.capabilities_egress_package_cache.bucket == google_storage_bucket.capabilities.name &&
+      google_storage_bucket_iam_member.capabilities_egress_package_cache.role == "roles/storage.objectAdmin" &&
+      google_storage_bucket_iam_member.capabilities_egress_package_cache.member == "serviceAccount:${google_service_account.egress.email}" &&
+      length(google_storage_bucket_iam_member.capabilities_egress_package_cache.condition) == 1 &&
+      google_storage_bucket_iam_member.capabilities_egress_package_cache.condition[0].expression == "resource.name.startsWith(\"projects/_/buckets/${google_storage_bucket.capabilities.name}/objects/package-cache/\")"
+    )
+    error_message = "Egress gateway bucket access must be restricted strictly to the package-cache/ prefix."
   }
 }
 

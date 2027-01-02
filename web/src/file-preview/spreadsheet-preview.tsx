@@ -25,6 +25,7 @@ import type {
 } from "./spreadsheet-protocol.ts";
 import {
   type SpreadsheetErrorCode,
+  type SpreadsheetKind,
   type SpreadsheetMerge,
   type SpreadsheetSheet,
   type SpreadsheetWorkbook,
@@ -32,7 +33,7 @@ import {
 import type { FilePreviewVersion } from "./types.ts";
 
 export interface SpreadsheetFilePreviewProps extends FilePreviewVersion {
-  kind: "csv" | "xlsx";
+  kind: SpreadsheetKind;
   className?: string;
   onDownload?: (version: FilePreviewVersion) => void;
 }
@@ -45,11 +46,11 @@ type SpreadsheetState =
 const bufferIds = new WeakMap<ArrayBuffer, number>();
 let nextBufferId = 1;
 
-function requestKey(
+const requestKey = (
   bytes: ArrayBuffer,
-  kind: "csv" | "xlsx",
+  kind: SpreadsheetKind,
   fileName: string,
-): string {
+): string => {
   let id = bufferIds.get(bytes);
   if (id === undefined) {
     id = nextBufferId;
@@ -57,22 +58,22 @@ function requestKey(
     bufferIds.set(bytes, id);
   }
   return `${id}:${kind}:${fileName}`;
-}
+};
 
 /**
- * CSV and XLSX simplified table view. Parsing happens in a Worker so a large
- * File version never blocks the thread; the result is stored values only,
+ * CSV, TSV and XLSX simplified table view. Parsing happens in a Worker so a large
+ * file never blocks the thread; the result is stored values only,
  * with an explicit notice that formulas are not recalculated and that
  * charts, images, macros and active links are not shown.
  */
-export function SpreadsheetFilePreview({
+export const SpreadsheetFilePreview = ({
   kind,
   bytes,
   mediaType,
   fileName,
   className,
   onDownload,
-}: SpreadsheetFilePreviewProps) {
+}: SpreadsheetFilePreviewProps) => {
   const { t } = useI18n();
   const requestId = useRef(0);
   const key = requestKey(bytes, kind, fileName);
@@ -205,9 +206,9 @@ export function SpreadsheetFilePreview({
       )}
     </div>
   );
-}
+};
 
-function SheetTable({ sheet }: { sheet: SpreadsheetSheet }) {
+const SheetTable = ({ sheet }: { sheet: SpreadsheetSheet }) => {
   const { t } = useI18n();
   if (sheet.rows.length === 0) {
     return <Hint>{t("filePreviewSpreadsheetEmpty")}</Hint>;
@@ -267,12 +268,14 @@ function SheetTable({ sheet }: { sheet: SpreadsheetSheet }) {
       </Table>
     </div>
   );
-}
+};
 
-function mergeIndex(merges: SpreadsheetMerge[]): {
+const mergeIndex = (
+  merges: SpreadsheetMerge[],
+): {
   at: Map<string, SpreadsheetMerge>;
   covered: Set<string>;
-} {
+} => {
   const at = new Map<string, SpreadsheetMerge>();
   const covered = new Set<string>();
   for (const merge of merges) {
@@ -289,4 +292,4 @@ function mergeIndex(merges: SpreadsheetMerge[]): {
     }
   }
   return { at, covered };
-}
+};

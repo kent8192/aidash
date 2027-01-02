@@ -2,102 +2,318 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-//! Cloud billing core: meters, Billing Accounts, Tiers and the rules for who
-//! may exist on Cloud. Community supplies two ports, usage events and an
-//! admission gate, and this app fills them. A payment processor plugs into
-//! [`payments::PaymentState`]; nothing here names one.
-use aidash_domain::offering::Offering;
-use aidash_server::config::settings::get_scoped_settings;
-use aidash_server::federation::Federation;
-use aidash_server::store::Store;
-use aidash_server::{Error, Result};
-use std::sync::{Arc, OnceLock};
+//! What a Tenant pays for, and the limits that follow for all of its Workspaces together.
+//! Every charge belongs to its original attempt, even after a lease takeover.
+use aidash_application::{OutsideTx, coordination::WorkspaceState};
+use aidash_domain::{RunPhase, TenantId, tenant::TenantRole};
+use aidash_server::{
+	Error, Result, Store,
+	database::{native::query_scalar, scope::DatabaseScope},
+	http::{Actor, Reply, Request},
+	lock_tenant,
+	models::{Identities, TenantMembers, Tenants},
+	store::clock,
+};
+use chrono::{DateTime, Utc};
+use reinhardt::{
+	db::orm::{AtomicTransaction, Model},
+	model,
+};
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU16;
+use uuid::Uuid;
 
-pub(crate) mod facts;
-pub mod gate;
-pub use facts::{AccountSample, AccountSegment, AccountUsage};
-pub mod meter;
-pub mod models;
-pub mod nodes;
-pub mod payments;
-pub mod rules;
-pub mod service;
-pub mod settings;
-pub mod store;
-pub mod views;
-
-/// `[billing]` from the Deployment's settings, whose defaults are the sandbox
-/// Tiers.
-pub fn load_settings() -> Result<settings::Settings> {
-	let invalid =
-		|error: reinhardt::conf::settings::builder::BuildError| Error::Invalid(error.to_string());
-	let value = get_scoped_settings()
-		.map_err(invalid)?
-		.optional_path::<serde_json::Value>(&["billing"])
-		.map_err(invalid)?
-		.unwrap_or_else(settings::sandbox_defaults);
-	settings::Settings::from_value(value)
+#[model(app_label = "billing", table_name = "tenant_billing")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Billing {
+	#[field(primary_key = true)]
+	tenant_id: Uuid,
+	#[field(null = true)]
+	slot_limit: Option<i32>,
+	#[field(field_type = "text", null = true)]
+	plan: Option<String>,
+	#[field(null = true)]
+	subscription_slots: Option<i32>,
+	#[field(field_type = "text", null = true)]
+	status: Option<String>,
+	#[field(null = true)]
+	grace_ends_at: Option<DateTime<Utc>>,
+	#[field(field_type = "text", null = true)]
+	portal_url: Option<String>,
 }
 
-static SETTINGS: OnceLock<Arc<settings::Settings>> = OnceLock::new();
-
-/// The Deployment's settings, loaded once.
-fn shared_settings() -> Result<Arc<settings::Settings>> {
-	if let Some(settings) = SETTINGS.get() {
-		return Ok(settings.clone());
+impl Billing {
+	fn unconfigured(tenant: TenantId) -> Self {
+		Self {
+			tenant_id: tenant.get(),
+			slot_limit: None,
+			plan: None,
+			subscription_slots: None,
+			status: None,
+			grace_ends_at: None,
+			portal_url: None,
+		}
 	}
-	let loaded = Arc::new(load_settings()?);
-	Ok(SETTINGS.get_or_init(|| loaded).clone())
+
+	async fn load(tx: &mut AtomicTransaction, tenant: TenantId) -> Result<Option<Self>> {
+		Ok(Self::objects()
+			.filter(Self::field_tenant_id().eq(tenant.get()))
+			.all_with_executor(tx)
+			.await?
+			.pop())
+	}
+
+	async fn save(&self, tx: &mut AtomicTransaction, exists: bool) -> Result<()> {
+		if exists {
+			Self::objects().save_with_executor(tx, self).await?;
+		} else {
+			Self::objects().insert_with_executor(tx, self).await?;
+		}
+		Ok(())
+	}
+
+	// No subscription means no commercial ceiling. The Task and Worker keep their own limits.
+	fn effective_slots(&self, now: DateTime<Utc>) -> Option<i32> {
+		let entitlement = match self.status.as_deref() {
+			None => None,
+			Some("active") => self.subscription_slots,
+			Some("past_due") if self.grace_ends_at.is_some_and(|end| now < end) => {
+				self.subscription_slots
+			}
+			_ => Some(0),
+		};
+		self.slot_limit.into_iter().chain(entitlement).min()
+	}
 }
 
-/// The one payment processor of this process. Every use of a Subscription, its
-/// changes and their reconciliation go through the same port.
-fn payment_state(pool: &aidash_server::database::native::Pool) -> Arc<dyn payments::PaymentState> {
-	Arc::new(payments::Mirror { pool: pool.clone() })
+/// A payment processor supplies the entitlement. An Owner may only lower it.
+pub struct Subscription {
+	pub plan: String,
+	pub slots: NonZeroU16,
+	/// Where an Owner manages the payment.
+	pub portal_url: Option<String>,
+	pub status: Status,
 }
 
-/// The use cases over this process's database, with the processor port its
-/// Subscriptions are read through.
-pub fn billing(f: &Federation) -> Result<service::Billing> {
-	Ok(service::Billing {
-		pool: f.store.control_pool.clone(),
-		settings: shared_settings()?,
-		payments: payment_state(&f.store.control_pool),
-		nodes: Arc::new(nodes::StoredNodes(f.store.control_pool.clone())),
-	})
+pub enum Status {
+	Active,
+	PastDue { grace_ends_at: DateTime<Utc> },
+	Suspended,
+	Canceled,
 }
 
-/// Fills Community's usage and admission ports from the Deployment's settings.
-/// Dedicated meters like Cloud but its gate admits everything.
-pub fn install(store: &mut Store, offering: Offering) -> Result<()> {
-	install_with(store, shared_settings()?, offering);
-	Ok(())
-}
-
-/// Node creation reads the same current Subscription and settings as Run admission.
-pub fn tier_limits(
+/// Reconciliation and lease acquisition serialize on the same Tenant.
+pub async fn apply_subscription(
 	store: &Store,
-	offering: Offering,
-) -> Result<Arc<dyn aidash_application::ports::nodes::TierLimits>> {
-	let pool = store.control_pool.clone();
-	Ok(Arc::new(gate::Gate {
-		pool: pool.clone(),
-		settings: shared_settings()?,
-		payments: payment_state(&pool),
-		offering,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	subscription: Subscription,
+) -> Result<()> {
+	if subscription.plan.trim().is_empty() {
+		return Err(Error::Invalid("Missing subscription plan".into()));
+	}
+	if subscription
+		.portal_url
+		.as_ref()
+		.is_some_and(|url| !url.starts_with("https://"))
+	{
+		return Err(Error::Invalid("The billing portal needs HTTPS".into()));
+	}
+	let (status, grace) = match subscription.status {
+		Status::Active => ("active", None),
+		Status::PastDue { grace_ends_at } => ("past_due", Some(grace_ends_at)),
+		Status::Suspended => ("suspended", None),
+		Status::Canceled => ("canceled", None),
+	};
+	store
+		.pool
+		.atomic_with(
+			outside,
+			&DatabaseScope::Tenant(tenant.get()),
+			async move |tx| {
+				lock_tenant(tx, tenant).await?;
+				let current = Billing::load(tx, tenant).await?;
+				let exists = current.is_some();
+				let mut billing = current.unwrap_or_else(|| Billing::unconfigured(tenant));
+				billing.plan = Some(subscription.plan);
+				billing.subscription_slots = Some(i32::from(subscription.slots.get()));
+				billing.status = Some(status.into());
+				billing.grace_ends_at = grace;
+				billing.portal_url = subscription.portal_url;
+				billing.save(tx, exists).await
+			},
+		)
+		.await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+	// A required, nullable field. An empty PATCH must never lift a limit.
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	slot_limit: Option<NonZeroU16>,
+}
+
+/// How many Runs the installation lets work at once (Section 3 of the Phase 2 contract).
+/// It bounds a Tenant whose own Slots nothing limits.
+fn installation_slots() -> Result<u32> {
+	match std::env::var("AIDASH_WORKER_MAX_SLOTS") {
+		Ok(slots) => slots
+			.parse()
+			.map_err(|_| Error::Unavailable("Invalid AIDASH_WORKER_MAX_SLOTS".into())),
+		Err(_) => Ok(1024),
+	}
+}
+
+async fn statement(
+	tx: &mut AtomicTransaction,
+	tenant: Tenants,
+	billing: Billing,
+	role: TenantRole,
+	now: DateTime<Utc>,
+) -> Result<Reply> {
+	let owner = Identities::objects()
+		.filter(Identities::field_id().eq(tenant.owner_identity_id))
+		.all_with_executor(tx)
+		.await?
+		.pop();
+	let slots = match billing.effective_slots(now) {
+		Some(slots) => slots.unsigned_abs(),
+		None => installation_slots()?,
+	};
+	Reply::json(serde_json::json!({
+		"plan": billing.plan.as_deref().unwrap_or("none"),
+		"status": billing.status.as_deref().unwrap_or("unsubscribed"),
+		"slots": slots,
+		"portal_url": billing.portal_url.filter(|_| role == TenantRole::Owner),
+		"owner_name": owner.and_then(|owner| owner.display_name),
 	}))
 }
 
-/// Like [`install`], with settings the caller chose, which this process then
-/// uses throughout.
-pub fn install_with(store: &mut Store, settings: Arc<settings::Settings>, offering: Offering) {
-	let _ = SETTINGS.set(settings.clone());
-	let pool = store.control_pool.clone();
-	store.usage = Arc::new(meter::Meter { pool: pool.clone() });
-	store.admission = Arc::new(gate::Gate {
-		pool: pool.clone(),
-		settings,
-		payments: payment_state(&pool),
-		offering,
-	});
+pub async fn handle(
+	store: &Store,
+	outside: &mut OutsideTx,
+	actor: &Actor,
+	tenant: TenantId,
+	req: &Request,
+) -> Result<Reply> {
+	if actor.run.is_some() || actor.script.is_some() {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	let change = match req.method.as_str() {
+		"GET" => None,
+		"PATCH" => Some(serde_json::from_slice::<Change>(&req.body)?),
+		_ => return Err(Error::NotFound("Tenant billing".into())),
+	};
+	store
+		.pool
+		.atomic_with(
+			outside,
+			&DatabaseScope::Tenant(tenant.get()),
+			async move |tx| {
+				// Only a change competes with the Runs of the Tenant for its row.
+				let now = match change {
+					Some(_) => lock_tenant(tx, tenant).await?,
+					None => clock(tx).await?,
+				};
+				let missing = || Error::NotFound("Tenant".into());
+				let role: TenantRole = TenantMembers::objects()
+					.filter(TenantMembers::field_tenant_id().eq(tenant.get()))
+					.filter(TenantMembers::field_identity_id().eq(actor.person.get()))
+					.all_with_executor(tx)
+					.await?
+					.pop()
+					.ok_or_else(missing)?
+					.role
+					.parse()?;
+				let row = Tenants::objects()
+					.filter(Tenants::field_id().eq(tenant.get()))
+					.all_with_executor(tx)
+					.await?
+					.pop()
+					.ok_or_else(missing)?;
+				let saved = Billing::load(tx, tenant).await?;
+				let exists = saved.is_some();
+				let mut billing = saved.unwrap_or_else(|| Billing::unconfigured(tenant));
+				if let Some(change) = change {
+					if role != TenantRole::Owner {
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::OwnerOnly,
+						));
+					}
+					billing.slot_limit = change.slot_limit.map(|slots| i32::from(slots.get()));
+					billing.save(tx, exists).await?;
+				}
+				statement(tx, row, billing, role, now).await
+			},
+		)
+		.await
+}
+
+pub(crate) struct Limits;
+
+/// Read the current ceiling while holding the same Tenant lock as the admission.
+pub async fn effective_slots(
+	tx: &mut AtomicTransaction,
+	tenant: TenantId,
+	now: DateTime<Utc>,
+) -> Result<Option<i32>> {
+	Ok(Billing::load(tx, tenant)
+		.await?
+		.and_then(|row| row.effective_slots(now)))
+}
+
+/// The Runs at work in the other Workspaces of the Tenant. It holds the Tenant's row from here on.
+async fn sibling_slots(tx: &mut AtomicTransaction, now: DateTime<Utc>) -> Result<i64> {
+	query_scalar("SELECT public.aidash_tenant_sibling_slots($1) AS taken")
+		.bind(now)
+		.scalar_one(tx)
+		.await
+}
+
+#[async_trait::async_trait]
+impl aidash_server::store::WorkspaceLimits for Limits {
+	async fn admit(
+		&self,
+		tx: &mut AtomicTransaction,
+		before: &WorkspaceState,
+		after: &WorkspaceState,
+		now: DateTime<Utc>,
+	) -> aidash_application::Result<()> {
+		// A reduction blocks new leases, never the return of a Slot, a
+		// heartbeat or a late receipt on an already dispatched attempt.
+		let live = after
+			.tasks
+			.values()
+			.flat_map(|t| t.runs.values())
+			.filter(|r| r.phase == RunPhase::Running && !r.lease_has_expired(now));
+		let acquired = live.clone().any(|r| {
+			before
+				.tasks
+				.get(&r.task_id)
+				.and_then(|t| t.runs.get(&r.id))
+				.is_none_or(|old| old.execution_generation != r.execution_generation)
+		});
+		if !acquired {
+			return Ok(());
+		}
+		// The count takes the lock under which the ceiling is read.
+		let siblings = sibling_slots(tx, now).await?;
+		if let Some(cap) = effective_slots(tx, after.tenant.id, now).await?
+			&& siblings.saturating_add(live.count() as i64) > i64::from(cap)
+		{
+			return Err(aidash_application::Error::Conflict(
+				"No free Tenant Slot".into(),
+			));
+		}
+		Ok(())
+	}
+
+	fn slots(&self) -> aidash_application::Result<u64> {
+		// A Worker serves many independent Tenants. Applying one
+		// subscription to the Pod would throttle every other Tenant.
+		Ok(u64::MAX)
+	}
 }

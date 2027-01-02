@@ -29,6 +29,19 @@ impl Output {
 	pub fn new(req: &Request, child: &mut std::process::Child) -> Result<Self> {
 		let background = req.background();
 		let mut streams = Vec::new();
+		if req.kind == "acp" {
+			// Control reports directly to Aidash. No streams, tails or log files.
+			return Ok(Self {
+				streams,
+				remaining: 0,
+				tail: vec![],
+				stderr: vec![],
+				incomplete: false,
+				truncated: false,
+				forward_incomplete: false,
+				background,
+			});
+		}
 		let out: OwnedFd = child.stdout.take().unwrap().into();
 		let err: OwnedFd = child.stderr.take().unwrap().into();
 		for (name, fd, source) in [("stdout", 1, out), ("stderr", 2, err)] {

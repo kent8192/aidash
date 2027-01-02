@@ -1,4 +1,4 @@
-//! What Aidash asks of OpenRouter for a Tenant's content, and the Tenant
+//! What Aidash asks of OpenRouter for a Workspace's content, and the Workspace
 //! switches for the destinations outside the level (ADR 0137).
 use crate::Result;
 use schemars::JsonSchema;
@@ -22,11 +22,11 @@ pub enum Level {
 impl Level {
 	/// The Deployment floor when its settings name none.
 	pub const LOWEST: Self = Self::NoRestriction;
-	/// The level of a Tenant that has not chosen one.
-	pub const NEW_TENANT: Self = Self::NoTraining;
+	/// The level of a Workspace that has not chosen one.
+	pub const NEW_WORKSPACE: Self = Self::NoTraining;
 }
 
-/// Static restrictions shared by every Tenant on a Deployment.
+/// Static restrictions shared by every Workspace on a Deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Floor {
 	pub level: Level,
@@ -41,20 +41,20 @@ impl Default for Floor {
 	}
 }
 
-/// The Tenant policy.
+/// The Workspace policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DataProtection {
 	pub level: Level,
-	/// No Run carrying this Tenant's content uses a Plan Connection.
+	/// No Run carrying this Workspace's content uses a Plan Connection.
 	pub forbid_plan_connections: bool,
-	/// No Run carrying this Tenant's content calls a Tenant Keyless endpoint.
+	/// No Run carrying this Workspace's content calls a Workspace Keyless endpoint.
 	pub forbid_keyless_endpoints: bool,
 }
 impl Default for DataProtection {
 	fn default() -> Self {
 		Self {
-			level: Level::NEW_TENANT,
+			level: Level::NEW_WORKSPACE,
 			forbid_plan_connections: false,
 			forbid_keyless_endpoints: false,
 		}
@@ -107,21 +107,27 @@ impl From<Level> for Requirement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Destination {
 	OpenRouter,
-	TenantKeyless,
+	WorkspaceKeyless,
 	PlanConnection,
+	/// The API of a model's maker, called with the Tenant's own key.
+	DirectProvider,
 	ProviderTool,
 	DeploymentHosted,
-	/// Tenant HTTP/MCP tools, remote MCP servers and Page reading are outside this policy.
-	TenantTool,
+	/// Workspace HTTP/MCP tools, remote MCP servers and Page reading are outside this policy.
+	WorkspaceTool,
 }
 
 /// Why a destination is refused for a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
-	#[error("a Tenant in this delegation chain forbids ChatGPT subscriptions")]
+	#[error("this Workspace forbids ChatGPT subscriptions")]
 	PlanConnectionsForbidden,
-	#[error("a Tenant in this delegation chain forbids Keyless endpoints")]
+	#[error("this Workspace forbids Keyless endpoints")]
 	KeylessEndpointsForbidden,
+	#[error(
+		"a call with the key of the model's own maker cannot ask it to delete the content, but this call is held to {0:?}"
+	)]
+	DirectProviderKeepsContent(Level),
 	#[error(
 		"Provider tools need Data Protection Level No Restriction, but this call is held to {0:?}"
 	)]
@@ -129,41 +135,10 @@ pub enum Refusal {
 }
 
 impl DataProtection {
-	pub fn validate(self) -> Result<()> {
-		Ok(())
-	}
 	pub fn with_floor(mut self, floor: Floor) -> Self {
 		self.level = self.level.max(floor.level);
 		self.forbid_plan_connections |= floor.forbid_plan_connections;
 		self
-	}
-	/// The policy of a call made for no Tenant: `zdr: true`, which is what
-	/// every OpenRouter call sent before Tenants could choose a level.
-	pub const TENANTLESS: Self = Self {
-		level: Level::SafetyRetention,
-		forbid_plan_connections: false,
-		forbid_keyless_endpoints: false,
-	};
-	/// The strictest policy a Tenant on another Deployment might hold (#566).
-	pub fn strictest() -> Self {
-		Self {
-			level: Level::ZeroDataRetention,
-			forbid_plan_connections: true,
-			forbid_keyless_endpoints: true,
-		}
-	}
-	/// An empty chain is the default Tenant. No Tenant can weaken another one's promise.
-	pub fn combine(policies: impl IntoIterator<Item = Self>, floor: Floor) -> Self {
-		let mut policies = policies.into_iter();
-		let Some(mut combined) = policies.next() else {
-			return Self::default().with_floor(floor);
-		};
-		for policy in policies {
-			combined.level = combined.level.max(policy.level);
-			combined.forbid_plan_connections |= policy.forbid_plan_connections;
-			combined.forbid_keyless_endpoints |= policy.forbid_keyless_endpoints;
-		}
-		combined.with_floor(floor)
 	}
 	pub fn requirement(self) -> Requirement {
 		self.level.into()
@@ -174,8 +149,12 @@ impl DataProtection {
 			Destination::PlanConnection if self.forbid_plan_connections => {
 				Some(Refusal::PlanConnectionsForbidden)
 			}
-			Destination::TenantKeyless if self.forbid_keyless_endpoints => {
+			Destination::WorkspaceKeyless if self.forbid_keyless_endpoints => {
 				Some(Refusal::KeylessEndpointsForbidden)
+			}
+			// Retention there is a term of the key's account, not of the request.
+			Destination::DirectProvider if self.level > Level::NoTraining => {
+				Some(Refusal::DirectProviderKeepsContent(self.level))
 			}
 			Destination::ProviderTool if self.level != Level::NoRestriction => {
 				Some(Refusal::ProviderToolsNeedNoRestriction(self.level))

@@ -97,11 +97,16 @@ def run(config, child_args):
     margin = 43200 if role in {'postgres', 'nats'} else 1200
     child = None
     stopping = False
+    pending_signal = None
 
     def stop(signum, _frame):
-        nonlocal stopping
+        nonlocal stopping, pending_signal
+        if stopping:
+            return
         stopping = True
-        if child is not None and child.poll() is None:
+        if child is None:
+            pending_signal = signum
+        else:
             child.send_signal(signum)
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, stop)
@@ -124,6 +129,8 @@ def run(config, child_args):
         if now >= next_attempt:
             try:
                 expiry = enrol(config, material, token_path.read_text().strip(), Path(config['trust']).read_bytes(), csr)
+                if stopping:
+                    break
                 next_attempt = expiry - margin
                 if child is None:
                     child_env = os.environ.copy()
@@ -133,6 +140,10 @@ def run(config, child_args):
                         # These processes expose no API session or transaction issuer.
                         child_env['REINHARDT_SECRET_KEY'] = secrets.token_hex(32)
                     child = subprocess.Popen(child_args, env=child_env)
+                    # A signal during Popen arrived before the handler could see the child.
+                    if pending_signal is not None:
+                        child.send_signal(pending_signal)
+                        break
                 elif role in {'postgres', 'nats'}:
                     child.send_signal(signal.SIGHUP)
             except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:

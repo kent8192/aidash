@@ -14,7 +14,9 @@
     "allow-plan-listen",
     "allow-plan-wait",
     "allow-plan-cancel",
+    "allow-external-agent-sign-in-wait",
+    "allow-external-agent-sign-in-cancel",
     "allow-open-preview-url",
-    "allow-open-remote-preview"
+    "allow-show-waiting"
   ]
 }

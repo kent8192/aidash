@@ -3,7 +3,7 @@ use super::broker;
 use aidash_application::upstream::Service;
 use aidash_application::{
 	Error,
-	tenant_secrets::{BearerSource, SecretRoute, SecretRouteSource},
+	workspace_secrets::{BearerSource, SecretRoute, SecretRouteSource},
 };
 use futures_util::{StreamExt, stream::BoxStream};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -29,7 +29,7 @@ use std::{
 use tokio::time::Instant;
 
 const LIMIT: usize = 256_000;
-/// A Tenant Secret Capability Token lives for 60 seconds. One MCP session
+/// A Workspace Secret Capability Token lives for 60 seconds. One MCP session
 /// reuses a token for 50 seconds, then asks the broker for another.
 const REFRESH_AFTER: Duration = Duration::from_secs(50);
 
@@ -46,7 +46,7 @@ impl fmt::Display for McpError {
 		match self {
 			Self::Http(error) => write!(formatter, "{error}"),
 			Self::App(error) => write!(formatter, "{error}"),
-			Self::Broker(_) => formatter.write_str("Tenant Secret broker call failed"),
+			Self::Broker(_) => formatter.write_str("Workspace Secret broker call failed"),
 		}
 	}
 }
@@ -199,13 +199,21 @@ impl Brokered {
 				.map(|cached| cached.route.clone())
 		};
 		if let Some(route) = cached {
-			return Ok(route);
+			return self.checked(route);
 		}
-		let route = self.source.route().await.map_err(McpError::App)?;
+		let route = self.checked(self.source.route().await.map_err(McpError::App)?)?;
 		*self.cached.lock().unwrap() = Some(Cached {
 			route: route.clone(),
 			since: Instant::now(),
 		});
+		Ok(route)
+	}
+	fn checked(&self, route: SecretRoute) -> Result<SecretRoute, McpError> {
+		if route.tenant_id != self.source.tenant_id() {
+			return Err(McpError::App(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			)));
+		}
 		Ok(route)
 	}
 }
@@ -256,8 +264,7 @@ fn classify_transport(error: &DynamicTransportError) -> Option<Error> {
 			crate::tools::decode_mcp_http_status(message)
 		}
 		Some(Failure::Client(McpError::Http(source)))
-			if source.is_connect()
-				|| matches!(source.status().map(|s| s.as_u16()), Some(408 | 429)) =>
+			if source.is_connect() || matches!(source.status().map(|s| s.as_u16()), Some(429)) =>
 		{
 			Some(Error::ToolNotDelivered {
 				message: "MCP endpoint could not accept the request".into(),
@@ -338,7 +345,7 @@ pub(crate) fn result_value(result: CallToolResult) -> aidash_application::Result
 
 fn refusal() -> Error {
 	tracing::warn!("tool endpoint refused: its host resolves to a non-public address");
-	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
 }
 fn request(
 	client: &reqwest::Client,

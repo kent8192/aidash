@@ -38,14 +38,13 @@ variable "cloudsql" {
 }
 variable "environment" {
   type = object({
-    kind               = string
-    incarnation        = string
-    running            = bool
-    spot               = bool
-    nodes              = number
-    machine_type       = string
-    auth_helper        = optional(string, "firebase")
-    recovery_protected = optional(bool, false)
+    kind         = string
+    incarnation  = string
+    running      = bool
+    spot         = bool
+    nodes        = number
+    machine_type = string
+    auth_helper  = optional(string, "firebase")
   })
   validation {
     condition     = var.deployment_tier == "production" ? (var.environment_id == "production" && var.environment.kind == "production" && var.environment.running && !var.environment.spot) : var.environment.kind != "production" && var.environment_id != "production"
@@ -65,20 +64,22 @@ variable "byok_project_id" {
 variable "broker" {
   description = "Non-secret worker settings from the environment's Credential Broker."
   type = object({
-    endpoint = string
-    issuer   = string
-    audience = string
-    kid      = string
+    endpoint        = string
+    issuer          = string
+    audience        = string
+    kid             = string
+    service_account = string
   })
   default = null
 }
 variable "tenant_secret_broker" {
   description = "Non-secret server settings from the environment's Tenant Secret Broker."
   type = object({
-    endpoint = string
-    issuer   = string
-    audience = string
-    kid      = string
+    endpoint        = string
+    issuer          = string
+    audience        = string
+    kid             = string
+    service_account = string
   })
   default = null
 }

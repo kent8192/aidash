@@ -19,7 +19,7 @@ the explicit LCOV input and `fail_ci_if_error: true` remain required.
 
 PRs build `aidash` and `manage` with `--release` and Cargo's local ThinLTO
 (`lto = false`). This avoids running cross-crate optimization separately for
-both executables. The browser, collaboration, federation and Bruno jobs use
+both executables. The browser, collaboration, and Bruno jobs use
 the same verified pair. An expired artifact takes the same build path.
 Release CI on develop retains the shipping profile, including cross-crate
 ThinLTO. It remains the check for regressions specific to that optimization.
@@ -31,10 +31,9 @@ runs `scripts/e2e-coverage-gate.py` on the same LCOV files, and the job fails
 when coverage from E2E tests alone drops below the floor in
 `scripts/e2e-coverage.toml` (Issue #1127).
 
-- **What counts as covered:** only hits from the integration partitions
-  (identity, execution, persistence, collaboration, federation,
-  knowledge/marketplace). These run the server against disposable PostgreSQL and
-  fake services. Hits from the foundation and server-unit partitions do not count.
+- **What counts as covered:** hits from the server's own partitions
+  (execution and server-unit). They run the server against disposable PostgreSQL
+  and fake services. Hits from the foundation partition do not count.
 - **What is measured:** every instrumented line any partition loaded, so code
   that no E2E test links still counts as uncovered.
 - **What is left out:** `tests/` directories, `tests.rs` and `*_tests.rs` files,
@@ -48,19 +47,15 @@ directory and run `python3 scripts/e2e-coverage-gate.py <directory>`.
 
 ## Partitioned execution
 
-Sixteen independent test jobs execute the locked Cargo targets across eight
-partitions: `foundation`, `server-unit` (library tests only; zero-test server
-binaries are not compiled as test harnesses), `identity`, `execution`,
-`persistence`, `collaboration`, `federation`, and `knowledge-marketplace` (see
+Six test jobs execute the locked Cargo targets across three partitions:
+`foundation`, `server-unit` (library tests only; zero-test server binaries are not
+compiled as test harnesses) and `execution` (see
 [ADR 0269](../adr/0269-rust-tests-use-template-databases-shared-containers-and-partition-binaries.md)).
-Integration tests are consolidated into six partition binaries under
-`server/tests/` plus four process-isolated binaries (`execution_pods`,
-`page_reading`, `provider_credentials`, `authority_changes`) that mutate
-process-global state. `scripts/rust-test-partitions.py` inventories the actual
-Cargo targets; unmapped targets fail the inventory instead of silently losing
-coverage.
-Each partition has two shards, except `collaboration`, which has six
-(`SHARD_COUNTS` in `scripts/rust-test-partitions.py`). Cargo's target runner lists
+The server's integration tests are the one binary `server/tests/workspace.rs`.
+`scripts/rust-test-partitions.py` inventories the actual Cargo targets; unmapped
+targets fail the inventory instead of silently losing coverage.
+Each partition has two shards unless `SHARD_COUNTS` in
+`scripts/rust-test-partitions.py` names another number. Cargo's target runner lists
 each test binary, sorts its exact test names and deals them out to the shards in turn.
 This splits large unit-test and consolidated integration binaries without
 running each test in a separate process. Parameterized cases retain their full
@@ -83,25 +78,25 @@ removes preinstalled toolchains no Rust test uses, and activates runner swap
 with `scripts/setup-ci-swap.sh` (re-verifying active swap and the root disk
 reserve after cache restore and archive downloads).
 
-The uploader waits for all shards and checks the exact set of nonempty LCOV
+The uploader waits for all six jobs and checks the exact set of nonempty LCOV
 artifacts. It submits all reports together with `flags: rust`; Codecov combines
 execution counts for shared source files. An absent or failed shard prevents
 the upload. `CI Success` also requires every partition and the upload separately.
 
 In CI, `rust-tests` runs up to three groups in parallel: `foundation`,
-`server-unit`, and `integration` for the other six partitions (see
+`server-unit`, and `integration` for `execution` (see
 [ADR 0280](../adr/0280-rust-test-archives-build-in-independent-groups.md)). Each
 group has its own build job, and its test shards start as soon as that job ends.
 The two groups that compile `aidash_server` use `mold` linking and runner swap, and
 one Cargo job wherever two server compilers could overlap (ADR 0280, ADR 0264). A build job streams each
 selected partition with `--build-archive --clean-test-binaries`,
 bundling `aidash-test-env` and required `CARGO_BIN_EXE_*` application binaries
-alongside `BUILD_SHA` and `rust-tests-<partition>.sha256`. Full 8-partition runs
+alongside `BUILD_SHA` and `rust-tests-<partition>.sha256`. Full three-partition runs
 (shared-core PRs and `Release CI`) enable `--coverage` (`cargo llvm-cov show-env`),
 bundle `cargo-llvm-cov`, and enforce the E2E-only coverage floor plus Codecov
-upload. App-local PRs running a subset of partitions build plain uninstrumented
-test archives and skip the coverage upload because the E2E floor requires all
-six E2E partitions together. All shards download that partition's archive from
+upload. PRs running a subset of partitions build plain uninstrumented
+test archives and skip the coverage upload because the report needs every
+partition together. Both shards download that partition's archive from
 the same run; `scripts/restore-rust-partition.sh` verifies `BUILD_SHA` and
 streams exact SHA-256 checks (`hashlib.file_digest`) before restoring the
 archive and optional `cargo-llvm-cov` binary. Each shard runs
@@ -120,26 +115,27 @@ Local single-step coverage commands select `--workspace` and restrict execution 
 This instruments shared application and harness code called by server integration
 tests without repeating their unit suites. With package-only coverage, the
 successful reports at `b0a14cad` contained application code only in foundation:
-peer admissions and desktop protocol use cases incorrectly had zero hits even
-though server tests exercised them. The all-thread reports retain those hits
+shared application and desktop protocol use cases incorrectly had zero hits even
+though server tests exercised them. The workspace reports retain those hits
 when merged. Existing thresholds, exclusions and required partitions are unchanged.
 An instrumented two-crate regression checks that server tests contribute coverage
 to a dependency while its unit tests remain excluded from that partition.
 
-Bruno runs every endpoint and scenario in the contract manifest rendered from `contracts.json` in its own required job; only
-sanitized source identity, executable hashes and assertion results are archived.
+Bruno holds the release server to its own `aidash openapi` in a required job.
+Every operation needs a step in `scripts/bruno_contracts.py`, and only
+sanitized source identity, the executable's hash and assertion results are archived.
 Both LLVM export and Codecov exclude test directories, `tests.rs`, and sibling
 `*_tests.rs` modules so those test bodies do not contribute to application coverage.
 
 ## Manual cluster acceptance and historical CI results
 
-Cluster recovery, transaction cluster recovery, and isolated capability runtime
-acceptance run manually outside CI. Their scripts and evidence checks remain
-available, but they are not prerequisites of `CI Success`.
+Run the full isolated capability acceptance separately from the CI subset.
+CI checks the Worker crash and recovery path and the browser journey when
+the changed files select those jobs.
 
 The isolated capability gate prepares the same extension-enabled PostgreSQL
 fixture before running its library and integration targets. Its Cargo cache is
-outside the instrumented coverage shards.
+separate from the instrumented coverage shards.
 
 Before creating the isolated cluster, the gate compiles these exact Cargo targets
 and lists their tests. Every acceptance identifier must resolve to a listed test
@@ -148,24 +144,10 @@ tests before provisioning. The final reducer still requires successful execution
 the unchanged source fingerprint, isolation admission, and crash recovery;
 inventory validation alone cannot pass the gate.
 
-The former isolated capability CI job had a sixty-minute limit. Its cold run at
-[`3d05da43`](https://github.com/kent8192/aidash/actions/runs/37337525795/job/111855956903)
-spent eleven minutes building, twenty-one minutes passing all 96 capability
-tests, and three minutes passing all 24 migration tests before reaching scoped
-remote authorization. The former forty-minute limit cancelled that final suite.
-That budget retained every target, isolation assertion, and artifact check.
-
 The Kubernetes gate imports its backend, frontend and PostgreSQL images into
 its owned kind cluster before acceptance starts. Import failures fail the gate;
 the cluster guard owns cleanup. The retired profile's image transport analysis
 is preserved in [the historical coverage guide](../history/ci-coverage-before-gke.md).
-
-Transaction fault cases wait for the prior server generation to terminate after
-a rollout and forward HTTP to the single current ready Pod. A successful rollout
-can leave old Pods draining; their recovery loops must stop before submitting a
-new transaction with a different fault selector. This preserves the required
-before/after durable cuts instead of allowing an older controller to complete
-the new transaction outside the selected cut.
 
 Cluster diagnostics run the registered `manage diagnostics` command inside the
 same backend image loaded into the test nodes. The static command requires no
@@ -173,26 +155,10 @@ runtime credentials and uses no network. This avoids compiling a second host
 executable after the Docker build and binds the diagnostic SQL to the tested
 runtime image.
 
-Each distribution's transaction gate runs three independent partitions:
-Coordinator durable cuts (42 repetitions), Participant durable cuts (30), and
-lifecycle cases (33). Their disjoint union retains all 105 repetitions, all
-before/after cuts, COMMIT/ABORT branches, and three repetitions per case. Every
-partition provisions the same sixteen-Node topology. Transaction profiles skip
-browser installation because they exercise the actual HTTP and database/process
-boundaries; the separate CI browser gates remain required. Each run records the
-expected cases and selected partition alongside actual results.
-
-At [`3621a96c`](https://github.com/kent8192/aidash/actions/runs/37343926155), the
-single retired cluster profile and Kubernetes transaction jobs reached the ninety-minute deadline
-after 104 and 98 successful repetitions respectively. No recorded assertion
-failed; remaining repetitions and cleanup could not complete. Driver regression
-tests check the new partition inventory against the complete acceptance contract,
-without reducing case counts or recovery bounds.
-
 ## Required Clippy checks
 
 The required Clippy matrix checks each Cargo workspace once: the backend with
-all features, plus the existing desktop and infrastructure observer threads.
+all features, plus the existing desktop and infrastructure observer workspaces.
 Each job has its own Cargo cache and denies warnings. Trunk retains formatting
 and the other linters; it excludes Clippy in hosted CI because its nearest-package
 grouping launched repeated `--workspace` commands against the same build directory.
@@ -236,24 +202,9 @@ virtual environment with `CC_USE_PYPI=true`, `CC_VERSION=v11.3.1` and
 `action.yml`; formatting and local documentation links passed validation.
 An authenticated upload still requires a new GitHub Actions run.
 
-## Independent cluster failure
-
-The same run's `Cluster recovery (retired cluster profile, remote-memory)` job failed before its
-acceptance tests, while Cargo fetched `web-sys` from crates.io inside the Docker
-build:
-
-```text
-[55] Failed sending data to the peer (OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0)
-```
-
-Other cluster jobs built the same backend successfully, and a fresh request to
-the `web-sys` index succeeded. Retry this job once the workflow run finishes;
-its build failure does not justify changing application behavior or weakening
-the acceptance checks.
-
 ## Browser dependency mirror
 
-[The Kubernetes remote-memory job at `3d05da43`](https://github.com/kent8192/aidash/actions/runs/37337525795/job/111855957789)
+[The historical Kubernetes job at `3d05da43`](https://github.com/kent8192/aidash/actions/runs/37337525795/job/111855957789)
 stopped before cluster assertions when Playwright's Ubuntu package installation
 reached its ten-minute deadline with exit 124. Its package URLs still used the
 Azure HTTP mirror despite the source-list rewrite. The
@@ -296,7 +247,7 @@ runtime-only credential mounts and build paths. GCP and Cloud Helm contracts
 cover the managed common-auth profile and private mTLS Secret on server and
 worker. They do not deploy a cluster or publish images.
 
-Library tests in the Enterprise thread additionally exercise signed OIDC/BFF
+Library tests in the Enterprise Cargo workspace additionally exercise signed OIDC/BFF
 flows, Product Session and refresh boundaries, mTLS peer permissions and source
 lifecycle, real service-role isolation and cross-schema FK rejection. These
 local/hosted fixtures do not establish live GCIP, cluster deployment, provider

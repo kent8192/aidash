@@ -1,11 +1,26 @@
 # Retained usage facts
 
+## Workspace and Task spending
+
+Read `GET /api/workspaces/{ws}/usage` for Workspace usage. The monthly
+total covers all Runs, including replacements, Duty work, Goal judgment, and
+Dreaming. Aidash sets no money limit and reserves no money before dispatch.
+Set a spending limit in the provider account that issued the API key.
+
+Aidash settles the reported cost and tokens once against the original
+Inference attempt. A Work Claim expiring does not close an attempt that
+waits for its receipt. Known costs, calls included in a plan, and calls with
+an unknown price appear separately. See
+[spending and token usage](../features/budgets.md) for the fields.
+
+## Allocation and storage receipts
+
 Cloud and Dedicated retain complete Pod allocation receipts independently of Run,
-operation, Node and Tenant authority. The allocation UUID is the actual provider
+operation, and Workspace access. The allocation UUID is the actual provider
 Pod UID, covering the complete provider start-to-stop lifetime. Command completion,
 Run completion and a deletion request are not stop evidence; a recreated Pod has
 a new UID. An allocation UUID and its canonical receipt digest identify one
-immutable Tenant/start/end payload. An identical retry reuses the committed facts; a conflicting payload fails and is not acknowledged to the
+immutable Workspace/start/end payload. An identical retry reuses the committed facts; a conflicting payload fails and is not acknowledged to the
 runner. Entirely exempt and uncovered allocations still retain their raw receipt.
 
 Authoritative boundaries and durations are nonnegative signed 64-bit Unix epoch
@@ -14,21 +29,21 @@ intervals, future evidence and invalid digests are rejected rather than rounded.
 The database wall clock is read after lifecycle and capacity locks. SQL timestamp
 columns are explicit microsecond projections; they do not determine attribution.
 
-Each allocation is frozen as a complete half-open partition. Recorded Tenant
+Each allocation is frozen as a complete half-open partition. Recorded Workspace
 Deletion spans are unioned before exemption is subtracted. Remaining time is
 split by durable account coverage, retaining both the coverage UUID and account.
 Missing coverage within known history is explicit `uncovered` time. Overlapping
 or contradictory history rejects intake; current attachments never supply a
-historical account. A Node soft deletion alone creates no exemption.
+historical account.
 
 Storage retains the original point and its frozen covered, uncovered or exempt
-attribution at `sampled_at`. The first accepted sample for a Tenant's UTC day is
+attribution at `sampled_at`. The first accepted sample for a Workspace's UTC day is
 immutable across replicas and retries, including zero bytes. A point exactly at
 an account move belongs to the successor coverage interval. Exempt source samples
 are retained but excluded from the existing billable usage projection.
 
-Retained Node files remain in the active Tenant's storage meter until physical
-purge, according to the Offering; the whole-Tenant deletion exemption still
+Retained files remain in the active Workspace's storage meter until physical
+purge, according to the Offering; the whole-Workspace deletion exemption still
 applies. Daily sampling explicitly includes zero bytes after physical purge so a
 previous nonzero sample cannot become perpetual usage.
 
@@ -49,51 +64,41 @@ account's owner receives no access to these facts.
 
 Dedicated keeps its existing Deployment Administrator usage JSON/CSV without
 Cloud account routes. Those reports retain the stopped-UTC-day contract: precise
-Tenant totals are projected to milliseconds at the query edge and then to the
+Workspace totals are projected to milliseconds at the query edge and then to the
 existing seconds representation. Account-period facts do not infer a currency,
 price, subscription anchor, processor export, invoice or credit model.
 
 ## Cost, interruption and recovery disclosure
 
-Inference remains BYOK, paid directly to the provider; Aidash's approved meters
-cover execution, storage, and Egress gateway traffic. Distinguish measured or confirmed usage from cost
-estimates and unavailable cost evidence. Retained facts establish neither a
-currency or price nor a final invoice or payment model. Unavailable cost is not
-zero or free, and these facts are not an exact provider invoice or a measure of
-every provider charge.
+For bring-your-own-key inference, the account holder pays the provider
+directly. Aidash meters execution, storage, and Egress traffic. Distinguish
+measured usage from estimates and unavailable cost evidence. Report a
+missing cost as unknown. Compare receipts with the provider invoice
+before drawing conclusions about the final charge.
 
 A cancellation request is not physical stop proof. Where pause or cancellation
 is supported, it does not reverse dispatched external effects or provider charges
 already incurred. Execution allocation time follows the actual provider
-start-to-stop lifetime, including time after Run completion. Retained Node files
+start-to-stop lifetime, including time after Run completion. Retained files
 remain metered until physical purge under the Offering's rules, subject to the
-whole-Tenant deletion exemption above. This establishes no universal pause,
+whole-Workspace deletion exemption above. This establishes no universal pause,
 hard provider spending cap or automatic refund.
 
-The required recovery acceptance contract for missing or expired connections and
-payment or limit failures is to preserve deliverables and authorized read/export,
-explain the failure and offer a fresh authorized next step. Recovery must retain
-admission and approval checks, never reveal secret values and never automatically
-retry side effects. This is a requirement, not evidence that blocked paid billing
-UX or external connection/onboarding recovery has been delivered. Stripe Sandbox
-access remains unavailable; [sandbox acceptance](stripe-billing.md) is separate.
-
-The first-use journey belongs to [#489](https://github.com/kent8192/aidash/issues/489),
-with connection/readiness in [#498](https://github.com/kent8192/aidash/issues/498)
-and [#310](https://github.com/kent8192/aidash/issues/310) when its authenticated-tool
-path is needed. Evaluation in [#122](https://github.com/kent8192/aidash/issues/122)
-and [#499](https://github.com/kent8192/aidash/issues/499) must declare its successful
-and failed/interrupted attempt population and distinguish known from uncertain
-costs. Issue #244's raw facts are inputs, not completed-task cost or recipient
-usability evidence.
+If a Connection expires or a provider limit blocks work, keep delivered results
+available to authorized readers. Report the failure without revealing
+secret values. Recheck access and the provider account before resuming.
+[Reconcile unknown outcomes](egress.md#reconcile-an-unknown-outcome)
+before any retry. Track failed and interrupted attempts alongside completed
+attempts. See [Stripe sandbox acceptance](stripe-billing.md) for payment
+checks.
 
 ## Lifecycle and retention
 
-Intake shares the permanent retention boundary, then the Tenant policy row when
-present, then the actual Tenant capacity lock. Deleted Tenants remain ingestible.
-After physical purge removes policy, permanent Tenant birth and completed purge
-history establish the lifecycle instead of a live authorization requirement.
-Raw receipts, segments, samples and account coverage survive Tenant purge.
+Keep the allocation, account coverage, and usage samples needed for
+settlement separate from Workspace credentials. On deletion, purge
+Workspace secrets. Reconcile late receipts against the recorded coverage
+at the time of use. Never substitute a current account for a missing
+historical one.
 
 Retention takes the history boundary exclusively before pruning. Dependent
 segments expire before their raw parents; referenced coverage and accounts remain
@@ -101,15 +106,11 @@ while facts are retained. Open coverage is never closed by an invented purge or
 detach timestamp. The retained-history floor itself is permanent and advances in
 the same transaction as pruning.
 
-New evidence must begin at or after both permanent Tenant birth and the retained
+New evidence must begin at or after both Workspace creation and the retained
 history floor. An older or straddling receipt fails as unavailable history rather
 than partially billing or inventing uncovered time; preserve the provider receipt
 for manual reconciliation. An identical retained receipt remains replayable
-without recomputing its frozen attribution. Development schemas are recreated;
-old rows are not assigned guessed digests or historical coverage.
-
-Stripe Sandbox selection and actual Issue 405 runtime acceptance remain separate
-from these model-neutral facts. See [sandbox acceptance](stripe-billing.md).
+without recomputing its frozen attribution. Never invent a missing digest or coverage interval.
 
 ## Egress gateway traffic
 
@@ -117,17 +118,10 @@ Set `egress_sent_nanocredits_per_gib` and
 `egress_received_nanocredits_per_gib` in `[deployment]` to price a GiB in
 billionths of a US dollar. The defaults are 200,000,000 and 60,000,000
 nanocredits ($0.20 and $0.06). The gateway records forwarded bytes and their
-cost per Tenant and UTC day in `egress_usage_daily`. Replay uses the same
-cumulative checkpoints as the gateway, and unused Host reservations contribute
-zero cost. Stop the old gateway instances before applying migration 0165 so
-their open connections finish under the receipt schema.
-
-Traffic bearing a Run's credential also posts to the Budget ledger for the
-Run's Node, root person and Duty. A Hard Limit reached by this traffic pauses
-the attributed Run. A person can raise the limit and resume, or cancel the
-Run. Soft Limit notifications use the existing SMTP delivery pass. The usage
-facts are input for prepaid Usage Credit. Account credit, purchases, and
-admission based on that credit require a prepaid ledger.
+cost per Workspace and UTC day in `egress_usage_daily`. Replay uses the same
+cumulative checkpoints as the gateway, and unused Host reservations
+contribute zero cost. Attribute traffic to its originating Run, Task, and
+Workspace. Keep receipts for reconciliation after a Run ends.
 
 For the two-week observation, retain the `egress_run_hour_sample` and
 `egress_similar_sent_transfer` log events and the associated Prometheus

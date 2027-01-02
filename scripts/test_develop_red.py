@@ -29,7 +29,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(body["labels"], ["bug", "severity:high", "priority:P1"])
 
     def test_later_failures_comment_on_the_open_issue(self):
-        [(method, path, body)] = plan("failure", {"number": 7}, ["Federation tests"])
+        [(method, path, body)] = plan("failure", {"number": 7}, ["Worker recovery"])
 
         self.assertEqual((method, path), ("POST", "issues/7/comments"))
         self.assertIn("still red", body["body"])

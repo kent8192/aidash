@@ -4,6 +4,16 @@ status: accepted
 
 # 0187. Aidash Agents call external harnesses over ACP
 
+> **Amended by [ADR 0295](0295-rebuild-run-environments-from-scratch-checkpoints.md):**
+> Harness turns run inside the Run's shared Execution Pod with an empty `/profile`,
+> and never receive OAuth tokens or `/profile` archives. Personal subscription OAuth
+> is brokered through the Egress gateway for `Claude Code` (server-held token with
+> out-of-band renewal in a short-lived auth Pod) and `Codex` (via the owner's ChatGPT
+> Plan Connection) on `SelfHosted` deployments. `Antigravity` personal subscription
+> sign-in is disabled; `Antigravity` runs exclusively through an API-key or gateway
+> Connection. Every turn verifies the installed adapter version via
+> `x-aidash-acp-adapter` before issuing a gateway token.
+
 Aidash provides one Preinstalled tool for delegating work to Claude Code, Codex and Antigravity over the Agent Client Protocol. The tool starts disabled for every Agent. Calling it requires both enabling it for that Agent and an explicit direction to delegate the work, either from the requester in the Thread or from an applicable Agent Instruction. The Aidash harness directs the work and uses the result to complete the Task.
 
 The external harness runs in an Aidash-managed environment dedicated to the person. For Codex, Antigravity, and Claude Code on `SelfHosted` deployments, the person signs in through the product's own OAuth flow in their own real browser (RFC 8252) to use their subscription allowance. Aidash captures the vendor authorization URL produced by the adapter inside the isolated sign-in Pod and relays only the single-use PKCE loopback callback back to the Pod's loopback listener (following ADR 0031), with no VNC desktop, no Pod-hosted Chromium, no Pod ingress, and no stdin code-pasting. On `Cloud` and `Dedicated` deployments, Claude Code runs strictly in API-key Gateway mode (`claude-agent-acp --hide-claude-auth`) backed by the Tenant Secret `anthropic_api_key` (personal secret of the Run's requester preferred, tenant-shared fallback, sealed to host `api.anthropic.com`), proxied through Aidash's per-operation Egress Gateway and Tenant Secret Broker with fresh capability tokens per request; subscription OAuth sign-in is disabled for Claude Code on `Cloud` and `Dedicated`, and raw API keys never enter the ACP Pod. Compatibility for each product requires checking that its ACP agent completes sign-in or gateway authentication in that environment and can return the requested work.

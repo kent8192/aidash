@@ -4,7 +4,7 @@ status: accepted
 
 # Every suspended Run and non-terminal wait carries a typed resolver
 
-Decided on 2026-12-20 in the #2017 grilling. Builds on [ADR 0226](0226-aggregate-state-machines-own-transitions-and-runtimes-only-observe.md), [ADR 0227](0227-run-execution-state-machine-interventions-and-card-progress-ownership.md) and [ADR 0228](0228-side-effect-approval-outage-and-distributed-protocol-state-machines.md).
+Decided on 2026-12-20 in the #2017 grilling. Builds on [ADR 0226](0226-aggregate-state-machines-own-transitions-and-runtimes-only-observe.md), [ADR 0227](deprecated/0227-run-execution-state-machine-interventions-and-card-progress-ownership.md) and [ADR 0228](0228-side-effect-approval-outage-and-distributed-protocol-state-machines.md).
 
 In the #1934 stall, a conducted child Run paused with no actionable `human_requests` row, no Intervention and no wake signal to its waiting Conductor. Even with Run-owned Interventions in place (PR #1999) and the Run FSM core underway (ADR 0227), keeping `RunControl::Paused`, `active_intervention`, `tenant_deletion`, `WaitingState::ExternalAgentAllowance { resets_at: None }` and `RecoveryState::placement` as loose orthogonal fields still left resolver-less suspended states representable in domain code and allowed persistence callers to drop Card Writer wakes or gate on diagnostic `causes` strings.
 

@@ -273,10 +273,10 @@ async fn a_metadata_document_for_another_resource_is_refused() {
 #[tokio::test]
 async fn rfc8414_path_insertion_is_used_for_an_issuer_with_a_path() {
 	let (base, listener) = bind().await;
-	let issuer = format!("{base}/tenant1");
+	let issuer = format!("{base}/issuer1");
 	let seen = Arc::new(Mutex::new(Vec::new()));
 	let app = Router::new().route(
-		"/.well-known/oauth-authorization-server/tenant1",
+		"/.well-known/oauth-authorization-server/issuer1",
 		get({
 			let base = base.clone();
 			let issuer = issuer.clone();
@@ -305,16 +305,16 @@ async fn rfc8414_path_insertion_is_used_for_an_issuer_with_a_path() {
 	);
 	assert_eq!(
 		*seen.lock().unwrap(),
-		vec!["/.well-known/oauth-authorization-server/tenant1".to_owned()]
+		vec!["/.well-known/oauth-authorization-server/issuer1".to_owned()]
 	);
 }
 
 #[tokio::test]
 async fn openid_discovery_is_the_fallback() {
 	let (base, listener) = bind().await;
-	let issuer = format!("{base}/tenant1");
+	let issuer = format!("{base}/issuer1");
 	let app = Router::new().route(
-		"/tenant1/.well-known/openid-configuration",
+		"/issuer1/.well-known/openid-configuration",
 		get({
 			let base = base.clone();
 			let issuer = issuer.clone();
@@ -714,19 +714,19 @@ async fn production_refuses_private_destinations_before_any_request() {
 		assert!(matches!(
 			adapter.protected_resource(&format!("{origin}/mcp")).await,
 			Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied
+				aidash_domain::ForbiddenReason::NotGranted
 			))
 		));
 		assert!(matches!(
 			adapter.authorization_server(&origin).await,
 			Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied
+				aidash_domain::ForbiddenReason::NotGranted
 			))
 		));
 		assert!(matches!(
 			adapter.register(&server, &redirect, "Aidash").await,
 			Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied
+				aidash_domain::ForbiddenReason::NotGranted
 			))
 		));
 		assert!(matches!(
@@ -741,7 +741,7 @@ async fn production_refuses_private_destinations_before_any_request() {
 				)
 				.await,
 			Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied
+				aidash_domain::ForbiddenReason::NotGranted
 			))
 		));
 		assert!(matches!(
@@ -754,13 +754,13 @@ async fn production_refuses_private_destinations_before_any_request() {
 				)
 				.await,
 			Err(RefreshFailure::Unavailable(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied
+				aidash_domain::ForbiddenReason::NotGranted
 			)))
 		));
 		assert!(matches!(
 			adapter.revoke(&server, &client(None), &verifier()).await,
 			Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied
+				aidash_domain::ForbiddenReason::NotGranted
 			))
 		));
 	}

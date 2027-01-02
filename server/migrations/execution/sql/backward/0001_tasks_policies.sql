@@ -1,0 +1,15 @@
+DROP POLICY workspace_isolation ON public.task_help_requests;
+ALTER TABLE public.task_help_requests NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.task_help_requests DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.task_specialists;
+ALTER TABLE public.task_specialists NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.task_specialists DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.task_runs;
+ALTER TABLE public.task_runs NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.task_runs DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.task_goal_revisions;
+ALTER TABLE public.task_goal_revisions NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.task_goal_revisions DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.tasks;
+ALTER TABLE public.tasks NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.tasks DISABLE ROW LEVEL SECURITY;

@@ -1,105 +1,166 @@
-//! Ports describe atomic business operations, not database query syntax.
-pub mod app_pods;
-pub mod cache;
-pub mod lineage;
-pub mod reporting;
-pub mod settlement;
-use crate::tenancy::TenancyScope;
-use crate::{OutsideTx, Result, authorization::Snapshot, outside_tx::Within};
-use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
+//! External services. A repository change runs inside a single short transaction.
+use crate::{OutsideTx, Result, coordination::WorkspaceState, tenants::TenantState};
+use aidash_domain::{RunAuthority, RunId, TaskId, TenantId, WorkspaceId, task::Stall};
 use async_trait::async_trait;
-use futures_util::future::BoxFuture;
-use std::sync::{Arc, Mutex};
+use chrono::{DateTime, Utc};
 
-/// A repository callback returns only (). Take its typed value after the transaction commits.
-struct ScopeValue<T> {
-	value: Mutex<Option<T>>,
-	poisoned: &'static str,
-	missing: &'static str,
-}
+pub mod blob_store;
+pub mod cache;
+pub mod inspection;
+pub mod oauth;
+pub mod research;
+pub mod tools;
 
-impl<T> ScopeValue<T> {
-	fn new(poisoned: &'static str, missing: &'static str) -> Arc<Self> {
-		Arc::new(Self {
-			value: Mutex::new(None),
-			poisoned,
-			missing,
-		})
-	}
-
-	fn store(&self, result: Result<T>) -> Result<()> {
-		let value = result?;
-		*self.value.lock().expect(self.poisoned) = Some(value);
-		Ok(())
-	}
-
-	fn take(&self) -> Result<T> {
-		self.value
-			.lock()
-			.expect(self.poisoned)
-			.take()
-			.ok_or_else(|| crate::Error::Internal(self.missing.into()))
-	}
-}
-
-/// A transaction keeps policy locks until commit or rollback on drop.
-/// Implementations must use the same transaction for the policy, its history,
-/// and the decision audit. Cancellation must roll back uncommitted writes.
+/// Lock the Tenant's row, then the Workspace and the affected Task rows under Workspace
+/// RLS. Read the database clock after locking. Commit the changes together on success,
+/// including Egress revocation. Discard all mutations on error. The synchronous
+/// callback cannot borrow OutsideTx to issue external I/O while rows are held.
+///
+/// The Tenant, its members and its Registry are read in the same transaction and never written by
+/// it.
 #[async_trait]
-pub trait AuthorizationScope: Send {
-	async fn load(&mut self, tenant: &str) -> Result<Snapshot>;
-	async fn record_decision(
-		&mut self,
-		tenant: &str,
-		input: &Evaluation,
-		decision: &Decision,
-	) -> Result<()>;
-}
-
-/// A scoped transaction can replace policy; closure return commits or rolls back.
-#[async_trait]
-pub trait AuthorizationTransaction: AuthorizationScope {
-	async fn replace(
-		&mut self,
-		tenant: &str,
-		expected_revision: i64,
-		bundle: &PolicyBundle,
-		actor: &str,
-	) -> Result<i64>;
-}
-
-/// Work that borrows one [`AuthorizationTransaction`] and leaves the transaction with its scope.
-pub type AuthorizationTransactionWork<'o> = Box<
-	dyn for<'s> FnOnce(
-			&'s mut dyn AuthorizationTransaction,
-			Within<'s, 'o>,
-		) -> BoxFuture<'s, Result<()>>
-		+ Send
-		+ 'o,
->;
-
-pub trait AuthorizationStore: Send + Sync {
-	fn with_transaction<'o>(
-		&'o self,
-		outside: &'o mut OutsideTx,
-		scope: &'o TenancyScope,
-		work: AuthorizationTransactionWork<'o>,
-	) -> BoxFuture<'o, Result<()>>;
-}
-
-#[async_trait]
-pub trait ModelCatalog: Send + Sync {
-	async fn models(&self) -> Result<Vec<aidash_domain::catalog::CatalogModel>>;
-	/// What OpenRouter's ZDR list offers each model it names (#963). Empty
-	/// when the list is unknown.
-	async fn zero_data_retention(
+pub trait WorkspaceRepository: Send + Sync {
+	/// Only this Task, its attempts, current access and Registry are available.
+	/// A storage conflict may repeat the decision against a newer snapshot.
+	async fn transact_task<T: Send + 'static>(
 		&self,
-	) -> Result<std::collections::BTreeMap<String, aidash_domain::catalog::ZdrRoutes>> {
-		Ok(Default::default())
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		_task_id: TaskId,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send + Clone,
+	) -> Result<T> {
+		self.transact(outside, workspace, change).await
+	}
+
+	async fn read_task<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		_task_id: TaskId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		self.read_workspace(outside, workspace, inspect).await
+	}
+
+	async fn acquire_task_run(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		run_id: RunId,
+		worker: &str,
+		lease: chrono::Duration,
+	) -> Result<RunAuthority> {
+		self.transact(outside, workspace, |s, now| {
+			s.acquire(task_id, run_id, worker, lease, now)
+		})
+		.await
+	}
+
+	async fn heartbeat_run(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		lease: chrono::Duration,
+	) -> Result<Stall> {
+		self.transact(outside, auth.workspace_id, |s, now| {
+			s.heartbeat(auth, lease, now)
+		})
+		.await
+	}
+
+	async fn transact<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T>;
+
+	/// Look at a Workspace and change nothing. What `inspect` sees was committed, and somebody may
+	/// change it right after, as they may after [`Self::transact`] returns.
+	///
+	/// A repository with locks answers without them, so that checking the authority of a Run does
+	/// not wait for all others of its Tenant. It may also leave out what the Runs said to their
+	/// models ([`CONVERSATION`](crate::coordination::CONVERSATION)): reading that is refused then,
+	/// and whoever needs it transacts.
+	async fn read_workspace<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		self.transact(outside, workspace, |state, now| inspect(state, now))
+			.await
+	}
+
+	/// Return up to `limit` most recent chronological OS package change records for `auth.run_id`
+	/// (`run_package_events`, ADR 0295) together with the count of older omitted rows.
+	async fn package_history(
+		&self,
+		_outside: &mut OutsideTx,
+		_auth: RunAuthority,
+		_limit: usize,
+	) -> Result<(Vec<aidash_domain::OsPackageChange>, u32)> {
+		Ok((Vec::new(), 0))
+	}
+
+	/// Return the current durable Execution Pod row (`execution_pods`) for `auth.run_id`,
+	/// if any, so `recovery_details` and Run Monitoring share the exact same Pod state.
+	async fn execution_pod(
+		&self,
+		_outside: &mut OutsideTx,
+		_auth: RunAuthority,
+	) -> Result<Option<aidash_domain::RunPod>> {
+		Ok(None)
 	}
 }
 
-/// Sink receiving streamed request bytes for disk-backed Closing Extraction
+/// Lock one Tenant in its own scope and read the database clock after that. Commit the change as a
+/// whole or not at all.
+///
+/// Rows of a Workspace stay out of reach here, with two exceptions: new entries of
+/// [`TenantState::workspaces`] and the memberships in [`TenantState::joined`] are inserted in the
+/// same database transaction, each in the scope of its Workspace. An invitation is thereby used up
+/// together with the access it gives, so nobody comes back with an old one.
+#[async_trait]
+pub trait TenantRepository: Send + Sync {
+	async fn transact_tenant<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		change: impl for<'a> FnOnce(&'a mut TenantState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T>;
+
+	/// Look at a Tenant and change nothing, as [`WorkspaceRepository::read_workspace`] does with a
+	/// Workspace. A repository with locks answers without them, so that a person who only looks
+	/// does not wait for the Runs at work.
+	async fn read_tenant<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		inspect: impl for<'a> FnOnce(&'a TenantState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		self.transact_tenant(outside, tenant, |state, now| inspect(state, now))
+			.await
+	}
+}
+
+/// A read-only aggregate under the server's WorkerDemand system scan. It
+/// exposes no Workspace data to a request handler. Missing counts are errors.
+#[async_trait]
+pub trait WorkerScan: Send + Sync {
+	async fn demand(
+		&self,
+		outside: &mut OutsideTx,
+	) -> Result<Vec<aidash_domain::scaling::ActionableUnits>>;
+}
+
+/// The selected Workspace input disappeared before the provider request left.
+#[derive(Debug, thiserror::Error)]
+#[error("Workspace input withdrawn before dispatch")]
+pub struct InputWithdrawn;
+
+/// Sink receiving streamed request bytes for disk-backed provider request
 /// capture (ADR 0246). Implementations never retain the request body in RAM.
 pub trait RequestCaptureSink: Send {
 	fn write_chunk(&mut self, bytes: &[u8]) -> Result<()>;
@@ -126,7 +187,7 @@ pub trait InferenceProgressSink: Send + Sync {
 		_session: Option<&str>,
 	) {
 	}
-	/// Begin streaming a text-only Closing Extraction capture straight to disk
+	/// Begin streaming a text-only provider request capture straight to disk
 	/// (ADR 0246). Returns `None` when disabled or when the disk spool is full
 	/// (spool exhaustion never fails ordinary inference).
 	fn begin_request_capture(
@@ -137,25 +198,6 @@ pub trait InferenceProgressSink: Send + Sync {
 		_content_length: u64,
 	) -> Option<Box<dyn RequestCaptureSink>> {
 		None
-	}
-	fn replay_request(
-		&self,
-		_wire: aidash_domain::model::WireApi,
-		_provider: &str,
-		_model: &str,
-	) -> Result<Option<aidash_domain::memory::closing::ReplayRequest>> {
-		Ok(None)
-	}
-	/// A complete request rebuilt from the retained Journal when the exact
-	/// prefix record is gone. It is sent without a cache hit, so it carries no
-	/// prompt-cache session.
-	fn rebuilt_request(
-		&self,
-		_wire: aidash_domain::model::WireApi,
-		_provider: &str,
-		_model: &str,
-	) -> Result<Option<aidash_domain::memory::closing::ReplayRequest>> {
-		Ok(None)
 	}
 }
 
@@ -216,174 +258,38 @@ pub trait DeploymentObserver: Send + Sync {
 	async fn observe(&self) -> Result<aidash_domain::deployment::DeploymentInventory>;
 }
 
-/// Embedding output must match the approved model and vector dimensions.
-#[async_trait]
-pub trait EmbeddingProvider: Send + Sync {
-	async fn embed(
-		&self,
-		outside: &mut crate::OutsideTx,
-		config: &aidash_domain::semantic::EmbeddingConfig,
-		input: aidash_domain::semantic::EmbeddingInput<'_>,
-	) -> Result<aidash_domain::semantic::Embedding>;
+/// Post-commit hints only. The adapter scopes subjects to a deployment, namespace and Cell.
+/// Receivers re-read the committed rows with current access before acting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CoreNatsSignal {
+	RunNews {
+		workspace_id: WorkspaceId,
+		task_id: TaskId,
+		run_id: RunId,
+		notice_id: aidash_domain::ids::NoticeId,
+		goal_revision: aidash_domain::ids::GoalRevision,
+		priority: aidash_domain::NoticePriority,
+	},
+	WorkReady {
+		tenant_id: TenantId,
+		workspace_id: WorkspaceId,
+		task_id: TaskId,
+	},
+	DemandChanged {
+		workspace_id: WorkspaceId,
+	},
+	Enforcement {
+		workspace_id: WorkspaceId,
+		task_id: TaskId,
+		run_id: RunId,
+		execution_generation: aidash_domain::ExecutionGeneration,
+		cause: aidash_domain::notice::Interrupt,
+	},
 }
 
-/// Physical vectors provide candidates, never authorization or source truth.
+/// Optional optimization. Failure cannot roll back a commit or replace periodic recovery.
 #[async_trait]
-pub trait VectorIndex: Send + Sync {
-	async fn ensure_collection(
-		&self,
-		config: &aidash_domain::semantic::VectorConfig,
-		collection: &str,
-		dimensions: usize,
-	) -> Result<()>;
-	async fn upsert(
-		&self,
-		config: &aidash_domain::semantic::VectorConfig,
-		collection: &str,
-		point: uuid::Uuid,
-		vector: &[f32],
-		payload: serde_json::Value,
-	) -> Result<()>;
-	async fn delete_point(
-		&self,
-		config: &aidash_domain::semantic::VectorConfig,
-		collection: &str,
-		point: uuid::Uuid,
-	) -> Result<()>;
-	async fn delete_collection(
-		&self,
-		config: &aidash_domain::semantic::VectorConfig,
-		collection: &str,
-	) -> Result<()>;
-	async fn query(
-		&self,
-		outside: &mut crate::OutsideTx,
-		config: &aidash_domain::semantic::VectorConfig,
-		collection: &str,
-		vector: &[f32],
-		filter: aidash_domain::semantic::VectorFilter<'_>,
-		limit: usize,
-	) -> Result<Vec<aidash_domain::semantic::Point>>;
-	/// Whether every point in `ids` has a vector in `tenant`'s `collection`.
-	async fn present(
-		&self,
-		outside: &mut crate::OutsideTx,
-		config: &aidash_domain::semantic::VectorConfig,
-		collection: &str,
-		tenant: &str,
-		ids: &[uuid::Uuid],
-	) -> Result<bool>;
+pub trait SignalPublisher: Send + Sync {
+	async fn publish(&self, outside: &mut OutsideTx, signal: CoreNatsSignal) -> Result<()>;
 }
-
-/// Recovery updates must atomically retain the original worker lease fence,
-/// revision check, typed state, audit event, and terminal-delivery outbox.
-#[async_trait]
-pub trait ExecutionRecoveryStore: Send + Sync {
-	/// `None` excludes remote, service, maintenance, decision and Workbench Runs.
-	async fn connection_wait_policy(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_run: &aidash_domain::Run,
-	) -> Result<Option<crate::connection_wait::Policy>> {
-		Ok(None)
-	}
-	/// Whether the Run's Task belongs to the Task tree of a Work Queue item
-	/// (#1403). Such a Run waits out a Throttle without spending an attempt.
-	async fn work_queue_item(&self, _run: &aidash_domain::Run) -> Result<bool> {
-		Ok(false)
-	}
-	async fn connection_request(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_run: &aidash_domain::Run,
-		_prompt: &str,
-		_key: &str,
-	) -> Result<aidash_domain::HumanRequest> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	async fn leased_run(
-		&self,
-		outside: &mut crate::OutsideTx,
-		token: uuid::Uuid,
-	) -> Result<Option<aidash_domain::Run>>;
-	async fn save(
-		&self,
-		run: &aidash_domain::Run,
-		token: uuid::Uuid,
-		event: aidash_domain::run_state::RunEventKind,
-	) -> Result<()>;
-	/// Release the worker lease without changing the Run or emitting an event.
-	async fn release_lease(&self, _run: &aidash_domain::Run, _token: uuid::Uuid) -> Result<()> {
-		Ok(())
-	}
-	async fn pause(
-		&self,
-		run: &aidash_domain::Run,
-		token: uuid::Uuid,
-		reason: &str,
-		event: crate::recovery::Pause,
-		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
-	) -> Result<()>;
-	async fn pause_semantic(
-		&self,
-		run: &aidash_domain::Run,
-		token: uuid::Uuid,
-		reason: aidash_domain::semantic::Failure,
-	) -> Result<()>;
-	/// Pauses on a typed context-recovery failure and records it as the Run's
-	/// `context_reason`, with the same visibility as any other execution pause.
-	async fn pause_context(
-		&self,
-		run: &aidash_domain::Run,
-		token: uuid::Uuid,
-		reason: aidash_domain::context::recovery::Failure,
-	) -> Result<()>;
-}
-
-pub mod execution;
-pub mod journal_export;
-
-pub mod events;
-
-pub mod federation;
-pub mod tools;
-
-pub mod registry;
-
-pub mod threads;
-
-pub mod channels;
-
-pub mod marketplace;
-
-pub mod catalog;
-pub mod catalog_mail;
-pub mod catalog_review;
-pub mod catalog_withdrawal;
-
-pub mod generation;
-
-pub mod memory;
-pub mod nodes;
-pub mod semantic;
-
-pub mod authorization;
-
-pub mod capabilities;
-
-pub mod transactions;
-
-pub mod activation;
-pub mod bindings;
-pub mod decision;
-pub mod research;
-
-pub mod accounts;
-pub mod context_source;
-
-pub mod blob_store;
-pub mod oauth;
-pub mod subnodes;
-pub mod uploads;

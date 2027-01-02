@@ -6,6 +6,7 @@ mod credentials;
 #[cfg(feature = "e2e")]
 mod e2e;
 mod external_agent_sign_in;
+mod notices;
 mod plan_connections;
 mod preview;
 mod profiles;
@@ -40,7 +41,7 @@ pub struct DesktopState {
 impl DesktopState {
 	fn current(&self, generation: u64) -> Result<(), String> {
 		if self.generation.load(Ordering::SeqCst) != generation {
-			Err("Connection changed; operation cancelled".into())
+			Err("Server connection changed; request cancelled.".into())
 		} else {
 			Ok(())
 		}
@@ -79,7 +80,7 @@ async fn plan_wait(
 	#[cfg(not(feature = "e2e"))]
 	_app.opener()
 		.open_url(waiting.authorization_url().as_str(), None::<&str>)
-		.map_err(|_| "Cannot open the system browser")?;
+		.map_err(|_| "Unable to launch the default web browser.")?;
 	// Do not take operation: authenticated API transport needs the existing session
 	// while the owner completes browser consent and exchanges this single-use code.
 	let callback = waiting.receive().await?;
@@ -110,7 +111,7 @@ async fn external_agent_sign_in_wait(
 	#[cfg(not(feature = "e2e"))]
 	_app.opener()
 		.open_url(waiting.authorization_url().as_str(), None::<&str>)
-		.map_err(|_| "Cannot open the system browser")?;
+		.map_err(|_| "Unable to launch the default web browser.")?;
 	let callback = waiting.receive().await?;
 	state.current(generation)?;
 	Ok(callback)
@@ -140,7 +141,7 @@ async fn open_preview_url(
 			None => {
 				let access = access(&state, None)
 					.await?
-					.ok_or("Sign in to this Deployment to open a File preview")?;
+					.ok_or("Sign in to this server before opening a file preview.")?;
 				let fetched =
 					preview::availability(&state.client, &origin, &access.access_token).await?;
 				state
@@ -160,37 +161,7 @@ async fn open_preview_url(
 	#[cfg(not(feature = "e2e"))]
 	_app.opener()
 		.open_url(url.as_str(), None::<&str>)
-		.map_err(|_| "Cannot open the system browser")?;
-	Ok(())
-}
-
-/// Open a remote Preview through V's authenticated API, which vouches for H's
-/// preview domain in the same response as the one-time ticket.
-#[tauri::command]
-async fn open_remote_preview(
-	_app: tauri::AppHandle,
-	state: State<'_, DesktopState>,
-	run: String,
-	target: serde_json::Value,
-) -> Result<(), String> {
-	let profile = state.profiles.lock().await.selected()?;
-	let access = access(&state, None)
-		.await?
-		.ok_or("Sign in to this Deployment to open a remote Preview")?;
-	let url = preview::remote_ticket(
-		&state.client,
-		&profile.origin,
-		&access.access_token,
-		&run,
-		&target,
-	)
-	.await?;
-	#[cfg(feature = "e2e")]
-	let _fixture_browser = e2e::open_browser(&url)?;
-	#[cfg(not(feature = "e2e"))]
-	_app.opener()
-		.open_url(url.as_str(), None::<&str>)
-		.map_err(|_| "Cannot open the system browser")?;
+		.map_err(|_| "Unable to launch the default web browser.")?;
 	Ok(())
 }
 #[tauri::command]
@@ -206,7 +177,7 @@ async fn save_connection(
 	let origin = profiles::origin(&origin)?;
 	let name = name.trim();
 	if name.is_empty() || name.len() > 240 || name.chars().any(char::is_control) {
-		return Err("Enter a connection name of at most 80 characters".into());
+		return Err("Server name must be 80 characters or fewer.".into());
 	}
 	let mut profiles = state.profiles.lock().await;
 	let mut settings = profiles.settings.clone();
@@ -215,7 +186,9 @@ async fn save_connection(
 		profile.clone()
 	} else {
 		if settings.profiles.len() >= 32 {
-			return Err("Remove a saved connection before adding another (limit 32)".into());
+			return Err(
+				"Maximum of 32 saved servers reached. Remove one before adding another.".into(),
+			);
 		}
 		let profile = Profile {
 			id: uuid::Uuid::new_v4().to_string(),
@@ -243,7 +216,7 @@ async fn select_connection(
 		.as_ref()
 		.is_some_and(|id| !settings.profiles.iter().any(|p| p.id == *id))
 	{
-		return Err("Unknown connection".into());
+		return Err("Selected server profile was not found.".into());
 	}
 	settings.selected = id;
 	profiles.persist(settings)
@@ -275,7 +248,7 @@ async fn remove_connection(state: State<'_, DesktopState>, id: String) -> Result
 		.iter()
 		.find(|p| p.id == id)
 		.cloned()
-		.ok_or("Unknown connection")?;
+		.ok_or("Selected server profile was not found.")?;
 	// Keep the connection recoverable if the server or OS store is unavailable.
 	revoke(&state, &profile).await?;
 	cache.remove(&id);
@@ -346,7 +319,7 @@ async fn access(
 		|| !(1..=900).contains(&tokens.expires_in)
 	{
 		return Err(
-			"Invalid authentication response; saved recovery credentials have been preserved"
+			"Unrecognized authentication response; saved recovery credentials remain intact."
 				.into(),
 		);
 	}
@@ -386,20 +359,21 @@ async fn desktop_login(
 		.map_err(Failure::message)?;
 	if config.desktop_protocol != Some(2) {
 		return Err(
-			"This Aidash server does not support desktop sign-in. Upgrade the server.".into(),
+			"This server doesn't support desktop sign-in yet. Upgrade Aidash Server to continue."
+				.into(),
 		);
 	}
 	if !config.enabled {
-		return Err("Configure Google sign-in on the Aidash server first.".into());
+		return Err("Enable Google sign-in on the Aidash server before connecting.".into());
 	}
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
 		.await
-		.map_err(|_| "Cannot bind the local sign-in callback")?;
+		.map_err(|_| "Failed to start local sign-in callback listener.")?;
 	let redirect_uri = format!(
 		"http://{}/callback",
 		listener
 			.local_addr()
-			.map_err(|_| "Cannot read callback address")?
+			.map_err(|_| "Unable to determine local callback address.")?
 	);
 	let verifier = Zeroizing::new(auth::secret());
 	let csrf = Zeroizing::new(auth::secret());
@@ -411,7 +385,7 @@ async fn desktop_login(
 	#[cfg(not(feature = "e2e"))]
 	_app.opener()
 		.open_url(url.as_str(), None::<&str>)
-		.map_err(|_| "Cannot open the system browser")?;
+		.map_err(|_| "Unable to launch the default web browser.")?;
 	let code = Zeroizing::new(auth::receive(listener, &state, generation, &csrf).await?);
 	state.current(generation)?;
 	let tokens:Tokens=auth::request(&state.client,&profile,Endpoint::Exchange,Some(json!({"code":code.as_str(),"state":csrf.as_str(),"verifier":verifier.as_str(),"redirect_uri":redirect_uri}))).await.map_err(Failure::message)?;
@@ -419,7 +393,7 @@ async fn desktop_login(
 		|| !tokens.refresh_token.starts_with("aidash_refresh_")
 		|| !(1..=900).contains(&tokens.expires_in)
 	{
-		return Err("Invalid desktop sign-in response".into());
+		return Err("Received a malformed desktop sign-in payload from the server.".into());
 	}
 	if profile.protects_refresh_credentials() {
 		let save = async {
@@ -485,6 +459,7 @@ fn main() {
 			}
 		}))
 		.plugin(tauri_plugin_opener::init())
+		.plugin(tauri_plugin_notification::init())
 		.setup(|app| {
 			#[cfg(feature = "e2e")]
 			let path = e2e::profiles_path()?;
@@ -538,7 +513,7 @@ fn main() {
 			external_agent_sign_in_wait,
 			external_agent_sign_in_cancel,
 			open_preview_url,
-			open_remote_preview
+			notices::show_waiting
 		])
 		.run(tauri::generate_context!())
 		.expect("run Aidash Desktop");

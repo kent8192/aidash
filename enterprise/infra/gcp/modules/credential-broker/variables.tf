@@ -131,7 +131,7 @@ variable "signing_key_id" {
   }
 }
 variable "secondary_signing_key_id" {
-  description = "The worker's verification key, injected into the Tenant Secret broker so it accepts both issuers (ADR 0005 amendment)."
+  description = "The verification key of the other process. The Tenant Secret broker accepts both issuers and needs the worker's (ADR 0005 amendment). The Key Material broker takes the server's for the Tenant Configurator alone (ADR 0292)."
   type        = string
   default     = ""
   validation {
@@ -139,12 +139,12 @@ variable "secondary_signing_key_id" {
     error_message = "An enabled Tenant Secret broker must accept the worker issuer's public key."
   }
   validation {
-    condition     = var.secondary_signing_key_id == "" || (var.role == "tenant-secrets" && var.secondary_signing_key_id == "projects/${var.project_id}/locations/${var.region}/keyRings/aidash-${var.environment_id}-capability/cryptoKeys/capability")
-    error_message = "Only the Tenant Secret broker may verify with the worker key."
+    condition     = var.secondary_signing_key_id == "" || var.secondary_signing_key_id == "projects/${var.project_id}/locations/${var.region}/keyRings/aidash-${var.environment_id}-capability/cryptoKeys/${var.role == "tenant-secrets" ? "capability" : "tenant-secret"}"
+    error_message = "The secondary key is this environment's bootstrap key of the other process: the worker's for the Tenant Secret broker, the server's for the Key Material broker."
   }
 }
 variable "secondary_verification_versions" {
-  description = "Worker key versions to publish to the Tenant Secret broker during rotation."
+  description = "Versions of the secondary key to publish to the broker during rotation."
   type        = set(string)
   default     = ["1"]
   validation {
@@ -153,16 +153,12 @@ variable "secondary_verification_versions" {
   }
 }
 variable "secondary_issuer" {
-  description = "Issuer carried by tokens signed with the secondary (worker) key; required for the Tenant Secret broker."
+  description = "Issuer carried by tokens signed with the secondary key."
   type        = string
   default     = ""
   validation {
-    condition     = !var.enabled || var.role != "tenant-secrets" || var.secondary_issuer != ""
-    error_message = "An enabled Tenant Secret broker must name the worker issuer."
-  }
-  validation {
-    condition     = var.secondary_issuer == "" || var.role == "tenant-secrets"
-    error_message = "Only the Tenant Secret broker may configure a secondary issuer."
+    condition     = !var.enabled || (var.secondary_issuer == "") == (var.secondary_signing_key_id == "")
+    error_message = "A secondary signing key and its issuer come together."
   }
 }
 variable "issuer" {
@@ -180,6 +176,15 @@ variable "verification_versions" {
   validation {
     condition     = contains(var.verification_versions, var.signing_version) && alltrue([for v in var.verification_versions : can(regex("^[1-9][0-9]*$", v))])
     error_message = "Verification must include the pinned numeric signing version."
+  }
+}
+variable "authority_url" {
+  description = "Where this environment's server says whether a Run or an answer of the Tenant Configurator may still use a credential. Also the audience of the broker's ID token."
+  type        = string
+  default     = ""
+  validation {
+    condition     = !var.enabled || can(regex("^https://[a-z0-9][a-z0-9.-]*/internal/broker/run-active$", var.authority_url))
+    error_message = "An enabled broker asks this environment's server at https://<hostname>/internal/broker/run-active."
   }
 }
 variable "ingress" {

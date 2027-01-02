@@ -1,36 +1,26 @@
-# Context Projection Versions
+# Context projection
 
-Native is the Projection Version for every Run step. It renders the Context
-Projection as model-native messages and uses the Tenant Cache Salt and an
-opaque sticky-routing identifier. An Agent definition may name
-`projection_version: "native"`. Omitting the field selects Native, including
-when a stored definition or Binding snapshot is read. Models use Native
-automatically.
-
-Registration rejects the retired Projection Versions. A Run whose saved
-snapshot explicitly pins a retired version fails at its next worker step
-with `PROJECTION_RETIRED`. Existing definitions, snapshots, digests and Usage
-Records keep their stored values. See [ADR 0144](../adr/0144-native-is-the-only-projection-version-and-model-requests-outside-run-steps-are-model-calls.md).
+Aidash sends each Run's context as native model messages. It scopes the
+prompt cache to the [Workspace](workspaces.md) and keeps each Run's
+conversation separate. The model receives the Task's current Goal.
+The Board and conversation use the same [Messages](shared-tasks.md#messages-and-the-board).
 
 ## Model requests
 
-A Run step sends:
+A Run step sends the following messages in order.
 
-1. The `system` message with its Tenant Cache Salt, the
-   [Harness Contract](harness-contract.md), and pinned instruction text.
-2. One user message of Run-stable attachments: `identity`, `task`,
-   `reference_documents`, `run_message_summary` and the Execution Summary, each
-   a separate text part.
-3. The history. Each recorded Model Turn becomes an `assistant` message with its
-   exact `tool_calls`, followed by one `tool` message per call with the same
-   `tool_call_id`. A Human answer becomes a user message. Media observations
-   become user messages.
-4. When present, a trailing user message carrying this step’s volatile
-   evidence and media. Changed bookkeeping, Harness requirements, and
-   admitted run messages and thread observations are journaled and appear
-   in history at the position where they were recorded.
+1. The system message carries the Workspace cache salt, the
+   [Harness Contract](harness-contract.md), and pinned instructions.
+2. The user message carries the Run's identity, Task, reference documents,
+   and execution summary as separate text parts.
+3. Each Model Turn has an `assistant` message with its `tool_calls`.
+   Each result follows as a `tool` message with the same `tool_call_id`.
+   Human answers and media observations appear as user messages.
+4. New evidence and media appear when available. Direct questions,
+   mentions, and summaries of unread Board changes reach the next turn
+   separately from tool results.
 
-Compaction, memory, Workbench, media checks and MCP sampling use Native
+Compaction, Dreaming, media checks and MCP sampling use Native
 Model Calls. The Model Call owns its Inference Attempts and records the
 digest of the request and its usage.
 
@@ -41,29 +31,51 @@ step's volatile content and the text labels of its media parts. Only the Human
 answer itself is unwrapped. Data never enters `system`. Request budgeting
 reserves the enveloped size of media labels before it bounds the snapshot.
 
-Once per accepted response, the Context
-Journal gains an `assistant` event with the response text and the IDs of its
-tool calls, before the first result. A final answer is a Model Turn without
-calls. The provider's reasoning is recorded on the same event exactly as
-received, unless the model sets `reasoning_passback: false`, and every later
-request resends it unchanged: Chat `reasoning_details` (or plain reasoning text)
-on the assistant message, Responses reasoning items before the turn's output
-(#942). A turn recorded at or after a revoked or expired result does not resend
-its reasoning; routes that require the field get an empty reasoning string.
-Compaction steps drop the reasoning of turns older than the protected recent
-tail, and the Journal export leaves reasoning out. A call that never ran, because an
-earlier call of the same response waited for a human or deferred its result, is
-left out of the rendered assistant message. A response without text whose calls never ran renders nothing and is
-no Model Turn. Text beside calls that the citation gate withholds is neither
-published nor recorded; its turn keeps only the calls. A request never carries
-part of a Model Turn; validation rejects one before sending.
+The Context Journal records one `assistant` event for each accepted
+response before its first tool result. The event includes the response
+text and tool call IDs. A final answer is a Model Turn without calls.
+Only the [Goal Judge](goals.md) can establish Task completion.
 
-Context recovery works by Model Turn. Jev protects the first and the latest
-`preserve_recent` Model Turns. A result Jev drops is replaced by
-`{"elided": true, "invocation": "<call id>"}` under the same call, and a turn
-without text whose every call is dropped is removed whole. The Summary Stage
-absorbs whole turns that reached an accepted inference and lie outside the
-protected turns.
+Unless the model sets `reasoning_passback: false`, later requests resend
+the provider's reasoning unchanged. Chat uses `reasoning_details` or
+plain reasoning text. Responses places reasoning items before the turn's
+output. A turn recorded at or after a revoked or expired result omits its
+reasoning. Routes that require the field get an empty string. Compaction
+discards reasoning outside the protected recent turns. A Journal export
+always omits reasoning.
+
+When a previous call waits for input or defers its result, the rendered
+assistant message omits calls that never ran. A response with no text
+or executed calls contributes no Model Turn. When the citation check
+withholds text, the turn keeps only its calls. Validation rejects an
+incomplete Model Turn before sending the request.
+
+### Compaction
+
+The history of a Run only grows at its end. It is compacted all at once, by
+whole Model Turns, in two cases:
+
+- **It is large.** The provider counted 80,000 input tokens in the last
+  request, or the history has 320,000 bytes. For a model whose
+  `context_window` is below 128,000 tokens, the limits are 5/8 of the window
+  and four bytes for each of those tokens. The newest eight turns stay, or as
+  many of them as fit in 24 KiB, but at least two. Nothing happens while this
+  would remove less than 1/8 of the byte limit.
+- **The provider refused the request as too large.** The first retry keeps the
+  same turns, cuts each result in the newest turn to 32 KiB and all others to
+  4 KiB. The second one keeps only the newest turn and cuts its results to
+  4 KiB. The Run fails when the request is refused a third time or cannot get
+  any smaller.
+
+Older turns are replaced by one `execution_summary` attachment behind the Task.
+Code writes it, so no model is called. It lists the changes the Run made and,
+separately, its other calls and notices, each with short arguments and
+results. Either list has at most 7 KiB and drops its oldest entries. Files,
+Artifacts and Messages stay as they are. Answers of a person stay in the
+history word for word.
+
+A cut result keeps its call id and `status`. Its `data` has the beginning and
+the end of the original and `cut_from_bytes`.
 
 When a request carries cache breakpoints, the history breakpoint sits on the
 last history message, or on the last attachment when there is no history.
@@ -75,7 +87,7 @@ can receive only the beginning of it, even on the first step. Put essential
 instructions first. For long source material, give the Agent a file it can
 read and tell it which parts to check.
 
-For an ordinary Task, the harness budgets the serialized `identity` and
+Aidash budgets the serialized `identity` and
 `task` together. It uses the smaller of two byte counts, rounding down
 at each division.
 
@@ -93,23 +105,21 @@ as 26,515 bytes including the truncation marker. With the same Agent
 instructions and a window of 512,000, all 53,000 bytes arrived. Larger
 fixed inputs can reduce the available space even at the same window.
 
-When the snapshot is too large, the harness can shorten a long description
+When the snapshot is too large, Aidash can shorten a long description
 repeatedly. Each cut keeps about half its bytes up to a character boundary
 and appends `… [truncated]`. The request flag `snapshot_truncated` can
 also refer to other fields. It does not identify which text was cut.
 
-The stored Task stays intact. An Agent with access to the Task and the
-`thread_read` tool can pass `kind: "task"` and the Task `id`, then use
-each `next_offset` as the next `offset` until it has the whole record.
-An Agent without that access cannot rely on recovering the missing text.
+The stored Task stays intact. The Requester can inspect the full Task
+at `GET /api/workspaces/{ws}/tasks/{task_id}`.
 
 ## Cache Salt Key
 
 Run step requests start `system` with
-`aidash-cache-scope:v{version}:{hex}`. Here `hex` is an HMAC-SHA256 of the Run's
-Tenant ID under the node's Cache Salt Key, truncated to 128 bits. Provider
-prefix caches therefore never match across Tenants. Configure the key in the
-node settings:
+`aidash-cache-scope:v{version}:{hex}`. Aidash computes `hex` with HMAC-SHA256 over the
+Workspace ID using the deployment's Cache Salt Key and keeps 128 bits.
+Each Workspace has a distinct cache prefix. Configure the key in the
+deployment settings.
 
 ```toml
 [cache_salt]
@@ -120,14 +130,13 @@ version = 1
 secret = "${AIDASH_CACHE_SALT_KEY_V1}"
 ```
 
-Use a long random secret, and never reuse a provider API key. A node without
-configured keys derives version 1 from `core.secret_key`, so new Native Agents run
-without any setup. Configure keys to rotate the salt on its own. To rotate, add a new key version and change `current`. Later
-requests use the new version, and the only effect is cache misses. The OpenRouter
-adapter adds the salt just before sending. Request metadata, compaction input,
-logs and diagnostics show only the key version. A remote Run is salted with the
-receiving Node's local Tenant and that Node's key. Every Run requires a Tenant
-and the executing Node's Cache Salt Key.
+Use a random secret distinct from the provider API key. If no keys are
+configured, the deployment derives version 1 from `core.secret_key`.
+To rotate the salt independently, add a key version and change `current`.
+New Runs use the new prefix. A Run keeps the version of its first request
+while that version is configured. A Worker does not start without a key.
+The OpenRouter adapter adds the salt just before sending. Request
+metadata, compaction input, logs, and diagnostics show only the key version.
 
 ## What stays stable
 
@@ -135,10 +144,9 @@ The Stable Prefix holds the system message, Run-stable attachments and
 the history. Consecutive steps reuse the prefix through earlier unchanged
 messages.
 
-These events end the shared prefix:
+The following changes end the shared prefix.
 
-- History compaction, including a Summary Stage merge, or removal of an old
-  media observation.
+- [Compaction](#compaction).
 - A change to the task, the instructions, or a loaded Skill body.
 - Run-message catch-up and media-intake turns, which narrow or clear the tools.
 - Fixed content that changes how much of the
@@ -146,38 +154,17 @@ These events end the shared prefix:
   fits in the snapshot.
 - A different tool set.
 
-A Run reuses a semantic retrieval across steps while its
-Retrieval Key is unchanged. The key covers the query inputs, a Run-fixed budget,
-the binding, the authorization scope, and the policy, index and memory-binding
-revisions. It also covers a digest of the Thread's semantic entries and of
-the revisions of the memory banks the Run recalls. An inserted, edited, deleted
-or reindexed entry, or a changed memory unit, therefore triggers a fresh
-retrieval. A remote Run can't read the Home's database, so the Home returns the
-digest in the reply to the same describe request that refreshes the Run's
-authority (peer protocol `0.3`). A Home on protocol `0.2` sends no digest, and
-the key then has no corpus component: its remote Runs keep reusing a retrieval
-until another component changes. The budget never exceeds half of the request's
-remaining headroom, so oversized fixed content can
-change the budget and therefore the key.
-Every reuse is rechecked against current authority first: revoked or narrowed
-access pauses the Run, and a stale result is retrieved again once.
-
-A remote Run reuses a retrieval the Home performed for an earlier
-step, so the Home has no semantic operation for the current step. Its inference
-and compaction admissions therefore cite the operation whose receipt the step
-reuses. The Home admits a cited operation only when it is READY for the same
-Run and grant at or before the current step, the grant is live, no source the
-Run consumed changed, and the Thread corpus digest still equals the one
-recorded before that retrieval. A revoked grant pauses the Run, and an edited
-consumed source invalidates it as before (a follow-up Task continues the work).
-Any other corpus change, such as a new entry, answers `stale`: the Run drops the
-cached retrieval and retrieves once more. See [protocol](../protocol.md).
+[Workspace Memory](workspaces.md#memory-and-dreaming) enters the conversation
+only after an explicit `memory_lookup` call. Run startup and recovery never
+inject notes, titles, or index summaries. Reusing a result requires a fresh
+check of Workspace access and source availability.
 
 ## Prompt caching
 
-Prompt caching is on by default ([ADR 0115](../adr/0115-prompt-caching-is-on-by-default-and-its-method-follows-the-route.md)). The model definition says how its route caches, and an Agent only opts out.
+Prompt caching is on by default under [ADR 0115](../adr/0115-prompt-caching-is-on-by-default-and-its-method-follows-the-route.md).
+The model definition specifies how its route caches. An Agent can opt out.
 
-A model version declares its route's behaviour with `cache_mode`:
+A model version declares its caching behavior with `cache_mode`.
 
 | `cache_mode`      | Meaning                                                                                          |
 | ----------------- | ------------------------------------------------------------------------------------------------ |
@@ -185,11 +172,15 @@ A model version declares its route's behaviour with `cache_mode`:
 | `automatic`       | The route caches matching prefixes without request markers.                                      |
 | `explicit`        | The route caches up to breakpoints in the request. Accepted only for the IDs in the table below. |
 
-Registration writes `explicit` on a new model whose ID is in the table, on OpenRouter at `https://openrouter.ai/`, over the Chat API, or over the Responses API for a model whose new definitions default to it (see below). Any other model that names `wire_api: responses` gets breakpoints only when it declares `cache_mode: explicit` itself. A stored model definition does not change.
+For a new model on OpenRouter, registration sets `explicit` for the
+supported IDs below when the model uses Chat or defaults to Responses.
+For other models that select `wire_api: responses`, you must set
+`cache_mode: explicit` on a supported ID to request breakpoints.
 
-An Agent definition that omits `prompt_cache` has caching on. Each Run decides once its effective model is known, whether the Agent names the model or a person chooses it for the Task: it sends breakpoints when that model accepts them, and otherwise runs without them. `prompt_cache: off` stops the breakpoints Aidash places. It keeps the Tenant Cache Salt and `session_id`, and it does not stop a provider's own automatic caching, such as on a ChatGPT plan or Gemini. `cache_mode: none` on the model is the other opt-out.
-
-Definitions registered before #2133 may say `prompt_cache: explicit`. It still reads as on, but a new registration that says it is refused: omit the field instead.
+A Run checks the selected model before sending a breakpoint. Set
+`prompt_cache: off` on the Agent to stop sending breakpoints. The Run
+keeps its Workspace cache salt and `session_id`. The provider can still
+cache automatically. To opt out at the model level, set `cache_mode: none`.
 
 | Model IDs                                  | What a request sends                                                                          |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------- |
@@ -197,9 +188,23 @@ Definitions registered before #2133 may say `prompt_cache: explicit`. It still r
 | `openai/gpt-5.6`, `openai/gpt-6`           | Those, one on the previous step's position, and `prompt_cache_options: {"mode": "explicit"}`. |
 | Anything else, such as Gemini and DeepSeek | No markers. These routes cache on their own, Gemini unevenly.                                 |
 
-On the Chat API a breakpoint is `cache_control: {"type":"ephemeral"}`. On the Responses API it is `prompt_cache_breakpoint: {"mode":"explicit"}` on an `input_text` part, because OpenRouter does not read `cache_control` inside `input`. The positions are the same. `system`, or the first `developer` item on Responses, becomes a single text block that starts with the Tenant Cache Salt. On Responses, every tool result in a request with breakpoints is one `input_text` part instead of a string, so moving a breakpoint never changes an earlier result. The volatile part and media parts are never marked. Run-message catch-up and media-deferral steps narrow or clear the tools, which precede the cached prefix, so they carry no breakpoints. The fallback byte count includes breakpoint framing regardless of cache settings. Provider-reported input normally anchors the next compaction check (ADR 0245).
+The Chat API uses `cache_control: {"type":"ephemeral"}`. The Responses API
+uses `prompt_cache_breakpoint: {"mode":"explicit"}` on an `input_text`
+part. OpenRouter ignores `cache_control` inside `input`. Both formats place
+breakpoints at the same positions. The first text block starts with the
+Workspace cache salt. For Chat this is `system`. For Responses it is the
+first `developer` item.
 
-Only a model that declares `cache_mode: explicit` for a listed ID ever receives a breakpoint. The Cache Diagnostic of each attempt an Agent makes records the decision in `evidence.prompt_cache`: `breakpoints` says whether that request carried them, and `resolution` says why.
+Responses requests with breakpoints carry each tool result as one
+`input_text` part. Moving a breakpoint preserves earlier results. Volatile
+content and media carry no breakpoints. Message catch-up and media
+deferral change the tool set before the prefix, so these steps omit
+breakpoints. The fallback byte count includes breakpoint framing.
+Provider input usage normally determines the next compaction check.
+
+Each attempt records the decision in `evidence.prompt_cache`. The
+`breakpoints` field indicates whether the request carried any. The
+`resolution` field explains the decision.
 
 | `resolution`         | When                                                                                                                                                                              |
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -208,11 +213,16 @@ Only a model that declares `cache_mode: explicit` for a listed ID ever receives 
 | `provider_automatic` | The provider caches on its own: a Plan Connection, a model that declares `cache_mode: automatic`, or an OpenRouter ID that starts with `deepseek/`, `google/gemini` or `openai/`. |
 | `unsupported`        | Anything else, such as a Keyless endpoint, or a Claude model that does not declare `cache_mode: explicit`.                                                                        |
 
-Without markers, GPT-5.6 and later write through the last message of every request at 1.25× the input price and read only the start of the prefix. `cache_mode: none` sends explicit mode there too, which really turns caching off. A model that omits `cache_mode` keeps its implicit writes, so its stored bytes do not change.
+On GPT-5.6 and later models, `cache_mode: none` requests explicit caching
+without markers to suppress implicit writes. Omitting the setting allows
+implicit writes.
 
 ### Chat Completions or Responses
 
-A model with an OpenRouter Provider Credential also pins its `wire_api`. When a new definition names none, registration writes `responses` for the families that passed [the live check](../operations/evidence/2026-12-22-openrouter-responses-probes/README.md) and `chat` for every other model (ADR 0251):
+A model that uses an OpenRouter Connection pins its `wire_api`. If a new
+definition omits it, registration uses the defaults below. [Route
+checks](../operations/evidence/2026-12-22-openrouter-responses-probes/README.md)
+determined which families use `responses` under ADR 0251.
 
 | Model IDs                                                     | Written `wire_api`                    |
 | ------------------------------------------------------------- | ------------------------------------- |
@@ -223,27 +233,33 @@ A model with an OpenRouter Provider Credential also pins its `wire_api`. When a 
 | `anthropic/claude-sonnet-5.6`, `google/gemini-3.1-flash-lite` | `chat`                                |
 | Anything else                                                 | `chat`                                |
 
-Claude Sonnet 5.6 and Gemini 3.1 Flash Lite stay on `chat` because the check could not establish that a Tenant Cache Salt separates their caches over Responses.
+Claude Sonnet 5.6 and Gemini 3.1 Flash Lite stay on `chat`. The recorded check
+could not confirm cache separation over Responses.
 
-An explicit choice is kept. A stored definition that omits the field keeps its bytes and means `chat`. The API never changes during a Run. OpenRouter's Responses API refuses AAC and FLAC audio, so a definition that names `responses` and lists either in a media route is rejected.
+The API stays fixed during a Run. A saved definition without `wire_api`
+uses `chat`. Registration rejects `responses` when the model's media route
+lists AAC or FLAC audio, which that API refuses.
 
 ### Staying on one provider
 
-Caches are local to a provider, so every Run step sends `session_id`, and OpenRouter keeps the Run on one provider while it can. The value is `aidash-session-` followed by an HMAC of the Tenant and the Run under the Cache Salt Key, truncated to 128 bits. It reaches OpenRouter and its Broadcast destinations, so it names neither. The broker rejects any other form.
+Each Run step sends a `session_id` so OpenRouter can reuse the same
+provider's cache. The value begins with `aidash-session-` and ends with a
+128-bit HMAC derived from the Workspace and Run IDs under the Cache Salt
+Key. OpenRouter and its Broadcast destinations receive the opaque value.
+The broker rejects other formats.
 
-### Costs to expect
+### Cache usage and cost
 
-Cache writes cost 1.25× ordinary input on Claude and GPT-5.6 or later. Reads cost 0.1× on most models and 0.05× on Claude Opus 5.5, Claude Sonnet 5.5 and GPT-6.1 Sol and Terra. Writing once and reading once already costs less than two uncached requests, so only an Agent that makes one model call per Run should turn caching off.
-
-Removing tokens from the middle of history makes the provider rewrite everything after them. Claude Haiku 5.5 charges five times the price above 100,000 prompt tokens, counting cached tokens.
-
-On Claude, a request that carries an OpenRouter server tool is followed by a step that reads nothing from the cache, over either API.
-
-The evidence is in [the route check](../operations/evidence/2026-11-07-prompt-cache-routes/README.md) and [the first explicit-caching comparison](../operations/evidence/2026-10-10-prompt-cache-explicit/README.md).
+Changing the middle of a request invalidates the rest of its cached
+prefix. Repeated steps can therefore incur fresh writes. Check input,
+cache reads, and writes against the actual charge for the model route.
+The [route check](../operations/evidence/2026-11-07-prompt-cache-routes/README.md)
+and [explicit caching comparison](../operations/evidence/2026-10-10-prompt-cache-explicit/README.md)
+record the tested models and observations.
 
 ## Operations
 
-Configure Cache Salt Keys on every executing Node. See
+Configure the same Cache Salt Keys across the deployment. See
 [Worker activation](../operations/worker-activation.md). Cache-hit metrics come
-from the usage ledger (#177) and `aidash_model_tokens_total`; see
+from the usage ledger (#177) and `aidash_model_tokens_total`. See
 [HTTP observability](../operations/http-observability.md).

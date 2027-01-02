@@ -1,323 +1,276 @@
-//! Budgets: the money brake that replaces the count limits (#1012, ADR 0143).
+//! What a model call cost, from before it leaves to its receipt (ADR 0285).
 //!
-//! A Budget is optional. It covers the Tenant, one Node, one Duty or one
-//! person (the root person of every chain, so everything an Agent sets up for
-//! that person counts against it). Its Soft Limit sends mail; its Hard Limit
-//! stops new model calls, either until a person resumes them or until the
-//! Budget has room again. Spend is the provider-reported cost of model calls in
-//! nanocredits (one credit is one US dollar on OpenRouter); a call whose cost
-//! the provider did not report counts as zero.
+//! A call is written down before it leaves and settled against its receipt, under the attempt that
+//! made it. Who still runs, which claim expired and how often a receipt arrives change nothing
+//! about that. No amount stops a call. One credit is a billion nanocredits.
+use crate::ids::{AttemptId, ExecutionGeneration, RunId, TaskId, TenantId, WorkspaceId};
+use crate::task::{RunAuthority, RunKind};
+use crate::text::{refusals, text_enum};
 use crate::{Error, Result};
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use std::fmt;
 
-/// Recipients of one Budget's Soft Limit mail.
-pub const MAX_RECIPIENTS: usize = 20;
-/// The longest mail address RFC 5321 allows.
-const MAX_ADDRESS_BYTES: usize = 254;
-
-/// What a Budget covers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-#[schemars(rename = "BudgetScope")]
-pub enum Scope {
-	Tenant,
-	Node {
-		node: String,
-	},
-	Duty {
-		duty_id: Uuid,
-	},
-	/// The root person of a chain: their own Runs and everything their Agents
-	/// set up for them.
-	Person {
-		subject: String,
-	},
-}
-impl Scope {
-	pub fn kind(&self) -> &'static str {
-		match self {
-			Self::Tenant => "tenant",
-			Self::Node { .. } => "node",
-			Self::Duty { .. } => "duty",
-			Self::Person { .. } => "person",
-		}
-	}
-	/// The scoped key stored beside the kind: empty for the Tenant.
-	pub fn key(&self) -> String {
-		match self {
-			Self::Tenant => String::new(),
-			Self::Node { node } => node.clone(),
-			Self::Duty { duty_id } => duty_id.to_string(),
-			Self::Person { subject } => subject.clone(),
-		}
-	}
-	pub fn from_parts(kind: &str, key: &str) -> Result<Self> {
-		Ok(match kind {
-			"tenant" => Self::Tenant,
-			"node" => Self::Node { node: key.into() },
-			"duty" => Self::Duty {
-				duty_id: key
-					.parse()
-					.map_err(|_| Error::Invalid("invalid Duty id".into()))?,
-			},
-			"person" => Self::Person {
-				subject: key.into(),
-			},
-			_ => return Err(Error::Invalid("unknown Budget scope".into())),
-		})
+refusals! {
+	/// Why an attempt may not be made.
+	pub enum AttemptRefusal {
+		/// The attempt was made for another request, so neither can stand for the other.
+		OtherRequest => (
+			"attempt_for_another_request", FailsAgain,
+			"This attempt was made for another request."
+		),
 	}
 }
 
-/// When spend starts counting again.
-#[derive(
-	Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
-)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename = "BudgetPeriod")]
-pub enum Period {
-	/// Each calendar month in UTC.
-	#[default]
-	Monthly,
-	/// Since the Budget was set, never reset.
-	Total,
-}
-impl Period {
-	pub fn as_str(self) -> &'static str {
-		match self {
-			Self::Monthly => "monthly",
-			Self::Total => "total",
-		}
-	}
-	pub fn parse(value: &str) -> Result<Self> {
-		match value {
-			"monthly" => Ok(Self::Monthly),
-			"total" => Ok(Self::Total),
-			_ => Err(Error::Invalid("unknown Budget period".into())),
-		}
-	}
-	/// The start of the window `now` falls in; a Total Budget counts from
-	/// `since`, when it was set.
-	pub fn window_start(self, since: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
-		match self {
-			Self::Monthly => month_start(now.year(), now.month()),
-			Self::Total => since,
-		}
-	}
-	/// When the window resets, or None when it never does.
-	pub fn next_reset(self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-		match self {
-			Self::Monthly => Some(if now.month() == 12 {
-				month_start(now.year() + 1, 1)
-			} else {
-				month_start(now.year(), now.month() + 1)
-			}),
-			Self::Total => None,
-		}
-	}
+/// The calendar month in UTC a charge counts against: the one its attempt began in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BudgetMonth {
+	year: i32,
+	month: u32,
 }
 
-fn month_start(year: i32, month: u32) -> DateTime<Utc> {
-	Utc.with_ymd_and_hms(year, month, 1, 0, 0, 0)
-		.single()
-		.expect("the first of a month at midnight UTC exists")
-}
-
-/// What reaching the Hard Limit does to a Run that wants another model call.
-#[derive(
-	Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
-)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename = "BudgetOnHardLimit")]
-pub enum OnHardLimit {
-	/// Pause the Run until a person resumes it (the default: money is a
-	/// person's decision).
-	#[default]
-	Stop,
-	/// Let the Run sleep until the Budget has room again: the next window, or
-	/// a raised limit.
-	Sleep,
-}
-impl OnHardLimit {
-	pub fn as_str(self) -> &'static str {
-		match self {
-			Self::Stop => "stop",
-			Self::Sleep => "sleep",
+impl BudgetMonth {
+	pub fn of(at: DateTime<Utc>) -> Self {
+		Self {
+			year: at.year(),
+			month: at.month(),
 		}
 	}
-	pub fn parse(value: &str) -> Result<Self> {
-		match value {
-			"stop" => Ok(Self::Stop),
-			"sleep" => Ok(Self::Sleep),
-			_ => Err(Error::Invalid("unknown Hard Limit action".into())),
-		}
+
+	pub fn starts_at(self) -> DateTime<Utc> {
+		Utc.with_ymd_and_hms(self.year, self.month, 1, 0, 0, 0)
+			.single()
+			.expect("the first of a month at midnight UTC exists")
 	}
-}
 
-/// What a person sets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "BudgetDefinition")]
-pub struct Definition {
-	pub scope: Scope,
-	#[serde(default)]
-	pub period: Period,
-	/// Mail is sent once per window when spend reaches it.
-	#[serde(default)]
-	pub soft_limit_nanocredits: Option<i64>,
-	#[serde(default)]
-	pub hard_limit_nanocredits: Option<i64>,
-	#[serde(default)]
-	pub on_hard_limit: OnHardLimit,
-	/// Who gets the Soft Limit mail, besides nobody: people chosen or typed
-	/// by whoever sets the Budget.
-	#[serde(default)]
-	pub recipients: Vec<String>,
-}
-impl Definition {
-	pub fn validate(&self) -> Result<()> {
-		if self.soft_limit_nanocredits.is_none() && self.hard_limit_nanocredits.is_none() {
-			return Err(Error::Invalid(
-				"a Budget needs a Soft Limit, a Hard Limit or both".into(),
-			));
-		}
-		for limit in [self.soft_limit_nanocredits, self.hard_limit_nanocredits]
-			.into_iter()
-			.flatten()
-		{
-			if limit <= 0 {
-				return Err(Error::Invalid("a Budget limit must be positive".into()));
-			}
-		}
-		if let (Some(soft), Some(hard)) = (self.soft_limit_nanocredits, self.hard_limit_nanocredits)
-			&& soft >= hard
-		{
-			return Err(Error::Invalid(
-				"the Soft Limit must be below the Hard Limit".into(),
-			));
-		}
-		if self.recipients.len() > MAX_RECIPIENTS {
-			return Err(Error::Invalid(format!(
-				"a Budget mails at most {MAX_RECIPIENTS} recipients"
-			)));
-		}
-		for address in &self.recipients {
-			valid_address(address)?;
-		}
-		if self.soft_limit_nanocredits.is_some() && self.recipients.is_empty() {
-			return Err(Error::Invalid(
-				"a Soft Limit needs at least one mail recipient".into(),
-			));
-		}
-		match &self.scope {
-			Scope::Node { node } if node.is_empty() => {
-				Err(Error::Invalid("a Node Budget names its Node".into()))
-			}
-			Scope::Person { subject } if subject.is_empty() => {
-				Err(Error::Invalid("a person's Budget names the person".into()))
-			}
-			_ => Ok(()),
-		}
-	}
-}
-
-/// A plain shape check; the SMTP server has the last word.
-fn valid_address(address: &str) -> Result<()> {
-	let Some((local, domain)) = address.split_once('@') else {
-		return Err(Error::Invalid("invalid mail address".into()));
-	};
-	if local.is_empty()
-		|| domain.is_empty()
-		|| address.len() > MAX_ADDRESS_BYTES
-		|| address.chars().any(|c| c.is_whitespace() || c.is_control())
-		|| domain.contains('@')
-	{
-		return Err(Error::Invalid("invalid mail address".into()));
-	}
-	Ok(())
-}
-
-/// A Budget's standing in its current window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename = "BudgetStanding")]
-pub enum Standing {
-	Under,
-	/// At or above the Soft Limit, below the Hard Limit.
-	Soft,
-	/// At or above the Hard Limit.
-	Hard,
-}
-
-impl Definition {
-	pub fn standing(&self, spent: i64) -> Standing {
-		if self
-			.hard_limit_nanocredits
-			.is_some_and(|hard| spent >= hard)
-		{
-			Standing::Hard
-		} else if self
-			.soft_limit_nanocredits
-			.is_some_and(|soft| spent >= soft)
-		{
-			Standing::Soft
+	/// The first moment of the next month.
+	pub fn ends_at(self) -> DateTime<Utc> {
+		let (year, month) = if self.month == 12 {
+			(self.year + 1, 1)
 		} else {
-			Standing::Under
+			(self.year, self.month + 1)
+		};
+		Self { year, month }.starts_at()
+	}
+}
+
+impl fmt::Display for BudgetMonth {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "{:04}-{:02}", self.year, self.month)
+	}
+}
+
+impl From<BudgetMonth> for String {
+	fn from(month: BudgetMonth) -> Self {
+		month.to_string()
+	}
+}
+
+impl TryFrom<String> for BudgetMonth {
+	type Error = Error;
+
+	fn try_from(text: String) -> Result<Self> {
+		let parsed = text
+			.split_once('-')
+			.filter(|(year, month)| year.len() == 4 && month.len() == 2)
+			.and_then(|(year, month)| Some((year.parse().ok()?, month.parse().ok()?)))
+			.filter(|(_, month)| (1..=12).contains(month));
+		match parsed {
+			Some((year, month)) => Ok(Self { year, month }),
+			None => Err(Error::Invalid("a month reads YYYY-MM".into())),
 		}
 	}
 }
 
-/// What the Hard Limits that cover a Run decide about its next model call.
+text_enum! {
+	/// What a call is for.
+	pub enum Purpose {
+		Participant => "work",
+		GoalJudge => "judgment",
+		/// Learning from a finished Task. It counts for the Workspace and not for the Task.
+		Dreaming => "dreaming",
+	}
+}
+
+impl From<RunKind> for Purpose {
+	fn from(kind: RunKind) -> Self {
+		match kind {
+			RunKind::Participant => Self::Participant,
+			RunKind::GoalJudge => Self::GoalJudge,
+			RunKind::Dreaming => Self::Dreaming,
+		}
+	}
+}
+
+text_enum! {
+	/// How a call is paid for.
+	pub enum Payment {
+		/// By use, with the key of a Connection.
+		Metered => "metered",
+		/// Not by use: a subscription covers it, or its endpoint asks for no key.
+		Included => "included",
+		/// A turn of an External Agent whose requests each have an attempt of their own.
+		PerRequest => "per_request",
+	}
+}
+
+/// What is known about the cost of a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Charge {
+	/// The call may still be under way.
+	Pending,
+	Known {
+		nanocredits: i64,
+	},
+	/// See [`Payment::Included`].
+	Included,
+	/// Its answer was lost, or nobody knows its price.
+	Unknown,
+}
+
+text_enum! {
+	pub enum ReservationState {
+		/// The call may have left. Nothing is sent again under this attempt.
+		Dispatched => "dispatched",
+		Unknown => "unknown",
+		Completed => "completed",
+		/// Known not to have left.
+		Rejected => "rejected",
+	}
+}
+
+/// One model call, from before it leaves to its receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reservation {
+	pub attempt_id: AttemptId,
+	/// Who pays, whichever of its Workspaces the call was made in.
+	pub tenant_id: TenantId,
+	pub workspace_id: WorkspaceId,
+	pub task_id: TaskId,
+	pub run_id: RunId,
+	/// The execution that made the call. A receipt settles it whatever has become of that one.
+	pub execution_generation: ExecutionGeneration,
+	pub purpose: Purpose,
+	pub month: BudgetMonth,
+	pub request_digest: String,
+	pub payment: Payment,
+	pub state: ReservationState,
+	/// `None` in a completed call says that nobody told a price.
+	pub actual_nanocredits: Option<i64>,
+	pub created_at: DateTime<Utc>,
+	pub settled_at: Option<DateTime<Utc>>,
+}
+
+/// A call about to leave.
+#[derive(Debug, Clone)]
+pub struct NewReservation {
+	pub attempt_id: AttemptId,
+	/// The Tenant of the Run's Workspace.
+	pub tenant_id: TenantId,
+	pub authority: RunAuthority,
+	pub purpose: Purpose,
+	pub request_digest: String,
+	pub payment: Payment,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Gate {
-	Open,
-	/// Pause the Run until a person resumes it.
-	Stop {
-		budget: Uuid,
-	},
-	/// Sleep until `until`, when the earliest-resetting exhausted Budget has
-	/// room again; None means no window resets, so only a raised limit helps.
-	Sleep {
-		budget: Uuid,
-		until: Option<DateTime<Utc>>,
-	},
+pub enum Reserved {
+	Fresh(Reservation),
+	/// The attempt was written down before a crash or a retry. An open one may have left already, so
+	/// it is reconciled and not sent again.
+	Recovered(ReservationState),
 }
 
-/// Decides the gate from every Budget that covers a Run and its spend in
-/// each Budget's window. A Stop wins over a Sleep: a person must look.
-pub fn gate<'a>(
-	covering: impl IntoIterator<Item = (Uuid, &'a Definition, i64)>,
-	now: DateTime<Utc>,
-) -> Gate {
-	let mut sleep: Option<(Uuid, Option<DateTime<Utc>>)> = None;
-	for (id, definition, spent) in covering {
-		if definition.standing(spent) != Standing::Hard {
-			continue;
+impl Reservation {
+	/// Write one attempt down. `existing` is the row with the same attempt id, if any.
+	pub fn take(
+		existing: Option<&Self>,
+		new: NewReservation,
+		now: DateTime<Utc>,
+	) -> Result<Reserved> {
+		if let Some(existing) = existing {
+			let is_same = existing.attempt_id == new.attempt_id
+				&& existing.tenant_id == new.tenant_id
+				&& existing.workspace_id == new.authority.workspace_id
+				&& existing.task_id == new.authority.task_id
+				&& existing.request_digest == new.request_digest
+				&& existing.run_id == new.authority.run_id
+				&& existing.purpose == new.purpose;
+			return if is_same {
+				Ok(Reserved::Recovered(existing.state))
+			} else {
+				Err(AttemptRefusal::OtherRequest.into())
+			};
 		}
-		match definition.on_hard_limit {
-			OnHardLimit::Stop => return Gate::Stop { budget: id },
-			OnHardLimit::Sleep => {
-				let until = definition.period.next_reset(now);
-				// The Run sleeps until every exhausted Budget has room, so the
-				// latest reset wins; a Budget that never resets wins outright.
-				sleep = match sleep {
-					None => Some((id, until)),
-					Some((_, None)) => sleep,
-					Some((_, Some(current))) => match until {
-						None => Some((id, None)),
-						Some(next) if next > current => Some((id, Some(next))),
-						Some(_) => sleep,
-					},
-				};
-			}
+		Ok(Reserved::Fresh(Self {
+			attempt_id: new.attempt_id,
+			tenant_id: new.tenant_id,
+			workspace_id: new.authority.workspace_id,
+			task_id: new.authority.task_id,
+			run_id: new.authority.run_id,
+			execution_generation: new.authority.generation,
+			purpose: new.purpose,
+			month: BudgetMonth::of(now),
+			request_digest: new.request_digest,
+			payment: new.payment,
+			state: ReservationState::Dispatched,
+			actual_nanocredits: None,
+			created_at: now,
+			settled_at: None,
+		}))
+	}
+
+	/// A lost reply leaves the attempt open for a late receipt. Recovery cannot dispatch it again.
+	pub fn mark_unknown(&mut self) {
+		if self.state == ReservationState::Dispatched {
+			self.state = ReservationState::Unknown;
 		}
 	}
-	match sleep {
-		Some((budget, until)) => Gate::Sleep { budget, until },
-		None => Gate::Open,
+
+	/// Record what the provider says the call cost; `None` if nobody knows its price. Returns
+	/// whether this receipt changed anything: a repeated one does not. It takes no authority,
+	/// because the money is spent either way.
+	pub fn settle(&mut self, actual_nanocredits: Option<i64>, now: DateTime<Utc>) -> Result<bool> {
+		if actual_nanocredits.is_some_and(|cost| cost < 0) {
+			return Err(Error::Invalid("a charge cannot be negative".into()));
+		}
+		if self.state == ReservationState::Completed {
+			return Ok(false);
+		}
+		// A receipt outranks an earlier belief that nothing was sent.
+		self.state = ReservationState::Completed;
+		self.actual_nanocredits = actual_nanocredits;
+		self.settled_at = Some(now);
+		Ok(true)
+	}
+
+	/// Say that it cost nothing. Only for a call that is known not to have left: a timeout, a lost
+	/// Run or an expired claim is no such knowledge. The proof can come after the attempt was
+	/// [given up](Self::mark_unknown).
+	pub fn release_unsent(&mut self, now: DateTime<Utc>) -> bool {
+		if !matches!(
+			self.state,
+			ReservationState::Dispatched | ReservationState::Unknown
+		) {
+			return false;
+		}
+		self.state = ReservationState::Rejected;
+		self.actual_nanocredits = Some(0);
+		self.settled_at = Some(now);
+		true
+	}
+
+	pub fn charge(&self) -> Charge {
+		match (self.state, self.actual_nanocredits) {
+			(ReservationState::Rejected, _) => Charge::Known { nanocredits: 0 },
+			(ReservationState::Completed, Some(nanocredits)) => Charge::Known { nanocredits },
+			(ReservationState::Dispatched, _) => Charge::Pending,
+			_ => match self.payment {
+				Payment::Metered => Charge::Unknown,
+				Payment::Included => Charge::Included,
+				Payment::PerRequest => Charge::Known { nanocredits: 0 },
+			},
+		}
 	}
 }
-
-#[cfg(test)]
-mod tests;

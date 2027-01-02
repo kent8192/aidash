@@ -1,76 +1,52 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useId, useState, type ReactNode } from "react";
 import {
-  Clock,
   Languages,
+  Link2,
   LogOut,
-  Mail,
+  RefreshCw,
   Server,
+  Settings2,
   SunMoon,
-  UserRoundCog,
+  UsersRound,
 } from "lucide-react";
-import { initials } from "../collaboration/avatar";
-import { NativeSelect } from "../components/ui/native-select";
-import { Button } from "../components/ui/button";
-import { cn } from "../lib/utils";
-import { apiFetch, mappingContext } from "../transport";
-import type { ThemePreference } from "../theme";
-import { useI18n, type Locale } from "../ui";
-import { authCopy, shellCopy } from "./copy";
-import { CreateTenantForm, type CreatedTenant } from "../tenancy";
-import { DeletedTenants, type DeletedTenant } from "../tenant-deletion";
-import { useNodes } from "../nodes";
 import { AccountEntries } from "@slots/account-menu";
-import { McpClients, mcpClientsIcon } from "./mcp-clients";
-import { TimeZoneSelect } from "../time-zones";
+import { Alert } from "../components/patterns";
+import { NativeSelect } from "../components/ui/native-select";
+import { useServers } from "../desktop-servers";
+import { cn } from "../lib/utils";
+import { usePreferences } from "../preferences";
+import { useSession } from "../session";
+import { useTenant } from "../tenants/context";
+import { tenantCopy } from "../tenants/copy";
+import { CreateTenantDialog } from "../tenants/create-tenant";
+import { useCopy, type Locale } from "../ui";
+import { shellCopy } from "./copy";
+import { InvitationDialog } from "./invitation-dialog";
+import { McpClientsGroup } from "./mcp-clients";
+import { serverCopy, ServersDialog } from "./server-list";
+import { menuItem } from "./styles";
 
-export type Account = {
-  name: string;
-  /** The `provider` that `/auth/config` reported. */
-  provider: string;
-  context: string | null;
-  mappings: {
-    id: string;
-    tenant: string;
-    label?: string | null;
-    subject: string;
-    personal?: boolean;
-  }[];
-  deploymentAdministratorAllowed: boolean;
-  /** Whether the Tenancy Rules let this identity create Tenants now. */
-  tenantCreation: boolean;
-  tenantCreated: (created: CreatedTenant) => void;
-  /** A direct Google account may request shared access even after its personal Mapping is disabled. */
-  personalAccount: boolean;
-  /** Deleted Tenants this identity is mapped into, with Restore where allowed. */
-  deletedTenants: DeletedTenant[];
-  /** Whether this identity's Personal Tenant is deleted and it may start a new one. */
-  personalTenantDeleted: boolean;
-  sharedAccess: {
-    status?: string;
-    loading: boolean;
-    submitting: boolean;
-    error?: string;
-    request: () => void;
-  };
-  chooseContext: (context: string) => void;
-  /** Works in another Node of the Tenant. */
-  chooseNode: (name: string) => void;
-  setLocale: (locale: Locale) => void;
-  logOut: (allDevices: boolean) => void;
-  preference: ThemePreference;
-  setPreference: (preference: ThemePreference) => void;
+/** The first letters of up to two words, such as `KS` for "Kana Sato". */
+const initials = (name: string): string => {
+  const words = name.trim().split(/[\s._@-]+/u);
+  return words
+    .slice(0, 2)
+    .map((word) => [...word][0] ?? "")
+    .join("")
+    .toUpperCase();
 };
-
-const preferences = ["dark", "light", "system"] as const;
-
-export function AccountAvatar({
+export const usePersonName = (): string => {
+  const { session } = useSession();
+  const copy = useCopy(shellCopy);
+  return session.display_name ?? session.email ?? copy.unknownPerson;
+};
+export const AccountAvatar = ({
   name,
   large = false,
 }: {
   name: string;
   large?: boolean;
-}) {
+}) => {
   return (
     <span
       aria-hidden
@@ -79,12 +55,12 @@ export function AccountAvatar({
         large ? "size-10 text-[13px]" : "size-[34px] text-[11.5px]",
       )}
     >
-      {initials(name, 2)}
+      {initials(name)}
     </span>
   );
-}
+};
 
-function Group({
+const Group = ({
   label,
   icon: Icon,
   children,
@@ -92,7 +68,7 @@ function Group({
   label: string;
   icon: typeof Languages;
   children: ReactNode;
-}) {
+}) => {
   return (
     <div className="grid gap-1.5 border-t border-border px-2 py-2.5">
       <span className="flex items-center gap-1.5 text-[11px] text-faint">
@@ -102,187 +78,117 @@ function Group({
       {children}
     </div>
   );
-}
+};
 
-/** Account menu body: authority, language, theme preference and log-out. */
-export function AccountPanel({ account }: { account: Account }) {
-  const { locale, t } = useI18n();
-  const copy = shellCopy[locale];
-  const auth = authCopy[locale];
-  const shared = account.sharedAccess;
-  const personalMapping = account.mappings.some((mapping) => mapping.personal);
+const preferences = ["dark", "light", "system"] as const;
+
+/** The server that the desktop app works with, and the way to another one. */
+const ServerGroup = ({ manage }: { manage: () => void }) => {
+  const copy = useCopy(serverCopy);
+  const servers = useServers();
+  if (!servers?.active) return null;
+  const { active, profiles, busy, error, connect } = servers;
+  return (
+    <Group label={copy.server} icon={Server}>
+      <span className="min-w-0">
+        <span className="block truncate">{active.name}</span>
+        <span className="block truncate font-mono text-[11px] text-faint">
+          {active.origin}
+        </span>
+      </span>
+      {error && <Alert>{error}</Alert>}
+      <div className="-mx-2 grid gap-px">
+        <button
+          type="button"
+          disabled={busy}
+          className={menuItem}
+          onClick={() => void connect(active.id)}
+        >
+          <RefreshCw aria-hidden />
+          {copy.reconnect}
+        </button>
+        {profiles
+          .filter(({ id }) => id !== active.id)
+          .map(({ id, name }) => (
+            <button
+              key={id}
+              type="button"
+              disabled={busy}
+              className={menuItem}
+              onClick={() => void connect(id)}
+            >
+              <Server aria-hidden />
+              <span className="min-w-0 truncate">{copy.connectTo(name)}</span>
+            </button>
+          ))}
+        <button type="button" className={menuItem} onClick={manage}>
+          <Settings2 aria-hidden />
+          {copy.manage}
+        </button>
+      </div>
+    </Group>
+  );
+};
+
+/**
+ * Account menu body: who is signed in, the way to other people, language,
+ * theme and log-out.
+ */
+export const AccountPanel = ({ onNavigate }: { onNavigate: () => void }) => {
+  const copy = useCopy(shellCopy);
+  const tenantWords = useCopy(tenantCopy);
+  const { tenants } = useTenant();
+  const servers = useServers();
+  const [dialog, setDialog] = useState<"tenant" | "invitation" | "servers">();
+  const close = () => setDialog(undefined);
+  const { session, provider, logOut } = useSession();
+  const { locale, setLocale, preference, setPreference } = usePreferences();
+  const name = usePersonName();
   const themeGroup = useId();
-  const { nodes, selected, tenant } = useNodes();
-  const queryClient = useQueryClient();
-  const [mailChoice, setMailChoice] = useState<boolean>();
-  const mailKey = ["approval-request-mail", tenant] as const;
-  const mailUrl = `/api/tenants/${encodeURIComponent(tenant ?? "")}/approval-request-mail/mine`;
-  const mail = useQuery({
-    queryKey: mailKey,
-    queryFn: () => apiFetch<{ enabled: boolean }>(mailUrl),
-    enabled: tenant !== null,
-    retry: false,
-  });
-  const updateMail = useMutation({
-    mutationFn: (enabled: boolean) =>
-      apiFetch<{ enabled: boolean }>(mailUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
-      }),
-    onSuccess: (value) => queryClient.setQueryData(mailKey, value),
-    onSettled: () => setMailChoice(undefined),
-  });
+  const [failed, setFailed] = useState(false);
   return (
     <div className="grid text-[13px]">
       <div className="flex items-center gap-2.5 px-2 pb-3 pt-1.5">
-        <AccountAvatar name={account.name} large />
+        <AccountAvatar name={name} large />
         <span className="min-w-0">
-          <span className="block truncate font-medium">{account.name}</span>
-          <span className="block truncate font-mono text-[11px] text-faint">
-            {account.context === "deployment_administrator"
-              ? auth.deploymentAdministrator
-              : account.mappings
-                  .filter(
-                    (mapping) => account.context === mappingContext(mapping),
-                  )
-                  .map(
-                    (mapping) =>
-                      `${mapping.label ?? mapping.tenant} / ${mapping.subject}`,
-                  )}
-          </span>
-        </span>
-      </div>
-      <Group label={copy.authority} icon={UserRoundCog}>
-        <label>
-          <span className="sr-only">{auth.choose}</span>
-          <NativeSelect
-            value={account.context ?? ""}
-            onChange={(event) => account.chooseContext(event.target.value)}
-            className="font-mono text-xs"
-          >
-            {account.mappings.map((mapping) => (
-              <option key={mapping.id} value={mappingContext(mapping)}>
-                {mapping.label ?? mapping.tenant} / {mapping.subject}
-              </option>
-            ))}
-            {account.deploymentAdministratorAllowed && (
-              <option value="deployment_administrator">
-                {auth.deploymentAdministrator}
-              </option>
-            )}
-          </NativeSelect>
-        </label>
-        {account.tenantCreation && (
-          <div className="pt-1">
-            <CreateTenantForm onCreated={account.tenantCreated} />
-          </div>
-        )}
-        <div className="pt-1">
-          <DeletedTenants
-            tenants={account.deletedTenants}
-            personalTenantDeleted={account.personalTenantDeleted}
-          />
-        </div>
-        {account.personalAccount && (
-          <div className="grid gap-2 pt-1">
-            <p
-              className="text-xs leading-relaxed text-muted-foreground"
-              aria-live="polite"
-            >
-              {shared.status === "pending"
-                ? personalMapping
-                  ? auth.personalPending
-                  : auth.pending
-                : shared.status === "rejected"
-                  ? auth.rejected
-                  : shared.status === "expired"
-                    ? auth.expired
-                    : shared.status === "approved"
-                      ? auth.sharedApproved
-                      : auth.sharedHelp}
-            </p>
-            {shared.error && (
-              <p role="alert" className="text-xs text-destructive">
-                {shared.error}
-              </p>
-            )}
-            {shared.status !== "pending" && (
-              <Button
-                variant="outline"
-                size="sm"
-                type="button"
-                disabled={shared.loading || shared.submitting}
-                onClick={shared.request}
-              >
-                {auth.sharedRequest}
-              </Button>
-            )}
-          </div>
-        )}
-      </Group>
-      {nodes.length > 0 && (
-        <Group label={copy.node} icon={Server}>
-          <label>
-            <span className="sr-only">{copy.node}</span>
-            <NativeSelect
-              data-testid="node-selector"
-              value={selected?.name ?? ""}
-              onChange={(event) => account.chooseNode(event.target.value)}
-              className="text-xs"
-            >
-              {nodes.map((node) => (
-                <option key={node.name} value={node.name}>
-                  {node.label}
-                  {node.default ? ` (${copy.nodeDefault})` : ""}
-                </option>
-              ))}
-            </NativeSelect>
-          </label>
-        </Group>
-      )}
-      {typeof mail.data?.enabled === "boolean" && (
-        <Group
-          label={locale === "ja-JP" ? "通知" : "Notifications"}
-          icon={Mail}
-        >
-          <label className="flex items-center gap-2 text-xs">
-            <input
-              type="checkbox"
-              checked={mailChoice ?? mail.data.enabled}
-              disabled={updateMail.isPending}
-              onChange={(event) => {
-                setMailChoice(event.target.checked);
-                updateMail.mutate(event.target.checked);
-              }}
-            />
-            {locale === "ja-JP"
-              ? "承認依頼をメールで受け取る"
-              : "Email me Catalog Approval Requests"}
-          </label>
-          {updateMail.isError && (
-            <span role="alert">
-              {locale === "ja-JP"
-                ? "設定を保存できませんでした。"
-                : "Could not save this setting."}
+          <span className="block truncate font-medium">{name}</span>
+          {session.email && session.email !== name && (
+            <span className="block truncate font-mono text-[11px] text-faint">
+              {session.email}
             </span>
           )}
-        </Group>
-      )}
-      {tenant !== null && account.context !== "deployment_administrator" && (
-        <Group label={copy.timeZone} icon={Clock}>
-          <TimeZoneSelect tenant={tenant} />
-        </Group>
-      )}
+        </span>
+      </div>
+      <div className="grid gap-px border-t border-border py-1.5">
+        <button
+          type="button"
+          className={menuItem}
+          onClick={() => setDialog("tenant")}
+        >
+          <UsersRound aria-hidden />
+          {tenants.some(({ kind }) => kind === "shared")
+            ? tenantWords.create
+            : copy.useWithOthers}
+        </button>
+        {servers && (
+          <button
+            type="button"
+            className={menuItem}
+            onClick={() => setDialog("invitation")}
+          >
+            <Link2 aria-hidden />
+            {copy.pasteInvitation}
+          </button>
+        )}
+      </div>
+      <ServerGroup manage={() => setDialog("servers")} />
       <Group label={copy.language} icon={Languages}>
         <label>
-          <span className="sr-only">{t("language")}</span>
+          <span className="sr-only">{copy.language}</span>
           <NativeSelect
             data-testid="language-selector"
             value={locale}
-            onChange={(event) =>
-              account.setLocale(event.target.value as Locale)
-            }
+            onChange={(event) => setLocale(event.target.value as Locale)}
           >
             <option value="ja-JP">日本語</option>
             <option value="en-US">English</option>
@@ -290,7 +196,7 @@ export function AccountPanel({ account }: { account: Account }) {
         </label>
       </Group>
       <Group label={copy.theme} icon={SunMoon}>
-        <fieldset className="inline-flex gap-0.5 self-start rounded-md border border-border bg-background p-0.5">
+        <fieldset className="inline-flex gap-0.5 self-start justify-self-start rounded-md border border-border bg-background p-0.5">
           <legend className="sr-only">{copy.theme}</legend>
           {preferences.map((value) => (
             <label
@@ -301,8 +207,8 @@ export function AccountPanel({ account }: { account: Account }) {
                 type="radio"
                 name={themeGroup}
                 value={value}
-                checked={account.preference === value}
-                onChange={() => account.setPreference(value)}
+                checked={preference === value}
+                onChange={() => setPreference(value)}
                 className="absolute inset-0 m-0 cursor-pointer appearance-none rounded-sm opacity-0"
               />
               {copy.themes[value]}
@@ -310,31 +216,36 @@ export function AccountPanel({ account }: { account: Account }) {
           ))}
         </fieldset>
       </Group>
-      <McpClients
-        group={(label, children) => (
-          <Group label={label} icon={mcpClientsIcon}>
-            {children}
-          </Group>
-        )}
-      />
-      <AccountEntries
-        provider={account.provider}
-        context={account.context}
-        mappings={account.mappings}
-      />
+      <McpClientsGroup />
+      <AccountEntries provider={provider ?? ""} />
       <div className="grid gap-px border-t border-border pt-1.5">
+        {failed && (
+          <p role="alert" className="px-2 py-1 text-xs text-destructive">
+            {copy.logOutFailed}
+          </p>
+        )}
         {[false, true].map((allDevices) => (
           <button
             key={String(allDevices)}
             type="button"
-            onClick={() => account.logOut(allDevices)}
+            onClick={() => {
+              setFailed(false);
+              void logOut(allDevices).catch(() => setFailed(true));
+            }}
             className="flex h-8 items-center gap-2.5 rounded-md px-2 text-left text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
           >
             <LogOut aria-hidden className="size-3.5" />
-            {allDevices ? auth.allDevices : auth.currentDevice}
+            {allDevices ? copy.logOutEverywhere : copy.logOut}
           </button>
         ))}
       </div>
+      {dialog === "tenant" && (
+        <CreateTenantDialog close={close} onCreated={onNavigate} />
+      )}
+      {dialog === "invitation" && (
+        <InvitationDialog close={close} opened={onNavigate} />
+      )}
+      {dialog === "servers" && <ServersDialog close={close} />}
     </div>
   );
-}
+};

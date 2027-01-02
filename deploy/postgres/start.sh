@@ -9,6 +9,9 @@ if [[ $(id -u) == 0 ]]; then
   if [[ ${AIDASH_ENROLMENT:-} == compose ]]; then
     chown postgres:postgres /run/aidash/enrolment
   fi
-  exec gosu postgres python3 /opt/aidash/postgres.py "$@"
+  # Kubernetes gives the enrolment token to the Pod's fsGroup. gosu would drop that group.
+  groups=$({ id -G postgres; id -G; } | tr ' ' '\n' | grep -vx 0 | sort -un | paste -sd, -)
+  export HOME=~postgres
+  exec setpriv --reuid=postgres --regid=postgres --groups="$groups" python3 /opt/aidash/postgres.py "$@"
 fi
 exec python3 /opt/aidash/postgres.py "$@"

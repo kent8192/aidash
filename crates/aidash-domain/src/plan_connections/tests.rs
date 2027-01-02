@@ -1,9 +1,18 @@
 use super::*;
+use crate::tenant::{TenantKind, fixtures};
 use rstest::rstest;
 
 const REDIRECT: &str = "http://127.0.0.1:43123/auth/callback";
-const OWNER: Uuid = Uuid::from_u128(0xa);
-const OTHER: Uuid = Uuid::from_u128(0xb);
+const OWNER: IdentityId = IdentityId::new(Uuid::from_u128(0xa));
+const OTHER: IdentityId = IdentityId::new(Uuid::from_u128(0xb));
+
+fn tenant(kind: TenantKind) -> Tenant {
+	fixtures::tenant(0xc, kind, OWNER)
+}
+
+fn scope() -> Scope {
+	Scope::of(&tenant(TenantKind::Personal), OWNER).unwrap()
+}
 
 #[test]
 fn unavailable_reasons_read_as_guidance_and_keep_their_codes() {
@@ -34,9 +43,8 @@ fn connection(state: State) -> PlanConnection {
 	let now = Utc::now();
 	PlanConnection {
 		id: Uuid::now_v7(),
-		tenant: "brave-otter-k3m9q2xa".into(),
-		subject: "alice".into(),
-		identity_id: OWNER,
+		tenant_id: scope().tenant_id(),
+		owner_identity_id: OWNER,
 		provider: Provider::Chatgpt,
 		client_id: "oaiapp_fixture".into(),
 		account: "user-fixture".into(),
@@ -270,24 +278,27 @@ fn only_active_connections_with_live_refresh_tokens_serve_calls() {
 	let now = Utc::now();
 	let active = connection(State::Active);
 	assert_eq!(
-		active.require_usable(now).unwrap(),
+		active.require_usable(scope(), now).unwrap(),
 		"aidash-store/plan-connections/fixture/versions/1"
 	);
 	let mut idle = connection(State::Active);
 	idle.refresh_expires_at = now - Duration::seconds(1);
-	assert_eq!(idle.require_usable(now), Err(Failure::NeedsReconnection));
+	assert_eq!(
+		idle.require_usable(scope(), now),
+		Err(Failure::NeedsReconnection)
+	);
 	let mut unpinned = connection(State::Active);
 	unpinned.pinned_version = None;
 	assert_eq!(
-		unpinned.require_usable(now),
+		unpinned.require_usable(scope(), now),
 		Err(Failure::NeedsReconnection)
 	);
 	assert_eq!(
-		connection(State::NeedsReconnection).require_usable(now),
+		connection(State::NeedsReconnection).require_usable(scope(), now),
 		Err(Failure::NeedsReconnection)
 	);
 	assert_eq!(
-		connection(State::Ineligible).require_usable(now),
+		connection(State::Ineligible).require_usable(scope(), now),
 		Err(Failure::Ineligible)
 	);
 }
@@ -328,50 +339,50 @@ fn revisions_detect_stale_writers() {
 	assert!(value.check_revision(0).is_err());
 }
 
-fn mapped(id: Uuid, disabled: bool) -> MappedIdentity {
-	MappedIdentity { id, disabled }
-}
-
-/// A connection serves only while the identity that connected it is the one
-/// active identity mapped to its subject (#315).
+/// A plan pays for every Workspace of its person's Personal Tenant. It never pays in a Shared
+/// Tenant, not even for its Owner's own Runs there, nor for anybody else (ADR 0285).
 #[test]
-fn connections_serve_only_the_identity_that_connected_them() {
-	let value = connection(State::Active);
-	assert!(value.serves(&[mapped(OWNER, false)]));
-	// A disabled identity mapped alongside it changes nothing.
-	assert!(value.serves(&[mapped(OWNER, false), mapped(OTHER, true)]));
-	// Identity Disablement pauses the connection.
-	assert!(!value.serves(&[mapped(OWNER, true)]));
-	// A shared subject has no sole identity.
-	assert!(!value.serves(&[mapped(OWNER, false), mapped(OTHER, false)]));
-	// Another identity restored while the owner is disabled is the only
-	// active one, but never inherits the owner's plan.
-	assert!(!value.serves(&[mapped(OWNER, true), mapped(OTHER, false)]));
-	assert!(!value.serves(&[]));
+fn a_plan_serves_all_workspaces_of_its_persons_personal_tenant_and_nothing_else() {
+	for (kind, person) in [(TenantKind::Shared, OWNER), (TenantKind::Personal, OTHER)] {
+		let refused = Scope::of(&tenant(kind), person).unwrap_err();
+		assert_eq!(
+			refused.forbidden_reason(),
+			Some(ForbiddenReason::WrongScope)
+		);
+	}
+	let home = tenant(TenantKind::Personal);
+	for id in [1, 2] {
+		scope()
+			.require_workspace(&fixtures::workspace(id, &home))
+			.unwrap();
+	}
+	let other = fixtures::tenant(0xd, TenantKind::Personal, OWNER);
+	let refused = scope()
+		.require_workspace(&fixtures::workspace(1, &other))
+		.unwrap_err();
 	assert_eq!(
-		sole_identity(&[mapped(OWNER, true), mapped(OTHER, false)]),
-		Some(OTHER)
+		refused.forbidden_reason(),
+		Some(ForbiddenReason::WrongScope)
 	);
-	assert_eq!(sole_identity(&[mapped(OWNER, true)]), None);
+
+	// A row of another Tenant gives nothing to this scope.
+	let mut elsewhere = connection(State::Active);
+	elsewhere.tenant_id = other.id;
+	assert_eq!(
+		elsewhere.require_usable(scope(), Utc::now()),
+		Err(Failure::NotConnected)
+	);
 }
 
 #[test]
-fn a_disabled_owner_still_holds_its_mapping() {
-	let value = connection(State::Active);
-	assert!(value.owner_mapped(&[mapped(OWNER, true)]));
-	assert!(!value.owner_mapped(&[mapped(OTHER, false)]));
-	assert!(!value.owner_mapped(&[]));
-}
-
-#[test]
-fn pins_hold_only_the_identity_they_were_admitted_for() {
+fn pins_hold_only_the_account_they_were_admitted_for() {
 	let mut value = connection(State::Active);
 	let pin = value.pin();
-	assert!(value.holds(pin));
-	// A reconnection by another identity keeps the connection's id, but not
-	// the pins admitted before it.
-	value.identity_id = OTHER;
-	assert!(!value.holds(pin));
-	assert!(value.holds(value.pin()));
-	assert!(!connection(State::Active).holds(pin));
+	assert!(value.holds(&pin));
+	// A reconnection to another ChatGPT account keeps the connection's id, but not the pins
+	// admitted before it.
+	value.account = "another-user".into();
+	assert!(!value.holds(&pin));
+	assert!(value.holds(&value.pin()));
+	assert!(!connection(State::Active).holds(&pin));
 }

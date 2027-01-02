@@ -1,618 +1,1331 @@
-//! Lease supervision and terminal-outbox polling share the listener-free worker driver.
-use aidash_application::{
-	Error, OutsideTx, Result, TaskGroup,
-	authorization::refusal_note,
-	ports::{
-		activation::ActivationRepository,
-		execution::{
-			terminal::TerminalRepository,
-			worker::{TaskScope, WorkerLeases, WorkerStep},
-		},
-	},
-	recovery::{ExecutionFailure, StepFailure},
-	repeats::{Repeats, Report},
-	task_group::{AdmittedRun, ChildContext, DrainSupervisor, RunDrains},
+//! A Slot takes a Ready Run or recovers an expired lease. A graceful drain
+//! closes admission, then yields at a durable boundary. An interrupt cancels
+//! the active operation immediately, without waiting for another model turn.
+pub mod terminal;
+pub mod timings;
+pub mod upkeep;
+
+use crate::{
+	ExecutionPods, PodLeave, Runtime,
+	agent::{Action, Progress, Saving},
+	coordination,
+	recovery::{self, SaveError, ScratchStorage},
 };
-use futures_util::FutureExt as _;
+use aidash_application::{
+	Error, OutsideTx, Result,
+	coordination::WorkspaceState,
+	ports::WorkspaceRepository,
+	recovery::ProviderAdmissionWait,
+	task_group::{IsolatedHandle, spawn_isolated_root},
+};
+use aidash_domain::{
+	CheckpointPurpose, CheckpointRecord, PodReason, RunAuthority, RunId, RunPhase, SaveFailureKind,
+	ScratchSpace, SettlingReason,
+	media::MediaKey,
+	notice::Interrupt,
+	provider::ContentPart,
+	task::{Leave, Stall},
+};
+use chrono::{DateTime, Utc};
 use std::{
-	future::Future,
-	panic::{AssertUnwindSafe, resume_unwind},
-	pin::Pin,
+	collections::BTreeMap,
+	num::NonZeroU16,
 	sync::{Arc, Mutex},
 	time::Duration,
 };
-use tokio::sync::{RwLock, watch};
-use tracing::Instrument as _;
-use uuid::Uuid;
+use tokio::{sync::watch, time::Instant};
 
-// Shared by every worker in the process: an Isolated Step excludes all others.
-static STEP_GATE: RwLock<()> = RwLock::const_new(());
+mod external;
+mod inference;
 
-async fn step_with_gate<T>(gate: &RwLock<()>, isolated: bool, work: impl Future<Output = T>) -> T {
-	if isolated {
-		let _guard = gate.write().await;
-		work.await
-	} else {
-		let _guard = gate.read().await;
-		work.await
-	}
-}
-
-enum Completion<T> {
-	Completed(Result<T>),
-	Lost,
-}
-
-async fn renew(leases: &dyn WorkerLeases, run: Uuid, token: Uuid, seconds: i32) -> Result<bool> {
-	let mut delay = Duration::from_millis(250);
-	loop {
-		match leases.renew(run, token, seconds).await {
-			Ok(renewed) => return Ok(renewed),
-			Err(error) if leases.transient(&error) => {
-				tracing::warn!(%error, run_id = %run, "retrying worker lease renewal after transient database error");
-				tokio::time::sleep(delay).await;
-				delay = delay.saturating_mul(2).min(Duration::from_secs(2));
-			}
-			Err(error) => return Err(error),
+async fn wait_for_news(news: &mut watch::Receiver<u64>) -> bool {
+	match tokio::time::timeout(Duration::from_secs(1), news.changed()).await {
+		Ok(Ok(())) => true,
+		Ok(Err(_)) => {
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			false
 		}
+		Err(_) => false,
 	}
 }
 
-/// Renew the lease every third of its duration until a renewal reports it lost
-/// (`Ok`) or fails permanently (`Err`).
-async fn heartbeat(
-	leases: Arc<dyn WorkerLeases>,
-	run: Uuid,
-	token: Uuid,
-	seconds: i32,
-) -> Result<()> {
-	let mut heartbeat = tokio::time::interval(Duration::from_secs((seconds / 3).max(1) as u64));
-	heartbeat.tick().await;
-	loop {
-		heartbeat.tick().await;
-		if !renew(leases.as_ref(), run, token, seconds).await? {
-			return Ok(());
-		}
-	}
+/// When a provider that did not say when is asked again.
+pub(crate) const RETRY: chrono::Duration = chrono::Duration::seconds(30);
+/// When a payer is looked at again that the Tenant has set up and the provider does not know.
+pub(crate) const UNBOUND_RETRY: chrono::Duration = chrono::Duration::seconds(60);
+
+/// When a renewal of the lease that failed is tried again.
+const HEARTBEAT_RETRY: Duration = Duration::from_secs(1);
+/// How long before its lease runs out a step is cut that nobody could renew the lease for.
+const LEASE_MARGIN: Duration = Duration::from_secs(2);
+/// How often `hold_lease` renews the Run's Execution Pod lease after a successful DB heartbeat.
+const POD_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Whether a failed renewal says nothing about the authority of the Run, so that the next one may
+/// succeed. What the Workspace itself refused stays refused.
+fn may_pass(error: &Error) -> bool {
+	matches!(error, Error::TemporaryDatabase(_) | Error::Port(_)) || error.is_external()
 }
 
-/// Losing the lease cancels the in-flight operation before any recovery or finish write.
-///
-/// `work` and the heartbeat run in separate isolated tasks (ADR 0234, ADR 0255
-/// section 4), so a step that blocks or stalls its own task cannot stop
-/// renewals, and a renewal waiting on a row lock the step holds cannot stop the
-/// step from committing and releasing it.
-///
-/// - Lease loss, a permanent renewal error or a panic ends the heartbeat and
-///   aborts the step. An ended heartbeat decides the outcome even when the step
-///   finished at the same moment.
-/// - The loser is joined, and the Run's drain supervisor, which owns every
-///   isolated task the step and the renewals started, is drained before this
-///   returns or a panic goes on. Recovery and settlement therefore never
-///   overlap a renewal, a progress write or the physical rollback of one.
-#[allow(clippy::too_many_arguments)]
-async fn keepalive<T>(
-	outside: &mut OutsideTx,
-	admitted: AdmittedRun,
-	task_scope: Box<dyn TaskScope>,
-	work: impl for<'a> FnOnce(
-		&'a mut OutsideTx,
-	) -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
-	+ Send
-	+ 'static,
-	leases: Arc<dyn WorkerLeases>,
-	run: Uuid,
-	token: Uuid,
-	seconds: i32,
-) -> Result<Completion<T>>
-where
-	T: Send + 'static,
-{
-	enum Race<T> {
-		Completed(Result<T>),
-		HeartbeatEnded,
+/// A completed step, after which the Run still has its lease.
+struct Completed {
+	step: u64,
+	/// Whether the committed copy of the Scratch Space goes through it.
+	is_saved: bool,
+}
+
+/// Whether this step already performed a post-suspend release checkpoint before entering `hold`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreSave {
+	None,
+	Committed,
+	Failed,
+}
+
+/// When a refusal is worth another try. `None` is an error that no time cures.
+fn passes_in(error: &Error, now: DateTime<Utc>) -> Option<chrono::Duration> {
+	if let Some(throttle) = error.provider_throttle() {
+		let asked = throttle
+			.retry_after
+			.map(|delay| chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX));
+		return Some(asked.unwrap_or(RETRY));
 	}
-	let supervisor = admitted.supervisor().clone();
-	let step_times = timings::share();
-	let (started, running) = tokio::sync::oneshot::channel();
-	let ended = Arc::new(Mutex::new(None));
-	let mut group = TaskGroup::new();
-	if group
-		.try_spawn_root_with_context(
-			outside,
-			ChildContext::new().abort_under(supervisor.clone()),
-			move |child| {
-				Box::pin(async move {
-					// Start the step only once the heartbeat runs: a step that
-					// blocks its worker thread could otherwise keep the freshly
-					// spawned heartbeat from its first poll.
-					let _ = running.await;
-					let slot = Arc::new(Mutex::new(None));
-					let out = slot.clone();
-					task_scope
-						.run(Box::pin(async {
-							let result = step_times.during(work(child)).await;
-							*out.lock()
-								.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
-						}))
-						.await;
-					let result = slot
-						.lock()
-						.unwrap_or_else(std::sync::PoisonError::into_inner)
-						.take()
-						.expect("keepalive work task completed without storing outcome");
-					Race::Completed(result)
-				})
-			},
-		)
-		.is_err()
+	if let Error::Port(source) = error
+		&& let Some(ProviderAdmissionWait(wait)) = source.downcast_ref()
 	{
-		return Ok(Completion::Lost);
+		return Some(wait.next_try - now);
 	}
-	let heartbeat_ended = ended.clone();
-	if group
-		.try_spawn_with_context(
-			outside,
-			ChildContext::new().abort_under(supervisor),
-			async move {
-				let _ = started.send(());
-				let result = heartbeat(leases, run, token, seconds).await;
-				*heartbeat_ended
-					.lock()
-					.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
-				Race::HeartbeatEnded
-			},
-		)
-		.is_err()
-	{
-		group.abort_and_join().await;
-		admitted.drain_if_current().await;
-		return Ok(Completion::Lost);
-	}
-	let winner = AssertUnwindSafe(group.join_first_unless_draining())
-		.catch_unwind()
-		.await;
-	admitted.drain_if_current().await;
-	let winner = winner.unwrap_or_else(|panic| resume_unwind(panic));
-	let ended = ended
-		.lock()
-		.unwrap_or_else(std::sync::PoisonError::into_inner)
-		.take();
-	if let Some(ended) = ended {
-		return ended.map(|()| Completion::Lost);
-	}
-	let Some(winner) = winner else {
-		return Ok(Completion::Lost);
-	};
-	winner.apply_refusal_note();
-	match winner.value {
-		Race::Completed(result) => Ok(Completion::Completed(result)),
-		Race::HeartbeatEnded => unreachable!("an ended heartbeat stores its result first"),
+	match error {
+		Error::ProviderUnbound { .. } => Some(UNBOUND_RETRY),
+		Error::Plan(_) => Some(RETRY),
+		error if error.provider_dispatch_blocked() || error.is_external() => Some(RETRY),
+		_ => None,
 	}
 }
 
-/// Visibility must resume before recovery can read and update the committed run.
-/// Failures of worker steps in this process, for [`Repeats`] (#1428).
-static STEP_FAILURES: std::sync::LazyLock<std::sync::Mutex<Repeats>> =
-	std::sync::LazyLock::new(|| std::sync::Mutex::new(Repeats::new()));
-
-pub async fn advance(
-	outside: &mut OutsideTx,
-	scope: Box<dyn WorkerStep>,
-	leases: Arc<dyn WorkerLeases>,
-	token: Uuid,
-	seconds: i32,
-) -> Result<()> {
-	let metadata = scope.metadata();
-	let Some(admitted) = leases
-		.try_claim_run(metadata.id, metadata.revision, token)
-		.await
-	else {
-		return Ok(());
-	};
-	advance_admitted(outside, admitted, scope, leases, token, seconds).await
+#[derive(Clone)]
+pub struct Settings {
+	pub worker_id: String,
+	pub lease: Duration,
+	/// Give other waiting Runs a turn even when an Agent keeps making calls.
+	pub steps_per_slot: NonZeroU16,
 }
 
-/// Advance a Run whose committed claim revision already won monotonic
-/// admission on `RunDrains`, passing the single [`AdmittedRun`] handle straight
-/// into `keepalive` without re-acquiring or draining a successor generation.
-pub async fn advance_admitted(
-	outside: &mut OutsideTx,
-	admitted: AdmittedRun,
-	mut scope: Box<dyn WorkerStep>,
-	leases: Arc<dyn WorkerLeases>,
-	token: Uuid,
-	seconds: i32,
-) -> Result<()> {
-	// Every line logged during the step names the Run and its Tenant, so an
-	// administrator can name both in a Safety Stop (ADR 0101).
-	let tenant = scope.tenant(outside).await.unwrap_or_default();
-	let (run_id, task_id, phase, step) = {
-		let metadata = scope.metadata();
-		(
-			metadata.id,
-			metadata.task_id,
-			metadata.phase(),
-			metadata.step,
-		)
-	};
-	let span = tracing::info_span!("worker_step", %run_id, %task_id, %tenant);
-	// One refusal note covers the step and its recovery, so a check that refuses outside a tool
-	// call can be named when the Run pauses.
-	refusal_note::within(
-		timings::record(
-			phase,
-			step,
-			advance_step(outside, admitted, &STEP_GATE, scope, leases, token, seconds),
-		)
-		.instrument(span),
-	)
-	.await
+pub struct Worker<R> {
+	checkpoint_retry: Duration,
+	checkpoint_quota: u64,
+	repository: Arc<R>,
+	runtime: Arc<dyn Runtime>,
+	scratch: Arc<dyn ScratchStorage>,
+	pods: Arc<dyn ExecutionPods>,
+	settings: Settings,
+	lease: chrono::Duration,
+	drain: watch::Receiver<bool>,
+	/// In-lease cache of encoded image parts returned by `file_read(as: "image")`,
+	/// cleared when the Run leaves this lease (ADR 0295 AC8).
+	media_cache: Mutex<BTreeMap<(RunId, MediaKey), ContentPart>>,
 }
 
-async fn advance_step(
-	outside: &mut OutsideTx,
-	admitted: AdmittedRun,
-	gate: &'static RwLock<()>,
-	mut scope: Box<dyn WorkerStep>,
-	leases: Arc<dyn WorkerLeases>,
-	token: Uuid,
-	seconds: i32,
-) -> Result<()> {
-	// The step can durably clear its owner before its authority future returns.
-	// Renew the claimed run directly so that normal lease release is handled by
-	// the existing false-renewal cancellation path, rather than a failed lookup.
-	let run = scope.metadata().id;
-	let isolated = scope.lease_recoveries() > 0;
-	let task_scope = scope.capture_task_scope();
-	let Completion::Completed(outcome) = keepalive(
-		outside,
-		admitted,
-		task_scope,
-		move |child| {
-			Box::pin(async move {
-				scope.rebind_visibility();
-				let result = step_with_gate(gate, isolated, async {
-					if isolated {
-						// Charged only after the gate is held: a claim that merely waited
-						// behind another Isolated Step does not count toward the bound.
-						scope.charge_isolated_step(token).await?;
-					}
-					worker::advance(child, scope.as_mut(), token).await
-				})
-				.await;
-				Ok((scope, result))
-			})
-		},
-		leases.clone(),
-		run,
-		token,
-		seconds,
-	)
-	.await?
-	else {
-		timings::outcome("lease_lost");
-		return Ok(());
-	};
-	let (mut scope, result) = outcome?;
-	scope.rebind_visibility();
-	// A step that failed on a database outage or an expired lease fence stopped renewing when it
-	// returned, and the lease may have expired meanwhile. Renew it first, waiting
-	// for the database, so the worker keeps its Run and records the failure itself
-	// instead of leaving it for a Lease Recovery (#786). The step has finished its
-	// authority, so no lock of its own holds this renewal up.
-	let fence_conflict = matches!(&result, Err(Error::Conflict(message)) if message.starts_with("worker lease lost"));
-	let observed_sqlstate = result
-		.as_ref()
-		.err()
-		.and_then(|error| leases.database_sqlstate(error));
-	let sqlstate = observed_sqlstate.as_deref().unwrap_or("unavailable");
-	let placement = result.as_ref().err().and_then(Error::placement_contention);
-	let lease_renewal = if placement.is_none()
-		&& (result.as_ref().is_err_and(|error| leases.transient(error)) || fence_conflict)
-	{
-		if renew(leases.as_ref(), run, token, seconds).await? {
-			"renewed"
-		} else {
-			timings::outcome("lease_lost");
-			tracing::info!(
-				run_id = %run,
-				fence_conflict,
-				lease_renewal = "refused",
-				lease_lost = true,
-				lease_loss_reason = "unknown",
-				sqlstate,
-				"worker step failed and lease renewal was refused"
-			);
-			return Ok(());
+impl<R: WorkspaceRepository + 'static> Worker<R> {
+	pub fn new(
+		repository: Arc<R>,
+		runtime: Arc<dyn Runtime>,
+		scratch: Arc<dyn ScratchStorage>,
+		pods: Arc<dyn ExecutionPods>,
+		settings: Settings,
+		drain: watch::Receiver<bool>,
+	) -> Result<Self> {
+		let lease = chrono::Duration::from_std(settings.lease)
+			.map_err(|_| Error::Invalid("execution lease too long".into()))?;
+		if settings.worker_id.trim().is_empty() || settings.lease / 3 == Duration::ZERO {
+			return Err(Error::Invalid(
+				"a Slot needs a Worker id and a renewable lease".into(),
+			));
 		}
-	} else {
-		"not_attempted"
-	};
-	// A commit during the step has already failed it with Stale, or is reported
-	// here: either way the step's own result says what happened, and its
-	// recovery below must run from the fresh epoch (ADR 0153).
-	match scope.resume_visibility(outside).await {
-		Ok(()) | Err(Error::VisibilityChanged) => {}
-		Err(error) => return Err(error),
-	}
-	if let Some(busy) = placement {
-		scope.defer_placement(outside, token, busy.space).await?;
-		timings::outcome("placement_wait");
-		metrics::counter!("aidash_worker_steps_total", "outcome" => "placement_wait").increment(1);
-		return Ok(());
-	}
-	metrics::counter!("aidash_worker_steps_total", "outcome" => if result.is_ok() { "success" } else { "error" }).increment(1);
-	if let Err(error) = result {
-		timings::outcome("recovery");
-		let metadata = scope.metadata();
-		// A Run that keeps failing the same way logs it once, then a count (#1428).
-		let subject = format!(
-			"{} {} {fence_conflict} {sqlstate}",
-			metadata.id,
-			error.repeat_key()
-		);
-		match STEP_FAILURES
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.failed("worker_step", &subject, std::time::Instant::now())
-		{
-			Report::First => {
-				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
-			}
-			Report::Summary { repeats, since } => {
-				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
-			}
-			Report::Quiet => {
-				tracing::debug!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, %error, "worker step requires recovery")
-			}
-		}
-		let failure = if fence_conflict {
-			ExecutionFailure::DatabaseUnavailable.into()
-		} else {
-			StepFailure {
-				boundary: aidash_application::settlement_mappers::map_application_error(&error),
-				failure: scope.classify_failure(error),
-			}
-		};
-		if crate::recovery::recover(
-			outside,
-			scope.recovery_store(),
-			token,
-			failure,
-			chrono::Utc::now(),
-		)
-		.await?
-		{
-			metrics::counter!("aidash_worker_retries_total").increment(1);
-		}
-	}
-	Ok(())
-}
-
-pub async fn failure_once(
-	outside: &mut OutsideTx,
-	repository: &dyn TerminalRepository,
-	leases: Arc<dyn WorkerLeases>,
-	seconds: i32,
-) -> Result<bool> {
-	let token = Uuid::new_v4();
-	let Some(mut scope) = repository.claim_failure(outside, token, seconds).await? else {
-		return Ok(false);
-	};
-	if terminal::finish_cancelled(outside, scope.as_mut()).await? {
-		return Ok(true);
-	}
-	let metadata = scope.metadata();
-	let run = metadata.id;
-	let Some(admitted) = leases.try_claim_run(run, metadata.revision, token).await else {
-		return Ok(true);
-	};
-	let task_scope = scope.capture_task_scope();
-	refusal_note::within(async {
-		if let Completion::Completed(outcome) = keepalive(
-			outside,
-			admitted,
-			task_scope,
-			move |child| {
-				Box::pin(async move {
-					scope.rebind_visibility();
-					let result = terminal::deliver(child, scope.as_mut()).await;
-					Ok((scope, result))
-				})
-			},
-			leases,
-			run,
-			token,
-			seconds,
-		)
-		.await?
-		{
-			let (mut scope, result) = outcome?;
-			scope.rebind_visibility();
-			terminal::settle(scope.as_mut(), result).await?;
-		}
-		Ok(true)
-	})
-	.await
-}
-
-async fn terminal_once(
-	outside: &mut OutsideTx,
-	repository: &dyn TerminalRepository,
-	leases: Arc<dyn WorkerLeases>,
-	seconds: i32,
-) -> Result<bool> {
-	if failure_once(outside, repository, leases.clone(), seconds).await? {
-		return Ok(true);
-	}
-	terminal::pending(outside, repository).await
-}
-
-pub async fn deliver_terminal_until(
-	outside: &mut OutsideTx,
-	repository: Arc<dyn TerminalRepository>,
-	leases: Arc<dyn WorkerLeases>,
-	seconds: i32,
-	mut stopping: watch::Receiver<bool>,
-) -> Result<()> {
-	while !*stopping.borrow() && stopping.has_changed().is_ok() {
-		let delivered = terminal_once(outside, repository.as_ref(), leases.clone(), seconds).await;
-		if !outside.is_usable() {
-			return delivered.map(drop);
-		}
-		match delivered {
-			Ok(true) => continue,
-			Ok(false) => {}
-			// An Atomic Transaction committed mid-delivery (ADR 0153); the claim's
-			// lease expires and the next pass delivers again.
-			Err(Error::VisibilityChanged) => {
-				tracing::debug!(
-					"an atomic transaction committed during terminal delivery; next pass"
-				)
-			}
-			Err(error) => tracing::warn!(%error, "terminal remote input delivery deferred"),
-		}
-		if wait_stopped(&mut stopping, TERMINAL_IDLE).await {
-			break;
-		}
-	}
-	Ok(())
-}
-
-const TERMINAL_IDLE: Duration = Duration::from_millis(250);
-
-/// Own all background tasks and the worker slot under distinct surviving
-/// `DrainSupervisor` slots while physical database cleanup drains on shutdown.
-pub async fn run_worker(
-	outside: &mut OutsideTx,
-	activation: Arc<crate::activation::Runtime>,
-	repository: Arc<dyn ActivationRepository>,
-	terminal: Arc<dyn TerminalRepository>,
-	leases: Arc<dyn WorkerLeases>,
-	seconds: i32,
-	stopping: watch::Receiver<bool>,
-) -> Result<()> {
-	let activation_drain = leases.service_drain("activation");
-	let terminal_drain = leases.service_drain("terminal_delivery");
-	let slot_drain = leases.worker_slot_drain(0);
-	let activation_sup = RunDrains::drain_and_advance(&activation_drain).await;
-	let terminal_sup = RunDrains::drain_and_advance(&terminal_drain).await;
-	let mut background = TaskGroup::new();
-	let run_activation = activation.clone();
-	let run_stopping = stopping.clone();
-	if let Err(error) = background.try_spawn_root_with_context(
-		outside,
-		ChildContext::new().abort_under(activation_sup.clone()),
-		restarting(activation_sup.clone(), move |child| {
-			Box::pin(run_activation.clone().run(child, run_stopping.clone()))
-		}),
-	) {
-		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
-		RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
-		return Err(Error::Conflict(error.to_string()));
-	}
-	let term_stopping = stopping.clone();
-	if let Err(error) = background.try_spawn_root_with_context(
-		outside,
-		ChildContext::new().abort_under(terminal_sup.clone()),
-		restarting(terminal_sup.clone(), move |child| {
-			Box::pin(deliver_terminal_until(
-				child,
-				terminal.clone(),
-				leases.clone(),
-				seconds,
-				term_stopping.clone(),
-			))
-		}),
-	) {
-		background.abort_and_join().await;
-		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
-		RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
-		return Err(Error::Conflict(error.to_string()));
-	}
-	let result = aidash_application::task_group::run_loop_under_drain_slot(
-		outside,
-		&slot_drain,
-		move |child| {
-			Box::pin(
-				activation
-					.clone()
-					.worker(child, repository.clone(), stopping.clone()),
-			)
-		},
-	)
-	.await
-	.unwrap_or(Ok(()));
-	background.abort_and_join().await;
-	RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
-	RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
-	result
-}
-
-/// Child work that starts over on a task and token of its own when a database
-/// session of the last one ended unconfirmed. Each task is under `supervisor`,
-/// which the caller drains.
-fn restarting(
-	supervisor: DrainSupervisor,
-	work: impl for<'a> Fn(&'a mut OutsideTx) -> ChildWork<'a, Result<()>> + Send + Sync + 'static,
-) -> impl for<'a> FnOnce(&'a mut OutsideTx) -> ChildWork<'a, Result<()>> + Send + 'static {
-	let work = Arc::new(work);
-	move |outside| {
-		Box::pin(async move {
-			loop {
-				let work = Arc::clone(&work);
-				let mut group = TaskGroup::new();
-				group
-					.try_spawn_root_with_context(
-						outside,
-						ChildContext::new().abort_under(supervisor.clone()),
-						move |child| {
-							Box::pin(async move {
-								let ended = work(&mut *child).await;
-								(ended, child.is_usable())
-							})
-						},
-					)
-					.map_err(|error| Error::Conflict(error.to_string()))?;
-				let Some(output) = group.join_first_unless_draining().await else {
-					return Ok(());
-				};
-				output.apply_refusal_note();
-				match output.value {
-					(Err(error), false) => {
-						tracing::warn!(%error, "a database session ended unconfirmed; its loop starts over");
-						tokio::time::sleep(Duration::from_secs(1)).await;
-					}
-					(ended, _) => return ended,
-				}
-			}
+		Ok(Self {
+			checkpoint_retry: Duration::from_secs(300),
+			checkpoint_quota: aidash_domain::CheckpointPolicy::default().quota_bytes,
+			repository,
+			runtime,
+			scratch,
+			pods,
+			settings,
+			lease,
+			drain,
+			media_cache: Mutex::new(BTreeMap::new()),
 		})
 	}
-}
 
-type ChildWork<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+	/// The supervisor keeps renewing the lease while Scratch storage recovers.
+	pub fn with_checkpoint_retry(mut self, window: Duration) -> Self {
+		self.checkpoint_retry = window;
+		self
+	}
 
-async fn stopped(receiver: &mut watch::Receiver<bool>) {
-	while !*receiver.borrow_and_update() {
-		if receiver.changed().await.is_err() {
-			return;
+	/// Persistent checkpoint storage quota per checkpoint, recorded in `RunEnvironment`.
+	pub fn with_checkpoint_quota(mut self, quota_bytes: u64) -> Self {
+		self.checkpoint_quota = quota_bytes;
+		self
+	}
+
+	/// Returns None after drain begins. A successful result names the durable
+	/// state on release. The receiver belongs exclusively to this Run.
+	pub async fn execute(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		space: ScratchSpace,
+		interrupt: watch::Receiver<Option<Interrupt>>,
+	) -> Result<Option<RunPhase>> {
+		self.execute_with_news(outside, space, interrupt, watch::channel(0).1)
+			.await
+	}
+
+	/// As above, with a separate watch for committed Run news (ADR 0294).
+	pub async fn execute_with_news(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		space: ScratchSpace,
+		mut interrupt: watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
+	) -> Result<Option<RunPhase>> {
+		if *self.drain.borrow() {
+			return Ok(None);
+		}
+		let start = Instant::now();
+		let auth = self
+			.repository
+			.acquire_task_run(
+				outside,
+				space.workspace_id,
+				space.task_id,
+				space.run_id,
+				&self.settings.worker_id,
+				self.lease,
+			)
+			.await?;
+		self.execute_held(outside, auth, start, &mut interrupt, news)
+			.await
+			.map(Some)
+	}
+
+	/// Serve one Slot without requiring an already materialized Run id.
+	pub async fn execute_next(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		interrupt: watch::Receiver<Option<Interrupt>>,
+	) -> Result<Option<(RunAuthority, RunPhase)>> {
+		self.execute_next_with_news(outside, workspace, interrupt, watch::channel(0).1)
+			.await
+	}
+
+	/// As above, with a separate watch for committed Run news (ADR 0294).
+	pub async fn execute_next_with_news(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		mut interrupt: watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
+	) -> Result<Option<(RunAuthority, RunPhase)>> {
+		if *self.drain.borrow() {
+			return Ok(None);
+		}
+		let start = Instant::now();
+		// Help admission and lease acquisition occur in the same transaction.
+		let acquired = self
+			.repository
+			.transact(outside, workspace, |state, now| {
+				if *self.drain.borrow() {
+					return Ok(None);
+				}
+				state.acquire_next(&self.settings.worker_id, self.lease, now)
+			})
+			.await?;
+		let Some(auth) = acquired else {
+			return Ok(None);
+		};
+		let phase = self
+			.execute_held(outside, auth, start, &mut interrupt, news)
+			.await?;
+		Ok(Some((auth, phase)))
+	}
+
+	/// Accept only work from the selected Task. The repository rechecks admission on retries.
+	pub async fn execute_task_next_with_news(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		task_id: aidash_domain::TaskId,
+		interrupt: watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
+	) -> Result<Option<(RunAuthority, RunPhase)>> {
+		let Some((auth, start)) = self.acquire_task_next(outside, workspace, task_id).await? else {
+			return Ok(None);
+		};
+		let phase = self
+			.execute_acquired(outside, auth, start, interrupt, news)
+			.await?;
+		Ok(Some((auth, phase)))
+	}
+
+	/// Split acquisition from execution so the Pod can route signals to the actual generation
+	/// before inference begins, even when admission just materialized a new Participant.
+	pub async fn acquire_task_next(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		task_id: aidash_domain::TaskId,
+	) -> Result<Option<(RunAuthority, Instant)>> {
+		let start = Instant::now();
+		let acquired = self
+			.repository
+			.transact_task(outside, workspace, task_id, |state, now| {
+				if *self.drain.borrow() {
+					return Ok(None);
+				}
+				state.task(task_id)?;
+				if state.tasks.len() == 1 {
+					return state.acquire_next(&self.settings.worker_id, self.lease, now);
+				}
+				let mut selected = state.clone();
+				selected.tasks.retain(|id, _| *id == task_id);
+				selected
+					.reservations
+					.retain(|_, row| row.task_id == task_id);
+				let acquired = selected.acquire_next(&self.settings.worker_id, self.lease, now)?;
+				state.tasks.append(&mut selected.tasks);
+				Ok(acquired)
+			})
+			.await?;
+		Ok(acquired.map(|auth| (auth, start)))
+	}
+
+	pub async fn execute_acquired(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		start: Instant,
+		mut interrupt: watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
+	) -> Result<RunPhase> {
+		self.execute_held(outside, auth, start, &mut interrupt, news)
+			.await
+	}
+
+	async fn execute_held(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		start: Instant,
+		interrupt: &mut watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
+	) -> Result<RunPhase> {
+		let cause = *interrupt.borrow_and_update();
+		let result = match cause {
+			Some(Interrupt::Paused) => {
+				self.supervise(
+					outside,
+					auth,
+					start.elapsed(),
+					interrupt,
+					news,
+					Some(SettlingReason::Pause),
+				)
+				.await
+			}
+			Some(Interrupt::Stopped) => {
+				self.repository
+					.transact_task(
+						outside,
+						auth.workspace_id,
+						auth.task_id,
+						move |state, now| {
+							if state.admit(auth, now).is_ok() {
+								state.interrupt(auth, Interrupt::Stopped, now)?;
+							}
+							let _ = state.leave_settled(auth, now);
+							Ok(())
+						},
+					)
+					.await
+			}
+			Some(reason) => {
+				if let Err(error) = self.pods.suspend(outside, auth).await {
+					tracing::warn!(run_id = %auth.run_id, %error, "could not suspend Pod on interrupt");
+				}
+				self.repository
+					.transact_task(
+						outside,
+						auth.workspace_id,
+						auth.task_id,
+						move |state, now| state.interrupt(auth, reason, now),
+					)
+					.await
+			}
+			None => {
+				self.supervise(outside, auth, start.elapsed(), interrupt, news, None)
+					.await
+			}
+		};
+		let phase = self
+			.repository
+			.read_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
+				Ok(state.task(auth.task_id)?.run(auth.run_id)?.phase)
+			})
+			.await?;
+		if phase.has_ended() {
+			if let Err(error) = self
+				.pods
+				.leave(outside, auth, PodLeave::Release(PodReason::RunEnded))
+				.await
+			{
+				tracing::warn!(run_id = %auth.run_id, %error, "could not schedule Pod release on Run end");
+			}
+			recovery::reclaim_run(
+				outside,
+				&*self.repository,
+				&*self.scratch,
+				auth.workspace_id,
+				auth.task_id,
+				auth.run_id,
+			)
+			.await?;
+		}
+		result?;
+		self.clear_media_cache(auth.run_id);
+		Ok(phase)
+	}
+
+	pub(super) fn cache_media(&self, run_id: RunId, key: MediaKey, part: ContentPart) {
+		let mut cache = self
+			.media_cache
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		cache.insert((run_id, key), part);
+	}
+
+	pub(super) fn cached_media(&self, run_id: RunId, key: MediaKey) -> Option<ContentPart> {
+		self.media_cache
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.get(&(run_id, key))
+			.cloned()
+	}
+
+	fn clear_media_cache(&self, run_id: RunId) {
+		self.media_cache
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.retain(|(id, _), _| *id != run_id);
+	}
+
+	/// An error of a Run that has been let go of meanwhile is what cut it off. An External Agent's
+	/// report ends the Run while its Worker still waits for the job.
+	async fn supervise(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		elapsed: Duration,
+		interrupt: &mut watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
+		initial_settling: Option<SettlingReason>,
+	) -> Result<()> {
+		let Err(error) = self
+			.hold_lease(outside, auth, elapsed, interrupt, news, initial_settling)
+			.await
+		else {
+			return Ok(());
+		};
+		let is_let_go = self
+			.repository
+			.read_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
+				coordination::let_go(state, auth)
+			})
+			.await?;
+		if !is_let_go {
+			return Err(error);
+		}
+		tracing::debug!(run_id = %auth.run_id, %error, "the Run was let go of during its step");
+		Ok(())
+	}
+
+	async fn hold_lease(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		elapsed: Duration,
+		interrupt: &mut watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
+		initial_settling: Option<SettlingReason>,
+	) -> Result<()> {
+		let worker = self.clone();
+		let mut held_until = Instant::now() + self.settings.lease.saturating_sub(elapsed);
+		let mut step = spawn_isolated_root(outside, move |child| match initial_settling {
+			Some(SettlingReason::Pause) => {
+				Box::pin(async move { worker.pause_yield(child, auth).await })
+			}
+			Some(SettlingReason::Stop) => {
+				Box::pin(async move { worker.stop_yield(child, auth).await })
+			}
+			None => Box::pin(async move {
+				timings::with_lease(elapsed, worker.drive(child, auth, news)).await
+			}),
+		});
+		let mut pod_renew: Option<IsolatedHandle<Result<()>>> = None;
+		let mut last_pod_renew = Instant::now();
+		let mut settling = initial_settling;
+		let mut listening = true;
+		let period = (self.settings.lease / 3).min(Duration::from_secs(3));
+		let mut tick = tokio::time::interval_at(Instant::now() + period, period);
+		tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+		let outcome = loop {
+			tokio::select! {
+				biased;
+				changed = interrupt.changed(), if listening => {
+					listening = changed.is_ok();
+					let cause = *interrupt.borrow_and_update();
+					match cause {
+						Some(Interrupt::Paused) if settling.is_none() => {
+							settling = Some(SettlingReason::Pause);
+							if let Some(handle) = pod_renew.take() {
+								handle.abort_and_join().await;
+							}
+							step.abort_and_join().await;
+							let worker = self.clone();
+							step = spawn_isolated_root(outside, move |child| {
+								Box::pin(async move { worker.pause_yield(child, auth).await })
+							});
+						}
+						Some(Interrupt::Paused) => {}
+						Some(Interrupt::Stopped) if settling != Some(SettlingReason::Stop) => {
+							settling = Some(SettlingReason::Stop);
+							if let Some(handle) = pod_renew.take() {
+								handle.abort_and_join().await;
+							}
+							step.abort_and_join().await;
+							let worker = self.clone();
+							step = spawn_isolated_root(outside, move |child| {
+								Box::pin(async move { worker.stop_yield(child, auth).await })
+							});
+						}
+						Some(Interrupt::Stopped) => {}
+						Some(reason) => {
+							if let Some(handle) = pod_renew.take() {
+								handle.abort_and_join().await;
+							}
+							step.abort_and_join().await;
+							if let Err(error) = self.pods.suspend(outside, auth).await {
+								tracing::warn!(run_id = %auth.run_id, %error, "could not suspend Pod on interrupt");
+							}
+							break self.repository.transact_task(outside,auth.workspace_id,auth.task_id,move |state,now|{
+								state.interrupt(auth,reason,now)
+							}).await;
+						}
+						None => {}
+					}
+				}
+				done = step.wait() => break done.value,
+				done = async {
+					match pod_renew.as_mut() {
+						Some(handle) => handle.wait().await,
+						None => std::future::pending().await,
+					}
+				}, if pod_renew.is_some() => {
+					pod_renew = None;
+					if let Err(error) = done.value {
+						tracing::warn!(run_id = %auth.run_id, %error, "Execution Pod lease renewal failed");
+					}
+				}
+				_ = tick.tick() => {
+					let asked = Instant::now();
+					let heartbeat = self.repository.heartbeat_run(outside,auth,self.lease).await;
+					match heartbeat {
+						Ok(Stall::None|Stall::Warn) => {
+							held_until = asked + self.settings.lease;
+							if settling.is_none() && pod_renew.is_none() && last_pod_renew.elapsed() >= POD_RENEW_INTERVAL {
+								last_pod_renew = Instant::now();
+								let pods = self.pods.clone();
+								pod_renew = Some(spawn_isolated_root(outside, move |child| {
+									Box::pin(async move { pods.renew(child, auth).await })
+								}));
+							}
+						}
+						Ok(Stall::Pause) => {
+							held_until = asked + self.settings.lease;
+							if settling.is_none() {
+								settling = Some(SettlingReason::Pause);
+								if let Some(handle) = pod_renew.take() {
+									handle.abort_and_join().await;
+								}
+								step.abort_and_join().await;
+								let worker = self.clone();
+								step = spawn_isolated_root(outside, move |child| {
+									Box::pin(async move { worker.pause_yield(child, auth).await })
+								});
+							}
+						}
+						Ok(Stall::Stop) => {
+							held_until = asked + self.settings.lease;
+							if settling != Some(SettlingReason::Stop) {
+								settling = Some(SettlingReason::Stop);
+								if let Some(handle) = pod_renew.take() {
+									handle.abort_and_join().await;
+								}
+								step.abort_and_join().await;
+								let worker = self.clone();
+								step = spawn_isolated_root(outside, move |child| {
+									Box::pin(async move { worker.stop_yield(child, auth).await })
+								});
+							}
+						}
+						Ok(Stall::Reclaim) => {
+							if let Some(handle) = pod_renew.take() {
+								handle.abort_and_join().await;
+							}
+							step.abort_and_join().await;
+							if let Err(error) = self.pods.suspend(outside, auth).await {
+								tracing::warn!(run_id = %auth.run_id, %error, "could not suspend Pod on stall reclaim");
+							}
+							break Ok(())
+						}
+						Err(error) if may_pass(&error) && Instant::now() + LEASE_MARGIN < held_until => {
+							tracing::warn!(run_id = %auth.run_id, %error, "the lease was not renewed, trying again");
+							tick.reset_after(HEARTBEAT_RETRY);
+						}
+						Err(error) => {
+							if let Some(handle) = pod_renew.take() {
+								handle.abort_and_join().await;
+							}
+							step.abort_and_join().await;
+							break Err(error)
+						}
+					}
+				}
+			}
+		};
+		if let Some(handle) = pod_renew.take() {
+			handle.abort_and_join().await;
+		}
+		outcome
+	}
+
+	/// Take the Run's next steps on the engine it has now.
+	async fn drive(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		mut news: watch::Receiver<u64>,
+	) -> Result<()> {
+		let is_external = self
+			.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					let run = state.admit(auth, now)?;
+					match state.engine(run) {
+						Ok(engine) => Ok(Some(engine.harness_kind().is_external())),
+						Err(_) if state.wait_model_unbound(auth, now)? => Ok(None),
+						Err(error) => Err(error),
+					}
+				},
+			)
+			.await?;
+		match is_external {
+			Some(true) => self.converse(outside, auth, &mut news).await,
+			Some(false) => self.work(outside, auth, &mut news).await,
+			None => Ok(()),
 		}
 	}
-}
 
-async fn wait_stopped(receiver: &mut watch::Receiver<bool>, duration: Duration) -> bool {
-	if *receiver.borrow_and_update() {
-		return true;
+	/// The model was not called, or it refused. Let go of the Run until that can have changed, or
+	/// give the error back if it cannot change.
+	async fn hold(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		error: Error,
+		retry: Option<chrono::Duration>,
+		pre_save: PreSave,
+	) -> Result<()> {
+		tracing::warn!(run_id = %auth.run_id, %error, "no model call was made");
+		let (may_hold, step) = self
+			.repository
+			.transact_task(outside, auth.workspace_id, auth.task_id, |state, now| {
+				let run = state.admit(auth, now)?;
+				let can_hold =
+					state.engine(run).is_err() || passes_in(&error, now).or(retry).is_some();
+				let is_external = state
+					.engine(run)
+					.is_ok_and(|engine| engine.harness_kind().is_external());
+				let step = if !can_hold {
+					0
+				} else if is_external {
+					crate::acp::checkpoint_turns(state, auth)?
+				} else {
+					Progress::load(state, auth)?.steps
+				};
+				Ok((can_hold, step))
+			})
+			.await?;
+		let mut saved_copy = None;
+		let mut leave = PodLeave::Idle;
+		if may_hold {
+			match pre_save {
+				PreSave::None => {
+					self.pods.suspend(outside, auth).await?;
+					let mounted = self.scratch.is_mounted(outside, auth).await?;
+					if mounted {
+						saved_copy = self.release_copy(outside, auth, step).await;
+						if saved_copy.is_none() {
+							leave = PodLeave::Release(PodReason::SaveFailed);
+						}
+					}
+				}
+				PreSave::Committed => {
+					leave = PodLeave::Idle;
+				}
+				PreSave::Failed => {
+					leave = PodLeave::Release(PodReason::SaveFailed);
+				}
+			}
+		}
+		let copy_for_tx = saved_copy.clone();
+		let error_ref = &error;
+		let quota = self.checkpoint_quota;
+		let (is_held, ended) = self
+			.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					if let Some(copy) = &copy_for_tx {
+						state.commit_checkpoint_with_quota(auth, copy.clone(), quota, now)?;
+					}
+					let held = if state.wait_model_unbound(auth, now)? {
+						true
+					} else if let Some(delay) = passes_in(error_ref, now).or(retry) {
+						state.wait_model_retry(auth, delay, now)?;
+						true
+					} else {
+						false
+					};
+					if !held {
+						return Ok((false, false));
+					}
+					let ended = state
+						.task(auth.task_id)?
+						.run(auth.run_id)?
+						.phase
+						.has_ended();
+					if !ended {
+						state.note_pod_leave(auth, leave)?;
+					}
+					Ok((true, ended))
+				},
+			)
+			.await?;
+		if is_held {
+			if !ended {
+				self.pods.leave(outside, auth, leave).await?;
+			}
+			Ok(())
+		} else {
+			Err(error)
+		}
 	}
-	tokio::time::timeout(duration, stopped(receiver))
+
+	async fn work(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		news: &mut watch::Receiver<u64>,
+	) -> Result<()> {
+		let starting_step = self
+			.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					state.admit(auth, now)?;
+					Progress::recover(state, auth, now)
+				},
+			)
+			.await?;
+		let Some(starting_step) = starting_step else {
+			return Ok(());
+		};
+		let is_complete = recovery::restore(
+			outside,
+			&*self.repository,
+			&*self.scratch,
+			&*self.pods,
+			auth,
+			self.checkpoint_quota,
+		)
+		.await?;
+		let mut last = Completed {
+			step: starting_step,
+			is_saved: is_complete || starting_step == 0,
+		};
+		for _ in 0..self.settings.steps_per_slot.get() {
+			if *self.drain.borrow() {
+				break;
+			}
+			// The next step can end the lease, or this process with it.
+			if !last.is_saved {
+				last.is_saved = self.save(outside, auth, last.step).await?;
+			}
+			let next = self.advance(outside, auth, news);
+			match timings::record(RunPhase::Running, last.step, next).await? {
+				Some(completed) => last = completed,
+				None => return Ok(()),
+			}
+		}
+		self.yield_slot(outside, auth, last).await
+	}
+
+	/// Take one step. `None` once the Run is let go of.
+	async fn advance(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		news: &mut watch::Receiver<u64>,
+	) -> Result<Option<Completed>> {
+		let mut saving = Saving::Unasked;
+		let mut suspended_live_pod = false;
+		let mut decided = self.next(outside, auth, &saving).await;
+		if let Ok((Action::Save(step), _)) = decided {
+			suspended_live_pod = self.pods.suspend(outside, auth).await?;
+			saving = match self.release_copy(outside, auth, step).await {
+				Some(copy) => Saving::Saved(copy, step),
+				None => Saving::Failed,
+			};
+			decided = self.next(outside, auth, &saving).await;
+		}
+		let save_requested = !matches!(saving, Saving::Unasked);
+		let save_failed = matches!(saving, Saving::Failed);
+		let (done, step_saved, post_suspend_saved, waited, pod_left) = match decided {
+			Ok((Action::Infer(run), saved_in_next)) => {
+				let pre_save = if saved_in_next {
+					PreSave::Committed
+				} else if matches!(saving, Saving::Failed) {
+					PreSave::Failed
+				} else {
+					PreSave::None
+				};
+				let (answered, pod_left) =
+					timings::model(self.infer(outside, auth, *run, news, pre_save)).await?;
+				(answered, false, saved_in_next, false, pod_left)
+			}
+			Ok((
+				Action::Invoke {
+					invocation,
+					recovering,
+					step,
+				},
+				_,
+			)) => {
+				let id = invocation.id;
+				let outcome = timings::tool(async {
+					if aidash_domain::tool::BuiltinTool::parse(&invocation.call.name)
+						== Some(aidash_domain::tool::BuiltinTool::RecoveryDetails)
+					{
+						coordination::recovery_details(
+							outside,
+							self.repository.as_ref(),
+							auth,
+							&invocation.call.arguments,
+							self.checkpoint_quota,
+						)
+						.await
+					} else if recovering {
+						self.runtime.reconcile(outside, *invocation).await
+					} else {
+						self.runtime.invoke(outside, *invocation).await
+					}
+				})
+				.await;
+				let outcome = match outcome {
+					Err(Error::ToolRefused(reason)) if !recovering => crate::ToolOutcome::Returned(
+						aidash_domain::agent_result::AgentResult::rejected(reason.as_ref()),
+					),
+					other => other?,
+				};
+				// The answer can let go of the Run, so what the tool left commits with it.
+				let waits = matches!(
+					outcome,
+					crate::ToolOutcome::WaitingForOperation(_)
+						| crate::ToolOutcome::WaitingForEvent(_)
+				);
+				let copy = if waits {
+					self.pods.suspend(outside, auth).await?;
+					self.release_copy(outside, auth, step).await
+				} else {
+					self.copy(outside, auth, step).await
+				};
+				let image_part = match &outcome {
+					crate::ToolOutcome::Image { media, .. } => Some(media.part.clone()),
+					_ => None,
+				};
+				let is_saved = copy.is_some();
+				let quota = self.checkpoint_quota;
+				let (done, media_key) = self
+					.repository
+					.transact_task(
+						outside,
+						auth.workspace_id,
+						auth.task_id,
+						move |state, now| {
+							if let Some(copy) = &copy {
+								state.commit_checkpoint_with_quota(
+									auth,
+									copy.clone(),
+									quota,
+									now,
+								)?;
+							}
+							let (done, media_key) =
+								Progress::tool(state, auth, id, outcome.clone(), now)?;
+							if waits
+								&& matches!(done, Action::Released)
+								&& !state
+									.task(auth.task_id)?
+									.run(auth.run_id)?
+									.phase
+									.has_ended()
+							{
+								let how = if is_saved {
+									PodLeave::Idle
+								} else {
+									PodLeave::Release(PodReason::SaveFailed)
+								};
+								state.note_pod_leave(auth, how)?;
+							}
+							Ok((done, media_key))
+						},
+					)
+					.await?;
+				if let (Some(key), Some(part)) = (media_key, image_part) {
+					self.cache_media(auth.run_id, key, part);
+				}
+				(done, is_saved, is_saved, waits, false)
+			}
+			Err(error) => {
+				let refusal = coordination::refused(error)?;
+				let quota = self.checkpoint_quota;
+				let (done, is_saved) = self
+					.repository
+					.transact_task(
+						outside,
+						auth.workspace_id,
+						auth.task_id,
+						move |state, now| {
+							let done = Progress::reject(state, auth, refusal, now)?;
+							let is_saved = match (&done, &saving) {
+								(Action::Progress(reached), Saving::Saved(copy, step))
+									if reached == step =>
+								{
+									state.commit_checkpoint_with_quota(
+										auth,
+										copy.clone(),
+										quota,
+										now,
+									)?;
+									true
+								}
+								_ => false,
+							};
+							Ok((done, is_saved))
+						},
+					)
+					.await?;
+				(done, is_saved, is_saved, false, false)
+			}
+			Ok((Action::Released, is_saved)) => {
+				timings::outcome("released");
+				(Action::Released, is_saved, is_saved, false, false)
+			}
+			Ok((other, is_saved)) => (other, is_saved, is_saved, false, false),
+		};
+		match done {
+			Action::Progress(step) => {
+				if suspended_live_pod {
+					// A live Pod was suspended before a `Save` tool that ended up not releasing.
+					// Yield so the next execution generation cleanly rebinds the Pod.
+					if post_suspend_saved || save_failed {
+						let how = if post_suspend_saved {
+							PodLeave::Idle
+						} else {
+							PodLeave::Release(PodReason::SaveFailed)
+						};
+						self.repository
+							.transact_task(
+								outside,
+								auth.workspace_id,
+								auth.task_id,
+								move |state, now| {
+									state.leave(auth, Leave::Yield, now)?;
+									state.note_pod_leave(auth, how)
+								},
+							)
+							.await?;
+						self.pods.leave(outside, auth, how).await?;
+					} else {
+						self.let_go(outside, auth, step, false, PodLeave::Idle)
+							.await?;
+					}
+					return Ok(None);
+				}
+				Ok(Some(Completed {
+					step,
+					is_saved: step_saved,
+				}))
+			}
+			Action::Released => {
+				if !pod_left && (waited || save_requested) {
+					let ended = self
+						.repository
+						.read_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
+							Ok(state
+								.task(auth.task_id)?
+								.run(auth.run_id)?
+								.phase
+								.has_ended())
+						})
+						.await?;
+					if !ended {
+						let how = if post_suspend_saved {
+							PodLeave::Idle
+						} else {
+							PodLeave::Release(PodReason::SaveFailed)
+						};
+						self.pods.leave(outside, auth, how).await?;
+					}
+				}
+				Ok(None)
+			}
+			Action::Infer(_) | Action::Invoke { .. } | Action::Save(_) => {
+				Err(Error::Internal("unfinished step".into()))
+			}
+		}
+	}
+
+	/// Decide on the next action, and carry out a call that only the shared Task needs. Also returns
+	/// whether that committed the copy in `saving`.
+	async fn next(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		saving: &Saving,
+	) -> Result<(Action, bool)> {
+		let _context = timings::context();
+		let free_slots = self.runtime.free_slots();
+		let saving = saving.clone();
+		let quota = self.checkpoint_quota;
+		let step = move |state: &mut WorkspaceState, now| {
+			let action = Progress::next(state, auth, free_slots, &saving, quota, now)?;
+			let run = state.task(auth.task_id)?.run(auth.run_id)?;
+			let committed = run.scratch_checkpoint_id;
+			let is_saved = matches!(&saving, Saving::Saved(copy, _) if committed == Some(copy.id));
+			if matches!(action, Action::Released)
+				&& !run.phase.has_ended()
+				&& !matches!(saving, Saving::Unasked)
+			{
+				let how = if is_saved {
+					PodLeave::Idle
+				} else {
+					PodLeave::Release(PodReason::SaveFailed)
+				};
+				state.note_pod_leave(auth, how)?;
+			}
+			Ok((action, is_saved))
+		};
+		let in_task = step.clone();
+		let action = self
+			.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					if Progress::needs_workspace(state, auth)? {
+						return Ok(None);
+					}
+					in_task(state, now).map(Some)
+				},
+			)
+			.await?;
+		if let Some(action) = action {
+			return Ok(action);
+		}
+		self.repository
+			.transact(outside, auth.workspace_id, step)
+			.await
+	}
+
+	/// Copy the Scratch Space for a transaction to commit. Work that is done counts even without its
+	/// files, so a copy that fails holds nothing up: it is tried again before the next step, and a
+	/// Worker Pod that lacks the files tells the Agent of the gap.
+	async fn copy(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		step: u64,
+	) -> Option<CheckpointRecord> {
+		let purpose = CheckpointPurpose::Step;
+		match self.scratch.checkpoint(outside, auth, step, purpose).await {
+			Ok(copy) => Some(copy),
+			Err(error) => {
+				tracing::warn!(run_id = %auth.run_id, step, %error, "the Scratch Space was not saved");
+				self.unsaved(outside, auth, error.kind(), purpose, false)
+					.await;
+				None
+			}
+		}
+	}
+
+	/// Only retry at a boundary where no further command can start. Keep the
+	/// previous committed copy on failure. Do not replay the tool itself.
+	async fn release_copy(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		step: u64,
+	) -> Option<CheckpointRecord> {
+		let purpose = CheckpointPurpose::Release;
+		let began = Instant::now();
+		let mut delay = Duration::from_secs(1);
+		let mut known = None;
+		loop {
+			let budget = if self.checkpoint_retry.is_zero() {
+				Duration::from_secs(300)
+			} else {
+				self.checkpoint_retry
+					.saturating_sub(began.elapsed())
+					.min(Duration::from_secs(300))
+			};
+			let error = match outside
+				.deadline(budget)
+				.run(self.scratch.checkpoint(outside, auth, step, purpose))
+				.await
+			{
+				Ok(Ok(copy)) => return Some(copy),
+				Ok(Err(error)) => error,
+				Err(_) => SaveError::Refused(SaveFailureKind::Storage),
+			};
+			let remaining = self.checkpoint_retry.saturating_sub(began.elapsed());
+			let expired = !error.is_transient() || remaining <= delay;
+			let kind = error.kind();
+			// Monitoring shows what is unsaved while the save is still tried.
+			if expired || known.as_ref() != Some(&kind) {
+				tracing::warn!(run_id = %auth.run_id, step, %error, expired, "the Scratch Space was not saved");
+				self.unsaved(outside, auth, kind.clone(), purpose, expired)
+					.await;
+			}
+			if expired {
+				return None;
+			}
+			known = Some(kind);
+			tokio::time::sleep(delay).await;
+			delay = (delay * 2).min(Duration::from_secs(30));
+		}
+	}
+
+	/// Record that changes are in no checkpoint. The work goes on without that record if need be.
+	async fn unsaved(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		kind: SaveFailureKind,
+		purpose: CheckpointPurpose,
+		expired: bool,
+	) {
+		let recorded = self
+			.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					state.checkpoint_failed(auth, kind.clone(), purpose, expired, now)
+				},
+			)
+			.await;
+		if let Err(error) = recorded {
+			tracing::warn!(run_id = %auth.run_id, %error, "could not record unsaved Scratch files");
+		}
+	}
+
+	/// Save the Scratch Space through the last step while the Run goes on. `false` if that failed.
+	async fn save(&self, outside: &mut OutsideTx, auth: RunAuthority, step: u64) -> Result<bool> {
+		let Some(copy) = self.copy(outside, auth, step).await else {
+			return Ok(false);
+		};
+		let quota = self.checkpoint_quota;
+		self.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					state.commit_checkpoint_with_quota(auth, copy.clone(), quota, now)
+				},
+			)
+			.await?;
+		Ok(true)
+	}
+
+	/// Suspend the Execution Pod, save a release checkpoint if needed, commit the Run yield
+	/// together with the Pod leave intent, and notify the Pod port (`Idle` on committed save,
+	/// `SaveFailed` on required save failure, or an explicit `Release(reason)`).
+	async fn let_go(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		step: u64,
+		skip_save: bool,
+		how: PodLeave,
+	) -> Result<()> {
+		self.pods.suspend(outside, auth).await?;
+		let copy = if skip_save {
+			None
+		} else {
+			self.release_copy(outside, auth, step).await
+		};
+		let has_copy = skip_save || copy.is_some();
+		let leave_how = if !has_copy {
+			PodLeave::Release(PodReason::SaveFailed)
+		} else {
+			how
+		};
+		let quota = self.checkpoint_quota;
+		self.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					if let Some(copy) = &copy {
+						state.commit_checkpoint_with_quota(auth, copy.clone(), quota, now)?;
+					}
+					state.leave(auth, Leave::Yield, now)?;
+					state.note_pod_leave(auth, leave_how)
+				},
+			)
+			.await?;
+		self.pods.leave(outside, auth, leave_how).await
+	}
+
+	/// Explicit stop: stop execution, quiesce the Pod under bounded `SettlingReason::Stop`
+	/// authority, save a final `Release` checkpoint when mounted, clear settling so the Pod
+	/// is discarded immediately, and retain the checkpoint until Task outcome delivery
+	/// (ADR 0295 CK15).
+	async fn stop_yield(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<()> {
+		let (allowed, step) = self
+			.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					if !state.begin_stop_settling(auth, now)? {
+						return Ok((false, 0));
+					}
+					let run = state.task(auth.task_id)?.run(auth.run_id)?;
+					let is_external = state
+						.engine(run)
+						.is_ok_and(|engine| engine.harness_kind().is_external());
+					let step = if is_external {
+						crate::acp::checkpoint_turns(state, auth)?
+					} else {
+						Progress::load(state, auth)?.steps
+					};
+					Ok((true, step))
+				},
+			)
+			.await?;
+		if !allowed {
+			return Ok(());
+		}
+		let copy = match self.pods.suspend(outside, auth).await {
+			Ok(_) => {
+				let mounted = self.scratch.is_mounted(outside, auth).await?;
+				if mounted {
+					self.release_copy(outside, auth, step).await
+				} else {
+					None
+				}
+			}
+			Err(error) => {
+				tracing::warn!(
+					run_id = %auth.run_id,
+					%error,
+					"could not quiesce Pod during explicit stop settling"
+				);
+				None
+			}
+		};
+		let quota = self.checkpoint_quota;
+		self.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					if let Some(copy) = &copy {
+						state.commit_checkpoint_with_quota(auth, copy.clone(), quota, now)?;
+					}
+					let _ = state.leave_settled(auth, now);
+					Ok(())
+				},
+			)
+			.await?;
+		Ok(())
+	}
+
+	/// Explicit pause: stop execution, suspend, save with bounded retries when a Scratch volume
+	/// is mounted for this lease, yield, and release the Pod immediately (`Paused` on save or
+	/// unmounted, `SaveFailed` if a required save failed).
+	async fn pause_yield(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<()> {
+		let step = self
+			.repository
+			.transact_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
+				let run = state.task(auth.task_id)?.run(auth.run_id)?;
+				let is_external = state
+					.engine(run)
+					.is_ok_and(|engine| engine.harness_kind().is_external());
+				let step = if is_external {
+					crate::acp::checkpoint_turns(state, auth)?
+				} else {
+					Progress::load(state, auth)?.steps
+				};
+				Ok(step)
+			})
+			.await?;
+		let mounted = self.scratch.is_mounted(outside, auth).await?;
+		self.let_go(
+			outside,
+			auth,
+			step,
+			!mounted,
+			PodLeave::Release(PodReason::Paused),
+		)
 		.await
-		.is_ok()
+	}
+
+	/// Give the Slot back between two steps, even if the bounded retry window elapsed.
+	/// Never reuses a pre-suspend `Step` checkpoint as a post-suspend `Release` checkpoint.
+	async fn yield_slot(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		last: Completed,
+	) -> Result<()> {
+		self.let_go(outside, auth, last.step, false, PodLeave::Idle)
+			.await
+	}
 }
-
-#[cfg(test)]
-mod tests;
-
-pub mod terminal;
-pub mod timings;
-pub mod worker;

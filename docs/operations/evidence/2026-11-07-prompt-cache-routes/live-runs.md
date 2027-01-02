@@ -1,8 +1,8 @@
 # #776 live check: prompt caching by route, real Runs through a built `aidash`
 
-Run 2026-11-07 (UTC 01:59 to 02:07) on Compose project `aidash-776`, Tenant `dewy-fjord-8z1b33mk`. Usage only: no prompts, no key.
+Run 2026-11-07 (UTC 01:59 to 02:07) on Compose project `aidash-776`, test scope `dewy-fjord-8z1b33mk`. Usage only: no prompts, no key.
 
-Code: snapshot of `feat/issue-776-prompt-cache-by-route` at HEAD 59a91360a6 plus uncommitted diff sha256 68e0b488a519747432f722e69408ce1c0f3b8ce1bcd8f6f4ff49a1bdd6863e34 (`out/snapshot.diff`). The worktree still matched it after the Runs. No `[cache_salt]`; backend log: `Tenant Cache Salt available current_key_version=1`.
+Code: snapshot of `feat/issue-776-prompt-cache-by-route` at HEAD 59a91360a6 plus uncommitted diff sha256 68e0b488a519747432f722e69408ce1c0f3b8ce1bcd8f6f4ff49a1bdd6863e34 (`out/snapshot.diff`). The worktree still matched it after the Runs. No `[cache_salt]` setting. The backend logged an available cache salt with `current_key_version=1`.
 
 ## Registration
 

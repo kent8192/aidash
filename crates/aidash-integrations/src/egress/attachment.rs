@@ -1,7 +1,6 @@
 //! The internal self-hosted hop and the server's streaming upstream transport.
 use super::*;
-use aidash_capability::tenant_secret::Attach;
-use aidash_domain::external_agent::GATEWAY_HEADER;
+use aidash_capability::workspace_secret::Attach;
 use std::path::PathBuf;
 
 pub const SERVER_NAME: &str = "server.workload.aidash.internal";
@@ -32,7 +31,7 @@ pub(super) struct Hop {
 }
 
 pub(super) enum Attacher<'a> {
-	Broker(&'a aidash_application::tenant_secrets::SecretRoute),
+	Broker(&'a aidash_application::workspace_secrets::SecretRoute),
 	Server {
 		address: &'a ServerAddress,
 		path: String,
@@ -126,31 +125,31 @@ pub fn refused(status: StatusCode, code: &'static str) -> Response<StreamBody> {
 }
 
 #[derive(Clone)]
-pub struct Forwarder {
-	permitted: reqwest::Client,
-	public: reqwest::Client,
-}
+pub struct Forwarder(Clients);
 impl Forwarder {
+	/// Sends requests to External services.
 	pub fn new() -> crate::Result<Self> {
-		let (permitted, public) = upstream_clients(|client| client)?;
-		Ok(Self { permitted, public })
+		Clients::new(IDLE, |client| client).map(Self)
+	}
+	/// Sends the model requests of External Agents, whose answers can take
+	/// minutes to begin.
+	pub fn for_models() -> crate::Result<Self> {
+		Clients::new(agents::SILENCE, |client| client).map(Self)
 	}
 	#[cfg(feature = "test-support")]
 	pub fn with_test_upstreams(upstreams: &super::TestUpstreams) -> crate::Result<Self> {
-		let (permitted, public) = upstreams.clients()?;
-		Ok(Self { permitted, public })
+		Ok(Self(upstreams.upstreams()?.services))
 	}
 	pub async fn send(
 		&self,
 		request: Request<hyper::body::Incoming>,
 		call: AuthorizedCall,
 	) -> Response<StreamBody> {
-		let client = match call.destination {
-			aidash_domain::keyless::Destination::Permitted => &self.permitted,
-			aidash_domain::keyless::Destination::PublicOnly => &self.public,
-			aidash_domain::keyless::Destination::Forbidden => {
-				return refused(StatusCode::FORBIDDEN, "secret_destination_refused");
-			}
+		if !aidash_domain::workspace_secrets::header_valid(call.attach.header()) {
+			return refused(StatusCode::FORBIDDEN, "secret_destination_refused");
+		}
+		let Some(client) = self.0.reaching(call.destination) else {
+			return refused(StatusCode::FORBIDDEN, "secret_destination_refused");
 		};
 		// Include uploads and streamed responses in the original admission's
 		// lifetime even when the gateway loses its connection to the server.
@@ -166,6 +165,9 @@ impl Forwarder {
 		upstream = upstream.headers(headers);
 		upstream = match &call.attach {
 			Attach::Bearer => upstream.bearer_auth(call.value.expose_secret()),
+			Attach::Basic { username } => {
+				upstream.basic_auth(username, Some(call.value.expose_secret()))
+			}
 			Attach::Header { name } => {
 				let Ok(value) = sensitive(call.value.expose_secret()) else {
 					return refused(StatusCode::FAILED_DEPENDENCY, "secret_unavailable");
@@ -193,7 +195,7 @@ impl Forwarder {
 	}
 }
 
-fn filtered(headers: &hyper::HeaderMap, attach: &str) -> hyper::HeaderMap {
+pub(super) fn filtered(headers: &hyper::HeaderMap, attach: &str) -> hyper::HeaderMap {
 	let connection = headers
 		.get_all("connection")
 		.iter()
@@ -204,12 +206,7 @@ fn filtered(headers: &hyper::HeaderMap, attach: &str) -> hyper::HeaderMap {
 	let mut result = hyper::HeaderMap::new();
 	for (name, value) in headers {
 		let lower = name.as_str();
-		if forwarded_header(lower, &connection)
-			&& !lower.eq_ignore_ascii_case(attach)
-			&& !matches!(
-				lower,
-				SECRET_CALL | BROKER_ERROR | GATEWAY_HEADER | "x-api-key"
-			) {
+		if forwarded_header(lower, &connection) && !lower.eq_ignore_ascii_case(attach) {
 			result.append(name.clone(), value.clone());
 		}
 	}

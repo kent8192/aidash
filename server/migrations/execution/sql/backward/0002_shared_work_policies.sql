@@ -1,0 +1,15 @@
+DROP POLICY workspace_isolation ON public.artifacts;
+ALTER TABLE public.artifacts NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.artifacts DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.run_notices;
+ALTER TABLE public.run_notices NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.run_notices DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.messages;
+ALTER TABLE public.messages NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.messages DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.work_claim_renewals;
+ALTER TABLE public.work_claim_renewals NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.work_claim_renewals DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.work_claims;
+ALTER TABLE public.work_claims NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.work_claims DISABLE ROW LEVEL SECURITY;

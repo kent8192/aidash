@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace_secrets::endpoint_host;
 use rstest::rstest;
 #[test]
 fn model_ids_match_capability_bounds_and_catalog_paths() {
@@ -17,7 +18,7 @@ fn model_ids_match_capability_bounds_and_catalog_paths() {
 #[case("https://openrouter.ai/api/v1/", "openrouter", false)]
 #[case("https://attacker.test/api/v1", "openrouter", false)]
 #[case("https://openrouter.ai/api/v1", "other", false)]
-fn tenant_source_is_closed_to_the_catalog_entry(
+fn a_credentialed_source_is_closed_to_the_catalog_entry(
 	#[case] endpoint: &str,
 	#[case] provider: &str,
 	#[case] valid: bool,
@@ -30,13 +31,13 @@ fn tenant_source_is_closed_to_the_catalog_entry(
 #[test]
 fn catalog_id_rejects_record_ids_and_unknown_providers() {
 	assert!(Provider::parse("credential:019a0000-0000-7000-8000-000000000001").is_err());
-	assert!(Provider::parse("openai").is_err());
+	assert!(Provider::parse("mistral").is_err());
 	assert_eq!(Provider::parse("chatgpt").unwrap(), Provider::Chatgpt);
 	// A keyless configuration may call any valid endpoint.
 	assert!(validate_source("http://localhost:8000/v1", "openrouter", None).is_ok());
 }
 #[test]
-fn model_and_embedding_configurations_reject_environment_keys() {
+fn model_configurations_reject_environment_keys() {
 	// ADR 0006: no model-provider configuration can name an environment key.
 	let model = serde_json::json!({
 		"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1",
@@ -46,11 +47,6 @@ fn model_and_embedding_configurations_reject_environment_keys() {
 	let mut keyless = model;
 	keyless.as_object_mut().unwrap().remove("credential_env");
 	assert!(serde_json::from_value::<crate::model::ModelConfig>(keyless).is_ok());
-	let embedding = serde_json::json!({
-		"provider":"openai","endpoint":"http://localhost:8000/v1","credential_env":null,
-		"model":"fixture","model_version":"1","dimensions":3
-	});
-	assert!(serde_json::from_value::<crate::semantic::EmbeddingConfig>(embedding).is_err());
 }
 
 #[test]
@@ -71,6 +67,39 @@ fn each_catalog_entry_has_one_kind_of_grant() {
 		Provider::Openrouter.key_settings_url("ab12").as_deref(),
 		Some("https://openrouter.ai/keys/ab12")
 	);
+}
+
+/// Only a person can bring the key of a model maker: no consent page issues one.
+#[test]
+fn a_direct_provider_takes_a_pasted_key_for_its_own_host() {
+	for (provider, id, host) in [
+		(Provider::Anthropic, "anthropic", "api.anthropic.com"),
+		(
+			Provider::Google,
+			"google",
+			"generativelanguage.googleapis.com",
+		),
+		(Provider::Openai, "openai", "api.openai.com"),
+	] {
+		assert!(provider.is_direct());
+		assert_eq!(provider.id(), id);
+		assert_eq!(Provider::credential(id).unwrap(), provider);
+		assert_eq!(
+			serde_json::to_value(provider).unwrap(),
+			serde_json::json!(id)
+		);
+		assert_eq!(endpoint_host(provider.base_url()).unwrap(), host.to_owned());
+		assert!(validate_source(provider.base_url(), id, Some(id)).is_ok());
+		assert!(validate_source(provider.base_url(), id, Some("openrouter")).is_err());
+		assert!(provider.key_settings_url("ab12").is_none());
+		assert!(Provider::authorized(id).is_none());
+	}
+	assert!(!Provider::Openrouter.is_direct() && !Provider::Chatgpt.is_direct());
+	assert_eq!(
+		Provider::authorized("openrouter"),
+		Some(Provider::Openrouter)
+	);
+	assert!(Provider::authorized("mistral").is_none());
 }
 #[rstest]
 #[case("https://api.openai.com/v1", "chatgpt", None, Some("chatgpt"), true)]

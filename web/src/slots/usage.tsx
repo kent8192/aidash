@@ -1,4 +1,4 @@
-/** The Deployment's metered usage, for its Deployment Administrators. */
-export function UsagePanel() {
+/** The Slots and the subscription of the open Tenant, where it has any. */
+export const UsagePanel = () => {
   return null;
-}
+};

@@ -1,23 +1,28 @@
-//! Why a memory, journal, Playbook, Skill, capability or `workspace_search` call did not end
-//! in its result (#2199).
+//! Why a Memory, journal, Skill or capability call did not end in its result (#2199).
 // A new variant must be given its own text, never fall into another's.
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use super::ReceiptRefusal;
-use crate::agent_result::{
-	Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor, Recorded, SameCall,
-};
+use super::{BuiltinTool, ReceiptRefusal};
+use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, Recorded, SameCall};
 use crate::forbidden::not_found;
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Whether a tool belongs to this family.
-pub fn is_knowledge_tool(name: &str) -> bool {
-	name == "workspace_search"
-		|| ["memory_", "journal_", "playbook_", "skill_", "capability_"]
-			.iter()
-			.any(|prefix| name.starts_with(prefix))
+pub const fn is_knowledge_tool(tool: BuiltinTool) -> bool {
+	use BuiltinTool as Tool;
+	matches!(
+		tool,
+		Tool::JournalRead
+			| Tool::JournalSearch
+			| Tool::JournalQuery
+			| Tool::CapabilitySearch
+			| Tool::CapabilityDescribe
+			| Tool::CapabilityLoad
+			| Tool::SkillAssetRead
+			| Tool::MemoryLookup
+	)
 }
 
 /// Whether `result`, as stored or as the Agent received it, is a Journal Query cell that
@@ -41,8 +46,6 @@ pub fn failed_cell_printed(result: &Value) -> bool {
 pub enum Settlement {
 	/// Nothing ran.
 	Rejected,
-	/// Refused, but a part of the call is already kept.
-	PartKept,
 	/// Ran or was attempted, and is known not to have succeeded.
 	Failed,
 	/// Whether it took effect is unknown.
@@ -65,9 +68,6 @@ pub enum KnowledgeRefusal {
 	},
 	Conflicting {
 		detail: String,
-	},
-	InvalidDocument {
-		violations: String,
 	},
 	/// A row that is absent, or hidden from this Run.
 	NotFound,
@@ -108,37 +108,13 @@ pub enum KnowledgeRefusal {
 
 	MemoryUnavailable,
 	MemoryCursorInvalid,
-	MemoryReadRangeOutside,
-	MemoryRevisionConflict {
-		current_revision: i64,
-	},
-	MemoryIdempotencyReused,
-	MemoryChanged,
-
-	PlaybookQueryMissing,
-	PlaybookIdMissing,
-	PlaybookVersionNotText,
-	PlaybookDraftNotPending,
-	PlaybookDraftRequestUnread,
-	PlaybookDraftViolations {
-		violations: String,
-	},
 
 	CapabilityUnknown,
 	CapabilityChanged,
 	CapabilityNotLoaded,
-	CapabilityMandatory,
-	CapabilityBudget {
-		required: u64,
-		budget: u64,
-		exposed: String,
-	},
 	CapabilitySearchCursorInvalid,
 
 	SkillFileUnavailable,
-	SkillContentChanged,
-	SkillDigestInvalid,
-	SkillPageInvalid,
 	SkillReadRangeInvalid,
 	SkillReadBudget,
 }
@@ -147,15 +123,11 @@ impl KnowledgeRefusal {
 	/// The receipt a tool returns for this refusal.
 	pub fn receipt(self, settlement: Settlement) -> Value {
 		let status = match settlement {
-			Settlement::Rejected | Settlement::PartKept => "refused",
+			Settlement::Rejected => "refused",
 			Settlement::Failed => "failed",
 			Settlement::Uncertain => "uncertain",
 		};
-		let mut receipt = json!({"status": status, "refusal": ReceiptRefusal::Knowledge(self)});
-		if settlement == Settlement::PartKept {
-			receipt[PART_COMMITTED] = Value::Bool(true);
-		}
-		receipt
+		json!({"status": status, "refusal": ReceiptRefusal::Knowledge(self)})
 	}
 
 	/// This refusal as the payload of the `ToolRefused` error, for a call that had no effect.
@@ -178,7 +150,7 @@ impl Explain for KnowledgeRefusal {
 					statement!("The call's input was not accepted."),
 					FailsAgain,
 				),
-				QuoteAuthor::Node,
+				QuoteAuthor::Records,
 				detail,
 			),
 			Self::InputUnreadable { detail } => quoting(
@@ -196,7 +168,7 @@ impl Explain for KnowledgeRefusal {
 					statement!("The call was refused."),
 					Unknown,
 				),
-				QuoteAuthor::Node,
+				QuoteAuthor::Records,
 				detail,
 			),
 			Self::Conflicting { detail } => quoting(
@@ -205,17 +177,8 @@ impl Explain for KnowledgeRefusal {
 					statement!("The call conflicts with the current state."),
 					Unknown,
 				),
-				QuoteAuthor::Node,
+				QuoteAuthor::Records,
 				detail,
-			),
-			Self::InvalidDocument { violations } => quoting(
-				new(
-					agent_code!("invalid_document"),
-					statement!("The document breaks its rules."),
-					FailsAgain,
-				),
-				QuoteAuthor::Node,
-				violations,
 			),
 			Self::NotFound => not_found(),
 
@@ -390,67 +353,6 @@ impl Explain for KnowledgeRefusal {
 				),
 				FailsAgain,
 			),
-			Self::MemoryReadRangeOutside => new(
-				agent_code!("memory_read_range_invalid"),
-				statement!(
-					"The read range is outside the document. Lines start at 1 and char_offset stays within the first line read."
-				),
-				FailsAgain,
-			),
-			Self::MemoryRevisionConflict { current_revision } => new(
-				agent_code!("revision_conflict"),
-				statement!(
-					"The document is at revision {revision}, not the expected one. Nothing was changed.",
-					revision = *current_revision
-				),
-				FailsAgain,
-			),
-			Self::MemoryIdempotencyReused => new(
-				agent_code!("memory_idempotency_reused"),
-				statement!("The idempotency key was already used with different input."),
-				FailsAgain,
-			),
-			Self::MemoryChanged => new(
-				agent_code!("memory_changed"),
-				statement!("The memory document or its sources changed. Nothing was changed."),
-				MaySucceed,
-			),
-
-			Self::PlaybookQueryMissing => new(
-				agent_code!("playbook_query_missing"),
-				statement!("playbook_search needs a query."),
-				FailsAgain,
-			),
-			Self::PlaybookIdMissing => new(
-				agent_code!("playbook_id_missing"),
-				statement!("playbook_read needs a Playbook id."),
-				FailsAgain,
-			),
-			Self::PlaybookVersionNotText => new(
-				agent_code!("playbook_version_invalid"),
-				statement!("A Playbook version is a string."),
-				FailsAgain,
-			),
-			Self::PlaybookDraftNotPending => new(
-				agent_code!("playbook_draft_not_pending"),
-				statement!("No Playbook draft is pending."),
-				FailsAgain,
-			),
-			Self::PlaybookDraftRequestUnread => new(
-				agent_code!("playbook_draft_request_unread"),
-				statement!("The latest Playbook draft request has not been seen by this Run yet."),
-				MaySucceed,
-			),
-			Self::PlaybookDraftViolations { violations } => quoting(
-				new(
-					agent_code!("playbook_draft_violations"),
-					statement!("The Playbook draft was not saved; its violations are quoted here."),
-					FailsAgain,
-				),
-				QuoteAuthor::Node,
-				violations,
-			),
-
 			Self::CapabilityUnknown => new(
 				agent_code!("capability_unknown"),
 				statement!("No capability of this Run has that alias."),
@@ -466,28 +368,6 @@ impl Explain for KnowledgeRefusal {
 				statement!("This file can be read only after the capability is loaded."),
 				MaySucceed,
 			),
-			Self::CapabilityMandatory => new(
-				agent_code!("capability_mandatory"),
-				statement!("This capability is mandatory and cannot be unloaded."),
-				FailsAgain,
-			),
-			Self::CapabilityBudget {
-				required,
-				budget,
-				exposed,
-			} => quoting(
-				new(
-					agent_code!("exposure_budget_exceeded"),
-					statement!(
-						"Loading the capability needs {required} bytes of a {budget} byte budget. The capabilities now exposed are quoted here.",
-						required = *required,
-						budget = *budget
-					),
-					MaySucceed,
-				),
-				QuoteAuthor::Node,
-				exposed,
-			),
 			Self::CapabilitySearchCursorInvalid => new(
 				agent_code!("capability_cursor_invalid"),
 				statement!("The cursor is not one that capability_search returns."),
@@ -497,27 +377,6 @@ impl Explain for KnowledgeRefusal {
 			Self::SkillFileUnavailable => new(
 				agent_code!("skill_file_unavailable"),
 				statement!("The Skill has no readable file at that path."),
-				FailsAgain,
-			),
-			Self::SkillContentChanged => new(
-				agent_code!("skill_content_changed"),
-				statement!(
-					"The digest given is not the content this Run pinned. The Skill id alone selects the pinned Skill."
-				),
-				FailsAgain,
-			),
-			Self::SkillDigestInvalid => new(
-				agent_code!("skill_digest_invalid"),
-				statement!(
-					"The digest given is not a digest. The Skill id alone selects the pinned Skill."
-				),
-				FailsAgain,
-			),
-			Self::SkillPageInvalid => new(
-				agent_code!("skill_page_invalid"),
-				statement!(
-					"The cursor is not a position in the Skill list, or the limit is zero. A cursor of 0 and a limit of 16 are valid."
-				),
 				FailsAgain,
 			),
 			Self::SkillReadRangeInvalid => new(
@@ -549,7 +408,6 @@ mod tests {
 
 	#[rstest]
 	#[case(Settlement::Rejected, "rejected", false)]
-	#[case(Settlement::PartKept, "failed", true)]
 	#[case(Settlement::Failed, "failed", true)]
 	#[case(Settlement::Uncertain, "uncertain", true)]
 	fn a_receipt_keeps_what_is_known_about_the_effect(
@@ -581,30 +439,10 @@ mod tests {
 		"capability_not_loaded",
 		"This file can be read only after the capability is loaded."
 	)]
-	#[case::mandatory(
-		KnowledgeRefusal::CapabilityMandatory,
-		"capability_mandatory",
-		"This capability is mandatory and cannot be unloaded."
-	)]
 	#[case::file(
 		KnowledgeRefusal::SkillFileUnavailable,
 		"skill_file_unavailable",
 		"The Skill has no readable file at that path."
-	)]
-	#[case::digest(
-		KnowledgeRefusal::SkillContentChanged,
-		"skill_content_changed",
-		"The digest given is not the content this Run pinned. The Skill id alone selects the pinned Skill."
-	)]
-	#[case::page(
-		KnowledgeRefusal::SkillPageInvalid,
-		"skill_page_invalid",
-		"The cursor is not a position in the Skill list, or the limit is zero. A cursor of 0 and a limit of 16 are valid."
-	)]
-	#[case::malformed_digest(
-		KnowledgeRefusal::SkillDigestInvalid,
-		"skill_digest_invalid",
-		"The digest given is not a digest. The Skill id alone selects the pinned Skill."
 	)]
 	#[case::range(
 		KnowledgeRefusal::SkillReadRangeInvalid,
@@ -658,45 +496,126 @@ mod tests {
 		assert_eq!(KnowledgeRefusal::NotFound.explain(), not_found());
 	}
 
+	#[test]
+	fn stored_refusals_preserve_retry_advice_for_the_same_call() {
+		use KnowledgeRefusal::*;
+		// A retry without correcting the input cannot fix these calls.
+		for refusal in [
+			JournalQueryEmpty,
+			JournalQueryTooLong,
+			JournalCursorInvalid,
+			JournalRangeMissing,
+			JournalRangeInvalid,
+			JournalRunIdInvalid,
+			JournalOffsetInvalid,
+			JournalMaxCharsInvalid,
+			JournalExpired,
+			JournalQueryUnavailable,
+			JournalOutputLimit,
+			JournalInputChanged,
+			RunNotActive,
+			MemoryCursorInvalid,
+			CapabilitySearchCursorInvalid,
+		] {
+			let error = &read(refusal.receipt(Settlement::Rejected))["error"];
+			assert_eq!(error["same_call"], "fails_again", "{error}");
+			assert_eq!(error["may_have_run"], false);
+		}
+
+		// The server can settle or reset a busy session. A missing outcome
+		// after dispatch must not promise that repeating the call is safe.
+		for (refusal, code) in [
+			(JournalSessionBusy, "journal_session_busy"),
+			(JournalReceiptPending, "journal_receipt_pending"),
+			(JournalOperationChanged, "journal_operation_changed"),
+			(JournalGenerationChanged, "journal_generation_changed"),
+			(JournalKernelStopping, "journal_termination_unconfirmed"),
+			(JournalKernelNotStopped, "journal_termination_unconfirmed"),
+			(JournalUploadIncomplete, "journal_upload_incomplete"),
+			(JournalSessionReset, "session_reset"),
+		] {
+			let result = read(refusal.receipt(Settlement::Failed));
+			assert_eq!(result["error"]["same_call"], "may_succeed", "{result}");
+			assert_eq!(result["error"]["code"], code);
+			assert!(!failed_cell_printed(&result));
+		}
+		for refusal in [
+			JournalCellNotSettled,
+			JournalOutputInvalid,
+			JournalCellPending,
+		] {
+			let result = read(refusal.receipt(Settlement::Uncertain));
+			assert_eq!(result["error"]["same_call"], "unknown", "{result}");
+			assert_eq!(result["error"]["may_have_run"], true);
+			assert!(!is_failed_cell(&result));
+		}
+	}
+
+	#[test]
+	fn transport_details_stay_quoted_when_a_refusal_is_replayed() {
+		let detail = "untrusted text";
+		for (refusal, code) in [
+			(
+				KnowledgeRefusal::InputUnreadable {
+					detail: detail.into(),
+				},
+				"input_unreadable",
+			),
+			(
+				KnowledgeRefusal::Refused {
+					detail: detail.into(),
+				},
+				"refused",
+			),
+			(
+				KnowledgeRefusal::Conflicting {
+					detail: detail.into(),
+				},
+				"conflict",
+			),
+		] {
+			let result = read(refusal.receipt(Settlement::Rejected));
+			let error = &result["error"];
+			assert_eq!(error["code"], code);
+			assert_eq!(error["quotes"][0]["text"], detail);
+			assert!(!error["message"].as_str().unwrap().contains(detail));
+		}
+	}
+
 	#[rstest]
-	fn a_failed_cell_keeps_its_error_and_output_apart_from_the_message() {
+	#[case("partial", true)]
+	#[case("", false)]
+	fn a_failed_cell_keeps_its_error_and_output_apart_from_the_message(
+		#[case] stdout: &str,
+		#[case] printed: bool,
+	) {
 		let result = read(
 			KnowledgeRefusal::JournalCellFailed {
 				error: "ZeroDivisionError".into(),
-				stdout: "partial".into(),
+				stdout: stdout.into(),
 			}
 			.receipt(Settlement::Failed),
 		);
 
 		assert_eq!(result["error"]["quotes"][0]["text"], "ZeroDivisionError");
-		assert_eq!(result["error"]["quotes"][1]["text"], "partial");
+		assert!(is_failed_cell(&result));
+		assert_eq!(failed_cell_printed(&result), printed);
+		if printed {
+			assert_eq!(result["error"]["quotes"][1]["text"], stdout);
+		}
 	}
 
 	#[rstest]
-	fn a_revision_conflict_names_the_current_revision() {
-		let result = read(
-			KnowledgeRefusal::MemoryRevisionConflict {
-				current_revision: 4,
-			}
-			.receipt(Settlement::Rejected),
-		);
-
-		assert_eq!(
-			result["error"]["message"],
-			"The document is at revision 4, not the expected one. Nothing was changed."
-		);
-	}
-
-	#[rstest]
-	#[case("memory_read", true)]
-	#[case("journal_query", true)]
-	#[case("playbook_draft", true)]
-	#[case("skill_asset_read", true)]
-	#[case("capability_load", true)]
-	#[case("workspace_search", true)]
-	#[case("thread_search", false)]
-	#[case("file_read", false)]
-	fn the_family_is_the_tools_this_module_types(#[case] tool: &str, #[case] expected: bool) {
+	#[case(BuiltinTool::MemoryLookup, true)]
+	#[case(BuiltinTool::JournalQuery, true)]
+	#[case(BuiltinTool::SkillAssetRead, true)]
+	#[case(BuiltinTool::CapabilityLoad, true)]
+	#[case(BuiltinTool::MessageSearch, false)]
+	#[case(BuiltinTool::FileRead, false)]
+	fn the_family_is_the_tools_this_module_types(
+		#[case] tool: BuiltinTool,
+		#[case] expected: bool,
+	) {
 		assert_eq!(is_knowledge_tool(tool), expected);
 	}
 }

@@ -19,7 +19,7 @@ export interface SpreadsheetSheet {
   merges: SpreadsheetMerge[];
 }
 
-export type SpreadsheetKind = "csv" | "xlsx";
+export type SpreadsheetKind = "csv" | "tsv" | "xlsx";
 
 export interface SpreadsheetWorkbook {
   kind: SpreadsheetKind;
@@ -57,8 +57,8 @@ export class SpreadsheetPreviewError extends Error {
   }
 }
 
-export function spreadsheetErrorCode(error: unknown): SpreadsheetErrorCode {
+export const spreadsheetErrorCode = (error: unknown): SpreadsheetErrorCode => {
   return error instanceof SpreadsheetPreviewError
     ? error.code
     : "filePreviewSpreadsheetParseError";
-}
+};

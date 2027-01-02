@@ -3,9 +3,10 @@
 use crate::{
 	Error, Result,
 	ports::tools::{PluginServer, PluginSessions},
-	tenant_secrets::CallSecret,
+	workspace_secrets::CallSecret,
 };
 use aidash_domain::{
+	RunAuthority, TenantId, TenantPlugin,
 	agent_plugin::{
 		self, ConnectionCause, Listing, McpServer, PluginName, PluginTools, RemoteServer,
 		ServerName,
@@ -34,7 +35,28 @@ pub fn agent_bindings(snapshot: &BindingSnapshot) -> Result<AgentBindings> {
 		.iter()
 		.find(|definition| definition.identity == snapshot.agent)
 		.ok_or_else(|| Error::Invalid("snapshot lacks its Agent definition".into()))?;
+	agent.validate()?;
 	Ok(AgentBindings::from_stored(agent.definition.config.clone())?)
+}
+
+/// `tenant` is the one that the Run's Workspace belongs to, and `saved` its Registry.
+fn enabled(
+	authority: RunAuthority,
+	snapshot: &BindingSnapshot,
+	tenant: TenantId,
+	saved: &[TenantPlugin],
+) -> Result<AgentBindings> {
+	if snapshot.workspace_id != authority.workspace_id {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	let agent = agent_bindings(snapshot)?;
+	for package in &agent.agent_plugins {
+		agent_plugin::require_enabled(saved, tenant, package)
+			.map_err(aidash_domain::Error::from)?;
+	}
+	Ok(agent)
 }
 
 /// What each server of an Agent's plugins answered when it was listed.
@@ -45,11 +67,19 @@ pub type Listings = BTreeMap<(PluginName, ServerName), Listing>;
 pub async fn pin_for_run(
 	outside: &mut crate::OutsideTx,
 	sessions: &Arc<dyn PluginSessions>,
-	run: Uuid,
+	authority: RunAuthority,
 	snapshot: &BindingSnapshot,
+	tenant: TenantId,
+	saved: &[TenantPlugin],
 ) -> Result<PluginTools> {
-	let agent = agent_bindings(snapshot)?;
-	let listed = list_servers(outside, sessions, run, &agent).await;
+	let agent = enabled(authority, snapshot, tenant, saved)?;
+	let listed = list_servers(
+		outside,
+		sessions,
+		authority.run_id.get(),
+		&agent.agent_plugins,
+	)
+	.await;
 	pin_listed(snapshot, &listed)
 }
 
@@ -57,14 +87,14 @@ pub async fn pin_for_run(
 /// its own deadline, and, where `sessions` runs them, every stdio server within
 /// its own. Each server runs in its own isolated child `OutsideTx` root so
 /// concurrent listings never share a task boundary (ADR 0234).
-pub async fn list_servers(
+pub(crate) async fn list_servers(
 	outside: &mut crate::OutsideTx,
 	sessions: &Arc<dyn PluginSessions>,
 	run: Uuid,
-	agent: &AgentBindings,
+	plugins: &[agent_plugin::AgentPluginRef],
 ) -> Listings {
 	let mut group = crate::TaskGroup::new();
-	for plugin in &agent.agent_plugins {
+	for plugin in plugins {
 		for (name, server) in &plugin.servers {
 			let server_id = PluginServer {
 				plugin: plugin.name.clone(),
@@ -148,9 +178,9 @@ async fn list_one(
 		.map_err(|_| crate::ports::tools::ListFailure::ListingTimeout)?
 }
 
-/// What one remote server lists for the person attaching or editing its Agent Plugin, so they can
-/// declare Read-only tools (ADR 0073, amended 2026-11-16). `auth` is that person's OAuth
-/// Connection or personal secret. The listing ends its session before returning.
+/// What one remote server lists for the Tenant attaching or editing its Agent Plugin, so people can
+/// declare Read-only tools (ADR 0073, amended 2026-11-16). `auth` is the Tenant's OAuth
+/// Connection or host-bound secret. The listing ends its session before returning.
 pub async fn list_for_attach(
 	outside: &mut crate::OutsideTx,
 	sessions: &dyn PluginSessions,
@@ -179,8 +209,7 @@ pub struct AttachTool {
 /// The answer of an attach-time listing. When it is `unavailable`, Read-only cannot be declared
 /// for the server; `reason` names a typed cause and any limit it hit:
 /// `connection_required` or `connection_scope_insufficient` (no usable OAuth Connection),
-/// `secret_unavailable` (the person has no personal secret of the named secret's name; the
-/// shared Tenant Secret is never used here), `secret_rejected` (the server refused the person's
+/// `secret_unavailable` (the Tenant's host-bound secret is unavailable), `secret_rejected` (the server refused the Tenant's
 /// secret), or a transport cause such as `unreachable`, `initialize_failed`, `invalid_response`,
 /// `forbidden` or `timeout`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
@@ -227,7 +256,7 @@ impl AttachListing {
 
 /// The pure half of [`pin_for_run`]: decides the tools from what the servers listed. It reads
 /// the snapshot's aliases and the Agent's plugin settings, and touches no network.
-pub fn pin_listed(snapshot: &BindingSnapshot, listed: &Listings) -> Result<PluginTools> {
+fn pin_listed(snapshot: &BindingSnapshot, listed: &Listings) -> Result<PluginTools> {
 	let agent = agent_bindings(snapshot)?;
 	let taken: BTreeSet<String> = reserved_aliases()
 		.into_iter()
@@ -253,13 +282,14 @@ pub fn pin_listed(snapshot: &BindingSnapshot, listed: &Listings) -> Result<Plugi
 pub async fn reconnect_for_run(
 	outside: &mut crate::OutsideTx,
 	sessions: &Arc<dyn PluginSessions>,
-	run: Uuid,
+	authority: RunAuthority,
 	snapshot: &BindingSnapshot,
+	(tenant, saved): (TenantId, &[TenantPlugin]),
 	pinned: &PluginTools,
 	resource: &str,
 ) -> Result<PluginTools> {
 	use aidash_domain::agent_plugin::Component;
-	let mut agent = agent_bindings(snapshot)?;
+	let mut agent = enabled(authority, snapshot, tenant, saved)?;
 	let targets: BTreeSet<_> = pinned
 		.findings
 		.iter()
@@ -284,7 +314,13 @@ pub async fn reconnect_for_run(
 	agent
 		.agent_plugins
 		.retain(|plugin| !plugin.servers.is_empty());
-	let listed = list_servers(outside, sessions, run, &agent).await;
+	let listed = list_servers(
+		outside,
+		sessions,
+		authority.run_id.get(),
+		&agent.agent_plugins,
+	)
+	.await;
 	let taken: BTreeSet<String> = reserved_aliases()
 		.into_iter()
 		.map(str::to_owned)
@@ -333,19 +369,15 @@ fn connection_cause(error: &Error, endpoint: &str) -> Option<ConnectionCause> {
 fn cause(error: &Error) -> String {
 	match error {
 		Error::ForbiddenBecause(_) => "forbidden".into(),
-		// The server's named secret is missing, deleted, not for its host, or the definition
-		// requires the person's own and they have none: nothing was sent.
-		Error::Invalid(code)
-			if code == aidash_domain::tenant_secrets::UNAVAILABLE
-				|| crate::tenant_secrets::personal_error_value(error).is_some() =>
-		{
-			aidash_domain::tenant_secrets::UNAVAILABLE.into()
+		// The server's named secret is missing, deleted, or not for its host.
+		Error::Invalid(code) if code == aidash_domain::workspace_secrets::UNAVAILABLE => {
+			aidash_domain::workspace_secrets::UNAVAILABLE.into()
 		}
 		// The server refused the pasted secret: no connection would change that.
 		Error::ToolRefused(refusal)
 			if OutsideRefusal::named(refusal) == Some(&OutsideRefusal::SecretRejected) =>
 		{
-			aidash_domain::tenant_secrets::REJECTED.into()
+			aidash_domain::workspace_secrets::REJECTED.into()
 		}
 		// The connection store did not answer.
 		Error::ToolRefused(refusal)
@@ -370,5 +402,7 @@ fn cause(error: &Error) -> String {
 	}
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;

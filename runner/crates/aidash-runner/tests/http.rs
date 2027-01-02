@@ -1,7 +1,5 @@
 use aidash_runner::*;
-use aidash_runner_protocol::{
-	app_pod::*, control::*, isolated::*, job::*, script::*, task::*, version::*, *,
-};
+use aidash_runner_protocol::{control::*, isolated::*, job::*, script::*, task::*, version::*, *};
 use axum::{
 	body::{Body, Bytes},
 	http::request::Parts,
@@ -104,10 +102,27 @@ impl TaskLayerControl for Controller {
 			protocol: "aidash-runner/3".into(),
 			pod: trace().to_string(),
 			claim: request.request.scratch_space_id,
+			pod_uid: "00000000-0000-0000-0000-000000000012".into(),
+			node: "test".into(),
+			reused: false,
 			reset: false,
 			image_changed: false,
 			claim_uid: None,
 			clears: 0,
+		})
+	}
+	async fn suspend(&self, task: Uuid, request: TaskRequest<SuspendPod>) -> Reply<PodSuspended> {
+		placed(task, &request)?;
+		Ok(PodSuspended {
+			outcome: SuspendOutcome::Suspended,
+			terminated: 0,
+			reason: None,
+		})
+	}
+	async fn renew(&self, task: Uuid, request: TaskRequest<RenewPod>) -> Reply<PodRenewed> {
+		placed(task, &request)?;
+		Ok(PodRenewed {
+			lease_expires_at: request.lease_expires_at,
 		})
 	}
 	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
@@ -126,6 +141,10 @@ impl TaskLayerControl for Controller {
 			deleted: true,
 		})
 	}
+	async fn retire(&self, task: Uuid, request: TaskRequest<RetirePods>) -> Reply<PodsRetired> {
+		placed(task, &request)?;
+		Ok(PodsRetired { stopped: vec![1] })
+	}
 	async fn quiesce(&self, task: Uuid, request: TaskRequest<Quiesce>) -> Reply<Quiescent> {
 		placed(task, &request)?;
 		Ok(Quiescent { quiescent: true })
@@ -134,6 +153,43 @@ impl TaskLayerControl for Controller {
 	async fn checkpoint(&self, task: Uuid, request: TaskRequest<SnapshotRequest>) -> Reply<Body> {
 		placed(task, &request)?;
 		Ok(Body::from(trace().to_string()))
+	}
+	async fn scratch_fingerprint(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchFingerprintRequest>,
+	) -> Reply<ScratchFingerprint> {
+		placed(task, &call)?;
+		Err(stale())
+	}
+	async fn scratch_archive(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveReadRequest>,
+	) -> Reply<(ScratchArchiveFacts, Body)> {
+		placed(task, &call)?;
+		Err(stale())
+	}
+	async fn scratch_restore(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveWriteRequest>,
+		_: Body,
+	) -> Reply<ScratchArchiveWritten> {
+		placed(task, &call)?;
+		Err(stale())
+	}
+	async fn packages(
+		&self,
+		task: Uuid,
+		call: TaskRequest<PackagesRequest>,
+	) -> Reply<PackageInventoryResponse> {
+		placed(task, &call)?;
+		Ok(PackageInventoryResponse {
+			packages: vec![],
+			complete: true,
+			present_managers: vec![],
+		})
 	}
 	async fn release(&self, task: Uuid, request: TaskRequest<LayerRelease>) -> Reply<Released> {
 		placed(task, &request)?;
@@ -166,6 +222,9 @@ macro_rules! task_calls {
 	};
 }
 task_calls!(ExecutionPodControl {
+	acp_start(AcpStart) -> JobResponse = {"operation_id":Uuid::nil(),"status":"running"};
+	acp_status(OperationRequest) -> JobResponse = {"operation_id":Uuid::nil(),"status":"running"};
+	acp_cancel(OperationRequest) -> JobResponse = {"operation_id":Uuid::nil(),"status":"cancelled"};
 	submit(CommandRequest) -> CommandResult = {"operation_id":"submit","status":"running"};
 	result(OperationRequest) -> CommandResult = {"operation_id":"result","status":"running"};
 	stop_command(OperationRequest) -> CommandResult = {"operation_id":"stop","status":"cancelled"};
@@ -216,26 +275,6 @@ task_calls!(ScriptControl {
 		Ok(serde_json::from_value(json!({"operation_id":test.operation_id,"status":"running","ok":false,"termination_confirmed":false})).unwrap())
 	}
 );
-#[async_trait::async_trait]
-impl AppPodControl for Controller {
-	async fn ensure_app_pod(&self, _: EnsureAppPod) -> Reply<AppPodState> {
-		Ok(AppPodState::Starting)
-	}
-	async fn receive_app_package(&self, _: &str, package: Bytes) -> Reply<AppPackageReceived> {
-		Ok(AppPackageReceived {
-			received: package.len() > 2 << 20,
-		})
-	}
-	async fn stop_app_pods(&self, _: StopAppPods) -> Reply<AppPodsStopped> {
-		Ok(AppPodsStopped { ending: 1 })
-	}
-	async fn list_app_pods(&self) -> Reply<Vec<AppPodSummary>> {
-		Ok(vec![])
-	}
-	async fn call_app_tool(&self, _: CallAppTool) -> Reply<AppToolReply> {
-		Ok(AppToolReply::Succeeded { output: json!(1) })
-	}
-}
 /// How a route answers a body it does not accept: a size over its own limit
 /// names itself, so that nobody looks for a fault in the content (#2197).
 fn refused_body(size: usize, limit: usize) -> (u16, &'static str) {
@@ -677,8 +716,11 @@ async fn task_layer_routes_take_their_own_requests_only() {
 	let trace = "0123456789abcdef0123456789abcdef";
 	for (scenario, want) in [
 		("pod_ensure", trace),
+		("pod_renew", r#"{"lease_expires_at":"#),
+		("pod_suspend", r#"{"outcome":"suspended""#),
 		("pod_stop", r#"{"stopped":true}"#),
 		("pod_delete", r#"{"deleted":true}"#),
+		("pod_retire", r#"{"stopped":[1]}"#),
 		("layer_quiesce", r#"{"quiescent":true}"#),
 		("layer_checkpoint_final", trace),
 		("layer_checkpoint_stint", trace),
@@ -837,7 +879,7 @@ async fn task_pod_routes_take_their_own_requests_only() {
 		(
 			"files/usage",
 			json!({"scratch_space_id":space}),
-			r#"{"bytes":12}"#,
+			r#"{"bytes":12,"root_bytes":0}"#,
 		),
 		(
 			"files/clear-status",
@@ -983,7 +1025,9 @@ async fn the_routes_of_a_space_answer_its_state_and_refuse_its_reset() {
 #[tokio::test]
 async fn external_agent_routes_take_their_own_requests_only() {
 	let (addr, _) = start(Auth::Loopback).await;
-	let submit = sent("external_agent_job").to_string();
+	let mut submission = sent("external_agent_job");
+	submission["job"]["request"] = serde_json::json!({"operation":"inspect_authentication"});
+	let submit = submission.to_string();
 	let answer = r#"{"answer":"allow_once"}"#;
 	let callback = r#"{"callback_url":"http://localhost/"}"#;
 	let jobs = "/v3/external-agent-jobs";
@@ -1481,8 +1525,6 @@ async fn workload_authorization_and_rotation() {
 			("activity", "blue", "/v3/external-agent-jobs", 403),
 			("activity", "blue", "/v2/pods/health", 403),
 			("activity", "blue", "/v3/tasks/t/commands/submit", 403),
-			("server", "", "/v3/app-pods", 200),
-			("preview-gateway", "blue", "/v3/app-pods", 403),
 			("preview-gateway", "blue", "/v3/health", 403),
 		] {
 			let (cert, key) = leaf(issuer, role, cell);
@@ -1521,32 +1563,6 @@ async fn workload_authorization_and_rotation() {
 				}
 			}
 		}
-	}
-}
-
-#[tokio::test]
-async fn app_pods_have_routes_of_their_own() {
-	let (addr, _) = start(Auth::Loopback).await;
-	let key = json!({"tenant":"acme","app":"acme.board","version":"1.0.0","package":"0"});
-	// A package is larger than the limit of other requests.
-	let package = "x".repeat(3 << 20);
-	let mut call = key.clone();
-	call["tool"] = json!("clock");
-	call["input"] = json!({});
-	call["token"] = json!("t");
-	call["seconds"] = json!(1);
-	for (path, body, answer) in [
-		("/ensure", key.to_string(), r#"{"state":"starting"}"#),
-		("/app-1/package", package, r#"{"received":true}"#),
-		("/stop", key.to_string(), r#"{"ending":1}"#),
-		(
-			"/tools/call",
-			call.to_string(),
-			r#"{"outcome":"succeeded","output":1}"#,
-		),
-	] {
-		let route = format!("POST /v3/app-pods{path}");
-		assert_eq!(exchange(addr, &route, &body).await, (200, answer.into()));
 	}
 }
 

@@ -5,11 +5,11 @@ use crate::context::{ContextEvent, offload};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Drive text and Skill files carry their immutable identity under a
+/// Versioned files and Skill files carry their immutable identity under a
 /// tool-specific member. Do not interpret arbitrary result data as metadata.
 fn read_metadata<'a>(name: &str, data: &'a Value) -> Option<&'a Value> {
 	match name {
-		"file_read" => data.get("file").or_else(|| data.get("metadata")),
+		"file_read" => data.get("metadata"),
 		"skill_asset_read" => data.get("skill"),
 		_ => None,
 	}
@@ -32,10 +32,7 @@ impl VisibleReads {
 		data: &mut Value,
 	) {
 		let name = call.name.as_str();
-		if !matches!(
-			name,
-			"file_read" | "workspace_read" | "thread_read" | "skill_asset_read"
-		) {
+		if !matches!(name, "file_read" | "skill_asset_read") {
 			return;
 		}
 		if crate::agent_result::is_error(data) {
@@ -124,7 +121,7 @@ pub fn compact_marker(seq: u64, name: &str, result: &Value) -> Value {
 			"offset",
 			"next_offset",
 		],
-		"file_read" | "file_write" | "workspace_read" | "file_search" => &[
+		"file_read" | "file_save" | "file_import" | "artifact_publish" | "file_search" => &[
 			"path",
 			"file_id",
 			"version",
@@ -135,15 +132,22 @@ pub fn compact_marker(seq: u64, name: &str, result: &Value) -> Value {
 			"next_offset",
 			"eof",
 		],
-		"thread_read" | "thread_message" | "thread_search" => {
-			&["thread_id", "message_id", "seq", "sender", "next_cursor"]
-		}
-		"command" | "shell" | "exec" | "command_status" => {
+		"message_read" | "message_post" | "message_search" => &[
+			"task_id",
+			"message_id",
+			"reply_to_id",
+			"recipient_run_ids",
+			"task_seq",
+			"priority",
+			"notice_id",
+			"author",
+			"next_cursor",
+		],
+		"shell" | "shell_poll" | "code_interpreter" | "python_poll" => {
 			&["command_id", "exit_code", "signal", "stderr", "stdout"]
 		}
-		"task_create" | "task_wait" | "task_delegate" | "task_outcome" => {
-			&["task_id", "run_id", "outcome", "result_id"]
-		}
+		"peer_wait" | "participant_list" | "task_wait" | "work_claim" | "candidate_submit"
+		| "help_request" => &["task_id", "run_id", "claim_id", "candidate_id", "outcome"],
 		_ => &[
 			"id",
 			"version",
@@ -247,8 +251,9 @@ mod tests {
 	}
 
 	#[rstest]
-	#[case("file_read", "file", json!({"drive":{"node":"input","path":"a.txt"}}))]
-	fn versioned_drive_and_skill_reads_use_their_nested_metadata(
+	#[case("file_read", "metadata", json!({"scope":"workspace_files","file_id":"00000000-0000-0000-0000-000000000001","version":2,"representation":"text"}))]
+	#[case("skill_asset_read","skill",json!({"alias":"guide","path":"a.txt"}))]
+	fn versioned_file_and_skill_reads_use_their_nested_metadata(
 		#[case] name: &str,
 		#[case] metadata: &str,
 		#[case] args: Value,
@@ -370,7 +375,7 @@ mod tests {
 	#[case(1)]
 	#[case(16)]
 	#[case(1024)]
-	fn a_fold_and_an_append_keep_the_same_visible_state_and_read_base(#[case] turns: usize) {
+	fn a_summary_and_an_append_keep_the_same_visible_state_and_read_base(#[case] turns: usize) {
 		let mut ctx = Context {
 			native_revision: ProjectionVersion::NativeV5,
 			cache_pin: Some(Pin {
@@ -399,14 +404,14 @@ mod tests {
 		assert_eq!(before.len(), 3 * turns);
 		append(&mut ctx, turns);
 		let after = native_context(&ctx, &json!({})).history;
-		let fold = crate::projection::native::summary_continuation(
+		let continuation = crate::projection::native::summary_continuation(
 			&ctx,
 			&json!({}),
 			through,
 			json!({}),
 			"Summarize",
 		);
-		assert_eq!(fold.history, before);
+		assert_eq!(continuation.history, before);
 		assert_eq!(after[..before.len()], before);
 		let NativeMessage::StepState { state, .. } = &after[before.len()] else {
 			panic!("missing step delta");

@@ -26,11 +26,16 @@ locals {
   broker_deadline_secs = var.timeout_secs - 30
   // Provider and Tenant Secret tokens must never share an audience, even though
   // their JWS typ already differs.
-  audience = local.tenant_secret_role ? "${var.environment_id}-tsec" : var.environment_id
-  public_keys = merge(
-    { for v, k in data.google_kms_crypto_key_version.verification : "${var.signing_key_id}/cryptoKeyVersions/${v}" => k.public_key[0].pem },
-    { for v, k in data.google_kms_crypto_key_version.secondary_verification : "${var.secondary_signing_key_id}/cryptoKeyVersions/${v}" => k.public_key[0].pem },
-  )
+  audience       = local.tenant_secret_role ? "${var.environment_id}-tsec" : var.environment_id
+  primary_keys   = { for v, k in data.google_kms_crypto_key_version.verification : "${var.signing_key_id}/cryptoKeyVersions/${v}" => k.public_key[0].pem }
+  secondary_keys = { for v, k in data.google_kms_crypto_key_version.secondary_verification : "${var.secondary_signing_key_id}/cryptoKeyVersions/${v}" => k.public_key[0].pem }
+  // The Key Material broker must know whose key it is: the server's speaks for the
+  // Tenant Configurator and never for a Run (ADR 0292).
+  public_keys = local.tenant_secret_role ? merge(local.primary_keys, local.secondary_keys) : local.primary_keys
+  configurator = local.tenant_secret_role || var.secondary_signing_key_id == "" ? {} : {
+    AIDASH_CONFIGURATOR_PUBLIC_KEYS = jsonencode(local.secondary_keys)
+    AIDASH_CONFIGURATOR_ISSUER      = var.secondary_issuer
+  }
   // Each public key names the issuer its tokens must carry. Both the server and
   // the worker may mint Tenant Secret tokens, so one issuer string cannot cover
   // both keys.
@@ -114,6 +119,7 @@ resource "google_cloud_run_v2_service" "broker" {
             AIDASH_BROKER_REQUESTS_PER_SECOND = tostring(var.requests_per_second)
             AIDASH_BROKER_BURST               = tostring(var.burst)
             AIDASH_BROKER_TIMEOUT_SECS        = tostring(local.broker_deadline_secs)
+            AIDASH_BROKER_AUTHORITY_URL       = var.authority_url
           },
           local.inference_spool == null ? {} : {
             AIDASH_BROKER_SPOOL_DIR = local.inference_spool.path
@@ -129,6 +135,7 @@ resource "google_cloud_run_v2_service" "broker" {
             AIDASH_CAPABILITY_ISSUER          = var.issuer
             AIDASH_CAPABILITY_AUDIENCE        = local.audience
           },
+          local.configurator,
         )
         content {
           name  = env.key
@@ -144,6 +151,8 @@ output "worker_configuration" {
     issuer   = var.issuer
     audience = local.audience
     kid      = "${var.signing_key_id}/cryptoKeyVersions/${var.signing_version}"
+    // The server knows the broker by the account in its ID token.
+    service_account = var.broker_service_account_email
   } : null
 }
 output "server_configuration" {
@@ -153,6 +162,8 @@ output "server_configuration" {
     issuer   = var.issuer
     audience = local.audience
     kid      = "${var.signing_key_id}/cryptoKeyVersions/${var.signing_version}"
+    // The server knows the broker by the account in its ID token.
+    service_account = var.broker_service_account_email
   } : null
 }
 output "service_account" { value = local.enabled ? var.broker_service_account_email : null }

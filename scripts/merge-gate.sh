@@ -70,7 +70,7 @@ if [[ -f web/package-lock.json && ! -x web/node_modules/.bin/orval ]]; then
 fi
 step "generated API" env AIDASH_MANAGE_BINARY="$manage" bash scripts/generate-api.sh
 step "web types" bash -c "cd web && npx tsc -b"
-step "Bruno contracts" python3 scripts/bruno_contracts.py
+step "Bruno contracts" python3 scripts/bruno_contracts.py --binary "$manage"
 step "Bruno contract tests" python3 scripts/test_bruno_contracts.py
 step "formatting" cargo fmt --all --check
 # Regenerated files must already be committed.

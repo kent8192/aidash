@@ -1,39 +1,24 @@
 import { useQuery } from "@tanstack/react-query";
-import { selfHostedPlanConnections } from "@slots/plan-connections";
 import {
-  forwardRef,
+  Link,
+  useNavigate,
+  useRouterState,
+  useSearch,
+} from "@tanstack/react-router";
+import { Menu, MessageSquareCode, Plus, Search } from "lucide-react";
+import {
+  Fragment,
+  lazy,
+  Suspense,
   useEffect,
+  useEffectEvent,
   useRef,
   useState,
-  type ComponentPropsWithoutRef,
+  type ReactElement,
   type ReactNode,
 } from "react";
-import { Link } from "@tanstack/react-router";
-import {
-  Bot,
-  ChevronDown,
-  ChevronRight,
-  FolderPlus,
-  KeyRound,
-  LayoutGrid,
-  Menu,
-  MessagesSquare,
-  Moon,
-  Package,
-  PencilRuler,
-  Plus,
-  Rocket,
-  Server,
-  Settings2,
-  ShieldCheck,
-  CalendarClock,
-  LogIn,
-  ShieldHalf,
-  Store,
-  Sun,
-  Columns3,
-  Waypoints,
-} from "lucide-react";
+import { statusOf } from "../api/errors";
+import { queries } from "../api/queries";
 import aidashIcon from "../assets/brand/aidash-app-icon.svg?no-inline";
 import { Button } from "../components/ui/button";
 import { Kbd } from "../components/ui/kbd";
@@ -53,370 +38,145 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "../components/ui/tooltip";
-import { collaborationCopy } from "../collaboration/copy";
-import {
-  OPEN_CONTEXT_SWITCHER,
-  settingsSectionsFor,
-  visibleSettingsSections,
-  type Destination,
-  type SettingsSection,
-} from "../collaboration/model";
+import { useInboxNotices } from "../inbox/use-notices";
 import { cn } from "../lib/utils";
-import { NotificationBell } from "../notifications";
-import { tenantAppsCopy } from "../tenant-apps/copy";
-import type { AppPlacement } from "../tenant-apps/model";
-import { AppsRailMenu, PinnedAppButtons } from "../tenant-apps/rail-menu";
-import { useNodes } from "../nodes";
-import { apiFetch } from "../transport";
-import type { Theme } from "../theme";
-import type { State } from "../types";
-import { useI18n } from "../ui";
-import { AccountAvatar, AccountPanel, type Account } from "./account-menu";
+import { useTenant } from "../tenants/context";
+import { useCopy } from "../ui";
+import { AccountAvatar, AccountPanel, usePersonName } from "./account-menu";
 import { shellCopy } from "./copy";
-import {
-  DecisionQueue,
-  type ApprovalInbox,
-  type PendingDecision,
-} from "./decision-queue";
-import { ThreadList } from "./thread-list";
+import { Finder } from "./finder";
+import { PlaceList, PlaceSwitcher } from "./place-switcher";
+import { screenOf, type Screen } from "./screens";
+import { menuItem, railCurrent, railItem } from "./styles";
+import { TitleContext } from "./title";
+import { useScreens } from "./use-screens";
 
-export type Go = (
-  section: Destination,
-  context?: { channel?: string; focus?: string; settings?: SettingsSection },
-) => void;
+const ConfiguratorPanel = lazy(() =>
+  import("../configurator/panel").then((module) => ({
+    default: module.ConfiguratorPanel,
+  })),
+);
 
-const destinations = [
-  { section: "collaboration", icon: MessagesSquare, key: "1" },
-  { section: "kanban", icon: Columns3, key: "2" },
-  { section: "creator", icon: PencilRuler, key: "3" },
-  { section: "trust", icon: ShieldHalf, key: "4" },
-] as const;
-/** Settings views limited to Deployment Administrators; the server still enforces access. */
-const deploymentAdministratorSettings: Partial<Record<SettingsSection, true>> =
-  {
-    deployment: true,
-  };
-const settingsIcons: Record<
-  (typeof visibleSettingsSections)[number],
-  typeof Server
-> = {
-  node: Server,
-  nodes: Waypoints,
-  agents: Bot,
-  registry: Package,
-  deployment: Rocket,
-  providerCredentials: KeyRound,
-  planConnections: KeyRound,
-  marketplace: Store,
-  approvals: ShieldCheck,
-  schedules: CalendarClock,
-  siteSignins: LogIn,
-  apps: LayoutGrid,
-};
-const railButton =
-  "relative grid size-10 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-surface hover:text-foreground aria-expanded:bg-surface aria-expanded:text-foreground [&_svg]:size-[18px]";
-const menuItem =
-  "flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] text-foreground transition-colors duration-150 hover:bg-accent aria-[current=page]:bg-brand-soft [&_svg]:size-[15px] [&_svg]:shrink-0 [&_svg]:text-muted-foreground";
-
-function useSectionLabel() {
-  const { locale, t } = useI18n();
-  const copy = shellCopy[locale];
-  const labels: Record<Destination, string> = {
-    collaboration: copy.request,
-    kanban: t("kanban"),
-    creator: copy.creator,
-    trust: copy.trust,
-    settings: collaborationCopy[locale].settings,
-    apps: tenantAppsCopy[locale].apps,
-  };
-  return labels;
-}
-
-const RailButton = forwardRef<
-  HTMLButtonElement,
-  ComponentPropsWithoutRef<"button"> & { label: string; hint?: string }
->(({ label, hint, className, children, ...props }, ref) => (
-  <Tooltip>
-    <TooltipTrigger asChild>
-      <button
-        ref={ref}
-        type="button"
-        aria-label={label}
-        className={cn(railButton, className)}
-        {...props}
-      >
-        {children}
-      </button>
-    </TooltipTrigger>
-    <TooltipContent side="right">
-      {label}
-      {hint && <Kbd>{hint}</Kbd>}
-    </TooltipContent>
-  </Tooltip>
-));
-RailButton.displayName = "RailButton";
-
-function SettingsLinks({
-  deploymentAdministrator,
-  current,
-  select,
-  prepare,
-}: {
-  deploymentAdministrator: boolean;
-  current?: SettingsSection;
-  select: (settings: SettingsSection) => void;
-  prepare: () => void;
-}) {
-  const { locale, t } = useI18n();
-  const copy = shellCopy[locale];
+const WaitingCount = ({ count }: { count: number }) => {
   return (
-    <div className="grid gap-px">
-      {settingsSectionsFor(
-        deploymentAdministrator,
-        deploymentAdministratorSettings,
-      )
-        .filter(
-          (value) => value !== "planConnections" || selfHostedPlanConnections,
-        )
-        .map((value) => {
-          const Icon = settingsIcons[value];
-          return (
-            <button
-              key={value}
-              type="button"
-              className={menuItem}
-              aria-current={current === value ? "page" : undefined}
-              onClick={() => select(value)}
-            >
-              <Icon aria-hidden />
-              {value === "node"
-                ? copy.general
-                : value === "apps"
-                  ? tenantAppsCopy[locale].apps
-                  : t(value)}
-            </button>
-          );
-        })}
-      <div className="my-1 border-t border-border" />
-      <button type="button" className={menuItem} onClick={prepare}>
-        <FolderPlus aria-hidden />
-        {collaborationCopy[locale].prepare}
-      </button>
-    </div>
+    <span
+      aria-hidden
+      className="grid h-4 min-w-4 place-items-center rounded-full bg-warning-soft px-1 font-mono text-[10px] font-medium leading-none text-warning"
+    >
+      {count > 99 ? "99+" : count}
+    </span>
   );
-}
-
-/** Application frame: icon rail, context bar, mobile menu and the main landmark. */
-export function AppShell({
-  section,
-  settings,
-  data,
-  channel,
-  deploymentAdministrator,
-  streamStatus,
-  decisions,
-  threadMore,
-  humanMore,
-  inbox,
-  queueOpen,
-  setQueueOpen,
-  selectDecision,
-  go,
-  newRequest,
-  prepareChannel,
-  account,
-  theme,
-  apps,
+};
+/** Says a label that has no room beside its icon. */
+const RailTip = ({
+  label,
+  hint,
   children,
 }: {
-  section: Destination;
-  settings: SettingsSection;
-  data?: State;
-  channel: string;
-  deploymentAdministrator: boolean;
-  streamStatus: "live" | "reconnecting";
-  decisions: PendingDecision[];
-  threadMore: {
-    available: boolean;
-    loading: boolean;
-    error: boolean;
-    load: () => void;
-  };
-  humanMore: {
-    available: boolean;
-    loading: boolean;
-    error: boolean;
-    load: () => void;
-  };
-  inbox: ApprovalInbox;
-  queueOpen: boolean;
-  setQueueOpen: (open: boolean) => void;
-  selectDecision: (decision: PendingDecision) => void;
-  go: Go;
-  newRequest: () => void;
-  prepareChannel: () => void;
-  account: Account;
-  theme: Theme;
-  apps?: {
-    node: string;
-    placements: readonly AppPlacement[];
-    activePlacementId?: string;
-    onOpenPlacement: (placement: AppPlacement) => void;
-    onTogglePin: (placement: AppPlacement) => Promise<void> | void;
-    onMenuOpen?: () => void;
-  };
-  children: ReactNode;
-}) {
-  const { locale } = useI18n();
-  const copy = shellCopy[locale];
-  const collab = collaborationCopy[locale];
-  const sectionLabel = useSectionLabel();
-  const [filter, setFilter] = useState("");
-  const [switcherOpen, setSwitcherOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [accountOpen, setAccountOpen] = useState(false);
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const searchInput = useRef<HTMLInputElement>(null);
-  const focusSearch = useRef(false);
-  const closeMenus = () => {
-    setSwitcherOpen(false);
-    setSettingsOpen(false);
-    setAccountOpen(false);
-    setMobileOpen(false);
-  };
-  const navigate: Go = (target, context) => {
-    closeMenus();
-    go(target, context);
-  };
-  // A notice elsewhere in the dashboard can ask for the authority switcher.
+  label: string;
+  hint?: string;
+  children: ReactElement;
+}) => {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent side="right" className="xl:hidden">
+        {label}
+        {hint && <Kbd>{hint}</Kbd>}
+      </TooltipContent>
+    </Tooltip>
+  );
+};
+/** Keeps focus inside a flyout without ringing its first control. */
+const focusPanel = (event: Event) => {
+  event.preventDefault();
+  (event.currentTarget as HTMLElement).focus();
+};
+
+/** Application frame: rail, header, phone menu and the main landmark. */
+export const AppShell = ({ children }: { children: ReactNode }) => {
+  const copy = useCopy(shellCopy);
+  const { tenant, workspace, administers } = useTenant();
+  const { groups, screens, several } = useScreens();
+  const name = usePersonName();
+  const navigate = useNavigate();
+  const registry = useSearch({
+    from: "/signed-in/t/$tenant/registry",
+    shouldThrow: false,
+  });
+  const pathname = useRouterState({
+    select: ({ location }) => location.pathname,
+  });
+  const prompt = useRef<HTMLTextAreaElement>(null);
+  const [menu, setMenu] = useState<"find" | "account" | "phone">();
+  const close = () => setMenu(undefined);
+  const flyout = (value: NonNullable<typeof menu>) => ({
+    open: menu === value,
+    onOpenChange: (open: boolean) => setMenu(open ? value : undefined),
+  });
+  const inbox = useQuery(queries.inbox());
+  const waiting = inbox.data?.total ?? 0;
+  useInboxNotices(inbox.data);
+  // A refusal is an answer. Only a server that gives none is out of reach.
+  const offline =
+    inbox.fetchStatus === "paused" ||
+    (inbox.isError && (statusOf(inbox.error) ?? 500) >= 500);
+
+  const screen = screenOf(pathname);
+  // The address changes before the next screen has loaded, so both must agree.
+  const configurable =
+    administers && screen === "registry" && registry !== undefined;
+  const configurator = configurable ? registry.configurator : undefined;
+  const [title, setTitle] = useState<string | null>(null);
+  const place = title ?? (screen && copy[screen]);
+  const owner = several
+    ? pathname.startsWith("/w/")
+      ? workspace?.label
+      : pathname.startsWith("/t/") && tenant.label
+    : null;
   useEffect(() => {
-    const open = () => {
-      closeMenus();
-      if (window.matchMedia("(min-width: 768px)").matches) setAccountOpen(true);
-      else setMobileOpen(true);
-    };
-    window.addEventListener(OPEN_CONTEXT_SWITCHER, open);
-    return () => window.removeEventListener(OPEN_CONTEXT_SWITCHER, open);
-  }, []);
-  const latest = useRef({ navigate, section });
-  useEffect(() => {
-    latest.current = { navigate, section };
+    document.title = [place, owner, "Aidash"].filter(Boolean).join(" · ");
+  }, [place, owner]);
+
+  const configure = (session: string | undefined) =>
+    navigate({
+      from: "/t/$tenant/registry",
+      to: ".",
+      search: (known) => ({ ...known, configurator: session }),
+      replace: true,
+    });
+  const onKey = useEffectEvent((event: KeyboardEvent) => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      setMenu("find");
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+    const target = event.target as HTMLElement | null;
+    if (
+      target?.closest("input, textarea, select, [contenteditable]") ||
+      document.querySelector("[role=dialog]")
+    )
+      return;
+    if (event.key === "c" && configurable) {
+      event.preventDefault();
+      if (configurator === undefined) void configure("latest");
+      else prompt.current?.focus();
+      return;
+    }
+    const opened = screens[Number(event.key) - 1];
+    if (opened) void navigate({ ...opened });
   });
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        focusSearch.current = true;
-        if (window.matchMedia("(min-width: 768px)").matches)
-          setSwitcherOpen(true);
-        else setMobileOpen(true);
-        requestAnimationFrame(() => searchInput.current?.focus());
-        return;
-      }
-      if (event.metaKey || event.ctrlKey || event.altKey || event.repeat)
-        return;
-      const target = event.target as HTMLElement | null;
-      if (
-        target?.closest(
-          "input, textarea, select, [contenteditable], [role=dialog], [role=menu], [role=listbox]",
-        ) ||
-        document.querySelector("[role=dialog]")
-      )
-        return;
-      const destination = destinations.find((item) => item.key === event.key);
-      if (destination && destination.section !== latest.current.section)
-        latest.current.navigate(destination.section, { focus: "" });
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const listener = (event: KeyboardEvent) => onKey(event);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
   }, []);
-  const thread = data?.threads.find((value) => value.id === channel);
-  const { selected } = useNodes();
-  const subject = data?.access.kind === "subject" ? data.access : undefined;
-  const pendingCatalog = useQuery({
-    queryKey: ["catalog-pending-count", subject?.tenant, subject?.subject],
-    queryFn: () =>
-      apiFetch<{ count: number }>(
-        `/api/authorization/${encodeURIComponent(subject!.tenant)}/catalog/requests/pending/count`,
-      ),
-    enabled: subject !== undefined,
-    refetchInterval: 30_000,
-    retry: false,
-  });
-  // `node.id` is the selected Node's address, `aidash://<deployment>/<node>`.
-  const deploymentName = data?.node.id.replace(/^aidash:\/\/([^/]*).*$/, "$1");
-  const nodeName =
-    deploymentName && selected
-      ? `${deploymentName} / ${selected.label}`
-      : deploymentName;
-  const create = () => {
-    closeMenus();
-    newRequest();
-  };
-  const prepare = () => {
-    closeMenus();
-    prepareChannel();
-  };
-  const focusPanel = (event: Event) => {
-    // Keep focus inside the flyout without painting a focus ring on its first control.
-    event.preventDefault();
-    (event.currentTarget as HTMLElement).focus();
-  };
-  const menuAccount: Account = {
-    ...account,
-    chooseContext: (value) => {
-      closeMenus();
-      account.chooseContext(value);
-    },
-    tenantCreated: (created) => {
-      closeMenus();
-      account.tenantCreated(created);
-    },
-    chooseNode: (name) => {
-      closeMenus();
-      account.chooseNode(name);
-    },
-  };
-  const listProps = {
-    data,
-    more: threadMore,
-    current: section === "collaboration" ? channel : "",
-    filter,
-    setFilter,
-    searchInput,
-    create,
-    navigate: closeMenus,
-  };
-  const destinationButton = (
-    item: (typeof destinations)[number],
-    inSheet: boolean,
-  ) => {
-    const Icon = item.icon;
-    const current = section === item.section;
-    const props = {
-      "aria-current": current ? ("page" as const) : undefined,
-      onClick: () => navigate(item.section, { focus: "" }),
-    };
-    return inSheet ? (
-      <button key={item.section} type="button" className={menuItem} {...props}>
-        <Icon aria-hidden />
-        {sectionLabel[item.section]}
-      </button>
-    ) : (
-      <RailButton
-        key={item.section}
-        label={sectionLabel[item.section]}
-        hint={item.key}
-        className={cn(
-          current &&
-            "bg-raised text-brand before:absolute before:inset-y-[11px] before:-left-2 before:w-0.5 before:rounded-r-sm before:bg-brand-mark hover:bg-raised hover:text-brand",
-        )}
-        {...props}
-      >
-        <Icon aria-hidden strokeWidth={1.75} />
-      </RailButton>
-    );
-  };
+
+  const labelOf = ({ name }: Screen) =>
+    name === "inbox" && waiting > 0
+      ? `${copy.inbox}: ${copy.waiting(waiting)}`
+      : undefined;
   return (
     <div className="flex min-h-0 w-full flex-1 overflow-hidden bg-background text-foreground">
       <a
@@ -425,287 +185,223 @@ export function AppShell({
       >
         {copy.skip}
       </a>
-      <div className="relative z-40 hidden w-14 shrink-0 flex-col items-center gap-1 border-r border-border bg-rail pb-3.5 pt-2.5 md:flex">
+      <div className="relative z-40 hidden w-14 shrink-0 flex-col items-center gap-1 overflow-y-auto overflow-x-hidden border-r border-border bg-rail px-2 pb-3 pt-2.5 md:flex xl:w-[200px] xl:items-stretch">
         <Link
-          to="/$section"
-          params={{ section: "collaboration" }}
-          search={{ channel: channel || undefined }}
-          onClick={closeMenus}
-          className="mb-2 grid size-8 place-items-center rounded-md"
+          to="/"
+          activeProps={{ "aria-current": undefined }}
+          className="mb-2 flex h-8 shrink-0 items-center gap-2 rounded-md xl:px-1"
         >
           <img
             src={aidashIcon}
             alt="Aidash"
-            width={32}
-            height={32}
-            className="size-8 rounded-md"
+            width={28}
+            height={28}
+            className="size-7 rounded-md"
           />
+          <span
+            aria-hidden
+            className="text-[13px] font-semibold tracking-tight max-xl:hidden"
+          >
+            Aidash
+          </span>
         </Link>
-        <RailButton
-          label={copy.newRequest}
-          onClick={create}
-          className="border border-border-strong text-foreground"
-        >
-          <Plus aria-hidden strokeWidth={1.75} />
-        </RailButton>
-        <span aria-hidden className="my-1.5 h-px w-5 bg-border" />
-        <nav aria-label={copy.primaryNavigation} className="contents">
-          {destinations.map((item) => destinationButton(item, false))}
-        </nav>
-        {apps && !deploymentAdministrator && (
-          <>
-            <span aria-hidden className="my-1.5 h-px w-5 bg-border" />
-            <AppsRailMenu
-              placements={apps.placements}
-              node={apps.node}
-              activePlacementId={apps.activePlacementId}
-              onOpenPlacement={(placement) => {
-                closeMenus();
-                apps.onOpenPlacement(placement);
-              }}
-              onTogglePin={apps.onTogglePin}
-              onMenuOpen={apps.onMenuOpen}
-              onManageApps={() => navigate("settings", { settings: "apps" })}
-            />
-            <PinnedAppButtons
-              placements={apps.placements}
-              node={apps.node}
-              activePlacementId={apps.activePlacementId}
-              onOpenPlacement={(placement) => {
-                closeMenus();
-                apps.onOpenPlacement(placement);
-              }}
-            />
-          </>
+        {workspace && (
+          <RailTip label={copy.newTask}>
+            <Link
+              to="/w/$ws/tasks"
+              params={{ ws: workspace.id }}
+              search={{ new: true }}
+              activeProps={{ "aria-current": undefined }}
+              className={cn(
+                railItem,
+                "mb-1 border border-border-strong text-foreground",
+              )}
+            >
+              <Plus aria-hidden strokeWidth={1.75} />
+              <span className="max-xl:sr-only">{copy.newTask}</span>
+            </Link>
+          </RailTip>
         )}
-        <div className="mt-auto flex flex-col items-center gap-1">
-          <NotificationBell className={railButton} />
-          <Popover open={settingsOpen} onOpenChange={setSettingsOpen}>
-            <PopoverTrigger asChild>
-              <RailButton
-                label={collab.settings}
-                className={cn(section === "settings" && "bg-raised text-brand")}
-              >
-                <Settings2 aria-hidden strokeWidth={1.75} />
-              </RailButton>
-            </PopoverTrigger>
-            <PopoverContent
-              side="right"
-              align="end"
-              sideOffset={14}
-              onOpenAutoFocus={focusPanel}
-              className="w-64 p-1.5"
-            >
-              <div className="flex items-center justify-between gap-2 px-2 pb-2 pt-1.5">
-                <span className="text-[13px] font-semibold">
-                  {collab.settings}
-                </span>
-                <span className="truncate font-mono text-[11px] text-faint">
-                  {nodeName}
-                </span>
-              </div>
-              <SettingsLinks
-                deploymentAdministrator={deploymentAdministrator}
-                current={section === "settings" ? settings : undefined}
-                select={(value) => navigate("settings", { settings: value })}
-                prepare={prepare}
-              />
-            </PopoverContent>
-          </Popover>
-          <Popover open={accountOpen} onOpenChange={setAccountOpen}>
-            <PopoverTrigger
-              aria-label={copy.account}
-              className="mt-2 rounded-md transition-opacity duration-150 hover:opacity-85"
-            >
-              <AccountAvatar name={account.name} />
-            </PopoverTrigger>
-            <PopoverContent
-              side="right"
-              align="end"
-              sideOffset={14}
-              onOpenAutoFocus={focusPanel}
-              className="w-[300px] p-1.5"
-            >
-              <AccountPanel account={menuAccount} />
-            </PopoverContent>
-          </Popover>
-        </div>
+        <nav
+          aria-label={copy.primaryNavigation}
+          className="flex flex-col items-center gap-1 xl:items-stretch xl:gap-0.5"
+        >
+          {groups.map((group, at) => (
+            <Fragment key={at}>
+              {group.name !== null && (
+                <>
+                  <span
+                    aria-hidden
+                    className="my-1.5 h-px w-5 shrink-0 bg-border xl:hidden"
+                  />
+                  <p
+                    title={group.name}
+                    className="truncate px-2 pb-1 pt-4 text-[11px] text-faint max-xl:hidden"
+                  >
+                    {group.name}
+                  </p>
+                </>
+              )}
+              {group.screens.map((entry) => {
+                const { name, icon: Icon, ...link } = entry;
+                return (
+                  <RailTip
+                    key={name}
+                    label={
+                      several && group.name
+                        ? `${copy[name]} · ${group.name}`
+                        : copy[name]
+                    }
+                    hint={String(screens.indexOf(entry) + 1)}
+                  >
+                    <Link
+                      {...link}
+                      aria-label={labelOf(entry)}
+                      className={railItem}
+                      activeProps={{ className: railCurrent }}
+                    >
+                      <Icon aria-hidden strokeWidth={1.75} />
+                      <span className="max-xl:sr-only xl:flex-1">
+                        {copy[name]}
+                      </span>
+                      {name === "inbox" && waiting > 0 && (
+                        <span className="max-xl:absolute max-xl:right-0.5 max-xl:top-0.5">
+                          <WaitingCount count={waiting} />
+                        </span>
+                      )}
+                    </Link>
+                  </RailTip>
+                );
+              })}
+            </Fragment>
+          ))}
+        </nav>
+        <Popover {...flyout("account")}>
+          <PopoverTrigger
+            aria-label={copy.account}
+            className="mt-auto flex shrink-0 items-center gap-2 rounded-md text-left text-xs transition-colors duration-150 hover:bg-surface aria-expanded:bg-surface xl:p-1"
+          >
+            <AccountAvatar name={name} />
+            <span className="min-w-0 truncate max-xl:hidden">{name}</span>
+          </PopoverTrigger>
+          <PopoverContent
+            side="right"
+            align="end"
+            sideOffset={14}
+            onOpenAutoFocus={focusPanel}
+            className="max-h-[calc(100dvh-2rem)] w-[300px] overflow-y-auto p-1.5"
+          >
+            <AccountPanel onNavigate={close} />
+          </PopoverContent>
+        </Popover>
       </div>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="relative z-30 flex h-11 shrink-0 items-center gap-2 border-b border-border bg-background pl-1.5 pr-2 md:gap-4 md:pl-3.5 md:pr-3">
+        <header className="relative z-30 flex h-11 shrink-0 items-center gap-2 border-b border-border bg-background pl-1.5 pr-2 md:gap-3 md:pl-3 md:pr-3">
           <Button
             variant="ghost"
             size="icon"
-            className="md:hidden"
-            aria-label={collab.channels}
-            aria-expanded={mobileOpen}
-            onClick={() => setMobileOpen(true)}
+            className="relative md:hidden"
+            aria-label={
+              waiting > 0 ? `${copy.menu}: ${copy.waiting(waiting)}` : copy.menu
+            }
+            aria-expanded={menu === "phone"}
+            onClick={() => setMenu("phone")}
           >
             <Menu aria-hidden className="size-4" />
+            {waiting > 0 && (
+              <span className="absolute -right-0.5 -top-0.5">
+                <WaitingCount count={waiting} />
+              </span>
+            )}
           </Button>
-          <nav
-            aria-label={copy.location}
-            className="flex min-w-0 items-center gap-1 text-xs"
+          {several && <PlaceSwitcher />}
+          <Button
+            variant="outline"
+            size="sm"
+            aria-label={copy.find}
+            aria-keyshortcuts="Meta+K Control+K"
+            aria-expanded={menu === "find"}
+            className="min-w-0 font-normal text-muted-foreground md:w-64 md:justify-start"
+            onClick={() => setMenu("find")}
           >
-            {nodeName && (
-              <>
-                <span
-                  className="hidden h-7 items-center gap-1.5 px-2 text-muted-foreground md:inline-flex"
-                  title={data?.node.id}
-                >
-                  <Server aria-hidden className="size-3.5" />
-                  <span className="font-mono">{nodeName}</span>
-                </span>
-                <ChevronRight
-                  aria-hidden
-                  className="hidden size-3.5 shrink-0 text-faint md:block"
-                />
-              </>
-            )}
-            <Popover
-              open={switcherOpen}
-              onOpenChange={(open) => {
-                focusSearch.current = open;
-                setSwitcherOpen(open);
-              }}
-            >
-              <PopoverTrigger
-                aria-label={`${copy.switchRequest}: ${thread?.title ?? copy.chooseRequest}`}
-                aria-keyshortcuts="Meta+K Control+K"
-                className="inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md border border-border px-2 text-foreground transition-colors duration-150 hover:bg-surface aria-expanded:bg-surface"
-              >
-                <span
-                  aria-hidden
-                  className={cn(
-                    "size-1.5 shrink-0 rounded-full",
-                    thread ? "bg-brand-mark" : "bg-faint",
-                  )}
-                />
-                <span
-                  className={cn(
-                    "truncate",
-                    thread ? "font-mono" : "text-muted-foreground",
-                  )}
-                >
-                  {thread?.title ?? copy.chooseRequest}
-                </span>
-                <ChevronDown
-                  aria-hidden
-                  className="size-3.5 shrink-0 text-faint"
-                />
-              </PopoverTrigger>
-              <PopoverContent
-                align="start"
-                className="w-[min(400px,calc(100vw-1.5rem))] p-1.5"
-                onOpenAutoFocus={(event) => {
-                  event.preventDefault();
-                  searchInput.current?.focus();
-                }}
-              >
-                <ThreadList
-                  {...listProps}
-                  showCreate
-                  className="max-h-[min(70vh,520px)]"
-                />
-              </PopoverContent>
-            </Popover>
-            <ChevronRight
-              aria-hidden
-              className="hidden size-3.5 shrink-0 text-faint md:block"
-            />
-            <span className="hidden whitespace-nowrap px-1.5 font-medium md:inline">
-              {sectionLabel[section]}
+            <Search aria-hidden />
+            <span className="min-w-0 flex-1 truncate text-left max-md:hidden">
+              {copy.find}
             </span>
-          </nav>
-          <div className="ml-auto flex shrink-0 items-center gap-1.5 md:gap-3">
-            {typeof pendingCatalog.data?.count === "number" && (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => navigate("settings", { settings: "registry" })}
-              >
-                <ShieldCheck aria-hidden />
-                {locale === "ja-JP"
-                  ? `承認依頼 ${pendingCatalog.data.count} 件`
-                  : `${pendingCatalog.data.count} approval requests`}
-              </Button>
-            )}
-            <span
-              className={cn(
-                "stream-status inline-flex items-center gap-1.5 whitespace-nowrap px-1 text-xs",
-                streamStatus,
-                streamStatus === "live" ? "text-brand" : "text-warning",
+            <Kbd className="max-md:hidden">⌘K</Kbd>
+          </Button>
+          <div className="ml-auto flex shrink-0 items-center gap-2 md:gap-3">
+            <span role="status" className="text-xs text-warning">
+              {offline && (
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <span
+                    aria-hidden
+                    className="size-1.5 rounded-full bg-warning"
+                  />
+                  {copy.reconnecting}
+                </span>
               )}
-            >
-              <span
-                aria-hidden
-                className={cn(
-                  "size-1.5 rounded-full",
-                  streamStatus === "live"
-                    ? "animate-pulse bg-brand-mark motion-reduce:animate-none"
-                    : "bg-warning",
-                )}
-              />
-              <span className="max-md:sr-only">{collab[streamStatus]}</span>
             </span>
-            <span
-              aria-hidden
-              className="hidden h-[18px] w-px bg-border md:block"
-            />
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-7"
-              aria-label={theme === "dark" ? copy.toLight : copy.toDark}
-              onClick={() =>
-                account.setPreference(theme === "dark" ? "light" : "dark")
-              }
-            >
-              {theme === "dark" ? (
-                <Sun aria-hidden className="size-[15px]" />
-              ) : (
-                <Moon aria-hidden className="size-[15px]" />
-              )}
-            </Button>
-            <DecisionQueue
-              decisions={decisions}
-              humanMore={humanMore}
-              inbox={inbox}
-              open={queueOpen}
-              onOpenChange={setQueueOpen}
-              select={(decision) => {
-                closeMenus();
-                selectDecision(decision);
-              }}
-            />
-            <NotificationBell className="md:hidden" />
+            {configurable && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    aria-label={copy.configurator}
+                    aria-keyshortcuts="C"
+                    aria-expanded={configurator !== undefined}
+                    className="aria-expanded:bg-raised"
+                    onClick={() =>
+                      void configure(
+                        configurator === undefined ? "latest" : undefined,
+                      )
+                    }
+                  >
+                    <MessageSquareCode aria-hidden className="text-brand" />
+                    <span className="max-lg:hidden">Configurator</span>
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {copy.configurator}
+                  <Kbd>C</Kbd>
+                </TooltipContent>
+              </Tooltip>
+            )}
           </div>
         </header>
-        <main
-          id="main"
-          tabIndex={-1}
-          className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden outline-none"
-        >
-          {children}
-        </main>
+        <div className="flex min-h-0 min-w-0 flex-1">
+          <TitleContext value={setTitle}>
+            <main
+              id="main"
+              tabIndex={-1}
+              // Screens lay themselves out by the room they have here, which a
+              // panel beside them takes away.
+              className="@container/main relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto outline-none"
+            >
+              {children}
+            </main>
+          </TitleContext>
+          {configurator !== undefined && (
+            <Suspense>
+              <ConfiguratorPanel
+                key={tenant.id}
+                input={prompt}
+                wanted={configurator}
+                open={(session) => void configure(session)}
+                close={() => void configure(undefined)}
+              />
+            </Suspense>
+          )}
+        </div>
       </div>
-      <Sheet
-        open={mobileOpen}
-        onOpenChange={(open) => {
-          if (!open) focusSearch.current = false;
-          setMobileOpen(open);
-        }}
-      >
+      <Finder {...flyout("find")} />
+      <Sheet {...flyout("phone")}>
         <SheetContent
           side="left"
-          closeLabel={copy.closeHistory}
+          closeLabel={copy.closeMenu}
           aria-describedby={undefined}
           className="w-[min(340px,88vw)] gap-3 overflow-y-auto bg-rail p-3 [&>*]:shrink-0"
-          onOpenAutoFocus={(event) => {
-            if (!focusSearch.current) return;
-            event.preventDefault();
-            searchInput.current?.focus();
-          }}
         >
           <SheetHeader className="flex-row items-center gap-2.5">
             <img
@@ -717,30 +413,59 @@ export function AppShell({
             />
             <SheetTitle>{copy.menu}</SheetTitle>
           </SheetHeader>
-          <Button className="justify-start" onClick={create}>
-            <Plus />
-            {copy.newRequest}
-          </Button>
+          {workspace && (
+            <Button asChild className="justify-start">
+              <Link
+                to="/w/$ws/tasks"
+                params={{ ws: workspace.id }}
+                search={{ new: true }}
+                onClick={close}
+              >
+                <Plus aria-hidden />
+                {copy.newTask}
+              </Link>
+            </Button>
+          )}
           <nav aria-label={copy.primaryNavigation} className="grid gap-px">
-            {destinations.map((item) => destinationButton(item, true))}
+            {groups.map((group, at) => (
+              <Fragment key={at}>
+                {group.name !== null && (
+                  <p className="truncate px-2 pb-1 pt-3 text-[11px] text-faint">
+                    {group.name}
+                  </p>
+                )}
+                {group.screens.map((entry) => {
+                  const { name, icon: Icon, ...link } = entry;
+                  return (
+                    <Link
+                      key={name}
+                      {...link}
+                      aria-label={labelOf(entry)}
+                      onClick={close}
+                      className={menuItem}
+                    >
+                      <Icon aria-hidden />
+                      <span className="flex-1">{copy[name]}</span>
+                      {name === "inbox" && waiting > 0 && (
+                        <WaitingCount count={waiting} />
+                      )}
+                    </Link>
+                  );
+                })}
+              </Fragment>
+            ))}
           </nav>
-          <div className="border-t border-border pt-2">
-            <ThreadList {...listProps} showCreate={false} />
-          </div>
-          <div className="grid gap-1 border-t border-border pt-2">
-            <p className="px-2 text-[11px] text-faint">{collab.settings}</p>
-            <SettingsLinks
-              deploymentAdministrator={deploymentAdministrator}
-              current={section === "settings" ? settings : undefined}
-              select={(value) => navigate("settings", { settings: value })}
-              prepare={prepare}
-            />
-          </div>
+          {several && (
+            <div className="grid gap-1 border-t border-border pt-2">
+              <p className="px-2 text-[11px] text-faint">{copy.place}</p>
+              <PlaceList onNavigate={close} />
+            </div>
+          )}
           <div className="border-t border-border pt-1">
-            <AccountPanel account={menuAccount} />
+            <AccountPanel onNavigate={close} />
           </div>
         </SheetContent>
       </Sheet>
     </div>
   );
-}
+};

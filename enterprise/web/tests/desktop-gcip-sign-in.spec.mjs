@@ -6,27 +6,32 @@ import { createServer } from "node:http";
 import { expect, test } from "@playwright/test";
 import { mockGcip } from "./fixtures/gcip";
 
-test("GCIP browser sign-in returns through the existing desktop consent and loopback callback", async ({
+test("GCIP browser sign-in returns to the desktop consent page and its loopback callback", async ({
   page,
 }) => {
   let callback;
   const server = createServer((request, response) => {
-    callback = request.url;
+    callback ??= request.url;
     response.end("Desktop callback received");
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const redirect = `http://127.0.0.1:${server.address().port}/callback`;
-    const consent = "/auth/desktop/consent?handoff=fixture";
+    const answer = `http://127.0.0.1:${server.address().port}/callback?code=one-use-code&state=desktop-state`;
+    const consent = "/auth/desktop/authorize?request=fixture";
     await mockGcip(page, consent);
-    await page.route("**/auth/desktop/consent?**", (route) =>
-      route.fulfill({
-        contentType: "text/html",
-        body: `<h1>Continue to Aidash Desktop</h1><a href="${redirect}?state=desktop-state&code=one-use-pkce-code">Continue to Aidash Desktop</a>`,
-      }),
+    // The server's own page: the person agrees there, not in the dashboard.
+    await page.route("**/auth/desktop/authorize**", (route) =>
+      route.request().method() === "POST"
+        ? route.fulfill({ status: 303, headers: { location: answer } })
+        : route.fulfill({
+            contentType: "text/html",
+            body: `<h1>Sign in to Aidash Desktop</h1><form action="/auth/desktop/authorize" method="post"><input type="hidden" name="request" value="fixture"><button type="submit">Continue to Aidash Desktop</button></form>`,
+          }),
     );
     await page.goto(`/sign-in?return_to=${encodeURIComponent(consent)}`);
-    await page.getByLabel("Email", { exact: true }).fill("person@acme.test");
+    await page
+      .getByLabel("Email address", { exact: true })
+      .fill("person@acme.test");
     const login = page.waitForRequest(
       (request) =>
         new URL(request.url()).pathname === "/auth/login" &&
@@ -39,16 +44,14 @@ test("GCIP browser sign-in returns through the existing desktop consent and loop
     await page
       .getByRole("button", { name: "Continue with Google", exact: true })
       .click();
-    await expect(page).toHaveURL(/\/auth\/desktop\/consent\?handoff=fixture$/);
-    await page
-      .getByRole("link", { name: "Continue to Aidash Desktop" })
-      .click();
     await expect(page).toHaveURL(
-      `${redirect}?state=desktop-state&code=one-use-pkce-code`,
+      /\/auth\/desktop\/authorize\?request=fixture$/,
     );
-    expect(callback).toBe(
-      "/callback?state=desktop-state&code=one-use-pkce-code",
-    );
+    await page
+      .getByRole("button", { name: "Continue to Aidash Desktop" })
+      .click();
+    await expect(page).toHaveURL(answer);
+    expect(callback).toBe("/callback?code=one-use-code&state=desktop-state");
   } finally {
     await new Promise((resolve) => {
       server.close(resolve);

@@ -7,25 +7,25 @@
 // it lives in sessionStorage with a lifetime of one login transaction (10 min).
 const KEY = "aidash.gcip.enroll";
 const LIFETIME_MS = 10 * 60 * 1000;
-export function markEnrollIntent() {
+export const markEnrollIntent = () => {
   try {
     sessionStorage.setItem(KEY, String(Date.now()));
   } catch {
     // Without storage the user simply signs in; they can retry from settings.
   }
-}
-export function hasEnrollIntent() {
+};
+export const hasEnrollIntent = () => {
   try {
     const marked = Number(sessionStorage.getItem(KEY));
     return marked > 0 && Date.now() - marked < LIFETIME_MS;
   } catch {
     return false;
   }
-}
-export function clearEnrollIntent() {
+};
+export const clearEnrollIntent = () => {
   try {
     sessionStorage.removeItem(KEY);
   } catch {
     // Storage unavailable; nothing to clear.
   }
-}
+};

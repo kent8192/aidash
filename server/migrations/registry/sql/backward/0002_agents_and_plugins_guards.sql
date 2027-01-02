@@ -1,0 +1,2 @@
+DROP TRIGGER tenant_plugins_packages_are_immutable ON public.tenant_plugins;
+DROP TRIGGER tenant_agents_versions_are_immutable ON public.tenant_agents;

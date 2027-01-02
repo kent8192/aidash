@@ -1,6 +1,10 @@
 //! OIDC discovery and signed token verification are external adapters.
 use crate::{Error, Result};
-use aidash_application::upstream::Service;
+use aidash_application::{
+	OutsideTx,
+	sign_in::{Pending, Started, Verified, Verifier},
+	upstream::Service,
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use openidconnect::{
@@ -8,6 +12,7 @@ use openidconnect::{
 	RedirectUrl, TokenResponse,
 	core::{CoreClient, CoreProviderMetadata},
 };
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::HashMap, sync::OnceLock, time::Instant};
@@ -28,11 +33,7 @@ pub struct Settings {
 	pub client_id: String,
 	pub client_secret: String,
 }
-impl Settings {
-	fn is_google(&self) -> bool {
-		self.issuer == "https://accounts.google.com"
-	}
-}
+
 pub struct PendingLogin<'a> {
 	pub callback_uri: &'a str,
 	pub pkce_verifier: &'a str,
@@ -47,8 +48,8 @@ struct GoogleTokenResponse {
 struct GoogleClaims {
 	sub: String,
 	nonce: String,
-	#[serde(rename = "iat")]
-	_issued_at: i64,
+	iat: i64,
+	auth_time: Option<i64>,
 	sid: Option<String>,
 	#[serde(default)]
 	email_verified: bool,
@@ -131,24 +132,7 @@ pub async fn logout_decoding_key(
 			"OIDC key set unavailable",
 		));
 	}
-	let mut response = response;
-	let mut body = Vec::new();
-	while let Some(chunk) = response.chunk().await.map_err(|_| {
-		Error::upstream(
-			Service::Oidc,
-			"reach OpenID Connect provider",
-			"OIDC key set unavailable",
-		)
-	})? {
-		if body.len() + chunk.len() > 1_048_576 {
-			return Err(Error::upstream(
-				Service::Oidc,
-				"reach OpenID Connect provider",
-				"OIDC key set unavailable",
-			));
-		}
-		body.extend_from_slice(&chunk);
-	}
+	let body = crate::jwks::bounded_body(response).await?;
 	let keys: JwkSet = serde_json::from_slice(&body).map_err(|_| {
 		Error::upstream(
 			Service::Oidc,
@@ -162,20 +146,8 @@ pub async fn logout_decoding_key(
 }
 
 fn decoding_key(keys: &JwkSet, kid: &str) -> Result<DecodingKey> {
-	let key = keys
-		.find(kid)
-		.ok_or(Error::Invalid("unknown logout signing key".into()))?;
-	if key
-		.common
-		.key_algorithm
-		.as_ref()
-		.is_some_and(|algorithm| algorithm.to_string() != "RS256")
-	{
-		return Err(Error::Invalid(
-			"logout signing key algorithm mismatch".into(),
-		));
-	}
-	DecodingKey::from_jwk(key).map_err(|_| Error::Invalid("invalid logout signing key".into()))
+	crate::jwks::key_from_set(keys, kid)
+		.map_err(|_| Error::Invalid("invalid logout signing key".into()))
 }
 
 pub async fn exchange_identity(
@@ -184,6 +156,9 @@ pub async fn exchange_identity(
 	transaction: &PendingLogin<'_>,
 	code: String,
 ) -> Result<(aidash_domain::identity::dashboard::SignIn, Option<String>)> {
+	if metadata.issuer().as_str() != config.issuer {
+		return Err(Error::Unauthorized);
+	}
 	if config.is_google() {
 		return exchange_google_identity(config, &metadata, transaction, &code).await;
 	}
@@ -243,7 +218,7 @@ pub async fn exchange_identity(
 		aidash_domain::identity::dashboard::SignIn {
 			issuer: config.issuer.clone(),
 			subject,
-			auth_time: chrono::Utc::now(),
+			auth_time: claims.auth_time().unwrap_or_else(|| claims.issue_time()),
 			verified_email,
 			display_name,
 		},
@@ -289,10 +264,7 @@ async fn exchange_google_identity(
 		serde_json::from_slice(&response).map_err(|_| Error::Unauthorized)?;
 	let header = decode_header(&tokens.id_token).map_err(|_| Error::Unauthorized)?;
 	let keys: JwkSet = serde_json::from_value(serde_json::to_value(metadata.jwks())?)?;
-	let key = keys
-		.find(header.kid.as_deref().ok_or(Error::Unauthorized)?)
-		.ok_or(Error::Unauthorized)?;
-	let key = DecodingKey::from_jwk(key).map_err(|_| Error::Unauthorized)?;
+	let key = crate::jwks::key_from_set(&keys, header.kid.as_deref().ok_or(Error::Unauthorized)?)?;
 	let mut validation = Validation::new(Algorithm::RS256);
 	validation.set_issuer(&["https://accounts.google.com", "accounts.google.com"]);
 	validation.set_audience(&[&config.client_id]);
@@ -308,7 +280,8 @@ async fn exchange_google_identity(
 		aidash_domain::identity::dashboard::SignIn {
 			issuer: config.issuer.clone(),
 			subject: claims.sub,
-			auth_time: chrono::Utc::now(),
+			auth_time: chrono::DateTime::from_timestamp(claims.auth_time.unwrap_or(claims.iat), 0)
+				.ok_or(Error::Unauthorized)?,
 			verified_email: claims
 				.email
 				.filter(|email| claims.email_verified && !email.is_empty() && email.len() <= 320),
@@ -353,3 +326,73 @@ pub async fn verified_logout(
 		.claims;
 	Ok(claims)
 }
+
+impl Settings {
+	fn is_google(&self) -> bool {
+		self.issuer == "https://accounts.google.com"
+	}
+
+	/// The browser secret stays in the login cookie. Only the state, nonce
+	/// and S256 challenge travel to the issuer.
+	pub async fn authorization_url(
+		&self,
+		callback: &url::Url,
+		started: &Started,
+	) -> Result<url::Url> {
+		let metadata = provider_metadata(&self.issuer).await?;
+		let mut url = metadata.authorization_endpoint().url().clone();
+		url.query_pairs_mut()
+			.append_pair("client_id", &self.client_id)
+			.append_pair("response_type", "code")
+			.append_pair("scope", "openid email profile")
+			// sign_in::Service requires authentication during this login.
+			.append_pair("max_age", "0")
+			.append_pair("redirect_uri", callback.as_str())
+			.append_pair("state", started.state.expose_secret())
+			.append_pair("nonce", started.nonce.expose_secret())
+			.append_pair("code_challenge", &started.pkce_challenge)
+			.append_pair("code_challenge_method", "S256");
+		Ok(url)
+	}
+}
+
+#[async_trait::async_trait]
+impl Verifier for Settings {
+	/// sign_in::Service consumes the origin- and browser-bound exchange
+	/// before this call. The provider cannot supply its own redirect or nonce.
+	async fn verify(
+		&self,
+		outside: &mut OutsideTx,
+		pending: &Pending,
+		proof: &SecretString,
+	) -> Result<Verified> {
+		if pending.issuer != self.issuer || proof.expose_secret().is_empty() {
+			return Err(Error::Unauthorized);
+		}
+		outside
+			.exclusive(async || {
+				let metadata = provider_metadata(&self.issuer).await?;
+				let login = PendingLogin {
+					callback_uri: pending.callback_uri.as_str(),
+					pkce_verifier: pending.pkce_verifier.expose_secret(),
+					nonce: pending.nonce.expose_secret(),
+				};
+				let (sign_in, provider_session) =
+					exchange_identity(self, metadata, &login, proof.expose_secret().to_owned())
+						.await?;
+				Ok(Verified {
+					sign_in,
+					provider_session,
+				})
+			})
+			.await
+	}
+
+	fn reports_status(&self, _: &str) -> bool {
+		// Generic OIDC does not imply an out-of-band account status feed.
+		false
+	}
+}
+
+#[cfg(test)]
+mod tests;

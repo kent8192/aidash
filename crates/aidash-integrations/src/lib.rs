@@ -1,11 +1,9 @@
 //! External service adapters implementing application ports.
 pub mod accept;
+#[cfg(test)]
+mod acp_contract;
 #[cfg(feature = "cloud-adapters")]
 mod broker;
-#[cfg(feature = "cloud-adapters")]
-pub mod decision;
-#[cfg(feature = "cloud-adapters")]
-pub mod federation;
 #[cfg(feature = "cloud-adapters")]
 pub mod inference;
 #[cfg(feature = "cloud-adapters")]
@@ -18,12 +16,8 @@ pub mod kubernetes;
 #[cfg(feature = "cloud-adapters")]
 pub mod openrouter;
 #[cfg(feature = "cloud-adapters")]
-pub mod recovery;
-#[cfg(feature = "cloud-adapters")]
 pub mod response;
 
-#[cfg(feature = "cloud-adapters")]
-pub mod semantic;
 /// Trace context sent to the Runner (#1428).
 pub mod telemetry;
 
@@ -32,6 +26,24 @@ pub use aidash_application::{Error, Result};
 /// What every request to a service outside the Deployment names itself:
 /// some services, GitHub's API among them, refuse requests without one.
 pub const USER_AGENT: &str = concat!("Aidash/", env!("CARGO_PKG_VERSION"));
+
+/// Provider clients share a pool only for the lifetime of their runtime.
+/// Redirects and transport retries cannot dispatch an unapproved second call.
+#[cfg(feature = "cloud-adapters")]
+pub fn clients() -> Result<keyless::Clients> {
+	use std::time::Duration;
+	let timeout = Duration::from_secs(20);
+	let connect = Duration::from_secs(3);
+	let direct = reqwest::Client::builder()
+		.timeout(timeout)
+		.connect_timeout(connect)
+		.redirect(reqwest::redirect::Policy::none())
+		.retry(reqwest::retry::never())
+		.user_agent(USER_AGENT)
+		.build()
+		.map_err(http_error)?;
+	keyless::Clients::new(direct, timeout, connect)
+}
 
 pub fn http_error(error: reqwest::Error) -> Error {
 	upstream_http(
@@ -82,6 +94,8 @@ pub mod web_request;
 
 #[cfg(feature = "cloud-adapters")]
 pub mod plugin_sessions;
+#[cfg(feature = "cloud-adapters")]
+pub mod plugin_trial;
 
 #[cfg(feature = "cloud-adapters")]
 pub mod skill_import;
@@ -93,16 +107,19 @@ pub mod script_packages;
 pub mod agent_plugin_import;
 
 #[cfg(feature = "cloud-adapters")]
+pub mod image_registry;
+#[cfg(feature = "cloud-adapters")]
+pub mod inspection;
+#[cfg(feature = "cloud-adapters")]
 pub mod runner;
+#[cfg(feature = "cloud-adapters")]
+pub mod scratch;
 
 #[cfg(feature = "cloud-adapters")]
 pub mod outbound;
 
 #[cfg(feature = "cloud-adapters")]
 pub mod sandbox;
-
-#[cfg(feature = "cloud-adapters")]
-pub mod activation;
 
 #[cfg(feature = "authentication")]
 pub mod authentication;

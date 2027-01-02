@@ -82,7 +82,7 @@ the first change too. Pinning a host was not needed.
 ## Real Runs through `aidash`
 
 One Run per Agent on a stack built from this change, with no cache settings in the
-definitions and no `[cache_salt]` in the node settings. Registration wrote the
+definitions and no `[cache_salt]` in the server settings. Registration wrote the
 settings below, and every Native Run was salted with the derived key. Each Run did the
 same small task with core tools. Spend was 0.17 credits. The per-step tables are in
 [live-runs.md](live-runs.md).

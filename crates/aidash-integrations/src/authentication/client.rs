@@ -6,8 +6,6 @@ use super::proto::{
 	source_lifecycle_client::SourceLifecycleClient,
 };
 use crate::{Error, Result};
-use aidash_application::ports::accounts::Authority;
-use async_trait::async_trait;
 use reinhardt::grpc::{
 	GrpcClientTlsConfig,
 	tonic::{self, transport::Channel},
@@ -393,9 +391,8 @@ fn require_validity(identity: Uuid, response: &ValidityResponse, interactive: bo
 	Ok(())
 }
 
-#[async_trait]
-impl Authority for Client {
-	async fn validate_interactive(
+impl Client {
+	pub async fn validate_interactive(
 		&self,
 		source_identity: Uuid,
 		product_session: Uuid,
@@ -404,7 +401,7 @@ impl Authority for Client {
 			.await
 			.map(|_| ())
 	}
-	async fn validate_interactive_within_t(
+	pub async fn validate_interactive_within_t(
 		&self,
 		source_identity: Uuid,
 		product_session: Uuid,
@@ -430,10 +427,10 @@ impl Authority for Client {
 		*last = Some(checked);
 		Ok(())
 	}
-	async fn validate_origin(&self, source_identity: Uuid) -> Result<()> {
+	pub async fn validate_origin(&self, source_identity: Uuid) -> Result<()> {
 		self.origin_binding(source_identity).await.map(|_| ())
 	}
-	async fn origin_binding(
+	pub async fn origin_binding(
 		&self,
 		source_identity: Uuid,
 	) -> Result<aidash_domain::accounts::DurableOrigin> {
@@ -477,7 +474,7 @@ impl Authority for Client {
 			source_disable_epoch: Some(response.source_disable_epoch),
 		})
 	}
-	async fn validate_bound_origin(
+	pub async fn validate_bound_origin(
 		&self,
 		origin: &aidash_domain::accounts::DurableOrigin,
 	) -> Result<()> {
@@ -496,7 +493,7 @@ impl Authority for Client {
 		}
 		result
 	}
-	async fn validate_bound_origin_within_t(
+	pub async fn validate_bound_origin_within_t(
 		&self,
 		origin: &aidash_domain::accounts::DurableOrigin,
 	) -> Result<()> {
@@ -522,7 +519,7 @@ impl Authority for Client {
 			}
 		}
 	}
-	async fn resume_suspended_origin(
+	pub async fn resume_suspended_origin(
 		&self,
 		origin: &aidash_domain::accounts::DurableOrigin,
 		epoch: u64,

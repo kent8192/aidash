@@ -1,7 +1,7 @@
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 
-export async function bundleForTest(entry, input) {
+export const bundleForTest = async (entry, input) => {
   const result = await build({
     ...input,
     bundle: true,
@@ -16,4 +16,4 @@ export async function bundleForTest(entry, input) {
     module.exports,
   );
   return module.exports;
-}
+};

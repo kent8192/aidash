@@ -8,7 +8,7 @@ Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-deliv
 
 Decided on 2026-12-20 for [#2074](https://github.com/kent8192/aidash/issues/2074).
 This amends [ADR 0161](0161-a-goal-judged-by-a-separate-model-replaces-the-completion-gate.md)
-and [ADR 0211](0211-evidence-for-a-work-queue-item.md). It targets the root
+and [ADR 0211](deprecated/0211-evidence-for-a-work-queue-item.md). It targets the root
 causes of #2065, #1563, #1504, #1507, #1509, #1593, and #1312 while preserving
 the retry and Hold guarantees of #1706 and #1715.
 
@@ -42,7 +42,7 @@ and budget resets across several crates.
   (`crates/aidash-harness/src/agent.rs:3273`), letting stalled work loop past
   the intended cap (#1507).
 - Handoff retries lack a work-lineage budget matching
-  [ADR 0213](0213-the-conductor-plans-how-work-moves-between-topologies.md)
+  [ADR 0213](deprecated/0213-the-conductor-plans-how-work-moves-between-topologies.md)
   (`docs/adr/0213-the-conductor-plans-how-work-moves-between-topologies.md:182`),
   and hitting a retry limit does not reliably commit refusal and a human wait
   together (#1509).
@@ -66,7 +66,7 @@ no concrete `HumanRequest` or `RunIntervention`. It returns logical decisions
 to the owning aggregate, which is the Run FSM, the Subnode Journal, or the Card
 Writer. For a Work Queue Item, `Settled(Met)` authorizes entry to Fold
 (`AwaitingFold`). Item completion still commits only after Fold succeeds under
-[ADR 0209](0209-each-work-queue-item-runs-its-own-internal-topology.md).
+[ADR 0209](deprecated/0209-each-work-queue-item-runs-its-own-internal-topology.md).
 
 For Work Queues, each durable concern has one owner, aligned with ADR 0233
 (PR #2078).
@@ -144,7 +144,7 @@ filtering solely to `failed` and `finished` rows
 The six-state evidence decision matrix governs how observations map to logical
 decisions, aligned with
 [ADR 0161](0161-a-goal-judged-by-a-separate-model-replaces-the-completion-gate.md)
-and [ADR 0211](0211-evidence-for-a-work-queue-item.md).
+and [ADR 0211](deprecated/0211-evidence-for-a-work-queue-item.md).
 
 | Evidence observation                                                                                                                                                               | Logical decision                                                                                 |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
@@ -228,7 +228,7 @@ Delete the reset on arbitrary tool calls and provider activity at
 
 ### 5. Work-lineage `HandoffRetryBudget`
 
-Per [ADR 0213](0213-the-conductor-plans-how-work-moves-between-topologies.md)
+Per [ADR 0213](deprecated/0213-the-conductor-plans-how-work-moves-between-topologies.md)
 (`docs/adr/0213-the-conductor-plans-how-work-moves-between-topologies.md:182`),
 retry counts follow the work, inherit on split, and adopt the smallest
 remaining allowance on merge. Track remaining handoff retries over a
@@ -286,7 +286,7 @@ back, and transition reliably into human wait across
   `QueueItemRecord.spec` and the pinned `exec.document`. Treat legacy
   Standalone `consecutive_not_yet = n` as the initial lower bound for `total`
   during migration. Keep
-  [ADR 0218](0218-subnode-journal-owns-stop-and-settle-effects.md)'s 1-minute,
+  [ADR 0218](deprecated/0218-subnode-journal-owns-stop-and-settle-effects.md)'s 1-minute,
   2-minute, and 4-minute Judge failure retries and fourth-failure Hold (#1706,
   #1715) separate from JSON parse retries, provider outage backoff, database
   settlement retries, and `not_yet` rounds.

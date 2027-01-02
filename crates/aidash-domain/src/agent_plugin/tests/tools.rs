@@ -619,6 +619,14 @@ fn a_tool_is_read_only_only_against_the_schema_it_was_declared_for() {
 
 	let pinned = run(std::slice::from_ref(&plugin), &settings, &listed);
 
+	let server = &pinned.servers[0];
+	let mut listed = tool("matching");
+	let contract =
+		|listed: &ListedTool| crate::tool::ToolContract::agent_plugin(server, listed).unwrap();
+	assert!(contract(&listed).replay_safe());
+	listed.input_schema["properties"]["q"]["type"] = json!("integer");
+	assert!(!contract(&listed).replay_safe());
+
 	let flags: Vec<_> = pinned.servers[0]
 		.tools
 		.iter()

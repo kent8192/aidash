@@ -1,0 +1,15 @@
+DROP POLICY tenant_isolation ON public.tenant_connections;
+ALTER TABLE public.tenant_connections NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.tenant_connections DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.external_agent_profiles;
+ALTER TABLE public.external_agent_profiles NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.external_agent_profiles DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.plan_connections;
+ALTER TABLE public.plan_connections NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.plan_connections DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.credential_store_versions;
+ALTER TABLE public.credential_store_versions NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.credential_store_versions DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.credential_store_resources;
+ALTER TABLE public.credential_store_resources NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.credential_store_resources DISABLE ROW LEVEL SECURITY;

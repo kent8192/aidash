@@ -4,7 +4,7 @@ status: accepted
 
 # 0235. Ship Execution Pod helpers as a static Rust binary
 
-[ADR 0149](0149-stream-the-execution-pod-helper-per-exec.md) streamed Python code on each exec so a Runner update could leave running Pods alone. A missing module could then break an operation after placement (#1480). We supersede that decision in #2018. Helper changes now require a base rollout.
+[ADR 0149](deprecated/0149-stream-the-execution-pod-helper-per-exec.md) streamed Python code on each exec so a Runner update could leave running Pods alone. A missing module could then break an operation after placement (#1480). We supersede that decision in #2018. Helper changes now require a base rollout.
 
 Build the digest-pinned Execution Pod base with `runner/control.Dockerfile --target pod-base`. Give `pod-base` and `control` independent final stages so a control-only change leaves the base digest alone. Ship one static musl Rust binary, `aidash-pod-helper`, for each of amd64 and arm64.
 

@@ -1,5 +1,7 @@
 # Aidash Data in the App API
 
+Amended by [the 2026-12-30 amendment to ADR 0143](0143-the-only-brakes-on-agents-are-authority-consent-budgets-and-peoples-approvals.md#amendment-2026-12-30). Budget standing in the `spend` kind and Budget limits in the `settings` kind are retired.
+
 Decided on 2026-12-16 and revised on 2026-12-19 in the grilling on systems a Tenant builds for itself (umbrella Issue #1654; #1866 decisions 1 to 19). The App API (#1655, ADR 0247) lets code read and write Records inside a Tenant's own Collections. Apps and scripts also need what Aidash itself keeps—Tasks and Cards waiting on a person, Runs and their outputs, Drive files and versions, members and approved Agents, Duties and their firings, a viewer's pending decisions, spend and Budgets, and allowlisted settings. Without a read-only entrance under the acting person's authority, every app would either copy Aidash data into Records or fail to render it.
 
 ## Decisions

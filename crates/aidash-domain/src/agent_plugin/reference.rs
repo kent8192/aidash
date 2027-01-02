@@ -1,23 +1,16 @@
 //! What an Agent definition records about the plugin copies it takes in, and the Skills a Run pins
 //! from them.
-use super::{Finding, LoadedPlugin, McpServer, PluginName, PluginSkill, ServerName};
+use super::source::{SKILL_ORIGIN_SEGMENT, invalid};
+use super::{Finding, LoadedPlugin, McpServer, PluginName, PluginSkill, PluginSource, ServerName};
 pub(super) use crate::registry::rules::valid_digest;
 use crate::{
-	Error, Result,
+	Result,
 	capabilities::{SkillAttachment, skills},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-
-const SOURCE_PREFIX: &str = "https://github.com/";
-const SKILL_ORIGIN_LIMIT: usize = 2048;
-const SKILL_ORIGIN_SEGMENT: &str = "/skills/";
-const MAX_SKILL_DIRECTORY: usize = 64;
-/// The longest source for which every Skill origin still fits a direct Skill's origin limit.
-pub const MAX_SOURCE_BYTES: usize =
-	SKILL_ORIGIN_LIMIT - SKILL_ORIGIN_SEGMENT.len() - MAX_SKILL_DIRECTORY;
 
 /// What an Agent definition records about one Agent Plugin it takes in (ADR 0072).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -26,8 +19,7 @@ pub struct AgentPluginRef {
 	/// The [`LoadedPlugin::digest`] of the copy.
 	pub digest: String,
 	pub name: PluginName,
-	/// The commit-pinned GitHub URL or immutable Marketplace plugin/version URI.
-	pub source: String,
+	pub source: PluginSource,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub version: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,11 +34,11 @@ pub struct AgentPluginRef {
 
 impl AgentPluginRef {
 	/// The one way to build a reference: from a validated plugin and its source.
-	pub fn of(plugin: &LoadedPlugin, source: &str) -> Self {
+	pub fn of(plugin: &LoadedPlugin, source: &PluginSource) -> Self {
 		Self {
 			digest: plugin.digest.clone(),
 			name: plugin.manifest.name.clone(),
-			source: source.to_owned(),
+			source: source.clone(),
 			version: plugin.manifest.version.clone(),
 			license: plugin.manifest.license.clone(),
 			skills: plugin
@@ -65,43 +57,13 @@ impl AgentPluginRef {
 				"the digest is not sha256: and 64 lowercase hex digits",
 			));
 		}
-		if (!self.source.starts_with(SOURCE_PREFIX)
-			&& MarketplaceSource::parse(&self.source).is_none())
-			|| self.source.len() > MAX_SOURCE_BYTES
+		if let PluginSource::Authored { digest } = &self.source
+			&& *digest != self.digest
 		{
-			return Err(invalid(&format!(
-				"the source must be a GitHub URL or marketplace://UUID/semver of at most {MAX_SOURCE_BYTES} bytes"
-			)));
+			return Err(invalid("an authored source names the package itself"));
 		}
-		Ok(())
+		self.source.validate()
 	}
-}
-
-/// Immutable catalog identity; transport always comes from Deployment settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MarketplaceSource {
-	pub plugin_id: uuid::Uuid,
-	pub version: String,
-}
-impl MarketplaceSource {
-	pub fn parse(source: &str) -> Option<Self> {
-		let (plugin, version) = source.strip_prefix("marketplace://")?.split_once('/')?;
-		let plugin_id = uuid::Uuid::parse_str(plugin).ok()?;
-		if plugin_id.to_string() != plugin
-			|| version.len() > 128
-			|| semver::Version::parse(version).is_err()
-		{
-			return None;
-		}
-		Some(Self {
-			plugin_id,
-			version: version.to_owned(),
-		})
-	}
-}
-
-fn invalid(reason: &str) -> Error {
-	Error::Invalid(format!("AGENT_PLUGIN_INVALID: {reason}"))
 }
 
 /// The Skills of one Agent Plugin copy, pinned into a Run's Binding snapshot.
@@ -115,7 +77,7 @@ pub struct PinnedAgentPlugin {
 impl PluginSkill {
 	/// The direct Skill this plugin Skill becomes. `skill_id` is derived from the plugin digest
 	/// and the directory, so every Run of the same copy sees the same id.
-	pub fn attachment(&self, plugin_digest: &str, source: &str) -> SkillAttachment {
+	pub fn attachment(&self, plugin_digest: &str, source: &PluginSource) -> SkillAttachment {
 		let mut attachment = SkillAttachment {
 			skill_id: skill_id(plugin_digest, &self.directory),
 			origin: format!("{source}{SKILL_ORIGIN_SEGMENT}{}", self.directory),

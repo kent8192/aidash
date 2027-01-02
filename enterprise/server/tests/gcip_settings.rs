@@ -2,135 +2,46 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-//! The managed GCIP settings that Cloud Environments write reach the
-//! Enterprise sign-in, which refuses invalid ones before connecting to anything.
-use std::{
-	path::Path,
-	process::{Command, Output},
-};
+use std::process::Command;
 
-use aidash_test_infra::{process_authority, workload_pki};
-
-fn serve(settings: &Path, managed: &Path) -> Output {
-	let certificates = workload_pki::provision();
-	let database_url = workload_pki::database_url(
-		"postgres://127.0.0.1:1/unreachable".parse().unwrap(),
-		certificates.path(),
-		"aidash_server",
-	);
-	Command::new(env!("CARGO_BIN_EXE_aidash"))
-		.arg("serve")
-		.env_clear()
-		.env("REINHARDT_ENV", "local")
-		.env("REINHARDT_SETTINGS_DIR", settings)
-		.env("AIDASH_GCIP_SETTINGS", managed)
-		.env(
-			"AIDASH_PROVIDER_FINGERPRINT_KEY",
-			"gcip-fixture-fingerprint-key-of-32-bytes",
-		)
-		.env("AIDASH_PROVIDER_STORE_MASTER_KEY", "1f".repeat(32))
-		.envs(process_authority::environment(&database_url, settings))
-		.env("DATABASE_URL", database_url)
-		.output()
-		.unwrap()
-}
-
-#[test]
-fn managed_gcip_settings_are_validated_at_startup() {
-	// Arrange: an unreachable database proves the refusal comes first.
-	let settings = tempfile::tempdir().unwrap();
-	let base = include_str!("../../../server/settings/base.example.toml")
-		.replace(
-			"[core]\n",
-			"[core]\nsecret_key = 'startup-fixture-secret-key-0123456789'\n",
-		)
-		.replace("[deployment]\n", "[deployment]\nregion = 'us'\n")
-		.replace("offering = \"self-hosted\"", "offering = \"cloud\"");
-	std::fs::write(settings.path().join("base.toml"), base).unwrap();
-	let managed = settings.path().join("gcip.json");
+#[rstest::rstest]
+#[case::origin(
+	"http://dashboard.example.test",
+	None,
+	"invalid dashboard.gcip.public_origin"
+)]
+#[case::direct_oidc("https://dashboard.example.test", Some(("AIDASH_OIDC_CLIENT_ID", "client")), "GCIP cannot be combined")]
+#[case::common("https://dashboard.example.test", Some(("REINHARDT_ENV", "managed-common-auth")), "GCIP cannot be combined")]
+fn managed_gcip_settings_are_validated_at_startup(
+	#[case] origin: &str,
+	#[case] second: Option<(&str, &str)>,
+	#[case] refusal: &str,
+) {
+	let directory = tempfile::tempdir().unwrap();
+	let managed = directory.path().join("settings.json");
 	std::fs::write(
 		&managed,
 		serde_json::to_vec(&serde_json::json!({"dashboard": {"gcip": {
 			"project_id": "fixture-project",
 			"web_api_key": "public-fixture-key",
-			"public_origin": "http://dashboard.example.test",
-			"tenant_bindings": {"Pool-X": "acme"}
+			"public_origin": origin,
+			"shared_pool": "shared"
 		}}}))
 		.unwrap(),
 	)
 	.unwrap();
-	// Act
-	let output = serve(settings.path(), &managed);
-	// Assert
-	let stderr = String::from_utf8_lossy(&output.stderr);
-	assert!(!output.status.success());
-	assert!(
-		stderr.contains("invalid dashboard.gcip.public_origin"),
-		"{stderr}"
-	);
-}
-
-#[rstest::rstest]
-#[case::common(
-	true,
-	"dashboard.common_auth cannot be combined with the build's own sign-in"
-)]
-#[case::direct_oidc(
-	false,
-	"dashboard.oidc cannot be combined with the build's own sign-in"
-)]
-fn managed_direct_gcip_cannot_be_combined_with_another_sign_in(
-	#[case] common: bool,
-	#[case] refusal: &str,
-) {
-	// A real Enterprise child process installs its Build and reads managed
-	// scoped GCIP settings. Neither process-global test replacement nor a DB is needed.
-	let directory = tempfile::tempdir().unwrap();
-	let base = include_str!("../../../server/settings/base.example.toml")
-		.replace(
-			"[core]\n",
-			"[core]\nsecret_key = 'mixed-sign-in-fixture-secret-0123456789'\n",
-		)
-		.replace("[deployment]\n", "[deployment]\nregion = 'us'\n")
-		.replace("offering = \"self-hosted\"", "offering = \"cloud\"");
-	let mut source: toml::Value = toml::from_str(&base).unwrap();
-	let mut dashboard = serde_json::json!({"oidc": {
-		"issuer":"https://authentication.example.test", "client_id":"cloud",
-		"client_secret":"mixed-sign-in-fixture-client-secret", "public_origin":"https://cloud.example.test"
-	}});
-	if common {
-		// These deliberately absent files prove mixed configuration is rejected
-		// before attempting to load common-auth credentials or connect anywhere.
-		dashboard["common_auth"] = serde_json::json!({
-			"grpc_endpoint":"https://127.0.0.1:1", "server_domain":"authentication.example.test",
-			"ca_certificate_file":directory.path().join("missing-ca.pem"),
-			"client_certificate_file":directory.path().join("missing-client.pem"),
-			"client_private_key_file":directory.path().join("missing-key.pem"),
-			"source_issuers":{"https://securetoken.google.com/fixture-project/tenants/shared":""}
-		});
+	let mut command = Command::new(env!("CARGO_BIN_EXE_aidash"));
+	command
+		.arg("server")
+		.env_clear()
+		.env("AIDASH_GCIP_SETTINGS", managed)
+		.env("DATABASE_URL", "postgres://127.0.0.1:1/unreachable");
+	if let Some((key, value)) = second {
+		command.env(key, value);
 	}
-	source.as_table_mut().unwrap().insert(
-		"dashboard".into(),
-		toml::Value::try_from(dashboard).unwrap(),
-	);
-	std::fs::write(
-		directory.path().join("base.toml"),
-		toml::to_string(&source).unwrap(),
-	)
-	.unwrap();
-	let managed = directory.path().join("managed-gcip.json");
-	std::fs::write(
-		&managed,
-		serde_json::to_vec(&serde_json::json!({"dashboard":{"gcip":{
-			"project_id":"fixture-project", "web_api_key":"public-fixture-key",
-			"public_origin":"https://cloud.example.test", "shared_pool":"shared"
-		}}}))
-		.unwrap(),
-	)
-	.unwrap();
-	let output = serve(directory.path(), &managed);
+	let output = command.output().unwrap();
 	let stderr = String::from_utf8_lossy(&output.stderr);
 	assert!(!output.status.success());
 	assert!(stderr.contains(refusal), "{stderr}");
-	assert!(!stderr.contains("mixed-sign-in-fixture-client-secret"));
+	assert!(!stderr.contains("public-fixture-key"));
 }

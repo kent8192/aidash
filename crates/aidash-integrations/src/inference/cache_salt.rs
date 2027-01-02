@@ -1,14 +1,19 @@
-//! Tenant Cache Salt (ADR 0016): the keyed first line of `system` that keeps
-//! provider prompt caches from being shared across Tenants. The salt exists
+//! Workspace Cache Salt (ADR 0016): the keyed first line of `system` that keeps
+//! provider prompt caches from being shared across Workspaces. The salt exists
 //! only inside the outgoing request body; it is never logged or returned.
 use crate::{Error, Result};
 use aidash_domain::projection::{CacheScope, SESSION_ID_PREFIX, cache_salt_line};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::{collections::BTreeMap, fmt, fmt::Write as _, sync::Arc};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	fmt,
+	fmt::Write as _,
+	sync::Arc,
+};
 
-/// One Cache Salt Key as configured in node settings. `Debug` shows only the
+/// One Cache Salt Key as configured in deployment settings. `Debug` shows only the
 /// version, never the secret.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,7 +30,41 @@ impl fmt::Debug for CacheSaltKey {
 	}
 }
 
-/// This node's validated Cache Salt Keys and the version new requests use.
+/// The `[cache_salt]` section of the settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheSaltSettings {
+	#[serde(default)]
+	pub keys: Vec<CacheSaltKey>,
+	pub current: Option<u32>,
+}
+
+impl CacheSaltSettings {
+	/// The configured keys, or else one derived from the secret key of the deployment (ADR 0115).
+	/// The derivation is one-way, and another secret key only causes cache misses. `None` without
+	/// either.
+	pub fn keys(&self, secret_key: &str) -> Result<Option<CacheSaltKeys>> {
+		match self.current {
+			Some(current) => CacheSaltKeys::new(&self.keys, current).map(Some),
+			None if !self.keys.is_empty() => Err(Error::Invalid(
+				"cache_salt.current must name a configured key".into(),
+			)),
+			None if secret_key.trim().is_empty() => Ok(None),
+			None => {
+				let mut mac = Hmac::<Sha256>::new_from_slice(secret_key.as_bytes())
+					.map_err(|_| Error::Invalid("invalid core.secret_key".into()))?;
+				mac.update(b"aidash-cache-salt/v1");
+				let mut secret = String::with_capacity(64);
+				for byte in mac.finalize().into_bytes() {
+					let _ = write!(secret, "{byte:02x}");
+				}
+				CacheSaltKeys::new(&[CacheSaltKey { version: 1, secret }], 1).map(Some)
+			}
+		}
+	}
+}
+
+/// This deployment's validated Cache Salt Keys and the version new requests use.
 /// Rotation changes only `current`; retained versions stay derivable.
 #[derive(Clone)]
 pub struct CacheSaltKeys {
@@ -70,44 +109,53 @@ impl CacheSaltKeys {
 		self.current
 	}
 
+	/// Every version that a Run may have pinned.
+	pub fn versions(&self) -> BTreeSet<u32> {
+		self.keys.keys().copied().collect()
+	}
+
 	/// Resolve a pinned version before reserving or recording an inference.
-	/// Older Runs without a pin retain the Node's current key.
-	pub fn scope(&self, tenant: String, pinned: Option<u32>) -> Result<CacheScope> {
+	/// Older Runs without a pin retain the Deployment's current key.
+	pub fn scope(
+		&self,
+		workspace_id: aidash_domain::WorkspaceId,
+		pinned: Option<u32>,
+	) -> Result<CacheScope> {
 		let key_version = pinned.unwrap_or(self.current);
 		self.key(key_version)?;
 		Ok(CacheScope {
-			tenant,
+			workspace_id,
 			key_version,
 		})
 	}
 
 	/// The salt line that starts `system` for `scope`: HMAC-SHA256 of the
-	/// Tenant id keyed by the scope's key version, truncated to 128 bits.
+	/// Workspace id keyed by the scope's key version, truncated to 128 bits.
 	pub fn line(&self, scope: &CacheScope) -> Result<String> {
 		let mut mac = self.mac(scope)?;
-		mac.update(scope.tenant.as_bytes());
+		mac.update(scope.workspace_id.get().as_bytes());
 		Ok(cache_salt_line(scope.key_version, &hex(mac)))
 	}
 
 	/// The sticky-routing id of a Run (ADR 0115). It reaches OpenRouter and its
 	/// Broadcast destinations, so it is opaque. The label keeps it from ever
-	/// equalling the salt of a Tenant whose id looks like a Run.
+	/// equalling the salt of a Workspace whose id looks like a Run.
 	pub fn session_id(&self, scope: &CacheScope, run: uuid::Uuid) -> Result<String> {
 		let mut mac = self.mac(scope)?;
 		mac.update(b"aidash-session\0");
-		mac.update(scope.tenant.as_bytes());
+		mac.update(scope.workspace_id.get().as_bytes());
 		mac.update(b"\0");
 		mac.update(run.as_bytes());
 		Ok(format!("{SESSION_ID_PREFIX}{}", hex(mac)))
 	}
 
 	/// Derive an independent versioned key. A session id, cache salt or
-	/// diagnostic from another Tenant cannot act as a prefix witness.
+	/// diagnostic from another Workspace cannot act as a prefix witness.
 	pub(super) fn diagnostic_key(&self, scope: &CacheScope) -> Result<Hmac<Sha256>> {
 		let mut mac = self.mac(scope)?;
 		mac.update(b"aidash:cache-diagnostic:v1\0");
 		mac.update(&scope.key_version.to_be_bytes());
-		mac.update(scope.tenant.as_bytes());
+		mac.update(scope.workspace_id.get().as_bytes());
 		Hmac::<Sha256>::new_from_slice(&mac.finalize().into_bytes())
 			.map_err(|_| Error::Invalid("invalid diagnostic key".into()))
 	}
@@ -119,7 +167,7 @@ impl CacheSaltKeys {
 	fn key(&self, version: u32) -> Result<&Hmac<Sha256>> {
 		self.keys.get(&version).ok_or_else(|| {
 			Error::Invalid(format!(
-				"Cache Salt Key v{version} is not configured on this node"
+				"Cache Salt Key v{version} is not configured on this deployment"
 			))
 		})
 	}
@@ -143,3 +191,6 @@ impl fmt::Debug for CacheSaltKeys {
 			.finish()
 	}
 }
+
+#[cfg(test)]
+mod tests;

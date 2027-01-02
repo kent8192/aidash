@@ -1,6 +1,5 @@
 use super::*;
-use chrono::TimeZone;
-use rstest::{fixture, rstest};
+use rstest::rstest;
 
 #[rstest]
 #[case::zero("0.9.1.1", false)]
@@ -34,10 +33,7 @@ use rstest::{fixture, rstest};
 #[case::new_documentation("3fff:fff::1", false)]
 #[case::new_documentation_after("3fff:1000::1", true)]
 #[case::public_v6("2606:4700::1111", true)]
-fn approved_dns_answers_keep_the_existing_address_classification(
-	#[case] address: &str,
-	#[case] allowed: bool,
-) {
+fn only_a_public_address_may_be_reached(#[case] address: &str, #[case] allowed: bool) {
 	assert_eq!(public_ip(address.parse().unwrap()), allowed);
 }
 
@@ -80,56 +76,6 @@ fn invalid_and_unlisted_origins_retain_distinct_failures() {
 		permitted_origin(&(target + "a"), &["https://example.com".into()]),
 		Err(Error::Invalid(_))
 	));
-}
-
-#[fixture]
-fn record() -> Record {
-	Record {
-		id: Uuid::from_u128(1),
-		tenant: "tenant".into(),
-		owner: "owner".into(),
-		area_id: Some(Uuid::from_u128(2)),
-		kind: "outbound".into(),
-		state: "approved".into(),
-		revision: 7,
-		data: json!({"url":"https://example.com/path","targets":["https://example.com"],"binding":"retained"}),
-		expires_at: None,
-	}
-}
-
-#[rstest]
-fn durable_intent_retains_the_exact_attempt_and_deadline_fields(mut record: Record) {
-	let at = Utc.timestamp_opt(1000, 0).unwrap();
-	let deadline = at + chrono::Duration::seconds(90);
-	attempted(&mut record, at, deadline).unwrap();
-	assert_eq!(record.state, "attempted");
-	assert_eq!(record.data["attempted_at"], json!(at));
-	assert_eq!(record.data["attempt_deadline"], json!(deadline));
-	assert_eq!(record.revision, 7);
-	assert_eq!(record.data["binding"], "retained");
-}
-
-#[rstest]
-fn completed_network_output_preserves_the_existing_file_contract(mut record: Record) {
-	record.state = "attempted".into();
-	let file_id = Uuid::from_u128(3);
-	completed(
-		&mut record,
-		file_id,
-		"digest".into(),
-		201,
-		b"hello",
-		"https://example.com/final",
-	)
-	.unwrap();
-	assert_eq!(record.state, "completed");
-	assert_eq!(record.data["http_status"], 201);
-	assert_eq!(record.data["final_url"], "https://example.com/final");
-	assert_eq!(record.data["binding"], "retained");
-	assert_eq!(
-		record.data["output_file"],
-		json!({"file_id":file_id,"path":format!("outbound-{}.bin",record.id),"digest":"digest","size":5,"media_type":"application/octet-stream","scope":"working","provenance":{"kind":"outbound","operation_id":record.id}})
-	);
 }
 
 #[rstest]

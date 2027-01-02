@@ -20,8 +20,8 @@ use tokio::{
 use zeroize::Zeroizing;
 
 const LIFETIME: Duration = Duration::from_secs(300);
-const CANCELLED: &str = "External Agent sign-in cancelled";
-const TIMED_OUT: &str = "External Agent sign-in timed out. Please retry.";
+const CANCELLED: &str = "External Agent sign-in was cancelled.";
+const TIMED_OUT: &str = "External Agent sign-in timed out. Please try again.";
 const PORT_IN_USE: &str = "PORT_IN_USE";
 const FORBIDDEN_CALLBACK_KEYS: [&str; 4] = ["access_token", "refresh_token", "id_token", "token"];
 
@@ -33,16 +33,6 @@ struct VendorRule {
 
 fn vendor_rules(harness: &str) -> Option<&'static [VendorRule]> {
 	match harness {
-		"codex" => Some(&[VendorRule {
-			origin: "https://auth.openai.com",
-			paths: &["/oauth/authorize"],
-			callback_paths: &["/auth/callback"],
-		}]),
-		"antigravity" => Some(&[VendorRule {
-			origin: "https://accounts.google.com",
-			paths: &["/o/oauth2/auth", "/o/oauth2/v2/auth"],
-			callback_paths: &["/auth/callback", "/oauth2callback"],
-		}]),
 		"claude_code" => Some(&[
 			VendorRule {
 				origin: "https://claude.com",
@@ -89,7 +79,7 @@ struct Authorization {
 
 impl Authorization {
 	fn parse(harness: &str, value: &str) -> Result<Self, String> {
-		let invalid = || "Invalid External Agent authorization URL".to_string();
+		let invalid = || "Malformed External Agent authorization URL.".to_string();
 		let rules = vendor_rules(harness).ok_or_else(invalid)?;
 		if !bounded(value, 8192) {
 			return Err(invalid());
@@ -210,7 +200,8 @@ impl Relay {
 				if error.kind() == ErrorKind::AddrInUse {
 					PORT_IN_USE.to_string()
 				} else {
-					"Cannot bind the External Agent callback listener".to_string()
+					"Failed to start local callback listener for External Agent sign-in."
+						.to_string()
 				}
 			})?;
 		let ipv6 = if authorization.callback_host == "localhost" {
@@ -226,7 +217,7 @@ impl Relay {
 			let mut entries = self.entries.lock().unwrap();
 			if entries.len() >= 4 && !entries.contains_key(id) {
 				return Err(
-					"Cancel an existing External Agent sign-in before starting another".into(),
+					"An External Agent sign-in is already in progress. Cancel it first.".into(),
 				);
 			}
 			if let Some(previous) = entries.insert(id.to_owned(), cancel_tx) {
@@ -311,7 +302,7 @@ async fn accept_any(
 		},
 		None => ipv4.accept().await.map(|(socket, _)| socket),
 	}
-	.map_err(|_| "Cannot receive External Agent callback".to_string())
+	.map_err(|_| "Failed to receive External Agent sign-in callback.".to_string())
 }
 
 async fn receive(
@@ -383,24 +374,16 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn relays_single_use_callbacks_for_google_openai_and_claude() {
-		for (harness, url_prefix, host, path) in [
+	async fn relays_single_use_callbacks_for_claude_and_rejects_other_harnesses() {
+		for (url_prefix, host, path) in [
 			(
-				"antigravity",
-				"https://accounts.google.com/o/oauth2/auth",
-				"localhost",
-				"/auth/callback",
-			),
-			(
-				"codex",
-				"https://auth.openai.com/oauth/authorize",
-				"127.0.0.1",
-				"/auth/callback",
-			),
-			(
-				"claude_code",
 				"https://claude.com/cai/oauth/authorize",
 				"localhost",
+				"/callback",
+			),
+			(
+				"https://claude.ai/oauth/authorize",
+				"127.0.0.1",
 				"/callback",
 			),
 		] {
@@ -417,7 +400,10 @@ mod tests {
 			.unwrap()
 			.to_string();
 			let relay = Relay::default();
-			let waiting = relay.prepare("req-1", harness, &auth_url).await.unwrap();
+			let waiting = relay
+				.prepare("req-1", "claude_code", &auth_url)
+				.await
+				.unwrap();
 			let host_header = format!("{host}:{port}");
 			let (callback, response) = tokio::join!(waiting.receive(), async {
 				assert!(
@@ -456,6 +442,19 @@ mod tests {
 			);
 			assert!(response.starts_with("HTTP/1.1 200 OK"));
 		}
+		let relay = Relay::default();
+		for (harness, url) in [
+			(
+				"codex",
+				"https://auth.openai.com/oauth/authorize?response_type=code&state=s&redirect_uri=http%3A%2F%2F127.0.0.1%3A40000%2Fauth%2Fcallback",
+			),
+			(
+				"antigravity",
+				"https://accounts.google.com/o/oauth2/auth?response_type=code&state=s&redirect_uri=http%3A%2F%2Flocalhost%3A40000%2Fauth%2Fcallback",
+			),
+		] {
+			assert!(relay.prepare("req-disallowed", harness, url).await.is_err());
+		}
 	}
 
 	#[tokio::test]
@@ -463,12 +462,12 @@ mod tests {
 		let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let port = occupied.local_addr().unwrap().port();
 		let auth_url = format!(
-			"https://auth.openai.com/oauth/authorize?response_type=code&state=s&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fauth%2Fcallback"
+			"https://claude.com/cai/oauth/authorize?response_type=code&state=s&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fcallback"
 		);
 		let relay = Relay::default();
 		assert_eq!(
 			relay
-				.prepare("req-busy", "codex", &auth_url)
+				.prepare("req-busy", "claude_code", &auth_url)
 				.await
 				.err()
 				.as_deref(),
@@ -483,8 +482,8 @@ mod tests {
 			relay
 				.prepare(
 					"req-bad",
-					"antigravity",
-					"https://evil.example/o/oauth2/auth?response_type=code&state=s&redirect_uri=http%3A%2F%2Flocalhost%3A40000%2Fauth%2Fcallback"
+					"claude_code",
+					"https://evil.example/cai/oauth/authorize?response_type=code&state=s&redirect_uri=http%3A%2F%2Flocalhost%3A40000%2Fcallback"
 				)
 				.await
 				.is_err()

@@ -48,7 +48,7 @@ impl AuthorizationServer {
 	}
 }
 /// A client the authorization server issued: dynamically registered, or
-/// pre-registered by a person or the Tenant.
+/// pre-registered by an administrator of the Tenant.
 pub struct ClientCredentials {
 	pub client_id: String,
 	pub client_secret: Option<SecretString>,
@@ -298,27 +298,19 @@ fn is_token_character(character: char) -> bool {
 		)
 }
 
-/// The Tenant's settings a Connection attempt is bounded by: the OAuth Clients
-/// registered in advance for an authorization server, and the Tenant's ceiling
-/// on the scopes a Connection to one MCP server may request.
+/// An administrator of the Tenant may configure a client and restrict its scopes.
 #[async_trait]
 pub trait ConnectionPolicy: Send + Sync {
-	/// The person's own registered client for `issuer`, then the Tenant's.
-	async fn registered_clients(
+	async fn registered_client(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		subject: &str,
+		tenant_id: aidash_domain::TenantId,
 		issuer: &str,
-	) -> Result<(
-		Option<aidash_domain::oauth_connections::OAuthClient>,
-		Option<aidash_domain::oauth_connections::OAuthClient>,
-	)>;
-	/// The Tenant's scope ceiling for a canonical resource, if it set one.
+	) -> Result<Option<aidash_domain::oauth_connections::OAuthClient>>;
 	async fn scope_ceiling(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		tenant_id: aidash_domain::TenantId,
 		resource: &str,
 	) -> Result<Option<Vec<String>>>;
 }

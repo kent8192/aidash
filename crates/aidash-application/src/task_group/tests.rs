@@ -1,6 +1,6 @@
+use super::refusal_note::{self, Note};
 use super::*;
-use crate::authorization::refusal_note::{self, Note};
-use aidash_domain::tool::RefusalCheck;
+use aidash_domain::ForbiddenReason;
 use futures_util::FutureExt;
 use std::{
 	panic::AssertUnwindSafe,
@@ -74,7 +74,7 @@ async fn every_child_keeps_the_callers_restriction_except_detached_work() {
 	let supervisor = DrainSupervisor::new(1);
 
 	let seen = restricted(
-		Limit("one tenant"),
+		Limit("one workspace"),
 		OutsideTx::with_owner(OutsideTx::with_root(check, async |outside| {
 			let plain = spawn_isolated(outside, current()).join().await.value;
 			let root = spawn_isolated_root(outside, move |_| Box::pin(current()));
@@ -97,7 +97,7 @@ async fn every_child_keeps_the_callers_restriction_except_detached_work() {
 	)
 	.await;
 
-	assert_eq!(seen, ([Some("one tenant"); 4], None));
+	assert_eq!(seen, ([Some("one workspace"); 4], None));
 	assert_eq!(restriction::<Limit>(), None);
 }
 
@@ -107,7 +107,10 @@ async fn collect_all_orders_results_and_merges_refusal_notes_in_call_order() {
 	let first_wait = Arc::clone(&first_release);
 
 	let merged = refusal_note::within(async {
-		refusal_note::set(Note::new(RefusalCheck::Policy, Some("parent.initial")));
+		refusal_note::set(Note::new(
+			ForbiddenReason::NotGranted,
+			Some("parent.initial"),
+		));
 		let outputs = OutsideTx::with_owner(OutsideTx::with_root(
 			|_| {},
 			async move |outside| {
@@ -115,12 +118,12 @@ async fn collect_all_orders_results_and_merges_refusal_notes_in_call_order() {
 				group.spawn(outside, async move {
 					assert_eq!(refusal_note::take(), None);
 					first_wait.notified().await;
-					refusal_note::set(Note::new(RefusalCheck::Policy, Some("first")));
+					refusal_note::set(Note::new(ForbiddenReason::NotGranted, Some("first")));
 					"first"
 				});
 				group.spawn(outside, async move {
 					assert_eq!(refusal_note::take(), None);
-					refusal_note::set(Note::new(RefusalCheck::Catalog, Some("second")));
+					refusal_note::set(Note::new(ForbiddenReason::NotVisible, Some("second")));
 					first_release.notify_one();
 					"second"
 				});
@@ -139,7 +142,7 @@ async fn collect_all_orders_results_and_merges_refusal_notes_in_call_order() {
 
 	assert_eq!(
 		merged,
-		Some(Note::new(RefusalCheck::Catalog, Some("second")))
+		Some(Note::new(ForbiddenReason::NotVisible, Some("second")))
 	);
 }
 
@@ -223,7 +226,7 @@ async fn fail_fast_aborts_siblings_and_waits_for_cleanup_before_returning_error(
 			let wait_started = Arc::clone(&sibling_started);
 			group.spawn(outside, async move {
 				wait_started.notified().await;
-				refusal_note::set(Note::new(RefusalCheck::Policy, Some("boom.check")));
+				refusal_note::set(Note::new(ForbiddenReason::NotGranted, Some("boom.check")));
 				Err("boom")
 			});
 			group.join_fail_fast().await
@@ -234,15 +237,22 @@ async fn fail_fast_aborts_siblings_and_waits_for_cleanup_before_returning_error(
 	let TaskGroupError::Failed(failed) = result.unwrap_err() else {
 		panic!("expected child error");
 	};
-	assert_eq!(failed.error, "boom");
+	assert_eq!(failed.index, 1);
+	let applied = refusal_note::within(async {
+		failed.apply_refusal_note();
+		refusal_note::take()
+	})
+	.await;
+	assert_eq!(applied, failed.refusal_note);
 	assert_eq!(
 		failed.refusal_note,
-		Some(Note::new(RefusalCheck::Policy, Some("boom.check")))
+		Some(Note::new(ForbiddenReason::NotGranted, Some("boom.check")))
 	);
 	assert!(
 		cleanup_finished.load(Ordering::SeqCst),
 		"fail_fast must wait for sibling cleanup before returning"
 	);
+	assert_eq!(failed.into_error(), "boom");
 	assert_eq!(*events.lock().unwrap(), vec!["sibling_dropped"]);
 }
 
@@ -1180,4 +1190,179 @@ async fn an_owner_that_outlives_its_task_does_not_hold_the_drain() {
 		!owner.open(async move { in_task() }).await,
 		"later work belongs to the task that opens it"
 	);
+}
+
+#[tokio::test]
+async fn a_detached_root_is_independent_of_the_callers_epoch_and_stops_at_the_drain_fence() {
+	let supervisor = DrainSupervisor::new(3);
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let parent = spawn_isolated_with_epoch(outside, ExpectedVisibilityEpoch(9), async {
+				assert_eq!(current_expected_epoch(), Some(ExpectedVisibilityEpoch(9)));
+				let _ = check_expected_epoch(10);
+				"outdated"
+			})
+			.join()
+			.await;
+			assert_eq!(parent.into_fresh(), Err(StaleAdoption));
+
+			let (detached, stale) = scope_expected_epoch(ExpectedVisibilityEpoch(4), async {
+				try_spawn_detached_root(
+					|_| {},
+					&supervisor,
+					|root| {
+						Box::pin(async {
+							let observed = current_expected_epoch();
+							root.exclusive(async || observed).await
+						})
+					},
+				)
+				.unwrap()
+				.join()
+				.await
+			})
+			.await;
+			assert!(!stale);
+			assert_eq!(detached.into_fresh(), Ok(None));
+			supervisor.drain().await;
+			assert!(matches!(
+				try_spawn_detached_root(|_| {}, &supervisor, |_| Box::pin(async {})),
+				Err(DrainError::Draining { generation: 3 })
+			));
+		},
+	))
+	.await;
+}
+
+#[tokio::test]
+async fn first_result_waits_for_cooperative_cleanup_and_releases_the_supervisor() {
+	let supervisor = DrainSupervisor::new(8);
+	let cleaned = Arc::new(AtomicBool::new(false));
+	let ready = Arc::new(Notify::new());
+	let winner = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mut group = TaskGroup::default();
+			let done = cleaned.clone();
+			let started = ready.clone();
+			group
+				.try_spawn_cancellable(
+					outside,
+					supervisor.clone(),
+					None,
+					move |mut cancel| async move {
+						started.notify_one();
+						cancel.cancelled().await;
+						done.store(true, Ordering::SeqCst);
+						"late"
+					},
+				)
+				.unwrap();
+			group.spawn(outside, async move {
+				ready.notified().await;
+				"winner"
+			});
+			group.join_first().await
+		},
+	))
+	.await;
+	assert_eq!(winner.into_fresh(), Ok("winner"));
+	assert!(cleaned.load(Ordering::SeqCst));
+
+	let finished = cleaned.clone();
+	cleaned.store(false, Ordering::SeqCst);
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let handle = try_spawn_isolated_cancellable(
+				outside,
+				supervisor.clone(),
+				Some(ExpectedVisibilityEpoch(5)),
+				move |mut cancel| async move {
+					cancel.cancelled().await;
+					check_expected_epoch(5).unwrap();
+					finished.store(true, Ordering::SeqCst);
+				},
+			)
+			.unwrap();
+			handle.abort_and_join().await;
+		},
+	))
+	.await;
+	assert!(cleaned.load(Ordering::SeqCst));
+	assert_eq!(
+		supervisor.drain().await.supervisor_id(),
+		supervisor.supervisor_id()
+	);
+}
+
+#[tokio::test]
+async fn fail_fast_preserves_indexes_on_success_and_reports_supervisor_cancellation() {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mut successes = TaskGroup::default();
+			assert!(successes.is_empty());
+			let (send, wait) = tokio::sync::oneshot::channel();
+			successes.spawn(outside, async move {
+				wait.await.unwrap();
+				Ok::<_, ()>("first")
+			});
+			successes
+				.try_spawn_with_context(
+					outside,
+					ChildContext::new().with_expected_epoch(ExpectedVisibilityEpoch(2)),
+					async move {
+						send.send(()).unwrap();
+						assert!(check_expected_epoch(3).is_err());
+						Ok("second")
+					},
+				)
+				.unwrap();
+			let mut outputs = successes.join_fail_fast().await.unwrap().into_iter();
+			assert_eq!(outputs.next().unwrap().into_fresh(), Ok("first"));
+			assert_eq!(outputs.next().unwrap().into_fresh(), Err(StaleAdoption));
+
+			let supervisor = DrainSupervisor::new(42);
+			let mut cancelled = TaskGroup::<Result<(), ()>>::new();
+			cancelled
+				.try_spawn_with_context(
+					outside,
+					ChildContext::new().abort_under(supervisor.clone()),
+					std::future::pending(),
+				)
+				.unwrap();
+			supervisor.abort_and_drain().await;
+			assert!(matches!(
+				cancelled.join_fail_fast().await,
+				Err(TaskGroupError::Cancelled { .. })
+			));
+		},
+	))
+	.await;
+}
+
+#[tokio::test]
+async fn indexed_join_propagates_the_original_panic_and_drains_blocked_siblings() {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mut group = TaskGroup::<()>::new();
+			let (hold, released) = tokio::sync::oneshot::channel::<()>();
+			group.spawn(outside, async move {
+				let _hold = hold;
+				std::future::pending().await
+			});
+			group.spawn(outside, async { panic!("indexed failure") });
+			let panic = AssertUnwindSafe(group.join_next_indexed())
+				.catch_unwind()
+				.await
+				.unwrap_err();
+			assert_eq!(panic.downcast_ref::<&str>(), Some(&"indexed failure"));
+			assert!(released.await.is_err());
+			assert!(group.join_next().await.is_none());
+		},
+	))
+	.await;
 }

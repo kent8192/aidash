@@ -1,11 +1,11 @@
 /**
  * A deliberately small Markdown renderer input, the in-repo replacement for a
  * third-party renderer because web/package.json has none. It supports the
- * subset the dashboard shows for a File version, and it never produces HTML:
- * raw HTML is dropped, links are limited to http/https and images are limited
- * to sibling File versions of the same revision. The React renderer turns
- * these nodes into elements, so there is no `dangerouslySetInnerHTML` path at
- * all. Keep it that way if this is ever swapped for a library.
+ * subset the dashboard shows, and it never produces HTML: raw HTML is
+ * dropped, links are limited to http/https and images are limited to sibling
+ * files of the same Artifact version. The React renderer turns these nodes
+ * into elements, so there is no `dangerouslySetInnerHTML` path at all. Keep it
+ * that way if this is ever swapped for a library.
  */
 export type MarkdownInline =
   | { kind: "text"; text: string }
@@ -14,7 +14,7 @@ export type MarkdownInline =
   | { kind: "code"; text: string }
   | { kind: "link"; href: string; text: string }
   | { kind: "image"; path: string; alt: string }
-  | { kind: "image-refused"; alt: string; reason: "not-same-revision" };
+  | { kind: "image-refused"; alt: string };
 
 export type MarkdownBlock =
   | { kind: "heading"; level: number; children: MarkdownInline[] }
@@ -31,17 +31,17 @@ const rulePattern =
 const quotePattern = /^ {0,3}>[ \t]?(.*)$/;
 const listPattern = /^ {0,3}([-+*]|\d{1,9}[.)])[ \t]+(.*)$/;
 
-/** Bounds on untrusted Markdown so one File version cannot stall the UI. */
+/** Bounds on untrusted Markdown so one file cannot stall the UI. */
 const syntaxWindow = 2048;
 const maxInlineDepth = 8;
 const maxBlockDepth = 16;
 const maxFailedScans = 64;
 
-export function parseMarkdown(source: string): MarkdownBlock[] {
+export const parseMarkdown = (source: string): MarkdownBlock[] => {
   return parseBlocks(source.replace(/\r\n?/g, "\n").split("\n"));
-}
+};
 
-function parseBlocks(lines: string[], depth = 0): MarkdownBlock[] {
+const parseBlocks = (lines: string[], depth = 0): MarkdownBlock[] => {
   const blocks: MarkdownBlock[] = [];
   let index = 0;
   while (index < lines.length) {
@@ -150,12 +150,12 @@ function parseBlocks(lines: string[], depth = 0): MarkdownBlock[] {
     }
   }
   return blocks;
-}
+};
 
-export function parseMarkdownInline(
+export const parseMarkdownInline = (
   source: string,
   depth = 0,
-): MarkdownInline[] {
+): MarkdownInline[] => {
   if (depth > maxInlineDepth) return [{ kind: "text", text: source }];
   const nodes: MarkdownInline[] = [];
   let buffer = "";
@@ -217,11 +217,9 @@ export function parseMarkdownInline(
       if (image) {
         flush();
         const alt = plainInline(image[1], depth);
-        const path = sameRevisionImagePath(image[2]);
+        const path = siblingImagePath(image[2]);
         nodes.push(
-          path
-            ? { kind: "image", path, alt }
-            : { kind: "image-refused", alt, reason: "not-same-revision" },
+          path ? { kind: "image", path, alt } : { kind: "image-refused", alt },
         );
         index += image[0].length;
         continue;
@@ -337,10 +335,10 @@ export function parseMarkdownInline(
   }
   flush();
   return nodes;
-}
+};
 
 /** Only absolute http/https URLs may become links. */
-export function isHttpSafeUrl(value: string): boolean {
+export const isHttpSafeUrl = (value: string): boolean => {
   const trimmed = value.trim();
   if (!/^https?:\/\//i.test(trimmed)) return false;
   if (/\s/.test(trimmed) || hasControlCharacter(trimmed)) return false;
@@ -350,15 +348,15 @@ export function isHttpSafeUrl(value: string): boolean {
   } catch {
     return false;
   }
-}
+};
 
 /**
- * Returns the path handed to `FileVersionResolver`, or null for anything
- * that is not a same-revision reference: schemes, protocol-relative and
- * absolute paths, fragments and control characters. `../` is left in place;
- * the resolver is the authority on what the revision contains.
+ * Returns the path handed to `SiblingFileResolver`, or null for anything that
+ * cannot name a sibling file: schemes, protocol-relative and absolute paths,
+ * fragments and control characters. `../` is left in place; the resolver is
+ * the authority on what the Artifact version contains.
  */
-export function sameRevisionImagePath(value: string): string | null {
+export const siblingImagePath = (value: string): string | null => {
   const trimmed = value.trim();
   if (!trimmed) return null;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return null;
@@ -374,28 +372,28 @@ export function sameRevisionImagePath(value: string): string | null {
     query < 0 ? fragment : fragment < 0 ? query : Math.min(query, fragment);
   const path = end < 0 ? trimmed : trimmed.slice(0, end);
   return path || null;
-}
+};
 
-function hasControlCharacter(value: string): boolean {
+const hasControlCharacter = (value: string): boolean => {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
     if (code < 0x20 || code === 0x7f) return true;
   }
   return false;
-}
+};
 
-function runLength(source: string, start: number, char: string): number {
+const runLength = (source: string, start: number, char: string): number => {
   let length = 0;
   while (source[start + length] === char) length += 1;
   return length;
-}
+};
 
-function findRun(
+const findRun = (
   source: string,
   start: number,
   char: string,
   length: number,
-): number {
+): number => {
   let index = start;
   while (index < source.length) {
     const candidate = source.indexOf(char, index);
@@ -404,9 +402,13 @@ function findRun(
     index = candidate + 1;
   }
   return -1;
-}
+};
 
-function findEmphasisEnd(source: string, start: number, char: string): number {
+const findEmphasisEnd = (
+  source: string,
+  start: number,
+  char: string,
+): number => {
   for (let index = start; index < source.length; index += 1) {
     if (source[index] !== char) continue;
     if (index === 0 || /\s/.test(source[index - 1])) continue;
@@ -414,17 +416,17 @@ function findEmphasisEnd(source: string, start: number, char: string): number {
     return index;
   }
   return -1;
-}
+};
 
-function isWordCharacter(char: string | undefined): boolean {
+const isWordCharacter = (char: string | undefined): boolean => {
   return !!char && /[A-Za-z0-9_]/.test(char);
-}
+};
 
-function plainInline(source: string, depth: number): string {
+const plainInline = (source: string, depth: number): string => {
   return flattenInline(parseMarkdownInline(source, depth + 1));
-}
+};
 
-function flattenInline(nodes: MarkdownInline[]): string {
+const flattenInline = (nodes: MarkdownInline[]): string => {
   return nodes
     .map((node) => {
       switch (node.kind) {
@@ -441,4 +443,4 @@ function flattenInline(nodes: MarkdownInline[]): string {
       }
     })
     .join("");
-}
+};

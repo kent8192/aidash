@@ -4,6 +4,8 @@ use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
 
+mod queries;
+
 fn cond(
 	field: &str,
 	value_type: Option<FieldValueType>,

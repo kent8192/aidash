@@ -8,8 +8,8 @@ a Web server that sandboxed code runs, are described separately when that
 feature lands.
 
 > **Working Areas are retired.** Since
-> [ADR 0160](adr/0160-deliverables-live-in-node-drives.md) and
-> [ADR 0162](adr/0162-each-node-has-a-shared-scratch-space.md), files a Task
+> [ADR 0160](adr/deprecated/0160-deliverables-live-in-node-drives.md) and
+> [ADR 0162](adr/deprecated/0162-each-node-has-a-shared-scratch-space.md), files a Task
 > keeps are published to its Node Drive, and files it works on live in the
 > Node's shared Scratch Space. A Drive keeps every File version visible for
 > its interval of Drive versions, keeps trashed files for 30 days, and keeps

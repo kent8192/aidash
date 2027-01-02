@@ -1,33 +1,24 @@
-//! Why an `outbound_get` did not end in a fetched response (#2199). The receipt is the
-//! approval record's projection, which HTTP APIs read too, so it is classed here without
-//! adding to it.
+//! Why an `outbound_get` did not end in a fetched response (#2199). The receipt is the projection
+//! of the stored operation, which HTTP APIs read too, so it is classed here without adding to it.
 
 use crate::agent_result::{AgentResult, Explain, Explanation, Quote, QuoteAuthor, SameCall};
 use crate::{agent_code, statement};
 use serde_json::Value;
 
-/// The codes an outbound record's `error` holds.
+/// The codes the operation's `error` holds.
 pub mod code {
-	pub const HOME_DECLINED: &str = "OUTBOUND_HOME_DECLINED";
-	pub const HOME_EXPIRED: &str = "OUTBOUND_HOME_EXPIRED";
 	pub const EFFECT_UNCERTAIN: &str = "OUTBOUND_EFFECT_UNCERTAIN";
 	pub const RESPONSE_LIMIT: &str = "OUTBOUND_RESPONSE_LIMIT";
 	pub const STOPPED: &str = "OUTBOUND_STOPPED";
 	pub use crate::capabilities::operations::withdrawal::AUTHORITY_WITHDRAWN;
 }
 
-/// The key of the record that says whether the fetch may have been made.
+/// The key that says whether the fetch may have been made.
 const EFFECTS_MAY_HAVE_OCCURRED: &str = "effects_may_have_occurred";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outbound {
-	Denied,
-	ApprovalExpired,
-	ApprovalRevoked,
-	Blocked,
-	HomeDeclined,
-	HomeExpired,
-	/// Refused before an approval record was made.
+	/// Refused before the fetch began.
 	Refused,
 	EffectUnknown,
 	ResponseLimit,
@@ -39,40 +30,8 @@ pub enum Outbound {
 
 impl Explain for Outbound {
 	fn explain(&self) -> Explanation {
-		use SameCall::{FailsAgain, MaySucceed, Unknown};
+		use SameCall::{MaySucceed, Unknown};
 		let (code, message, same_call) = match self {
-			Self::Denied => (
-				agent_code!("outbound_denied"),
-				statement!("The approval for this outbound read was denied. Nothing was fetched."),
-				FailsAgain,
-			),
-			Self::ApprovalExpired => (
-				agent_code!("outbound_approval_expired"),
-				statement!("The approval for this outbound read expired. Nothing was fetched."),
-				Unknown,
-			),
-			Self::ApprovalRevoked => (
-				agent_code!("outbound_approval_revoked"),
-				statement!("The approval for this outbound read was revoked. Nothing was fetched."),
-				Unknown,
-			),
-			Self::Blocked => (
-				agent_code!("outbound_blocked"),
-				statement!("This outbound read was blocked and nothing was fetched."),
-				Unknown,
-			),
-			Self::HomeDeclined => (
-				agent_code!("outbound_home_declined"),
-				statement!("The Home's person declined this outbound read. Nothing was fetched."),
-				FailsAgain,
-			),
-			Self::HomeExpired => (
-				agent_code!("outbound_home_expired"),
-				statement!(
-					"The Home's person did not answer this outbound read in time. Nothing was fetched."
-				),
-				Unknown,
-			),
 			Self::Refused => (
 				agent_code!("outbound_refused"),
 				statement!("This outbound read was refused; the reason is quoted here."),
@@ -123,22 +82,8 @@ pub fn result(receipt: Value) -> AgentResult {
 	});
 	let attempted = receipt.get(EFFECTS_MAY_HAVE_OCCURRED) == Some(&Value::Bool(true));
 	let outbound = match receipt.get("status").and_then(Value::as_str) {
-		Some("approval_required" | "running" | "completed") => {
-			return AgentResult::Done { data: receipt };
-		}
-		Some("blocked") => match (
-			recorded,
-			receipt.get("approval_state").and_then(Value::as_str),
-		) {
-			(Some(code::HOME_DECLINED), _) => Outbound::HomeDeclined,
-			(Some(code::HOME_EXPIRED), _) => Outbound::HomeExpired,
-			(_, Some("denied")) => Outbound::Denied,
-			(_, Some("expired")) => Outbound::ApprovalExpired,
-			(_, Some("revoked")) => Outbound::ApprovalRevoked,
-			(_, Some("blocked")) => Outbound::Blocked,
-			(_, None) => Outbound::Refused,
-			(_, Some(_)) => Outbound::Unknown,
-		},
+		Some("running" | "completed") => return AgentResult::Done { data: receipt },
+		Some("blocked") => Outbound::Refused,
 		Some("uncertain") => match recorded {
 			Some(code::EFFECT_UNCERTAIN) => Outbound::EffectUnknown,
 			Some(code::RESPONSE_LIMIT) => Outbound::ResponseLimit,
@@ -149,33 +94,21 @@ pub fn result(receipt: Value) -> AgentResult {
 		Some(_) | None => Outbound::Unknown,
 	};
 	let mut explanation = outbound.explain();
-	// The record's own words, which name the approval rule or the refusal it was given.
 	if let Some(error) = error {
 		let words = error
 			.as_str()
 			.map_or_else(|| error.to_string(), str::to_owned);
-		explanation = explanation.quoting(Quote::new(QuoteAuthor::Node, words));
+		explanation = explanation.quoting(Quote::new(QuoteAuthor::Records, words));
 	}
 	if outbound == Outbound::Unknown {
-		explanation = explanation.quoting(Quote::new(QuoteAuthor::Node, receipt.to_string()));
+		explanation = explanation.quoting(Quote::new(QuoteAuthor::Records, receipt.to_string()));
 	}
 	match outbound {
-		Outbound::Denied
-		| Outbound::ApprovalExpired
-		| Outbound::ApprovalRevoked
-		| Outbound::Blocked
-		| Outbound::HomeDeclined
-		| Outbound::HomeExpired
-		| Outbound::Refused => {
-			if attempted {
-				AgentResult::uncertain(&explanation)
-			} else {
-				AgentResult::rejected(&explanation)
-			}
-		}
+		Outbound::Refused if !attempted => AgentResult::rejected(&explanation),
 		// The response was read and discarded: known not to have succeeded.
 		Outbound::ResponseLimit => AgentResult::failed(&explanation, true),
-		Outbound::EffectUnknown
+		Outbound::Refused
+		| Outbound::EffectUnknown
 		| Outbound::Stopped
 		| Outbound::AuthorityWithdrawn
 		| Outbound::Unknown => AgentResult::uncertain(&explanation),

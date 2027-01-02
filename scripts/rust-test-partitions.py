@@ -12,52 +12,26 @@ import subprocess
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-PARTITIONS = (
-    "foundation", "server-unit", "identity", "execution", "persistence",
-    "collaboration", "federation", "knowledge-marketplace",
-)
+PARTITIONS = ("foundation", "server-unit", "execution")
 SERVER_PARTITIONS = tuple(p for p in PARTITIONS if p != "foundation")
-# Shards per partition, two unless listed here. The `collaboration` scenarios mostly wait for
-# workers: two shards took over 97 minutes each, while no other shard took more than 33 (ADR 0280).
-# `.github/workflows/rust-partition.yml` lists the same numbers, and its unit test compares them.
-SHARD_COUNTS = {"collaboration": 6}
-PERSISTENCE = {
-    "migrations", "postgres", "reinhardt_persistence", "record_constraints",
-    "composite_keys", "startup", "providers", "provider_timeout_persistence",
-    "orchestration", "observation",
-}
+# Shards per partition, two unless listed here (ADR 0280). When a partition needs another count,
+# `.github/workflows/rust-partition.yml` must list the same numbers; its unit test compares them.
+SHARD_COUNTS: dict[str, int] = {}
 
 APP_TO_PARTITION = {
-    "identity": "identity",
-    "registry": "collaboration",
-    "workspaces": "collaboration",
-    "collections": "collaboration",
-    "drives": "collaboration",
-    "uploads": "collaboration",
-    "federation": "federation",
-    "knowledge": "knowledge-marketplace",
-    "marketplace": "knowledge-marketplace",
-    "operations": "execution",
+    "workspaces": "execution",
+    "identity": "execution",
+    "registry": "execution",
     "execution": "execution",
+    "knowledge": "execution",
+    "runner": "execution",
 }
 
-# Consolidated partition binaries under `server/tests/` plus the four
-# process-isolated binaries that mutate process-global state (ADR 0269).
 CONSOLIDATED_SERVER_TESTS = {
-    "identity": "identity",
+    "workspace": "execution",
     "execution": "execution",
-    "persistence": "persistence",
-    "collaboration": "collaboration",
-    "federation": "federation",
-    "knowledge_marketplace": "knowledge-marketplace",
 }
-ISOLATED_SERVER_TESTS = {
-    "authority_changes": "identity",
-    "provider_credentials": "identity",
-    "execution_pods": "execution",
-    "page_reading": "execution",
-}
-EXPLICIT_SERVER_TESTS = {**CONSOLIDATED_SERVER_TESTS, **ISOLATED_SERVER_TESTS}
+ISOLATED_SERVER_TESTS: dict[str, str] = {}
 
 # Non-test support crates that depend on `aidash-server` and must stay out of
 # `foundation` builds so `foundation` never compiles `aidash-server`.
@@ -80,19 +54,17 @@ def shards(partition):
 
 
 def server_test_partition(source, target):
-    app = source.parts[0]
-    if app == "execution" and target in PERSISTENCE:
-        return "persistence"
-    return APP_TO_PARTITION[app]
+    if source.parent == Path("tests"):
+        return CONSOLIDATED_SERVER_TESTS.get(target, "execution")
+    if source.parts[:2] == ("src", "apps") and len(source.parts) >= 3:
+        app = source.parts[2].removesuffix(".rs")
+        if app in APP_TO_PARTITION:
+            return APP_TO_PARTITION[app]
+    return "execution"
 
 
 def manifest_test_partitions(root=ROOT):
-    """Resolve declared server targets and consolidated modules without invoking Cargo.
-
-    Maps both the declared `[[test]]` path and, for consolidated `server/tests/*.rs`
-    binaries, every included `server/src/apps/**` module file to its owning partition
-    so path-scoped CI (`ci_scope.py`, ADR 0264) works seamlessly with ADR 0269.
-    """
+    """Resolve declared server targets and consolidated modules without invoking Cargo."""
     resolved_root = Path(root).resolve()
     with (resolved_root / "server/Cargo.toml").open("rb") as manifest:
         server = tomllib.load(manifest)
@@ -105,37 +77,26 @@ def manifest_test_partitions(root=ROOT):
         abs_path = (resolved_root / rel_path).resolve()
         if not abs_path.is_file():
             raise ValueError(f"Declared server test target does not exist: {rel_path}")
-        if name in CONSOLIDATED_SERVER_TESTS:
-            partition = CONSOLIDATED_SERVER_TESTS[name]
-            targets.setdefault(rel_path.as_posix(), set()).add(partition)
+        partition = server_test_partition(Path(target["path"]), name)
+        targets.setdefault(rel_path.as_posix(), set()).add(partition)
+        if rel_path.parent == Path("server/tests"):
             matches = list(_CONSOLIDATED_MOD_RE.finditer(abs_path.read_text(encoding="utf-8")))
-            if not matches:
-                raise ValueError(f"Consolidated server test {rel_path} declares no #[path] modules")
             for match in matches:
                 mod_rel_raw, mod_name = match.group(1), match.group(2)
                 mod_abs = (abs_path.parent / mod_rel_raw).resolve()
                 if not mod_abs.is_file():
                     raise ValueError(f"Consolidated module {mod_rel_raw} in {rel_path} is missing")
                 mod_rel = mod_abs.relative_to(resolved_root)
-                # Verify every consolidated module lives under server/src/apps/<known-app>/
-                # and matches the partition rule for its app and module name.
-                app_source = mod_rel.relative_to("server/src/apps")
-                if app_source.parts[0] not in APP_TO_PARTITION:
-                    raise ValueError(f"Unknown server app in consolidated module: {mod_rel}")
-                expected_partition = server_test_partition(app_source, mod_name)
+                expected_partition = server_test_partition(mod_rel.relative_to("server"), mod_name)
                 if expected_partition != partition:
                     raise ValueError(
                         f"Consolidated module {mod_rel} ({mod_name}) belongs in {expected_partition}, not {partition}"
                     )
                 targets.setdefault(mod_rel.as_posix(), set()).add(partition)
-        else:
-            source = rel_path.relative_to("server/src/apps")
-            partition = server_test_partition(source, name)
-            if name in ISOLATED_SERVER_TESTS and ISOLATED_SERVER_TESTS[name] != partition:
-                raise ValueError(
-                    f"Isolated target {name} partition mismatch: {ISOLATED_SERVER_TESTS[name]} != {partition}"
-                )
-            targets.setdefault(rel_path.as_posix(), set()).add(partition)
+        elif name in ISOLATED_SERVER_TESTS and ISOLATED_SERVER_TESTS[name] != partition:
+            raise ValueError(
+                f"Isolated target {name} partition mismatch: {ISOLATED_SERVER_TESTS[name]} != {partition}"
+            )
     if not targets:
         raise ValueError("No explicit server test targets")
     return targets
@@ -143,11 +104,11 @@ def manifest_test_partitions(root=ROOT):
 
 @functools.lru_cache(maxsize=8)
 def _reverse_server_app_consumers(resolved_root_str: str) -> dict[str, frozenset[str]]:
-    """Map repo-relative referenced files to `server/src/apps/**/*.rs` consumers."""
+    """Map repo-relative referenced files to `server/src/**/*.rs` consumers."""
     root = Path(resolved_root_str)
-    apps_dir = root / "server" / "src" / "apps"
-    if not apps_dir.is_dir():
-        raise ValueError(f"Missing server apps directory: {apps_dir}")
+    src_dir = root / "server" / "src"
+    if not src_dir.is_dir():
+        return {}
 
     reverse: dict[str, set[str]] = {}
     root_prefix = resolved_root_str.rstrip(os.sep) + os.sep
@@ -161,7 +122,7 @@ def _reverse_server_app_consumers(resolved_root_str: str) -> dict[str, frozenset
         if rel and rel != consumer_rel:
             reverse.setdefault(rel, set()).add(consumer_rel)
 
-    for rs_file in sorted(apps_dir.rglob("*.rs")):
+    for rs_file in sorted(src_dir.rglob("*.rs")):
         text = rs_file.read_text(encoding="utf-8")
         if "path" not in text and "include" not in text:
             continue
@@ -184,7 +145,7 @@ def _reverse_server_app_consumers(resolved_root_str: str) -> dict[str, frozenset
 
 
 def transitive_server_app_consumers(rel_path: str, root=ROOT) -> set[str]:
-    """Return all transitive `server/src/apps/**/*.rs` files referencing `rel_path`."""
+    """Return all transitive `server/src/**/*.rs` files referencing `rel_path`."""
     reverse = _reverse_server_app_consumers(str(Path(root).resolve()))
     seen: set[str] = set()
     queue = deque(reverse.get(rel_path, ()))
@@ -213,17 +174,10 @@ def inventory(metadata, root=ROOT):
             elif target["kind"] == ["lib"]:
                 partition = "server-unit"
             elif target["kind"] == ["bin"]:
-                # Server binaries carry zero unit tests; skip compiling extra
-                # test harnesses for them (ADR 0269). Application binaries needed
-                # via CARGO_BIN_EXE_* are still built by Cargo for integration tests.
                 continue
             elif target["kind"] == ["test"]:
-                name = target["name"]
-                if name in EXPLICIT_SERVER_TESTS:
-                    partition = EXPLICIT_SERVER_TESTS[name]
-                else:
-                    source = Path(target["src_path"]).relative_to(Path(root) / "server/src/apps")
-                    partition = server_test_partition(source, name)
+                source = Path(target["src_path"]).relative_to(Path(root) / "server")
+                partition = server_test_partition(source, target["name"])
             else:
                 raise ValueError(f"Unpartitioned target kind: {target['name']} {target['kind']}")
             partitions[partition].append({
@@ -244,16 +198,17 @@ def command_arguments(metadata, partitions, partition, coverage=False):
         package["name"] for package in metadata["packages"] if package["id"] in members
     )
     if partition == "foundation":
-        # Never compile `aidash-server` or `aidash-server-test-support` in `foundation`.
         arguments = ["--workspace"]
         for excluded in FOUNDATION_EXCLUDED_PACKAGES:
             if excluded in workspace_names:
                 arguments += ["--exclude", excluded]
+        # The server enables the authentication adapter and the loopback-only
+        # test fixtures. Excluding it here otherwise drops their own unit tests.
+        if "aidash-integrations" in selected:
+            arguments += ["--features", "aidash-integrations/authentication,aidash-integrations/test-support"]
         return [*arguments, "--all-targets"]
 
     if coverage:
-        # Instrument every workspace crate, including libraries called by server tests.
-        # Only test execution is restricted; --exclude would also erase its coverage.
         arguments = ["--workspace"]
         for name in workspace_names:
             if name not in selected:

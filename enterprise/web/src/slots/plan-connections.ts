@@ -4,13 +4,13 @@
 
 import type { PlanConnectionApi } from "@/plan-connection-api";
 
-/** Cloud and Dedicated have no Plan endpoints or generated endpoint functions (#248). */
+/** Cloud and Dedicated offer no Plan, so no screen asks this adapter (#248). */
 export const selfHostedPlanConnections = false;
-async function unavailable(): Promise<never> {
+const unavailable = async (): Promise<never> => {
   throw new Error(
     "ChatGPT Plan Connections are unavailable on this deployment.",
   );
-}
+};
 export const planConnectionApi: PlanConnectionApi = {
   status: unavailable,
   start: unavailable,

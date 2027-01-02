@@ -19,6 +19,7 @@ locals {
   broker_image = local.broker_image_digest == null ? null : "us-central1-docker.pkg.dev/${var.project_id}/aidash/broker@${local.broker_image_digest}"
   // The server signs Tenant Secret Capability Tokens with a key of its own, and
   // the broker accepts both issuers' public keys (ADR 0005 amendment, ADR 0095).
+  // The same key asks the Credential Broker for the Tenant Configurator (ADR 0292).
   // The worker's existing issuer must stay identical for provider and Tenant
   // Secret tokens, so it is named once here and passed to both brokers.
   tenant_secret_issuer = "aidash-server"
@@ -76,11 +77,16 @@ module "credential_broker" {
   environment_kind             = var.environments[each.key].kind
   secret_prefix                = each.value.secret_prefix
   image                        = local.broker_image
+  authority_url                = "https://${local.hostnames[each.key]}/internal/broker/run-active"
   broker_service_account_email = each.value.broker_service_account_email
   signing_key_id               = each.value.signing_key_id
   signing_version              = each.value.signing_version
   verification_versions        = each.value.verification_versions
   issuer                       = local.worker_issuer
+  // The server asks for the Tenant Configurator, and only for it.
+  secondary_signing_key_id        = each.value.tenant_secret_signing_key_id
+  secondary_verification_versions = each.value.tenant_secret_verification_versions
+  secondary_issuer                = local.tenant_secret_issuer
 }
 // This same service serves /v1/connections/{exchange,refresh,revoke} and
 // /v1/forward connection claims. It derives -oauth- from its -tsec- prefix.
@@ -98,6 +104,7 @@ module "tenant_secret_broker" {
   environment_kind             = var.environments[each.key].kind
   secret_prefix                = "aidash-${each.key}-tsec-"
   image                        = local.broker_image
+  authority_url                = "https://${local.hostnames[each.key]}/internal/broker/run-active"
   broker_service_account_email = each.value.tenant_secret_broker_service_account_email
   signing_key_id               = each.value.tenant_secret_signing_key_id
   signing_version              = each.value.tenant_secret_signing_version

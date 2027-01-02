@@ -9,7 +9,7 @@ const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
  * in `src/slots`. A build that extends the dashboard passes the directory of
  * its own sources, and its `src/slots` replaces the stubs.
  */
-export function dashboardConfig(extension?: string): UserConfig {
+export const dashboardConfig = (extension?: string): UserConfig => {
   const backend = process.env.AIDASH_BACKEND ?? "http://127.0.0.1:8080";
   return {
     root: here("."),
@@ -25,13 +25,7 @@ export function dashboardConfig(extension?: string): UserConfig {
       rollupOptions: {
         output: {
           manualChunks: {
-            tanstack: [
-              "@tanstack/react-router",
-              "@tanstack/react-query",
-              "@tanstack/react-table",
-              "@tanstack/react-form",
-              "@tanstack/react-virtual",
-            ],
+            tanstack: ["@tanstack/react-router", "@tanstack/react-query"],
           },
         },
       },
@@ -49,6 +43,6 @@ export function dashboardConfig(extension?: string): UserConfig {
       },
     },
   };
-}
+};
 
 export default defineConfig(dashboardConfig());

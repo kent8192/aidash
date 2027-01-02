@@ -5,8 +5,9 @@
 //! when it names one and otherwise from the command that started the process,
 //! such as `server` or `worker`. The work part is added for one transaction
 //! when the transaction opens inside [`work`], as `<process>/<work>`, for
-//! example `server/memory:offload_extraction`. A Deployment Scope keeps its
-//! own `deployment:<label>` name, which row-level policy functions read.
+//! example `server/memory:offload_extraction`. A cross-Workspace scan is named
+//! `<process>|system:<scan>` instead, so its sessions stand out
+//! ([`super::scope`]).
 use reinhardt::query::{Expr, SimpleExpr};
 use std::future::Future;
 use std::sync::OnceLock;

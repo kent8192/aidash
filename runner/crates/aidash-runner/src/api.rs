@@ -8,10 +8,6 @@ use aidash_runner_protocol::{
 	FilePatchResult, FileReadRequest, FileSearchRequest, FileSearchResult, FileWriteRequest,
 	FileWriteResult, LogChunk, LogRequest, McpCallRequest, McpSession, McpStartRequest, PodReceipt,
 	PreviewStartRequest, PreviewTarget, PythonSession, PythonStartRequest,
-	app_pod::{
-		AppPackageReceived, AppPodState, AppPodSummary, AppPodsStopped, AppToolReply, CallAppTool,
-		EnsureAppPod, PACKAGE_BYTES, StopAppPods,
-	},
 	isolated::{
 		CancelDocumentJob, CreateJournalSession, DocumentAck, DocumentChunk, DocumentJob,
 		DocumentLimits, IsolatedAcknowledged, IsolatedReceipt, JournalAck, JournalQuery,
@@ -23,23 +19,28 @@ use aidash_runner_protocol::{
 	},
 	script::{ScriptReceipt, ScriptRun, ScriptStop, ScriptTest},
 	task::{
-		Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, BrowserRequest,
-		Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus, ClearThread, Cleared,
-		Deleted, EnsurePod, ExpandRequest, ExpandResponse, LayerRelease, McpReply, ObservationPoll,
-		OperationRequest, PodEnded, PodLifecycle, PoolRequest, PoolResponse, Prune, PruneChunk,
-		Quiesce, Quiescent, RefuseCommand, Released, RunRequest, SnapshotRequest, SpaceRequest,
-		StopRun, Stopped, StorageCapacity, SystemReset, TaskRequest, ThreadWipeProbe, Usage,
+		AcpStart, Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest,
+		BrowserRequest, Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus,
+		ClearThread, Cleared, Deleted, EnsurePod, ExpandRequest, ExpandResponse, LayerRelease,
+		MAX_ARCHIVE_FACTS_HEADER_BYTES, McpReply, ObservationPoll, OperationRequest,
+		PackageInventoryResponse, PackagesRequest, PodEnded, PodLifecycle, PodRenewed,
+		PodSuspended, PodsRetired, PoolRequest, PoolResponse, Prune, PruneChunk, Quiesce,
+		Quiescent, RefuseCommand, Released, RenewPod, RetirePods, RunRequest, ScratchArchiveFacts,
+		ScratchArchiveReadRequest, ScratchArchiveWriteRequest, ScratchArchiveWritten,
+		ScratchFingerprint, ScratchFingerprintRequest, SnapshotRequest, SpaceRequest, StopRun,
+		Stopped, StorageCapacity, SuspendPod, SystemReset, TaskRequest, ThreadWipeProbe, Usage,
 		ViewerHeartbeat,
 	},
 };
 use axum::{
 	Json, Router,
 	body::{Body, Bytes},
-	extract::{DefaultBodyLimit, Path, Query, State},
+	extract::{DefaultBodyLimit, Path, Query, Request, State},
 	http::{StatusCode, header::CONTENT_TYPE, request::Parts},
 	response::{IntoResponse, Response},
-	routing::{MethodFilter, get, on, post},
+	routing::{MethodFilter, get, on, post, put},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
@@ -71,11 +72,36 @@ pub trait TaskPodControl: Send + Sync {
 #[async_trait::async_trait]
 pub trait TaskLayerControl: Send + Sync {
 	async fn ensure(&self, task: Uuid, request: TaskRequest<EnsurePod>) -> Reply<PodReceipt>;
+	async fn suspend(&self, task: Uuid, request: TaskRequest<SuspendPod>) -> Reply<PodSuspended>;
+	async fn renew(&self, task: Uuid, request: TaskRequest<RenewPod>) -> Reply<PodRenewed>;
 	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded>;
 	async fn delete(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded>;
+	/// End the Pods of all generations up to one, however many there were.
+	async fn retire(&self, task: Uuid, request: TaskRequest<RetirePods>) -> Reply<PodsRetired>;
 	async fn quiesce(&self, task: Uuid, request: TaskRequest<Quiesce>) -> Reply<Quiescent>;
 	/// The Task Layer as a tar archive, streamed while it is read.
 	async fn checkpoint(&self, task: Uuid, request: TaskRequest<SnapshotRequest>) -> Reply<Body>;
+	async fn scratch_fingerprint(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchFingerprintRequest>,
+	) -> Reply<ScratchFingerprint>;
+	async fn scratch_archive(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveReadRequest>,
+	) -> Reply<(ScratchArchiveFacts, Body)>;
+	async fn scratch_restore(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveWriteRequest>,
+		body: Body,
+	) -> Reply<ScratchArchiveWritten>;
+	async fn packages(
+		&self,
+		task: Uuid,
+		call: TaskRequest<PackagesRequest>,
+	) -> Reply<PackageInventoryResponse>;
 	async fn release(&self, task: Uuid, request: TaskRequest<LayerRelease>) -> Reply<Released>;
 	async fn prune(&self, task: Uuid, request: TaskRequest<Prune>) -> Reply<bool>;
 	async fn prune_chunk(&self, task: Uuid, request: TaskRequest<PruneChunk>) -> Reply<bool>;
@@ -87,6 +113,17 @@ pub trait TaskLayerControl: Send + Sync {
 /// recorded.
 #[async_trait::async_trait]
 pub trait ExecutionPodControl: Send + Sync {
+	async fn acp_start(&self, task: Uuid, call: TaskRequest<AcpStart>) -> Reply<JobResponse>;
+	async fn acp_status(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<JobResponse>;
+	async fn acp_cancel(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<JobResponse>;
 	async fn submit(&self, task: Uuid, call: TaskRequest<CommandRequest>) -> Reply<CommandResult>;
 	async fn result(&self, task: Uuid, call: TaskRequest<OperationRequest>)
 	-> Reply<CommandResult>;
@@ -314,18 +351,6 @@ pub trait ScriptControl: Send + Sync {
 	async fn test_script(&self, test: ScriptTest) -> Reply<ScriptReceipt>;
 }
 
-/// App Pods (#1658). The server repeats `ensure` until the Pod is ready.
-#[async_trait::async_trait]
-pub trait AppPodControl: Send + Sync {
-	async fn ensure_app_pod(&self, wanted: EnsureAppPod) -> Reply<AppPodState>;
-	/// Hand a waiting Pod its package. Bytes with another digest are refused.
-	async fn receive_app_package(&self, pod: &str, package: Bytes) -> Reply<AppPackageReceived>;
-	/// End the Pods of a version. Open requests get a while to finish.
-	async fn stop_app_pods(&self, named: StopAppPods) -> Reply<AppPodsStopped>;
-	async fn list_app_pods(&self) -> Reply<Vec<AppPodSummary>>;
-	async fn call_app_tool(&self, call: CallAppTool) -> Reply<AppToolReply>;
-}
-
 #[async_trait::async_trait]
 pub trait CapacityControl: Send + Sync {
 	async fn storage_capacity(&self) -> Reply<StorageCapacity>;
@@ -344,7 +369,6 @@ pub trait RunnerApi:
 	+ BaseBlobControl
 	+ IsolatedControl
 	+ ScriptControl
-	+ AppPodControl
 	+ CapacityControl
 {
 }
@@ -358,7 +382,6 @@ impl<T> RunnerApi for T where
 		+ BaseBlobControl
 		+ IsolatedControl
 		+ ScriptControl
-		+ AppPodControl
 		+ CapacityControl
 {
 }
@@ -371,7 +394,6 @@ type ExternalAgents = Arc<dyn ExternalAgentControl>;
 type BaseBlobs = Arc<dyn BaseBlobControl>;
 type Isolated = Arc<dyn IsolatedControl>;
 type Scripts = Arc<dyn ScriptControl>;
-type AppPods = Arc<dyn AppPodControl>;
 type Capacity = Arc<dyn CapacityControl>;
 
 fn parse<T: DeserializeOwned>(body: &Bytes) -> Reply<T> {
@@ -469,6 +491,59 @@ async fn checkpoint(
 	)
 }
 
+async fn scratch_archive(
+	State(p): State<TaskLayers>,
+	Path(task): Path<String>,
+	body: Bytes,
+) -> Response {
+	let result = async {
+		let (facts, gzip) = p
+			.scratch_archive(uuid(&task)?, parse_within(BODY_LIMIT, &body)?)
+			.await?;
+		let raw = serde_json::to_vec(&facts).map_err(|_| unavailable())?;
+		if raw.len() > MAX_ARCHIVE_FACTS_HEADER_BYTES {
+			return Err(unavailable());
+		}
+		let encoded = STANDARD.encode(&raw);
+		if encoded.len() > MAX_ARCHIVE_FACTS_HEADER_BYTES * 2 {
+			return Err(unavailable());
+		}
+		Ok::<_, crate::Failure>((
+			[
+				("content-type", "application/gzip".to_owned()),
+				("x-aidash-archive-facts", encoded),
+			],
+			gzip,
+		))
+	};
+	logged(&body, result.await)
+}
+
+async fn scratch_restore(
+	State(p): State<TaskLayers>,
+	Path(task): Path<String>,
+	request: Request,
+) -> Reply<Response> {
+	let headers = request.headers();
+	if !headers
+		.get(CONTENT_TYPE)
+		.is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"application/gzip"))
+	{
+		return Err(bad());
+	}
+	let mut values = headers.get_all("x-aidash-task-request").iter();
+	let encoded = values.next().ok_or_else(bad)?;
+	if values.next().is_some() || encoded.len() > BODY_LIMIT * 2 {
+		return Err(bad());
+	}
+	let envelope = Bytes::from(STANDARD.decode(encoded.as_bytes()).map_err(|_| bad())?);
+	let call = parse_within(BODY_LIMIT, &envelope)?;
+	let result = p
+		.scratch_restore(uuid(&task)?, call, request.into_body())
+		.await;
+	Ok(answer(&envelope, result))
+}
+
 async fn purge_legacy_space(State(p): State<TaskLayers>, body: Bytes) -> Response {
 	let result = async {
 		let request: SpaceRequest = parse_within(PURGE_BODY_LIMIT, &body)?;
@@ -483,16 +558,40 @@ pub(crate) fn task_layers(plane: TaskLayers) -> Router<Plane> {
 			"/v3/tasks/{task}/pods/ensure",
 			task_call!(TaskLayers, ensure),
 		)
+		.route(
+			"/v3/tasks/{task}/pods/suspend",
+			task_call!(TaskLayers, suspend),
+		)
+		.route("/v3/tasks/{task}/pods/renew", task_call!(TaskLayers, renew))
 		.route("/v3/tasks/{task}/pods/stop", task_call!(TaskLayers, stop))
 		.route(
 			"/v3/tasks/{task}/pods/delete",
 			task_call!(TaskLayers, delete),
 		)
 		.route(
+			"/v3/tasks/{task}/pods/retire",
+			task_call!(TaskLayers, retire),
+		)
+		.route(
 			"/v3/tasks/{task}/layer/quiesce",
 			task_call!(TaskLayers, quiesce),
 		)
 		.route("/v3/tasks/{task}/layer/checkpoint", post(checkpoint))
+		.route(
+			"/v3/tasks/{task}/scratch/fingerprint",
+			task_call!(TaskLayers, scratch_fingerprint),
+		)
+		.route("/v3/tasks/{task}/scratch/archive", post(scratch_archive))
+		.route(
+			"/v3/tasks/{task}/scratch/archive",
+			// Streaming byte limit is enforced dynamically against Pod storage capacity
+			// and request quota_bytes inside `Bound::scratch_restore` (ADR 0295 R2-M4).
+			put(scratch_restore).layer(DefaultBodyLimit::disable()),
+		)
+		.route(
+			"/v3/tasks/{task}/packages",
+			task_call!(TaskLayers, packages),
+		)
 		.route(
 			"/v3/tasks/{task}/layer/release",
 			task_call!(TaskLayers, release),
@@ -531,6 +630,18 @@ async fn refuse_system_reset(body: Bytes) -> Response {
 
 pub(crate) fn execution_pods(plane: ExecutionPods) -> Router<Plane> {
 	Router::new()
+		.route(
+			"/v3/tasks/{task}/acp/start",
+			task_call!(ExecutionPods, acp_start),
+		)
+		.route(
+			"/v3/tasks/{task}/acp/status",
+			task_call!(ExecutionPods, acp_status),
+		)
+		.route(
+			"/v3/tasks/{task}/acp/cancel",
+			task_call!(ExecutionPods, acp_cancel),
+		)
 		.route(
 			"/v3/tasks/{task}/commands/submit",
 			task_call!(ExecutionPods, submit),
@@ -936,53 +1047,6 @@ pub(crate) fn scripts(plane: Scripts) -> Router<Plane> {
 			task_call!(Scripts, stop_script),
 		)
 		.route("/v2/script-tests", post(test_script).layer(program()))
-		.with_state(plane)
-}
-
-async fn receive_app_package(
-	State(p): State<AppPods>,
-	Path(pod): Path<String>,
-	body: Bytes,
-) -> Reply<Json<AppPackageReceived>> {
-	p.receive_app_package(&pod, body).await.map(Json)
-}
-
-/// Like [`run_script`]: the tool's dependency files make the body large.
-async fn call_app_tool(State(p): State<AppPods>, body: Bytes) -> Reply<Json<AppToolReply>> {
-	let call = script::blocking(move || parse(&body)).await?;
-	p.call_app_tool(call).await.map(Json)
-}
-
-pub(crate) fn app_pods(plane: AppPods) -> Router<Plane> {
-	Router::new()
-		.route(
-			"/v3/app-pods",
-			get(|State(p): State<AppPods>| async move { p.list_app_pods().await.map(Json) }),
-		)
-		.route(
-			"/v3/app-pods/ensure",
-			post(|State(p): State<AppPods>, body: Bytes| async move {
-				p.ensure_app_pod(parse_within(BODY_LIMIT, &body)?)
-					.await
-					.map(Json)
-			}),
-		)
-		.route(
-			"/v3/app-pods/{pod}/package",
-			post(receive_app_package).layer(DefaultBodyLimit::max(PACKAGE_BYTES)),
-		)
-		.route(
-			"/v3/app-pods/stop",
-			post(|State(p): State<AppPods>, body: Bytes| async move {
-				p.stop_app_pods(parse_within(BODY_LIMIT, &body)?)
-					.await
-					.map(Json)
-			}),
-		)
-		.route(
-			"/v3/app-pods/tools/call",
-			post(call_app_tool).layer(DefaultBodyLimit::max(script::BODY_BYTES)),
-		)
 		.with_state(plane)
 }
 

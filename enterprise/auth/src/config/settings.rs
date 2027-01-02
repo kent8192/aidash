@@ -40,7 +40,8 @@ pub struct Config {
 	pub database_url_file: PathBuf,
 	pub schema: String,
 	pub gcip_project: String,
-	pub gcip_tenants: Vec<String>,
+	#[serde(rename = "gcip_tenants")]
+	pub gcip_pools: Vec<String>,
 	#[serde(default)]
 	pub gcip_providers: BTreeMap<String, Vec<String>>,
 	#[serde(default)]
@@ -135,6 +136,13 @@ pub fn trusted_peer(
 		.filter(|ip| networks.iter().any(|network| network.contains(*ip)))
 }
 impl Config {
+	pub(crate) fn providers(&self, pool: &str) -> Vec<String> {
+		self.gcip_providers
+			.get(pool)
+			.cloned()
+			.unwrap_or_else(|| vec!["google.com".into(), "password".into()])
+	}
+
 	pub fn validate(&self) -> Result<(), String> {
 		let invalid = || "invalid authentication service configuration".to_string();
 		let issuer = Url::parse(&self.issuer).map_err(|_| invalid())?;
@@ -160,12 +168,12 @@ impl Config {
 		}
 		if self.schema != "aidash_auth"
 			|| self.gcip_project.is_empty()
-			|| self.gcip_tenants.is_empty()
+			|| self.gcip_pools.is_empty()
 			|| self
-				.gcip_tenants
+				.gcip_pools
 				.iter()
 				.any(|v| v.is_empty() || v.contains('/'))
-			|| self.gcip_tenants.iter().collect::<HashSet<_>>().len() != self.gcip_tenants.len()
+			|| self.gcip_pools.iter().collect::<HashSet<_>>().len() != self.gcip_pools.len()
 			|| self.signing_key_id.is_empty()
 			|| self.clients.is_empty()
 			|| self.gcip_browser_api_key.is_empty()
@@ -185,15 +193,15 @@ impl Config {
 			}) {
 			return Err(invalid());
 		}
-		if self.gcip_providers.iter().any(|(tenant, providers)| {
-			!self.gcip_tenants.contains(tenant)
+		if self.gcip_providers.iter().any(|(pool, providers)| {
+			!self.gcip_pools.contains(pool)
 				|| providers.is_empty()
 				|| providers.iter().any(|provider| provider.is_empty())
 				|| providers.iter().collect::<HashSet<_>>().len() != providers.len()
 		}) || self
 			.gcip_mfa_mandatory
 			.iter()
-			.any(|tenant| !self.gcip_tenants.contains(tenant))
+			.any(|pool| !self.gcip_pools.contains(pool))
 		{
 			return Err(invalid());
 		}
@@ -262,7 +270,7 @@ mod tests {
 			database_url_file: "db.secret".into(),
 			schema: "aidash_auth".into(),
 			gcip_project: "project".into(),
-			gcip_tenants: vec!["shared".into()],
+			gcip_pools: vec!["shared".into()],
 			gcip_providers: BTreeMap::new(),
 			gcip_password_sign_up: false,
 			gcip_mfa_mandatory: vec![],

@@ -1,12 +1,10 @@
-"""Configure one Cell's NATS users and enrol before starting JetStream."""
+"""Configure one Cell's Core NATS and JetStream users and enrol the broker."""
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
-
-from workload_enrol import run
 
 
 def configuration(cell, deployment, namespace, directory):
@@ -35,9 +33,18 @@ def configuration(cell, deployment, namespace, directory):
     events_access = [event, *create(events, "execution", event), *pull(events, "execution")]
     activation_manage = create(activation, "workers-v1", subject) + [f"{api}.STREAM.UPDATE.{activation}"]
     publish = [subject, f"{api}.STREAM.INFO.{activation}", *activation_manage]
+    wake = f"aidash.wake.v1.{digest}.{cell}"
+    news, work, demand, enforce = (f"{wake}.{route}" for route in ("run.*", "work", "demand", "enforce"))
+    publish += [news, work, demand, enforce]
     permissions = {
-        "server.workload.aidash.internal": (events_access + publish, [event]),
-        f"worker.{cell}.workload.aidash.internal": (events_access + publish + pull(activation, "workers-v1"), []),
+        "server.workload.aidash.internal": (events_access + publish, [event, demand]),
+        f"worker.{cell}.workload.aidash.internal": (
+            events_access + publish + pull(activation, "workers-v1"),
+            [news, f"{work} workers", enforce],
+        ),
+        "egress.workload.aidash.internal": ([], [enforce]),
+        f"egress.{cell}.workload.aidash.internal": ([], [enforce]),
+        f"egress-gateway.{cell}.workload.aidash.internal": ([], [enforce]),
         "migration.workload.aidash.internal": (activation_manage, []),
     }
     store_dir = os.environ.get("AIDASH_NATS_STORE_DIR", str(directory / "jetstream"))
@@ -64,6 +71,8 @@ def configuration(cell, deployment, namespace, directory):
 
 
 if __name__ == "__main__":
+    from workload_enrol import run
+
     directory = Path("/run/aidash/workload")
     directory.mkdir(parents=True, exist_ok=True)
     cell = os.environ.get("AIDASH_CELL", "default")

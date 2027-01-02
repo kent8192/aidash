@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Notice } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { cn } from "../lib/utils";
-import { useI18n } from "../ui";
+import { useI18n, type CopyKey } from "../ui";
 import { imageMediaType, isPreviewImageType } from "./image.ts";
 import { exceedsFilePreviewLimit, FILE_PREVIEW_BYTE_LIMIT } from "./limits.ts";
 import {
@@ -13,34 +13,29 @@ import {
 } from "./markdown.ts";
 import { FilePreviewLimitState } from "./states.tsx";
 import { decodeUtf8 } from "./text.ts";
-import type { FilePreviewVersion, FileVersionResolver } from "./types.ts";
+import type { FilePreviewVersion, SiblingFileResolver } from "./types.ts";
 
 export interface MarkdownFilePreviewProps extends FilePreviewVersion {
-  resolveRelativePath?: FileVersionResolver;
+  resolveRelativePath?: SiblingFileResolver;
   className?: string;
   onDownload?: (version: FilePreviewVersion) => void;
 }
 
 /**
- * Markdown File preview. The renderer never emits raw HTML: the parser drops
- * HTML tags, external links are plain text unless they are http/https, and
- * images are resolved as sibling File versions of the same revision through
- * the caller's resolver.
+ * Markdown without raw HTML: the parser drops HTML tags, external links are
+ * plain text unless they are http/https, and images are sibling files of the
+ * same Artifact version, found through the caller's resolver.
  */
-export function MarkdownFilePreview({
+export const MarkdownFilePreview = ({
   bytes,
   mediaType,
   fileName,
   resolveRelativePath,
   className,
   onDownload,
-}: MarkdownFilePreviewProps) {
+}: MarkdownFilePreviewProps) => {
   const { t } = useI18n();
   const decoded = useMemo(() => decodeUtf8(bytes), [bytes]);
-  const blocks = useMemo(
-    () => (decoded.ok ? parseMarkdown(decoded.text) : []),
-    [decoded],
-  );
 
   if (exceedsFilePreviewLimit(bytes)) {
     return (
@@ -69,6 +64,32 @@ export function MarkdownFilePreview({
     );
   }
   return (
+    <MarkdownText
+      source={decoded.text}
+      resolveRelativePath={resolveRelativePath}
+      className={className}
+    />
+  );
+};
+
+type RenderText = (text: string) => ReactNode;
+const asWritten: RenderText = (text) => text;
+
+/** Markdown a Run wrote, such as a message, an answer or a note. */
+export const MarkdownText = ({
+  source,
+  resolveRelativePath,
+  renderText = asWritten,
+  className,
+}: {
+  source: string;
+  resolveRelativePath?: SiblingFileResolver;
+  /** Draws a piece of the text, such as one that names somebody. */
+  renderText?: RenderText;
+  className?: string;
+}) => {
+  const blocks = useMemo(() => parseMarkdown(source), [source]);
+  return (
     <div
       className={cn(
         "grid min-w-0 gap-3 text-sm leading-relaxed [overflow-wrap:anywhere]",
@@ -80,19 +101,22 @@ export function MarkdownFilePreview({
           key={index}
           block={block}
           resolveRelativePath={resolveRelativePath}
+          renderText={renderText}
         />
       ))}
     </div>
   );
-}
+};
 
-function MarkdownBlockView({
+const MarkdownBlockView = ({
   block,
   resolveRelativePath,
+  renderText,
 }: {
   block: MarkdownBlock;
-  resolveRelativePath?: FileVersionResolver;
-}) {
+  resolveRelativePath?: SiblingFileResolver;
+  renderText: RenderText;
+}) => {
   switch (block.kind) {
     case "heading": {
       const Tag = (["h1", "h2", "h3", "h4", "h5", "h6"] as const)[
@@ -103,6 +127,7 @@ function MarkdownBlockView({
           <InlineNodes
             nodes={block.children}
             resolveRelativePath={resolveRelativePath}
+            renderText={renderText}
           />
         </Tag>
       );
@@ -113,19 +138,24 @@ function MarkdownBlockView({
           <InlineNodes
             nodes={block.children}
             resolveRelativePath={resolveRelativePath}
+            renderText={renderText}
           />
         </p>
       );
     case "code":
       return (
         <pre className="max-h-[60vh] overflow-auto rounded-md border border-border bg-raised p-3 font-mono text-xs leading-relaxed text-foreground">
-          <code>{block.text}</code>
+          <code>{renderText(block.text)}</code>
         </pre>
       );
     case "list": {
       const items = block.items.map((item, index) => (
         <li key={index}>
-          <InlineNodes nodes={item} resolveRelativePath={resolveRelativePath} />
+          <InlineNodes
+            nodes={item}
+            resolveRelativePath={resolveRelativePath}
+            renderText={renderText}
+          />
         </li>
       ));
       return block.ordered ? (
@@ -143,6 +173,7 @@ function MarkdownBlockView({
                 key={index}
                 block={child}
                 resolveRelativePath={resolveRelativePath}
+                renderText={renderText}
               />
             ))}
           </div>
@@ -151,32 +182,34 @@ function MarkdownBlockView({
     case "rule":
       return <hr className="border-border" />;
   }
-}
+};
 
-function InlineNodes({
+const InlineNodes = ({
   nodes,
   resolveRelativePath,
+  renderText,
 }: {
   nodes: MarkdownInline[];
-  resolveRelativePath?: FileVersionResolver;
-}) {
+  resolveRelativePath?: SiblingFileResolver;
+  renderText: RenderText;
+}) => {
   return (
     <>
       {nodes.map((node, index) => {
         switch (node.kind) {
           case "text":
-            return <span key={index}>{node.text}</span>;
+            return <span key={index}>{renderText(node.text)}</span>;
           case "strong":
-            return <strong key={index}>{node.text}</strong>;
+            return <strong key={index}>{renderText(node.text)}</strong>;
           case "em":
-            return <em key={index}>{node.text}</em>;
+            return <em key={index}>{renderText(node.text)}</em>;
           case "code":
             return (
               <code
                 key={index}
                 className="rounded bg-raised px-1 py-0.5 font-mono text-[0.9em]"
               >
-                {node.text}
+                {renderText(node.text)}
               </code>
             );
           case "link":
@@ -188,10 +221,10 @@ function InlineNodes({
                 rel="noopener noreferrer"
                 className="text-brand underline underline-offset-2"
               >
-                {node.text}
+                {renderText(node.text)}
               </a>
             ) : (
-              <span key={index}>{node.text}</span>
+              <span key={index}>{renderText(node.text)}</span>
             );
           case "image":
             return (
@@ -214,21 +247,21 @@ function InlineNodes({
       })}
     </>
   );
-}
+};
 
-function MarkdownImage({
+const MarkdownImage = ({
   path,
   alt,
   resolveRelativePath,
 }: {
   path: string;
   alt: string;
-  resolveRelativePath?: FileVersionResolver;
-}) {
+  resolveRelativePath?: SiblingFileResolver;
+}) => {
   const [state, setState] = useState<
     | { status: "pending" }
     | { status: "ready"; url: string }
-    | { status: "refused"; note: string }
+    | { status: "refused"; note: CopyKey }
   >({ status: "pending" });
 
   useEffect(() => {
@@ -293,13 +326,13 @@ function MarkdownImage({
       className="my-1 max-h-[60vh] w-auto max-w-full rounded-md border border-border bg-background object-contain"
     />
   );
-}
+};
 
-function ImageRefusal({ alt, note }: { alt: string; note: string }) {
+const ImageRefusal = ({ alt, note }: { alt: string; note: CopyKey }) => {
   const { t } = useI18n();
   return (
     <span className="text-muted-foreground">
       {alt} <span className="text-faint">({t(note)})</span>
     </span>
   );
-}
+};

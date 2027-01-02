@@ -1,12 +1,12 @@
 //! OAuth operations in the Tenant Secret role. Only the broker reads tokens;
 //! signed callers choose identities, never token or revocation endpoints.
-use crate::tenant_secret::{
+use crate::workspace_secret::{
 	AuditGuard, BROKER_REJECTED, BROKER_UNAVAILABLE, DESTINATION_REFUSED, RATE_LIMITED,
-	SECRET_UNAVAILABLE, SecretCallAudit, TenantSecretBroker, UPSTREAM_UNREACHABLE, path_digest,
+	SECRET_UNAVAILABLE, SecretCallAudit, UPSTREAM_UNREACHABLE, WorkspaceSecretBroker, path_digest,
 	subject_kind,
 };
 use aidash_application::{
-	connection_calls::Receipt,
+	oauth_connections::Receipt,
 	plan_connections::RefreshFailure,
 	ports::oauth::{AuthorizationServer, ClientCredentials, OAuthDiscovery, OAuthTokens},
 };
@@ -16,7 +16,9 @@ use aidash_capability::{
 		ClientKind, ClientSecretRef, ConnectionClaims, ConnectionOperation, ConnectionStore,
 		sealed::{self, Payload},
 	},
+	workspace_secret::SecretClaims,
 };
+use aidash_domain::TenantId;
 use aidash_integrations::oauth::McpOAuth;
 use axum::{
 	body::to_bytes,
@@ -34,6 +36,26 @@ use std::{
 };
 use tokio::time::Instant;
 use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+	broker: &'a WorkspaceSecretBroker,
+	tenant_id: TenantId,
+}
+
+impl Scope<'_> {
+	fn resource(self, id: Uuid) -> String {
+		let config = &self.broker.config;
+		let prefix = config
+			.secret_prefix
+			.strip_suffix("tsec-")
+			.expect("validated tsec prefix");
+		format!(
+			"projects/{}/secrets/{prefix}oauth-{id}",
+			config.byok_project_number
+		)
+	}
+}
 
 pub struct ConnectionBroker {
 	source: Arc<dyn ConnectionStore>,
@@ -86,33 +108,22 @@ impl ConnectionBroker {
 			self.metadata(issuer).await
 		}
 	}
-	fn resource(&self, broker: &TenantSecretBroker, id: Uuid) -> String {
-		format!(
-			"projects/{}/secrets/{}oauth-{id}",
-			broker.config.byok_project_number,
-			broker
-				.config
-				.secret_prefix
-				.strip_suffix("tsec-")
-				.expect("validated tsec prefix")
-		)
-	}
 	async fn read(
 		&self,
-		broker: &TenantSecretBroker,
+		store: Scope<'_>,
 		id: Uuid,
 		version: &str,
 	) -> Result<Payload, &'static str> {
 		let bytes = self
 			.source
-			.access(&self.resource(broker, id), version)
+			.access(store.tenant_id, &store.resource(id), version)
 			.await
 			.map_err(store_error)?;
 		sealed::open(&bytes).map_err(|_| SECRET_UNAVAILABLE)
 	}
 	async fn credentials(
 		&self,
-		broker: &TenantSecretBroker,
+		store: Scope<'_>,
 		issuer: &str,
 		client_id: &str,
 		redirect: Option<&str>,
@@ -123,7 +134,7 @@ impl ConnectionBroker {
 			if let Some(c) = reference {
 				let (_, bytes) = self
 					.source
-					.latest(&self.resource(broker, c.id))
+					.latest(store.tenant_id, &store.resource(c.id))
 					.await
 					.map_err(store_error)?;
 				let payload = sealed::open(&bytes).map_err(|_| SECRET_UNAVAILABLE)?;
@@ -167,7 +178,7 @@ impl ConnectionBroker {
 	}
 	async fn write(
 		&self,
-		broker: &TenantSecretBroker,
+		store: Scope<'_>,
 		id: Uuid,
 		payload: Payload,
 		expires_in: Option<u64>,
@@ -177,7 +188,7 @@ impl ConnectionBroker {
 		let bytes = sealed::seal(payload).map_err(|_| SECRET_UNAVAILABLE)?;
 		let version = self
 			.source
-			.add_version(&self.resource(broker, id), &bytes)
+			.add_version(store.tenant_id, &store.resource(id), &bytes)
 			.await
 			.map_err(store_error)?;
 		if !aidash_capability::connection::version_valid(&version) {
@@ -192,11 +203,15 @@ impl ConnectionBroker {
 	}
 	async fn perform(
 		&self,
-		broker: &TenantSecretBroker,
+		broker: &WorkspaceSecretBroker,
 		c: &ConnectionClaims,
 		body: Option<ExchangeBody>,
 		audit: &mut AuditGuard,
 	) -> Result<Option<Receipt>, &'static str> {
+		let store = Scope {
+			broker,
+			tenant_id: c.tenant_id,
+		};
 		match &c.operation {
 			ConnectionOperation::Exchange {
 				configured,
@@ -209,7 +224,7 @@ impl ConnectionBroker {
 			} => {
 				let credentials = self
 					.credentials(
-						broker,
+						store,
 						issuer,
 						client_id,
 						Some(redirect_uri),
@@ -251,14 +266,14 @@ impl ConnectionBroker {
 					scope: scope.clone(),
 					previous: None,
 				};
-				self.write(broker, c.connection, payload, expires_in, scope, refresh)
+				self.write(store, c.connection_id, payload, expires_in, scope, refresh)
 					.await
 					.map(Some)
 			}
 			ConnectionOperation::Refresh { version, .. } => {
 				let (latest, bytes) = self
 					.source
-					.latest(&self.resource(broker, c.connection))
+					.latest(store.tenant_id, &store.resource(c.connection_id))
 					.await
 					.map_err(store_error)?;
 				let payload = sealed::open(&bytes).map_err(|_| SECRET_UNAVAILABLE)?;
@@ -278,7 +293,7 @@ impl ConnectionBroker {
 					} = payload && previous == version
 					{
 						self.credentials(
-							broker,
+							store,
 							issuer,
 							client_id,
 							redirect_uri.as_deref(),
@@ -327,7 +342,7 @@ impl ConnectionBroker {
 				let refresh_token = refresh_token.ok_or("connection_required")?;
 				let credentials = self
 					.credentials(
-						broker,
+						store,
 						&issuer,
 						&client_id,
 						redirect_uri.as_deref(),
@@ -344,9 +359,10 @@ impl ConnectionBroker {
 					.await
 					.map_err(|e| match e {
 						RefreshFailure::Terminal => "connection_required",
-						_ => UPSTREAM_UNREACHABLE,
+						RefreshFailure::Unavailable(_) => UPSTREAM_UNREACHABLE,
+						RefreshFailure::Ambiguous(_) => "refresh_uncertain",
 					})?;
-				let expires_at = expiry(tokens.expires_in)?;
+				let expires_at = expiry(tokens.expires_in).map_err(|_| "refresh_uncertain")?;
 				let scope = tokens.scope.or(old_scope);
 				let expires_in = tokens.expires_in;
 				let payload = Payload::Connection {
@@ -362,8 +378,9 @@ impl ConnectionBroker {
 					scope: scope.clone(),
 					previous: Some(version.clone()),
 				};
-				self.write(broker, c.connection, payload, expires_in, scope, true)
+				self.write(store, c.connection_id, payload, expires_in, scope, true)
 					.await
+					.map_err(|_| "refresh_uncertain")
 					.map(Some)
 			}
 			ConnectionOperation::Revoke { version } => {
@@ -379,13 +396,13 @@ impl ConnectionBroker {
 					access_token,
 					refresh_token,
 					..
-				} = self.read(broker, c.connection, version).await?
+				} = self.read(store, c.connection_id, version).await?
 				else {
 					return Err(SECRET_UNAVAILABLE);
 				};
 				let credentials = self
 					.credentials(
-						broker,
+						store,
 						&issuer,
 						&client_id,
 						redirect_uri.as_deref(),
@@ -413,17 +430,24 @@ impl ConnectionBroker {
 	}
 	pub(crate) async fn bearer(
 		&self,
-		broker: &TenantSecretBroker,
-		id: Uuid,
-		version: &str,
-		origin: &str,
+		broker: &WorkspaceSecretBroker,
+		claims: &SecretClaims,
 		path: &str,
 	) -> Result<SecretString, &'static str> {
 		let Payload::Connection {
 			resource,
 			access_token,
 			..
-		} = self.read(broker, id, version).await?
+		} = self
+			.read(
+				Scope {
+					broker,
+					tenant_id: claims.tenant_id,
+				},
+				claims.secret_id,
+				&claims.version,
+			)
+			.await?
 		else {
 			return Err(SECRET_UNAVAILABLE);
 		};
@@ -441,8 +465,8 @@ impl ConnectionBroker {
 				return Err(DESTINATION_REFUSED);
 			}
 		}
-		let destination =
-			url::Url::parse(&format!("{origin}{path}")).map_err(|_| DESTINATION_REFUSED)?;
+		let destination = url::Url::parse(&format!("{}{path}", claims.destination.origin))
+			.map_err(|_| DESTINATION_REFUSED)?;
 		// A resource is an exact path or a subtree, never a sibling such as /mcp-evil.
 		let base = resource.path().trim_end_matches('/');
 		if resource.origin() != destination.origin()
@@ -478,14 +502,15 @@ struct ExchangeBody {
 	code: SecretString,
 	verifier: SecretString,
 }
-pub(crate) async fn operation(broker: Arc<TenantSecretBroker>, request: Request) -> Response {
+pub(crate) async fn operation(broker: Arc<WorkspaceSecretBroker>, request: Request) -> Response {
 	let started = Instant::now();
 	let mut audit = AuditGuard::new(
 		broker.audit.clone(),
 		started,
 		SecretCallAudit {
-			tenant: String::new(),
-			secret: Uuid::nil(),
+			tenant_id: Uuid::nil().into(),
+			workspace_id: None,
+			secret_id: Uuid::nil(),
 			version: String::new(),
 			host: String::new(),
 			path_sha256: path_digest(request.uri().path()),
@@ -518,8 +543,9 @@ pub(crate) async fn operation(broker: Arc<TenantSecretBroker>, request: Request)
 		Ok(c) => c,
 		Err(_) => return audit.error(StatusCode::UNAUTHORIZED, BROKER_REJECTED, None),
 	};
-	audit.entry.tenant = c.tenant.clone();
-	audit.entry.secret = c.connection;
+	audit.entry.tenant_id = c.tenant_id;
+	audit.entry.workspace_id = c.workspace_id;
+	audit.entry.secret_id = c.connection_id;
 	audit.entry.jti = c.jti;
 	let (path, sub, version) = match &c.operation {
 		ConnectionOperation::Exchange { sub, .. } => ("/v1/connections/exchange", Some(sub), ""),
@@ -541,7 +567,7 @@ pub(crate) async fn operation(broker: Arc<TenantSecretBroker>, request: Request)
 	}
 	if !crate::take_token(
 		&broker.buckets,
-		(c.tenant.clone(), c.connection),
+		(c.tenant_id, c.connection_id),
 		broker.config.requests_per_second,
 		broker.config.burst,
 	) {

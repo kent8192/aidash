@@ -79,7 +79,10 @@ fn server_requests() {
 			"layer/release" => round_trip::<TaskRequest<LayerRelease>>,
 			"layer/prune-chunk" => round_trip::<TaskRequest<PruneChunk>>,
 			"layer/prune" => round_trip::<TaskRequest<Prune>>,
+			"pods/suspend" => round_trip::<TaskRequest<SuspendPod>>,
+			"pods/renew" => round_trip::<TaskRequest<RenewPod>>,
 			"pods/stop" | "pods/delete" => round_trip::<TaskRequest<PodLifecycle>>,
+			"pods/retire" => round_trip::<TaskRequest<RetirePods>>,
 			"/v3/task-pods/expand" => round_trip::<ExpandRequest>,
 			"/v3/task-pool/reconcile" => round_trip::<PoolRequest>,
 			"/v1/allocations/{id}/ack" => round_trip::<AllocationAck>,
@@ -153,7 +156,10 @@ fn runner_responses() {
 			"layer/quiesce" => round_trip::<Quiescent>,
 			"layer/release" => round_trip::<Released>,
 			"layer/prune-chunk" | "layer/prune" => round_trip::<bool>,
+			"pods/suspend" => round_trip::<PodSuspended>,
+			"pods/renew" => round_trip::<PodRenewed>,
 			"pods/stop" | "pods/delete" => round_trip::<PodEnded>,
+			"pods/retire" => round_trip::<PodsRetired>,
 			"/v3/legacy-spaces/purge" => round_trip::<Deleted>,
 			"/v2/journal-eval/sessions" => round_trip::<JournalSession>,
 			path if path.ends_with("/query") || path == "/v2/document-jobs" => {
@@ -230,46 +236,85 @@ fn helper_versions_and_capabilities() {
 }
 
 #[test]
-fn job_profile_modes_round_trip_and_older_runners_omit_them() {
+fn job_protocol_types_and_acp_start_round_trip() {
 	let mut request = json!({
 		"operation_id": uuid::Uuid::nil(),
 		"profile_id": "b".repeat(64),
-		"job": {"harness": "codex", "timeout_seconds": 5, "request": {"operation": "authenticate"}},
+		"job": {"harness": "claude_code", "timeout_seconds": 5, "request": {"operation": "authenticate"}},
 	});
 	assert_eq!(round_trip::<JobRequest>(&request), request);
-	request["profile_mode"] = json!("ephemeral_snapshot");
-	request["credential_generation"] = json!(4);
+	request["job"]["request"] = json!({"operation": "renew"});
 	request["control"] = json!({
-		"url": "https://aidash-backend.aidash.svc:8443/internal/acp/v1/jobs/00000000-0000-0000-0000-000000000000",
+		"url": "https://aidash-backend.aidash.svc:8443/internal/acp/v1/auth-jobs/00000000-0000-0000-0000-000000000000",
 		"token": "aidash-acp-op-v1.secret-token",
 		"egress_ip": "10.96.0.10",
 		"egress_port": 8443,
 	});
 	assert_eq!(round_trip::<JobRequest>(&request), request);
-	let parsed: JobRequest = serde_json::from_value(request).unwrap();
+	let parsed: JobRequest = serde_json::from_value(request.clone()).unwrap();
 	assert!(!format!("{:?}", parsed.control.unwrap()).contains("secret-token"));
+	// Retired profile snapshot fields are no longer accepted on JobRequest.
+	for retired in ["profile_mode", "credential_generation"] {
+		let mut old = request.clone();
+		old[retired] = json!(1);
+		assert!(
+			serde_json::from_value::<JobRequest>(old).is_err(),
+			"{retired}"
+		);
+	}
 
 	let mut health =
 		json!({"protocol": "aidash-external-agent-jobs/1", "verified": true, "sign_in": true});
 	assert_eq!(round_trip::<JobHealth>(&health), health);
 	health["capabilities"] = json!({
-		"profile_modes": ["master_serialized", "ephemeral_snapshot"],
-		"snapshot_strategy": "external_storage",
 		"structured_failures": true,
-		"credential_generation": true,
-		"gateway_ephemeral_profile": true,
 		"direct_control": true,
 	});
 	assert_eq!(round_trip::<JobHealth>(&health), health);
-	// Retired CSI clone and snapshotter Pod strategies are no longer accepted.
-	for retired in ["csi_clone", "snapshotter_pod"] {
-		let mut old = health.clone();
-		old["capabilities"]["snapshot_strategy"] = json!(retired);
-		assert!(
-			serde_json::from_value::<JobHealth>(old).is_err(),
-			"{retired}"
-		);
-	}
+
+	let acp_start = json!({
+		"scratch_space_id": uuid::Uuid::nil().to_string(),
+		"run_id": uuid::Uuid::from_u128(2).to_string(),
+		"operation_id": uuid::Uuid::from_u128(3).to_string(),
+		"harness": "claude_code",
+		"timeout_seconds": 1800,
+		"gateway": {
+			"base_url": "https://egress.aidash.svc:8443/v3/external-agent-gateway/anthropic/op",
+			"headers": {"x-aidash-external-agent-gateway": "secret-gw-token"},
+		},
+		"control": {
+			"url": "https://aidash-backend.aidash.svc:8443/internal/acp/v1/jobs/op",
+			"token": "secret-control-token",
+		},
+		"proxy_credential": "secret-proxy-token",
+	});
+	assert_eq!(round_trip::<AcpStart>(&acp_start), acp_start);
+	let parsed_start: AcpStart = serde_json::from_value(acp_start).unwrap();
+	let debug_start = format!("{parsed_start:?}");
+	assert!(!debug_start.contains("secret-gw-token"));
+	assert!(!debug_start.contains("secret-control-token"));
+	assert!(!debug_start.contains("secret-proxy-token"));
+
+	let upload = json!({
+		"access_token": "sk-ant-oat01-secret-access",
+		"refresh_token": "sk-ant-ort01-secret-refresh",
+		"expires_at_ms": 1_800_000_000_000i64,
+		"scopes": ["user:inference"],
+		"account_label": "user@example.com",
+	});
+	assert_eq!(round_trip::<OAuthCredentialUpload>(&upload), upload);
+	let parsed_upload: OAuthCredentialUpload = serde_json::from_value(upload).unwrap();
+	let debug_upload = format!("{parsed_upload:?}");
+	assert!(!debug_upload.contains("secret-access"));
+	assert!(!debug_upload.contains("secret-refresh"));
+
+	let grant = json!({
+		"refresh_token": "sk-ant-ort01-single-use",
+		"scopes": ["user:inference"],
+	});
+	assert_eq!(round_trip::<OAuthRefreshGrant>(&grant), grant);
+	let parsed_grant: OAuthRefreshGrant = serde_json::from_value(grant).unwrap();
+	assert!(!format!("{parsed_grant:?}").contains("single-use"));
 }
 
 #[test]
@@ -419,7 +464,7 @@ fn a_job_with_an_unread_part_is_refused() {
 		changed.pointer_mut(path).unwrap()[field] = value;
 		assert!(!read(&changed), "{path}/{field}");
 	}
-	for operation in ["inspect_authentication", "authenticate"] {
+	for operation in ["inspect_authentication", "authenticate", "renew"] {
 		let mut other = job.clone();
 		other["job"]["request"] = json!({"operation":operation});
 		assert_eq!(round_trip::<JobRequest>(&other), other);
@@ -446,4 +491,185 @@ fn a_thread_wipe_names_the_volume_it_was_probed_on() {
 	] {
 		assert_eq!(round_trip::<ThreadWipeProbe>(&probe), probe);
 	}
+}
+
+/// The server decides what a refusal means by its code alone, and both sides also log and store
+/// the code by name, so a known code must keep its name in every direction.
+#[test]
+fn every_known_refusal_code_keeps_its_wire_name() {
+	for wire in [
+		"termination_unconfirmed",
+		"pod_unavailable",
+		"pod_discarded",
+		"pod_suspended",
+		"runtime_unavailable",
+		"accelerator_unavailable",
+		"scratch_archive_invalid_rules",
+		"scratch_archive_quota_exceeded",
+		"scratch_archive_too_many_files",
+		"scratch_archive_unsupported_file",
+		"scratch_archive_unstable",
+		"stale_generation",
+		"layer_gone",
+		"layer_present",
+		"unconfirmed_layer_volume",
+		"node_cache_full",
+		"space_base_staging",
+		"space_base_staging_stalled",
+		"command_conflict",
+		"invalid_request",
+		"timeout",
+		"interrupted",
+		"queue_full",
+		"admission_failed",
+		"admission_unverified",
+		"capacity_mismatch",
+		"volume_unprovisionable",
+		"change_log_unavailable",
+		"command_not_found",
+		"not_background",
+		"pod_identity_missing",
+		"pod_interrupted",
+		"purge_unconfirmed",
+		"purge_unsupported",
+		"settings_mismatch",
+		"startup_failed",
+		"volume_attach_failed",
+		"volume_mount_failed",
+		"image_missing",
+		"image_unauthorized",
+		"image_pull",
+		"crash_loop",
+		"unschedulable",
+		"node_lost",
+		"startup_timeout",
+		"stop_failed",
+		"command_interrupted",
+		"request_rejected",
+		"runner_unavailable",
+		"python_unavailable",
+		"session_reset",
+		"invalid_path",
+		"preview_start_failed",
+		"pod_process_limit",
+		"runner_disk_full",
+		"wheel_disk_full",
+		"watcher_start_failed",
+		"command_refused",
+		"file_not_found",
+		"invalid_file_request",
+		"scratch_disk_full",
+		"file_time_limit",
+		"file_io_unavailable",
+		"runner_protocol_mismatch",
+		"file_protocol_mismatch",
+		"file_helper_failed",
+		"patch_receipt_unavailable",
+		"patch_receipt_incomplete",
+		"pod_updating",
+		"browser_busy",
+		"browser_call_failed",
+		"browser_not_started",
+		"browser_start_failed",
+		"browser_starting",
+		"browser_state_failed",
+		"browser_unavailable",
+		"image_status_unavailable",
+		"log_unavailable",
+		"mcp_busy",
+		"mcp_call_failed",
+		"mcp_start_failed",
+		"mcp_unavailable",
+		"purge_in_progress",
+		"session_interrupted",
+		"python_result_invalid",
+		"runner_internal_error",
+		"operation_not_found",
+		"operation_conflict",
+		"input_changed",
+		"request_too_large",
+		"route_not_found",
+	] {
+		let body = json!({"code":wire,"message":"example"});
+		let refusal: Refusal = serde_json::from_value(body.clone()).unwrap();
+		assert!(
+			!matches!(refusal.code, ExecutionPodErrorCode::Unknown(_)),
+			"{wire}"
+		);
+		assert_eq!(refusal.code.to_string(), wire);
+		assert_eq!(serde_json::to_value(refusal).unwrap(), body);
+	}
+}
+
+#[test]
+fn pod_platform_wire_types_round_trip() {
+	let suspend = json!({
+		"scratch_space_id": uuid::Uuid::nil(),
+		"pod_generation": 2,
+		"run_id": uuid::Uuid::from_u128(2),
+	});
+	assert_eq!(round_trip::<SuspendPod>(&suspend), suspend);
+	for reply in [
+		json!({"outcome": "suspended", "terminated": 3}),
+		json!({"outcome": "discarded", "terminated": 1, "reason": "termination_unconfirmed"}),
+		json!({"outcome": "absent", "terminated": 0}),
+	] {
+		assert_eq!(round_trip::<PodSuspended>(&reply), reply);
+	}
+	let renew = json!({"scratch_space_id": uuid::Uuid::nil(), "pod_generation": 1});
+	assert_eq!(round_trip::<RenewPod>(&renew), renew);
+	let renewed = json!({"lease_expires_at": 1_800_000_030});
+	assert_eq!(round_trip::<PodRenewed>(&renewed), renewed);
+
+	let mut ensure = by_scenario(&fixture!("server-requests"))["pod_ensure"]["body"].clone();
+	ensure["runtime"] = json!("micro_vm");
+	ensure["accelerators"] = json!([{"resource": "nvidia.com/gpu", "count": 2}]);
+	assert_eq!(round_trip::<TaskRequest<EnsurePod>>(&ensure), ensure);
+	ensure["accelerators"] = json!([{"resource": "nvidia.com/gpu", "count": 0}]);
+	assert!(serde_json::from_value::<TaskRequest<EnsurePod>>(ensure.clone()).is_err());
+	ensure["accelerators"] = json!([{"resource": "nvidia.com/gpu", "count": 1, "extra": true}]);
+	assert!(serde_json::from_value::<TaskRequest<EnsurePod>>(ensure).is_err());
+
+	let receipt = json!({
+		"protocol": "aidash-runner/3",
+		"pod": "scratch-1",
+		"claim": "scratch-1-scratch",
+		"pod_uid": "pod-uid-1",
+		"node": "node-1",
+		"reused": true,
+		"reset": false,
+		"image_changed": false,
+	});
+	assert_eq!(round_trip::<PodReceipt>(&receipt), receipt);
+	for required in ["pod_uid", "node", "reused"] {
+		let mut missing = receipt.clone();
+		missing.as_object_mut().unwrap().remove(required);
+		assert!(
+			serde_json::from_value::<PodReceipt>(missing).is_err(),
+			"PodReceipt must require {required}"
+		);
+	}
+
+	let lifecycle = json!({
+		"scratch_space_id": uuid::Uuid::nil(),
+		"pod_generation": 2,
+		"reason": "idle_expired",
+	});
+	assert_eq!(round_trip::<PodLifecycle>(&lifecycle), lifecycle);
+	let mut missing_reason = lifecycle.clone();
+	missing_reason.as_object_mut().unwrap().remove("reason");
+	assert!(serde_json::from_value::<PodLifecycle>(missing_reason).is_err());
+
+	let retire = json!({
+		"scratch_space_id": uuid::Uuid::nil(),
+		"through_generation": 2,
+		"reason": "run_ended",
+	});
+	assert_eq!(round_trip::<RetirePods>(&retire), retire);
+	let mut missing_retire_reason = retire.clone();
+	missing_retire_reason
+		.as_object_mut()
+		.unwrap()
+		.remove("reason");
+	assert!(serde_json::from_value::<RetirePods>(missing_retire_reason).is_err());
 }

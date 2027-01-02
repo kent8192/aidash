@@ -7,11 +7,8 @@ use crate::skill_import::{
 	resolve,
 };
 use crate::{Error, Result};
-use aidash_application::ports::registry::{
-	AgentPluginSource, FetchedPlugin, PluginFetch, PluginImportRequest,
-};
-use aidash_domain::agent_plugin::PluginFile;
-use async_trait::async_trait;
+use aidash_application::OutsideTx;
+use aidash_domain::{PluginSource, agent_plugin::PluginFile};
 use reqwest::{Client, Url};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,15 +18,73 @@ const MAX_FILES: usize = 512;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LINK_TARGET_BYTES: usize = 4096;
 
-/// Public GitHub transport for Agent Plugins.
+/// A discovery URL can name a moving branch. Only the resulting exact source
+/// may be passed to the Workspace pinning use case.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginImportRequest {
+	pub url: String,
+	pub plugin_path: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PluginFetch {
+	Choose(Vec<String>),
+	Fetched(FetchedPlugin),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FetchedPlugin {
+	pub source: PluginSource,
+	pub root: String,
+	pub files: Vec<PluginFile>,
+	/// Submodules and links that were not regular files within the package.
+	pub denied: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct PublicAgentPluginSource;
 
-#[async_trait]
-impl AgentPluginSource for PublicAgentPluginSource {
-	async fn fetch(&self, request: PluginImportRequest) -> Result<PluginFetch> {
-		fetch_with_endpoints(request, &GitHubEndpoints::official()).await
+impl PublicAgentPluginSource {
+	pub async fn fetch(
+		&self,
+		outside: &mut OutsideTx,
+		request: PluginImportRequest,
+	) -> Result<PluginFetch> {
+		outside
+			.exclusive(async || fetch_with_endpoints(request, &GitHubEndpoints::official()).await)
+			.await
 	}
+
+	/// A pinned directory is unambiguous even if it contains other plugins.
+	pub(crate) async fn pinned(
+		&self,
+		outside: &mut OutsideTx,
+		url: &str,
+	) -> Result<Vec<PluginFile>> {
+		outside
+			.exclusive(async || pinned_with_endpoints(url, &GitHubEndpoints::official()).await)
+			.await
+	}
+}
+
+async fn pinned_with_endpoints(url: &str, endpoints: &GitHubEndpoints) -> Result<Vec<PluginFile>> {
+	let source = PluginSource::Github { url: url.into() };
+	source.validate()?;
+	let path = parse_source(url)?.ref_and_path[1..].join("/");
+	let request = PluginImportRequest {
+		url: url.into(),
+		plugin_path: Some(path),
+	};
+	let PluginFetch::Fetched(plugin) = fetch_with_endpoints(request, endpoints).await? else {
+		return Err(Error::Invalid("ambiguous pinned GitHub directory".into()));
+	};
+	if plugin.source != source || !plugin.denied.is_empty() {
+		return Err(Error::Invalid(
+			"incomplete or mismatched GitHub package".into(),
+		));
+	}
+	Ok(plugin.files)
 }
 
 async fn fetch_with_endpoints(
@@ -68,12 +123,15 @@ async fn fetch_with_endpoints(
 	} else {
 		format!("/{root}")
 	};
-	Ok(PluginFetch::Fetched(FetchedPlugin {
-		entitlement_expires_at: None,
-		source: format!(
+	let source = PluginSource::Github {
+		url: format!(
 			"https://github.com/{}/{}/tree/{}{suffix}",
 			source.owner, source.repo, commit.sha
 		),
+	};
+	source.validate()?;
+	Ok(PluginFetch::Fetched(FetchedPlugin {
+		source,
 		root,
 		files: retrieved.files,
 		denied: retrieved.denied,

@@ -24,13 +24,13 @@ pub fn stage_revision(
 	entry.version = "1.0.0".into();
 	entry.installation = Some(Projection {
 		contract: 1,
-		tenant: installation.tenant.clone(),
+		workspace_id: installation.workspace_id,
 		installation: installation.id.clone(),
 		revision: revision_number,
 	});
 	let revision = Revision {
 		installation: installation.id.clone(),
-		tenant: installation.tenant.clone(),
+		workspace_id: installation.workspace_id,
 		revision: revision_number,
 		digest: key(&entry),
 		entry,
@@ -43,7 +43,7 @@ pub fn stage_revision(
 	for grant in [SourceGrant::Consent, SourceGrant::Audience] {
 		provenance.insert(ConsentEdge {
 			source: source.key.clone(),
-			redistributor: installation.tenant.clone(),
+			redistributor: installation.workspace_id,
 			grant,
 		});
 	}
@@ -64,15 +64,13 @@ pub fn same(
 		&& key(&current.bindings) == key(&bindings)
 }
 
-/// Revocation retains the selected pointer, preventing fallback to an older grant.
+/// Disabling the active revision never selects an older revision automatically.
 pub fn activation(mut installation: Installation, revision: i64, enabled: bool) -> Installation {
 	if enabled {
 		installation.active_revision = Some(revision);
+	} else if installation.active_revision == Some(revision) {
+		installation.active_revision = None;
 	}
 	installation.activation_revision += 1;
 	installation
-}
-/// Only Marketplace activation can manage approvals of projected definitions.
-pub fn catalog_update_allowed(entry: &Entry) -> bool {
-	entry.installation.is_none()
 }

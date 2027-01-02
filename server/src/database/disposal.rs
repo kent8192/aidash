@@ -497,8 +497,8 @@ fn blocker_for(identity: &BackendIdentity) -> Option<ProbeBlocker> {
 }
 
 /// Append the physical backend and instance identity columns to `select`
-/// through Reinhardt Query so `stage_events` and `after_release` share the
-/// exact same projection and column names.
+/// through Reinhardt Query, so opening a transaction and `after_release` share
+/// the exact same projection and column names.
 pub(super) fn select_backend_identity(select: &mut reinhardt::query::SelectStatement) {
 	use reinhardt::query::{Alias, Expr};
 	select
@@ -1384,7 +1384,7 @@ fn has_identity_entry(identity: &BackendIdentity) -> bool {
 
 /// What the end of a transaction keeps held until the backend confirms it.
 pub(super) struct Keep {
-	/// The authority lease the transaction worked under (ADR 0234).
+	/// The shared lease the transaction worked under (ADR 0234).
 	lease: Option<SharedLease>,
 	ending: Option<LeaseEnding>,
 	/// The drain barrier. It goes last, so the end of the lease is registered
@@ -1544,12 +1544,43 @@ impl Drop for PendingDisposal {
 use aidash_test_infra::workload_pki as test_pki;
 
 #[cfg(test)]
+mod observer_tests;
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::database::fixture::PoolFixture as _;
+	use crate::database::scope::{DatabaseScope, TEST_FIXTURE};
+	use crate::database::test_database::{self, DatabaseFixture, database};
 	use crate::database::{dispatch_provider, run_owner, run_root};
+	use aidash_application::task_group::{ChildContext, DrainSupervisor, TaskGroupError};
 	use futures_util::FutureExt;
 	use std::panic::AssertUnwindSafe;
+
+	type Child = std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send>>;
+
+	/// Run `children` side by side under `supervisor` and wait for all of them, as
+	/// the maintenance services do. The first failure ends the others.
+	async fn join_children(
+		supervisor: &DrainSupervisor,
+		children: impl IntoIterator<Item = Child>,
+	) -> std::result::Result<(), TaskGroupError<crate::Error>> {
+		let children: Vec<_> = children.into_iter().collect();
+		let supervisor = supervisor.clone();
+		run_owner(run_root(async move |outside| {
+			let mut group = aidash_application::TaskGroup::new();
+			for child in children {
+				group
+					.try_spawn_with_context(
+						outside,
+						ChildContext::new().abort_under(supervisor.clone()),
+						super::run_owner(child),
+					)
+					.expect("the supervisor is open");
+			}
+			group.join_fail_fast().await.map(|_| ())
+		}))
+		.await
+	}
 
 	#[tokio::test]
 	async fn late_confirmation_from_prior_generation_keeps_reused_backend_fenced() {
@@ -1717,8 +1748,6 @@ mod tests {
 			assert!(batch.contains(needle), "missing {needle} in {batch}");
 		}
 	}
-
-	use crate::apps::execution::test_database::{DatabaseFixture, database};
 
 	struct RoutingProxy {
 		url: String,
@@ -2022,19 +2051,14 @@ mod tests {
 		};
 		Query::select()
 			.column(Alias::new("label"))
-			.from(Alias::new("nodes"))
-			.and_where(Expr::col("tenant").eq("acme"))
-			.and_where(Expr::col("is_default").eq(true))
+			.from(Alias::new("workspaces"))
+			.and_where(Expr::col("slug").eq("acme"))
 			.lock(LockType::Update)
 			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder)
 	}
 
-	async fn assert_nowait_locked(
-		db: &DatabaseFixture,
-		scope: &aidash_application::tenancy::TenancyScope,
-		sql: &str,
-	) {
+	async fn assert_nowait_locked(db: &DatabaseFixture, scope: &DatabaseScope, sql: &str) {
 		let mut observer = db.begin_in(scope).await;
 		let err = crate::database::native::query_scalar::<String>(sql)
 			.scalar_one(&mut *observer)
@@ -2047,11 +2071,7 @@ mod tests {
 		);
 	}
 
-	async fn assert_nowait_unlocked(
-		db: &DatabaseFixture,
-		scope: &aidash_application::tenancy::TenancyScope,
-		sql: &str,
-	) {
+	async fn assert_nowait_unlocked(db: &DatabaseFixture, scope: &DatabaseScope, sql: &str) {
 		let mut observer = db.begin_in(scope).await;
 		let label = tokio::time::timeout(
 			Duration::from_secs(1),
@@ -2060,28 +2080,27 @@ mod tests {
 		.await
 		.expect("NOWAIT lock must succeed immediately after backend termination")
 		.unwrap();
-		assert_eq!(label, "Default");
+		assert_eq!(label, test_database::LABEL);
 		observer.rollback().await.unwrap();
 	}
 
 	fn lock_row_and_report_identity(
 		pool: crate::database::native::Pool,
-		scope: aidash_application::tenancy::TenancyScope,
+		scope: DatabaseScope,
 		identity_tx: tokio::sync::oneshot::Sender<BackendIdentity>,
 		started: Arc<tokio::sync::Notify>,
 		hold_before_ready: Option<Duration>,
 		advisory_lock_key: Option<i64>,
-	) -> std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> {
+	) -> Child {
 		Box::pin(async move {
 			use reinhardt::query::{
 				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 			};
 			let mut tx = pool.begin(&scope).await?;
 			let update = Query::update()
-				.table(Alias::new("nodes"))
+				.table(Alias::new("workspaces"))
 				.value_expr(Alias::new("label"), Expr::value("Uncommitted"))
-				.and_where(Expr::col("tenant").eq("acme"))
-				.and_where(Expr::col("is_default").eq(true))
+				.and_where(Expr::col("slug").eq("acme"))
 				.to_string(PostgresQueryBuilder);
 			assert_eq!(
 				crate::database::native::query(&update)
@@ -2142,8 +2161,8 @@ mod tests {
 	) {
 		let db = database.await;
 		let _serial = test_lock().await;
-		let scope = db.tenant("acme").await;
-		let observer_scope = db.tenant("acme").await;
+		let scope = db.workspace("acme").await;
+		let observer_scope = db.workspace("acme").await;
 		let direct_options = crate::database::workload::options(&db.url).unwrap();
 		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
 		let hook = crate::database::runtime::TestReleaseHook::default();
@@ -2161,7 +2180,7 @@ mod tests {
 		let baseline = in_flight_count();
 		let nowait_sql = nowait_label_sql();
 
-		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
+		let mut parent = Box::pin(join_children(
 			&supervisor,
 			[lock_row_and_report_identity(
 				pool,
@@ -2219,8 +2238,8 @@ mod tests {
 	) {
 		let db = database.await;
 		let _serial = test_lock().await;
-		let scope = db.tenant("acme").await;
-		let observer_scope = db.tenant("acme").await;
+		let scope = db.workspace("acme").await;
+		let observer_scope = db.workspace("acme").await;
 		let direct_options = crate::database::workload::options(&db.url).unwrap();
 		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
 		let hook = crate::database::runtime::TestReleaseHook::default();
@@ -2240,7 +2259,7 @@ mod tests {
 		let baseline = in_flight_count();
 		let nowait_sql = nowait_label_sql();
 
-		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
+		let mut parent = Box::pin(join_children(
 			&supervisor,
 			[lock_row_and_report_identity(
 				pool,
@@ -2314,8 +2333,8 @@ mod tests {
 	) {
 		let db = database.await;
 		let _serial = test_lock().await;
-		let scope = db.tenant("acme").await;
-		let observer_scope = db.tenant("acme").await;
+		let scope = db.workspace("acme").await;
+		let observer_scope = db.workspace("acme").await;
 		let direct_options = crate::database::workload::options(&db.url).unwrap();
 		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
 		let fault = crate::database::runtime::ReleaseFault::default();
@@ -2339,7 +2358,7 @@ mod tests {
 		let nowait_sql = nowait_label_sql();
 
 		let advisory_lock_key = after_identity.then_some(2015_0234_i64);
-		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
+		let mut parent = Box::pin(join_children(
 			&supervisor,
 			[lock_row_and_report_identity(
 				pool,
@@ -2452,41 +2471,35 @@ mod tests {
 		let baseline = in_flight_count();
 		let child_pool = pool.clone();
 
-		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
-			Box::pin(async move {
-				use reinhardt::query::{
-					Alias, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
-					QueryStatementBuilder,
-				};
-				let mut tx = child_pool
-					.begin(&aidash_application::tenancy::TEST_FIXTURE)
-					.await?;
-				let lock_sql = Query::select()
-					.column(Alias::new("label"))
-					.from(Alias::new("disposal_lock"))
-					.and_where(Expr::col("id").eq(1))
-					.lock(LockType::Update)
-					.lock_behavior(LockBehavior::Nowait)
-					.to_string(PostgresQueryBuilder);
-				let label: String = crate::database::native::query_scalar(&lock_sql)
-					.scalar_one(&mut *tx)
-					.await?;
-				assert_eq!(label, "Default");
-				let mut select = Query::select();
-				select_backend_identity(&mut select);
-				let sql = select.to_string(PostgresQueryBuilder);
-				let row = tx.fetch_one(&sql, vec![]).await?;
-				let identity = BackendIdentity::from_row(&row)?;
-				let _ = identity_tx.send(identity);
-				child_started.notify_one();
-				std::future::pending::<()>().await;
-				drop(tx);
-				Ok(())
-			});
-		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
-			&supervisor,
-			[child],
-		));
+		let child: Child = Box::pin(async move {
+			use reinhardt::query::{
+				Alias, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
+				QueryStatementBuilder,
+			};
+			let mut tx = child_pool.begin(&TEST_FIXTURE).await?;
+			let lock_sql = Query::select()
+				.column(Alias::new("label"))
+				.from(Alias::new("disposal_lock"))
+				.and_where(Expr::col("id").eq(1))
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder);
+			let label: String = crate::database::native::query_scalar(&lock_sql)
+				.scalar_one(&mut *tx)
+				.await?;
+			assert_eq!(label, "Default");
+			let mut select = Query::select();
+			select_backend_identity(&mut select);
+			let sql = select.to_string(PostgresQueryBuilder);
+			let row = tx.fetch_one(&sql, vec![]).await?;
+			let identity = BackendIdentity::from_row(&row)?;
+			let _ = identity_tx.send(identity);
+			child_started.notify_one();
+			std::future::pending::<()>().await;
+			drop(tx);
+			Ok(())
+		});
+		let mut parent = Box::pin(join_children(&supervisor, [child]));
 		assert!(futures_util::poll!(&mut parent).is_pending());
 		let identity = identity_rx.await.unwrap();
 		started.notified().await;
@@ -2716,45 +2729,39 @@ mod tests {
 		let baseline = in_flight_count();
 		let child_pool = pool.clone();
 
-		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
-			Box::pin(async move {
-				use reinhardt::query::{
-					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-				};
-				let mut tx = child_pool
-					.begin(&aidash_application::tenancy::TEST_FIXTURE)
-					.await?;
-				let read_sql = Query::select()
-					.column(Alias::new("label"))
-					.from(Alias::new("disposal_lock"))
-					.and_where(Expr::col("id").eq(1))
-					.to_string(PostgresQueryBuilder);
-				let label: String = crate::database::native::query_scalar(&read_sql)
-					.scalar_one(&mut *tx)
-					.await?;
-				assert_eq!(label, "Default");
-				let mut select = Query::select();
-				select_backend_identity(&mut select);
-				let sql = select.to_string(PostgresQueryBuilder);
-				let row = tx.fetch_one(&sql, vec![]).await?;
-				let identity = BackendIdentity::from_row(&row)?;
-				assert!(
-					identity.instance.in_recovery,
-					"child must start on the hot standby before promotion"
-				);
-				// Exceed pool max_lifetime so cancellation skips after_release
-				// and relies entirely on the observer across promotion.
-				tokio::time::sleep(Duration::from_millis(180)).await;
-				let _ = identity_tx.send(identity);
-				child_started.notify_one();
-				std::future::pending::<()>().await;
-				drop(tx);
-				Ok(())
-			});
-		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
-			&supervisor,
-			[child],
-		));
+		let child: Child = Box::pin(async move {
+			use reinhardt::query::{
+				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			};
+			let mut tx = child_pool.begin(&TEST_FIXTURE).await?;
+			let read_sql = Query::select()
+				.column(Alias::new("label"))
+				.from(Alias::new("disposal_lock"))
+				.and_where(Expr::col("id").eq(1))
+				.to_string(PostgresQueryBuilder);
+			let label: String = crate::database::native::query_scalar(&read_sql)
+				.scalar_one(&mut *tx)
+				.await?;
+			assert_eq!(label, "Default");
+			let mut select = Query::select();
+			select_backend_identity(&mut select);
+			let sql = select.to_string(PostgresQueryBuilder);
+			let row = tx.fetch_one(&sql, vec![]).await?;
+			let identity = BackendIdentity::from_row(&row)?;
+			assert!(
+				identity.instance.in_recovery,
+				"child must start on the hot standby before promotion"
+			);
+			// Exceed pool max_lifetime so cancellation skips after_release
+			// and relies entirely on the observer across promotion.
+			tokio::time::sleep(Duration::from_millis(180)).await;
+			let _ = identity_tx.send(identity);
+			child_started.notify_one();
+			std::future::pending::<()>().await;
+			drop(tx);
+			Ok(())
+		});
+		let mut parent = Box::pin(join_children(&supervisor, [child]));
 		assert!(futures_util::poll!(&mut parent).is_pending());
 		let identity = identity_rx.await.unwrap();
 		started.notified().await;
@@ -2868,42 +2875,36 @@ mod tests {
 		let mut loops = Vec::with_capacity(CHILDREN);
 
 		for index in 0..CHILDREN {
-			let scope = db.tenant("acme").await;
+			let scope = db.workspace("acme").await;
 			let child_pool = pool.clone();
 			let started = Arc::new(tokio::sync::Notify::new());
 			let child_started = Arc::clone(&started);
 			let (identity_tx, identity_rx) = tokio::sync::oneshot::channel();
 			let lock_key = 2015_0300_i64 + index as i64;
-			let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
-				Box::pin(async move {
-					use reinhardt::query::{
-						Expr, PostgresQueryBuilder, Query, QueryStatementBuilder,
-					};
-					let mut tx = child_pool.begin(&scope).await?;
-					let lock_sql = Query::select()
-						.expr(Expr::cust(format!("pg_advisory_lock({lock_key})")))
-						.to_string(PostgresQueryBuilder);
-					tx.execute(&lock_sql, vec![]).await?;
-					let mut select = Query::select();
-					select_backend_identity(&mut select);
-					let sql = select.to_string(PostgresQueryBuilder);
-					let row = tx.fetch_one(&sql, vec![]).await?;
-					let identity = BackendIdentity::from_row(&row)?;
-					let _ = identity_tx.send(identity);
-					child_started.notify_one();
-					std::future::pending::<()>().await;
-					drop(tx);
-					Ok(())
-				});
+			let child: Child = Box::pin(async move {
+				use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+				let mut tx = child_pool.begin(&scope).await?;
+				let lock_sql = Query::select()
+					.expr(Expr::cust(format!("pg_advisory_lock({lock_key})")))
+					.to_string(PostgresQueryBuilder);
+				tx.execute(&lock_sql, vec![]).await?;
+				let mut select = Query::select();
+				select_backend_identity(&mut select);
+				let sql = select.to_string(PostgresQueryBuilder);
+				let row = tx.fetch_one(&sql, vec![]).await?;
+				let identity = BackendIdentity::from_row(&row)?;
+				let _ = identity_tx.send(identity);
+				child_started.notify_one();
+				std::future::pending::<()>().await;
+				drop(tx);
+				Ok(())
+			});
 			ready_signals.push(started);
 			identities.push(identity_rx);
 			loops.push(child);
 		}
 
-		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
-			&supervisor,
-			loops,
-		));
+		let mut parent = Box::pin(join_children(&supervisor, loops));
 		assert!(futures_util::poll!(&mut parent).is_pending());
 		let mut collected = Vec::with_capacity(CHILDREN);
 		for (rx, started) in identities.into_iter().zip(ready_signals) {
@@ -3098,12 +3099,12 @@ mod tests {
 
 	fn advisory_lock_and_report_identity(
 		pool: crate::database::native::Pool,
-		scope: aidash_application::tenancy::TenancyScope,
+		scope: DatabaseScope,
 		identity_tx: tokio::sync::oneshot::Sender<BackendIdentity>,
 		started: Arc<tokio::sync::Notify>,
 		hold_before_ready: Option<Duration>,
 		advisory_lock_key: i64,
-	) -> std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> {
+	) -> Child {
 		Box::pin(async move {
 			use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 			let mut tx = pool.begin(&scope).await?;
@@ -3166,11 +3167,11 @@ mod tests {
 		let sup1 = aidash_application::task_group::DrainSupervisor::new(1);
 		let s1 = Arc::new(tokio::sync::Notify::new());
 		let (id1_tx, id1_rx) = tokio::sync::oneshot::channel();
-		let mut p1 = Box::pin(crate::capabilities::reclamation::join_isolated_under(
+		let mut p1 = Box::pin(join_children(
 			&sup1,
 			[lock_row_and_report_identity(
 				pool.clone(),
-				db.tenant("acme").await,
+				db.workspace("acme").await,
 				id1_tx,
 				Arc::clone(&s1),
 				Some(Duration::from_millis(180)),
@@ -3195,11 +3196,11 @@ mod tests {
 		let sup2 = aidash_application::task_group::DrainSupervisor::new(1);
 		let s2 = Arc::new(tokio::sync::Notify::new());
 		let (id2_tx, id2_rx) = tokio::sync::oneshot::channel();
-		let mut p2 = Box::pin(crate::capabilities::reclamation::join_isolated_under(
+		let mut p2 = Box::pin(join_children(
 			&sup2,
 			[lock_row_and_report_identity(
 				pool.clone(),
-				db.tenant("acme").await,
+				db.workspace("acme").await,
 				id2_tx,
 				Arc::clone(&s2),
 				Some(Duration::from_millis(180)),
@@ -3274,11 +3275,11 @@ mod tests {
 			let sup = aidash_application::task_group::DrainSupervisor::new(1);
 			let started = Arc::new(tokio::sync::Notify::new());
 			let (id_tx, id_rx) = tokio::sync::oneshot::channel();
-			let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
+			let mut parent = Box::pin(join_children(
 				&sup,
 				[advisory_lock_and_report_identity(
 					pools[index].clone(),
-					db.tenant("acme").await,
+					db.workspace("acme").await,
 					id_tx,
 					Arc::clone(&started),
 					Some(Duration::from_millis(180)),
@@ -3320,11 +3321,11 @@ mod tests {
 		let sup5 = aidash_application::task_group::DrainSupervisor::new(1);
 		let s5 = Arc::new(tokio::sync::Notify::new());
 		let (id5_tx, id5_rx) = tokio::sync::oneshot::channel();
-		let mut p5 = Box::pin(crate::capabilities::reclamation::join_isolated_under(
+		let mut p5 = Box::pin(join_children(
 			&sup5,
 			[advisory_lock_and_report_identity(
 				pools[LONG_LIVED].clone(),
-				db.tenant("acme").await,
+				db.workspace("acme").await,
 				id5_tx,
 				Arc::clone(&s5),
 				Some(Duration::from_millis(180)),
@@ -3474,140 +3475,6 @@ mod tests {
 		drop(supervisors);
 	}
 
-	async fn try_exclusive_gate_lock(owner_url: &str) -> bool {
-		let mut conn = sqlx::PgConnection::connect(owner_url).await.unwrap();
-		sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
-		let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-			.bind(crate::database::visibility::GATE_KEY)
-			.fetch_one(&mut conn)
-			.await
-			.unwrap();
-		sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
-		acquired
-	}
-
-	#[rstest::rstest]
-	#[tokio::test]
-	async fn cancelled_child_during_visibility_check_in_retains_hold_until_rollback(
-		#[future] database: DatabaseFixture,
-	) {
-		let db = database.await;
-		let _serial = test_lock().await;
-		let scope = db.tenant("acme").await;
-		let raw_pool = db.pool().await;
-		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
-		let proxied_pool = crate::database::native::Pool::from(
-			crate::database::runtime::connect(&proxy.url, 4)
-				.await
-				.unwrap()
-				.into_postgres()
-				.unwrap(),
-		);
-		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
-		let baseline = in_flight_count();
-		let epoch_ready = Arc::new(tokio::sync::Notify::new());
-		let child_epoch_ready = Arc::clone(&epoch_ready);
-		let proceed = Arc::new(tokio::sync::Notify::new());
-		let child_proceed = Arc::clone(&proceed);
-		let begin_entered = Arc::new(tokio::sync::Notify::new());
-		let child_begin_entered = Arc::clone(&begin_entered);
-
-		let child_raw_pool = raw_pool.clone();
-		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
-			Box::pin(async move {
-				let _epoch = crate::database::test_root(async |outside| {
-					crate::database::visibility::VisibilityEpoch::begin_on_pool(
-						outside,
-						&child_raw_pool,
-						"wave8_cancel_open",
-					)
-					.await
-				})
-				.await?;
-				child_epoch_ready.notify_one();
-				child_proceed.notified().await;
-				child_begin_entered.notify_one();
-				// Blocks inside `Bounded::start -> visibility::check_in -> gate_row()`
-				// after acquiring the shared GATE_KEY advisory lock, before `stage_events`
-				// or `begin()` returns.
-				let _tx = proxied_pool.begin(&scope).await?;
-				Ok(())
-			});
-
-		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
-			&supervisor,
-			[child],
-		));
-		assert!(futures_util::poll!(&mut parent).is_pending());
-		tokio::time::timeout(Duration::from_secs(5), epoch_ready.notified())
-			.await
-			.expect("child must open VisibilityEpoch before gate block");
-
-		// Hold ACCESS EXCLUSIVE on public.atomic_gate so `visibility::check_in`
-		// acquires the shared GATE_KEY advisory lock and then blocks reading the row.
-		let mut blocker = db.owner_connection.begin().await.unwrap();
-		blocker
-			.execute(
-				"LOCK TABLE public.atomic_gate IN ACCESS EXCLUSIVE MODE",
-				vec![],
-			)
-			.await
-			.unwrap();
-		proceed.notify_one();
-		tokio::time::timeout(Duration::from_secs(5), begin_entered.notified())
-			.await
-			.expect("child must enter proxied_pool.begin()");
-
-		tokio::time::timeout(Duration::from_secs(5), async {
-			while try_exclusive_gate_lock(&db.owner_url).await {
-				tokio::time::sleep(Duration::from_millis(15)).await;
-			}
-		})
-		.await
-		.expect("visibility::check_in must acquire the shared GATE_KEY lock while blocked");
-
-		// Pause physical rollback bytes on the wire and cancel the child right
-		// inside `visibility::check_in`, before `begin()` ever returns.
-		let pause = proxy.pause().await;
-		drop(parent);
-		blocker.rollback().await.unwrap();
-
-		tokio::time::timeout(Duration::from_secs(2), async {
-			while in_flight_count() == baseline {
-				tokio::task::yield_now().await;
-			}
-		})
-		.await
-		.expect("cancelling during visibility::check_in must register IN_FLIGHT hold");
-		assert_eq!(in_flight_count(), baseline + 1);
-		assert!(
-			!try_exclusive_gate_lock(&db.owner_url).await,
-			"shared visibility-gate lock must stay held while rollback is paused on the wire"
-		);
-
-		let mut drain = Box::pin(supervisor.abort_and_drain());
-		assert!(
-			tokio::time::timeout(Duration::from_millis(250), &mut drain)
-				.await
-				.is_err(),
-			"abort_and_drain must stay pending until visibility::check_in rollback finishes"
-		);
-		assert_eq!(supervisor.active_count(), 1);
-
-		drop(pause);
-		let drained = tokio::time::timeout(Duration::from_secs(5), drain)
-			.await
-			.expect("drain must complete once physical rollback finishes");
-		assert_eq!(supervisor.next_generation(drained).unwrap().generation(), 2);
-		assert_eq!(supervisor.active_count(), 0);
-		assert_eq!(in_flight_count(), baseline);
-		assert!(
-			try_exclusive_gate_lock(&db.owner_url).await,
-			"shared visibility-gate lock must release immediately after drain"
-		);
-		raw_pool.close().await;
-	}
-
 	async fn read_tx_identity(tx: &mut crate::database::native::Transaction) -> BackendIdentity {
 		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
 		let mut select = Query::select();
@@ -3635,14 +3502,19 @@ mod tests {
 		.flatten()
 	}
 
+	/// A `BEGIN` that ends without an answer, because its deadline passed or its
+	/// caller was cancelled, may still have opened a transaction.
 	#[rstest::rstest]
+	#[case::timed_out(false)]
+	#[case::cancelled(true)]
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn timed_out_begin_registers_before_pool_return_and_completes_on_live_backend(
+	async fn unanswered_begin_registers_before_pool_return_and_completes_on_live_backend(
+		#[case] cancelled: bool,
 		#[future] database: DatabaseFixture,
 	) {
 		let db = database.await;
 		let _serial = test_lock().await;
-		let scope = db.tenant("acme").await;
+		let scope = db.workspace("acme").await;
 		let direct_options = crate::database::workload::options(&db.url).unwrap();
 		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
 		let hook = crate::database::runtime::TestReleaseHook::default();
@@ -3678,17 +3550,12 @@ mod tests {
 
 		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
 		let child_pool = proxied_pool.clone();
-		let child_scope = scope.clone();
-		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
-			Box::pin(async move {
-				let _tx = child_pool.begin(&child_scope).await?;
-				Ok(())
-			});
+		let child: Child = Box::pin(async move {
+			let _tx = child_pool.begin(&scope).await?;
+			Ok(())
+		});
 
-		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
-			&supervisor,
-			[child],
-		));
+		let mut parent = Box::pin(join_children(&supervisor, [child]));
 		assert!(futures_util::poll!(&mut parent).is_pending());
 		tokio::time::timeout(Duration::from_secs(5), begin_entered.notified())
 			.await
@@ -3700,10 +3567,23 @@ mod tests {
 		let pause = proxy.pause().await;
 		begin_proceed.notify_one();
 
-		let outcome = tokio::time::timeout(Duration::from_secs(5), &mut parent)
+		if cancelled {
+			// Let the statement reach the paused wire before its caller goes.
+			tokio::time::sleep(Duration::from_millis(50)).await;
+			drop(parent);
+			tokio::time::timeout(Duration::from_secs(2), async {
+				while !has_identity_entry(&warm_identity) {
+					tokio::task::yield_now().await;
+				}
+			})
 			.await
-			.expect("child BEGIN must time out at the 150ms deadline");
-		assert!(outcome.is_err(), "timed-out BEGIN must return an error");
+			.expect("a cancelled BEGIN must register its disposal");
+		} else {
+			let outcome = tokio::time::timeout(Duration::from_secs(5), &mut parent)
+				.await
+				.expect("child BEGIN must time out at the 150ms deadline");
+			assert!(outcome.is_err(), "timed-out BEGIN must return an error");
+		}
 		assert!(has_identity_entry(&warm_identity));
 		assert_eq!(supervisor.active_count(), 1);
 
@@ -3712,7 +3592,7 @@ mod tests {
 			tokio::time::timeout(Duration::from_millis(250), &mut drain)
 				.await
 				.is_err(),
-			"abort_and_drain must stay pending until timed-out BEGIN reset finishes"
+			"abort_and_drain must stay pending until the unanswered BEGIN is reset"
 		);
 
 		drop(pause);
@@ -3725,13 +3605,13 @@ mod tests {
 		assert_eq!(
 			hook.calls.load(Ordering::SeqCst),
 			calls_before + 1,
-			"timed-out BEGIN must pass through run_after_release"
+			"an unanswered BEGIN must pass through run_after_release"
 		);
 		assert!(
 			backend_alive(&direct_options, &warm_identity)
 				.await
 				.unwrap(),
-			"reusable backend must stay alive after timed-out BEGIN recovery"
+			"reusable backend must stay alive after an unanswered BEGIN"
 		);
 		tokio::time::timeout(Duration::from_secs(2), async {
 			while backend_state(&direct_options, &warm_identity)
@@ -3763,7 +3643,7 @@ mod tests {
 	) {
 		let db = database.await;
 		let _serial = test_lock().await;
-		let scope = db.tenant("acme").await;
+		let scope = db.workspace("acme").await;
 		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
 		let pool = crate::database::runtime::open_for_test(
 			&proxy.url,
@@ -3784,10 +3664,10 @@ mod tests {
 			entered: Arc::clone(&entered),
 			proceed: Arc::clone(&proceed),
 		});
-		let (child_pool, child_scope) = (pool.clone(), scope.clone());
+		let child_pool = pool.clone();
 		let owner = tokio::spawn(run_owner(run_root(async move |outside| {
 			child_pool
-				.scoped_with(outside, &child_scope, async |_| Ok(()))
+				.scoped_with(outside, &scope, async |_| Ok(()))
 				.await
 		})));
 		tokio::time::timeout(Duration::from_secs(5), entered.notified())

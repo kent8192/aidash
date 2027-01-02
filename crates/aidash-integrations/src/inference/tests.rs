@@ -1,120 +1,26 @@
 use super::*;
-use aidash_domain::{
-	memory::closing::{ReplayRequest, WireRequest},
-	model::WireApi,
-	projection::native::NativeContext,
-};
+use aidash_domain::projection::native::NativeContext;
 
-pub(super) struct RetainedRequest(pub(super) Value);
+mod chat_transport;
 
-impl InferenceProgressSink for RetainedRequest {
-	fn offer(&self, _: InferenceProgress) {}
+pub(crate) const TENANT: aidash_domain::TenantId =
+	aidash_domain::TenantId::new(uuid::Uuid::from_u128(9));
 
-	fn replay_request(
-		&self,
-		wire: WireApi,
-		provider: &str,
-		model: &str,
-	) -> aidash_application::Result<Option<ReplayRequest>> {
-		let retained = WireRequest {
-			provider: provider.into(),
-			wire,
-			body: self.0.to_string(),
-			session: Some("run-session".into()),
-		};
-		Ok(retained
-			.append_user(wire, provider, model, "extract facts")?
-			.map(|body| ReplayRequest {
-				body,
-				session: retained.session,
-			}))
-	}
-}
-
-#[test]
-fn closing_replay_reuses_legacy_prefixes_only_when_reasoning_and_compression_match() {
-	let config: ModelConfig = serde_json::from_value(json!({
-		"provider": "openrouter",
-		"model_id": "fixture",
-		"endpoint": "https://openrouter.ai/api/v1",
-		"context_window": 62000,
-		"provider_max_output_tokens": 1024,
-		"modalities": ["text"],
-		"cost": {},
-		"reasoning_effort": "low"
-	}))
-	.unwrap();
-	for (wire, field, low, high) in [
-		(
-			WireApi::Chat,
-			"reasoning_effort",
-			json!("low"),
-			json!("high"),
-		),
-		(
-			WireApi::Chat,
-			"reasoning",
-			json!({"effort":"low"}),
-			json!({"effort":"high"}),
-		),
-		(
-			WireApi::Responses,
-			"reasoning",
-			json!({"effort":"low"}),
-			json!({"effort":"high"}),
-		),
-	] {
-		let mut fallback =
-			json!({"model":"fixture","plugins":[{"id":"context-compression","enabled":false}]});
-		fallback[field] = low.clone();
-		let mut retained = json!({"model":"fixture","tools":[{"type":"function"}]});
-		let input = match wire {
-			WireApi::Chat => {
-				retained["max_tokens"] = json!(128);
-				fallback["transforms"] = json!([]);
-				"messages"
-			}
-			WireApi::Responses => {
-				retained["max_output_tokens"] = json!(128);
-				fallback["truncation"] = json!("disabled");
-				"input"
-			}
-		};
-		retained[input] = json!([{"role":"user", "content":"original"}]);
-		let replay = |body: &Value| {
-			closing_replay(
-				&config,
-				wire,
-				fallback.clone(),
-				None,
-				&RetainedRequest(body.clone()),
-			)
-			.unwrap()
-		};
-		retained[field] = high;
-		assert_eq!(
-			replay(&retained),
-			(fallback.clone(), None),
-			"{wire:?} {field}"
-		);
-
-		retained[field] = low;
-		let (actual, session) = replay(&retained);
-		assert_eq!(session.as_deref(), Some("run-session"));
-		assert_eq!(actual[field], fallback[field]);
-		assert_eq!(actual["plugins"], fallback["plugins"]);
-		assert_eq!(actual[input][0], retained[input][0]);
-		assert_eq!(actual[input].as_array().unwrap().len(), 2);
-		assert!(actual.get("max_tokens").is_none());
-		assert!(actual.get("max_output_tokens").is_none());
-
-		retained["plugins"] = json!([{"id":"context-compression","enabled":true}]);
-		assert_eq!(
-			replay(&retained),
-			(fallback.clone(), None),
-			"{wire:?} {field}"
-		);
-	}
+pub(crate) fn run_context(workspace_id: aidash_domain::WorkspaceId, model: &str) -> Context {
+	super::run_context(
+		TENANT,
+		aidash_domain::RunAuthority {
+			workspace_id,
+			task_id: uuid::Uuid::new_v4().into(),
+			run_id: uuid::Uuid::new_v4().into(),
+			generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
+		},
+		uuid::Uuid::new_v4().into(),
+		None,
+		Context::default().data_protection,
+		model,
+	)
+	.unwrap()
 }
 
 #[rstest::rstest]
@@ -487,6 +393,30 @@ mod exact_routes {
 		}
 	}
 
+	#[test]
+	fn strict_zdr_excludes_a_parent_whose_retaining_child_is_missing_from_endpoint_discovery() {
+		use aidash_domain::data_protection::Requirement;
+		let endpoint = [json!({"tag":"vendor/route"})];
+		let catalog = [
+			json!({"model_id":"vendor/model","tag":"vendor/route","safety_retention":false}),
+			json!({"model_id":"vendor/model","tag":"vendor/route/child","safety_retention":true}),
+		];
+		let reasons = |level| {
+			eligible_route(
+				"vendor/route",
+				&endpoint,
+				Some(&catalog),
+				"vendor/model",
+				level,
+			)
+		};
+		assert_eq!(
+			reasons(Requirement::Zdr),
+			[RouteReason::SafetyRetentionOnly]
+		);
+		assert!(reasons(Requirement::SafetyRetention).is_empty());
+	}
+
 	/// Both discovery APIs are independent inputs; only the completion
 	/// handler records dispatched traffic.
 	#[rstest::rstest]
@@ -509,7 +439,7 @@ mod exact_routes {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
 		let catalog = json!({"data":{"architecture":{"input_modalities":["text","image"]},"endpoints":tags.iter().map(|tag| json!({"tag":tag,"context_length":limit})).collect::<Vec<_>>()}});
-		let zdr = json!({"data": if private { vec![json!({"model_id":"vendor/model","tag":"fixture/variant/us"})] } else { vec![] }});
+		let zdr = json!({"data": if private { vec![json!({"model_id":"vendor/model","tag":"fixture/variant/us","safety_retention":false})] } else { vec![] }});
 		let sent = Arc::new(AtomicUsize::new(0));
 		let recorded = Arc::new(std::sync::Mutex::new(None));
 		let (sent_handler, recorded_handler) = (sent.clone(), recorded.clone());
@@ -687,7 +617,7 @@ mod exact_routes {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
 		let catalog = json!({"data":{"architecture":{"input_modalities":["text","image"]},"endpoints":catalog_tags.iter().map(|(tag, limit)| json!({"tag":tag,"context_length":limit})).collect::<Vec<_>>()}});
-		let zdr = json!({"data":zdr_tags.iter().map(|tag| json!({"model_id":"vendor/model","tag":tag})).collect::<Vec<_>>()});
+		let zdr = json!({"data":zdr_tags.iter().map(|tag| json!({"model_id":"vendor/model","tag":tag,"safety_retention":false})).collect::<Vec<_>>()});
 		let calls = Arc::new(AtomicUsize::new(0));
 		let catalog_calls = calls.clone();
 		let zdr_calls = calls.clone();
@@ -893,7 +823,7 @@ mod exact_routes {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
 		let catalog = json!({"data":{"architecture":{"input_modalities":["text"]},"endpoints":[{"tag":"fixture/us","context_length":8192}]}});
-		let zdr = json!({"data":[{"model_id":"vendor/model","tag":"fixture/us"}]});
+		let zdr = json!({"data":[{"model_id":"vendor/model","tag":"fixture/us","safety_retention":false}]});
 		let calls = Arc::new(AtomicUsize::new(0));
 		let (catalog_calls, zdr_calls) = (calls.clone(), calls.clone());
 		let app = Router::new()
@@ -1096,13 +1026,13 @@ fn openrouter_cost_uses_the_raw_decimal(#[case] body: &str, #[case] cost: Option
 #[case::cache_read(json!({"prompt_tokens":4120,"completion_tokens":88,"total_tokens":4208,"cost":0.00268,"prompt_tokens_details":{"cached_tokens":4096,"cache_write_tokens":0},"completion_tokens_details":{"reasoning_tokens":0},"cost_details":{"upstream_inference_cost":0.00268}}), 4208)]
 fn explicit_cache_settlement_charges_prompt_and_completion_once(
 	#[case] usage: Value,
-	#[case] total: i64,
+	#[case] total: u64,
 ) {
 	let response = parse(completion(usage)).unwrap();
-	assert_eq!(
-		aidash_domain::generation::inference::complete_reported_usage(&response),
-		Some(total)
-	);
+	assert!(response.usage_complete);
+	assert_eq!(response.reported.input_tokens, Some(4120));
+	assert_eq!(response.reported.output_tokens, Some(total - 4120));
+	assert_eq!(response.input_tokens + response.output_tokens, total);
 }
 #[rstest::rstest]
 fn byok_chat_keeps_broker_capability_failures_typed() {
@@ -1150,6 +1080,10 @@ mod cache_salt {
 	use aidash_domain::{projection::CacheScope, provider::ModelContext};
 	use axum::{Json, Router, routing::post};
 
+	const WORKSPACE: aidash_domain::WorkspaceId =
+		aidash_domain::WorkspaceId::new(uuid::Uuid::from_u128(1));
+	const OTHER: aidash_domain::WorkspaceId =
+		aidash_domain::WorkspaceId::new(uuid::Uuid::from_u128(2));
 	const SECRET_ONE: &str = "fixture-cache-salt-secret-one";
 	const SECRET_TWO: &str = "fixture-cache-salt-secret-two";
 
@@ -1270,9 +1204,9 @@ mod cache_salt {
 		.unwrap()
 	}
 
-	fn scope(tenant: &str, key_version: u32) -> CacheScope {
+	fn scope(workspace: aidash_domain::WorkspaceId, key_version: u32) -> CacheScope {
 		CacheScope {
-			tenant: tenant.into(),
+			workspace_id: workspace,
 			key_version,
 		}
 	}
@@ -1365,9 +1299,9 @@ mod cache_salt {
 
 	#[rstest::rstest]
 	#[tokio::test]
-	async fn native_requests_start_system_with_the_tenant_salt() {
+	async fn native_requests_start_system_with_the_workspace_salt() {
 		let mut upstream = Upstream::start().await;
-		let request = native(scope("tenant-a", 1));
+		let request = native(scope(WORKSPACE, 1));
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
 			async |outside| {
@@ -1385,10 +1319,10 @@ mod cache_salt {
 		.unwrap();
 		let bodies = upstream.bodies();
 		let body = &bodies[0];
-		// The ADR 0016 derivation: HMAC-SHA256(key secret, Tenant id), 128 bits.
+		// The ADR 0016 derivation: HMAC-SHA256(key secret, Workspace id), 128 bits.
 		use hmac::Mac as _;
 		let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(SECRET_ONE.as_bytes()).unwrap();
-		mac.update(b"tenant-a");
+		mac.update(uuid::Uuid::from_u128(1).as_bytes());
 		let digest = mac.finalize().into_bytes();
 		let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
 		assert_eq!(
@@ -1412,14 +1346,14 @@ mod cache_salt {
 
 	#[rstest::rstest]
 	#[tokio::test]
-	async fn salts_separate_tenants_and_key_versions_but_repeat_for_the_same_scope() {
+	async fn salts_separate_workspaces_and_key_versions_but_repeat_for_the_same_scope() {
 		let mut upstream = Upstream::start().await;
 		let provider = upstream.provider(Some(keys()));
 		for scope in [
-			scope("tenant-a", 2),
-			scope("tenant-b", 2),
-			scope("tenant-a", 2),
-			scope("tenant-a", 1),
+			scope(WORKSPACE, 2),
+			scope(OTHER, 2),
+			scope(WORKSPACE, 2),
+			scope(WORKSPACE, 1),
 		] {
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 				|_| {},
@@ -1440,9 +1374,9 @@ mod cache_salt {
 		let lines: Vec<&str> = bodies.iter().map(first_line).collect();
 		assert_ne!(
 			lines[0], lines[1],
-			"identical instructions, different Tenants"
+			"identical instructions, different Workspaces"
 		);
-		assert_eq!(lines[0], lines[2], "same Tenant and key");
+		assert_eq!(lines[0], lines[2], "same Workspace and key");
 		assert_ne!(lines[0], lines[3], "rotated key version");
 		assert!(lines[0].starts_with("aidash-cache-scope:v2:"));
 		assert!(lines[3].starts_with("aidash-cache-scope:v1:"));
@@ -1450,7 +1384,7 @@ mod cache_salt {
 
 	#[rstest::rstest]
 	#[case::unknown_version(Some(keys()), 3)]
-	#[case::node_without_keys(None, 1)]
+	#[case::deployment_without_keys(None, 1)]
 	#[tokio::test]
 	async fn a_missing_key_version_fails_before_any_request(
 		#[case] keys: Option<CacheSaltKeys>,
@@ -1465,7 +1399,7 @@ mod cache_salt {
 						.provider(keys)
 						.infer(
 							outside,
-							native(scope("tenant-a", version)),
+							native(scope(WORKSPACE, version)),
 							&aidash_application::ports::NoProgress,
 						)
 						.await
@@ -1479,7 +1413,7 @@ mod cache_salt {
 
 	#[rstest::rstest]
 	#[tokio::test]
-	async fn explicit_routes_receive_breakpoints_after_the_tenant_salt() {
+	async fn explicit_routes_receive_breakpoints_after_the_workspace_salt() {
 		// Arrange
 		let mut upstream = Upstream::start().await;
 		let provider = upstream.route(Some(keys()), "anthropic/claude-fixture", Some("explicit"));
@@ -1487,9 +1421,9 @@ mod cache_salt {
 			cache_breakpoints: true,
 			tool_choice_none: false,
 			in_history_exposure: false,
-			..native(scope("tenant-a", 1))
+			..native(scope(WORKSPACE, 1))
 		};
-		let expected_line = keys().line(&scope("tenant-a", 1)).unwrap();
+		let expected_line = keys().line(&scope(WORKSPACE, 1)).unwrap();
 		// Act
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -1511,7 +1445,7 @@ mod cache_salt {
 				provider
 					.infer(
 						outside,
-						native(scope("tenant-a", 1)),
+						native(scope(WORKSPACE, 1)),
 						&aidash_application::ports::NoProgress,
 					)
 					.await
@@ -1538,7 +1472,7 @@ mod cache_salt {
 		assert_eq!(
 			first_line(&bodies[1]),
 			expected_line,
-			"the same Tenant salt with or without breakpoints"
+			"the same Workspace salt with or without breakpoints"
 		);
 	}
 
@@ -1611,7 +1545,7 @@ mod cache_salt {
 						outside,
 						ModelRequest {
 							cache_breakpoints: breakpoints,
-							..native(scope("tenant-a", 1))
+							..native(scope(WORKSPACE, 1))
 						},
 						&aidash_application::ports::NoProgress,
 					)
@@ -1634,251 +1568,6 @@ mod cache_salt {
 		);
 	}
 
-	/// Closing Extraction resends a captured prefix with the markers it was
-	/// first sent with, although its own request asks for none. The issuer
-	/// must sign them, or the Cloud Broker refuses the replay (#2149).
-	#[rstest::rstest]
-	#[case::marked(true)]
-	#[case::unmarked(false)]
-	#[tokio::test]
-	async fn a_replayed_chat_prefix_asks_the_issuer_for_the_breakpoints_it_carries(
-		#[case] marked: bool,
-	) {
-		// Arrange
-		let mut upstream = Upstream::start().await;
-		let access = Arc::new(Recording(Default::default()));
-		let config = json!({
-			"provider": "openrouter",
-			"model_id": "anthropic/claude-fixture",
-			"endpoint": upstream.endpoint,
-			"context_window": 100_000,
-			"provider_max_output_tokens": 1024,
-			"modalities": ["text"],
-			"cost": {},
-			"cache_mode": "explicit",
-		});
-		let provider = salted_provider(
-			test_clients(),
-			serde_json::from_value(config).unwrap(),
-			access.clone(),
-			Default::default(),
-			Some(keys()),
-		)
-		.unwrap();
-		let step = |cache_breakpoints| ModelRequest {
-			cache_breakpoints,
-			max_output_tokens: None,
-			..native(scope("tenant-a", 1))
-		};
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				provider
-					.infer(
-						outside,
-						step(marked),
-						&aidash_application::ports::NoProgress,
-					)
-					.await
-			},
-		))
-		.await
-		.unwrap();
-		let captured = upstream.bodies()[0].clone();
-		// Act
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				provider
-					.infer(outside, step(false), &RetainedRequest(captured.clone()))
-					.await
-			},
-		))
-		.await
-		.unwrap();
-		// Assert
-		let replayed = upstream.bodies().pop().unwrap();
-		assert!(replayed.to_string().contains("extract facts"));
-		assert_eq!(replayed["messages"][0], captured["messages"][0]);
-		assert_eq!(
-			access
-				.0
-				.lock()
-				.unwrap()
-				.iter()
-				.map(|(_, breakpoints)| *breakpoints)
-				.collect::<Vec<_>>(),
-			[marked, marked]
-		);
-	}
-
-	/// The Run and Closing Extraction may use two definitions of one slug. Only
-	/// a prefix that caches as the extraction model declares is replayed; any
-	/// other is rebuilt, so the Run's markers never cause a write the
-	/// extraction model turned off (#2149, ADR 0019, ADR 0115).
-	#[rstest::rstest]
-	#[case::same_mode("anthropic/claude-fixture", Some("explicit"), Some("explicit"), true)]
-	#[case::turned_off("anthropic/claude-fixture", Some("explicit"), Some("none"), false)]
-	#[case::undeclared("anthropic/claude-fixture", Some("explicit"), None, false)]
-	#[case::automatic("anthropic/claude-fixture", Some("explicit"), Some("automatic"), false)]
-	#[case::unmarked_run("anthropic/claude-fixture", None, Some("none"), true)]
-	#[case::explicit_only("openai/gpt-6.1-terra", Some("explicit"), Some("explicit"), true)]
-	#[case::explicit_only_off("openai/gpt-6.1-terra", Some("explicit"), Some("none"), false)]
-	#[case::implicit_run("openai/gpt-6.1-terra", None, Some("none"), false)]
-	#[case::implicit_extraction("openai/gpt-6.1-terra", Some("none"), None, false)]
-	fn a_closing_replay_caches_only_as_the_extraction_model_declares(
-		#[case] model_id: &str,
-		#[case] run_mode: Option<&str>,
-		#[case] extraction_mode: Option<&str>,
-		#[case] replayed: bool,
-		#[values(
-			aidash_domain::model::WireApi::Chat,
-			aidash_domain::model::WireApi::Responses
-		)]
-		wire: aidash_domain::model::WireApi,
-	) {
-		struct Closing {
-			retained: WireRequest,
-			rebuilt: Value,
-		}
-		impl InferenceProgressSink for Closing {
-			fn offer(&self, _: InferenceProgress) {}
-			fn replay_request(
-				&self,
-				wire: WireApi,
-				provider: &str,
-				model: &str,
-			) -> aidash_application::Result<Option<ReplayRequest>> {
-				Ok(self
-					.retained
-					.append_user(wire, provider, model, "extract facts")?
-					.map(|body| ReplayRequest {
-						body,
-						session: self.retained.session.clone(),
-					}))
-			}
-			fn rebuilt_request(
-				&self,
-				_: WireApi,
-				_: &str,
-				_: &str,
-			) -> aidash_application::Result<Option<ReplayRequest>> {
-				Ok(Some(ReplayRequest {
-					body: self.rebuilt.clone(),
-					session: None,
-				}))
-			}
-		}
-
-		// Arrange
-		let config = |cache_mode: Option<&str>| -> ModelConfig {
-			serde_json::from_value(json!({
-				"provider": "openrouter",
-				"model_id": model_id,
-				"endpoint": "https://openrouter.ai/api/v1",
-				"context_window": 100_000,
-				"provider_max_output_tokens": 1024,
-				"modalities": ["text"],
-				"cost": {},
-				"cache_mode": cache_mode,
-				"wire_api": wire,
-			}))
-			.unwrap()
-		};
-		let body = |config: &ModelConfig, cache_breakpoints| {
-			let request = ModelRequest {
-				cache_breakpoints,
-				max_output_tokens: None,
-				..native(scope("tenant-a", 1))
-			};
-			match wire {
-				WireApi::Chat => {
-					request_body(config, &request, vec![], None, None, Default::default())
-				}
-				WireApi::Responses => responses::openrouter_request_body(
-					config,
-					&request,
-					None,
-					None,
-					vec![],
-					Default::default(),
-				)
-				.unwrap(),
-			}
-		};
-		let marked = |body: &Value| match wire {
-			WireApi::Chat => aidash_domain::provider::has_breakpoints(body),
-			WireApi::Responses => aidash_domain::provider::responses::has_breakpoints(body),
-		};
-		let run = config(run_mode);
-		let sent = body(&run, run.accepts_cache_breakpoints());
-		assert_eq!(marked(&sent), run_mode == Some("explicit"), "{sent}");
-		let extraction = config(extraction_mode);
-		let plain = body(&extraction, false);
-
-		// Act
-		let (actual, session) = closing_replay(
-			&extraction,
-			wire,
-			plain.clone(),
-			None,
-			&Closing {
-				retained: WireRequest {
-					provider: "openrouter".into(),
-					wire,
-					body: sent.to_string(),
-					session: Some("run-session".into()),
-				},
-				rebuilt: plain.clone(),
-			},
-		)
-		.unwrap();
-
-		// Assert
-		assert_eq!(session.is_some(), replayed, "{actual}");
-		assert_eq!(actual.to_string().contains("extract facts"), replayed);
-		assert_eq!(marked(&actual), replayed && marked(&sent), "{actual}");
-		assert_eq!(
-			actual.get("prompt_cache_options"),
-			plain.get("prompt_cache_options")
-		);
-	}
-
-	#[rstest::rstest]
-	#[case::anthropic("anthropic/claude-fixture", true)]
-	#[case::openai_gpt6("openai/gpt-6.1-terra", false)]
-	fn a_closing_replay_admits_1h_ttl_only_when_route_supports_extended_ttl(
-		#[case] model_id: &str,
-		#[case] expected_replay: bool,
-		#[values(
-			aidash_domain::model::WireApi::Chat,
-			aidash_domain::model::WireApi::Responses
-		)]
-		wire: aidash_domain::model::WireApi,
-	) {
-		let config: ModelConfig = serde_json::from_value(json!({
-			"provider": "openrouter",
-			"model_id": model_id,
-			"endpoint": "https://openrouter.ai/api/v1",
-			"context_window": 100_000,
-			"provider_max_output_tokens": 1024,
-			"modalities": ["text"],
-			"cost": {},
-			"cache_mode": "explicit",
-			"wire_api": wire,
-		}))
-		.unwrap();
-		let stored = match wire {
-			aidash_domain::model::WireApi::Chat => json!({
-				"messages": [{"role":"system","content":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]
-			}),
-			aidash_domain::model::WireApi::Responses => json!({
-				"input": [{"role":"developer","content":[{"type":"input_text","text":"sys","prompt_cache_breakpoint":{"mode":"explicit","ttl":"1h"}}]}]
-			}),
-		};
-		assert_eq!(caches_as_declared(&config, wire, &stored), expected_replay);
-	}
-
 	#[rstest::rstest]
 	#[case::undeclared("anthropic/claude-fixture", None)]
 	#[case::automatic("anthropic/claude-fixture", Some("automatic"))]
@@ -1894,7 +1583,7 @@ mod cache_salt {
 			cache_breakpoints: true,
 			tool_choice_none: false,
 			in_history_exposure: false,
-			..native(scope("tenant-a", 1))
+			..native(scope(WORKSPACE, 1))
 		};
 		// Act
 		let error =
@@ -1920,9 +1609,9 @@ mod cache_salt {
 	#[rstest::rstest]
 	fn debug_output_never_reveals_the_secret_or_the_salt() {
 		let keys = keys();
-		let line = keys.line(&scope("tenant-a", 2)).unwrap();
+		let line = keys.line(&scope(WORKSPACE, 2)).unwrap();
 		let digest = line.trim_end().rsplit(':').next().unwrap().to_owned();
-		let request = native(scope("tenant-a", 2));
+		let request = native(scope(WORKSPACE, 2));
 		let rendered = [
 			format!("{keys:?}"),
 			format!(
@@ -1933,7 +1622,7 @@ mod cache_salt {
 				}
 			),
 			format!("{request:?}"),
-			format!("{:?}", keys.line(&scope("tenant-a", 9)).unwrap_err()),
+			format!("{:?}", keys.line(&scope(WORKSPACE, 9)).unwrap_err()),
 		];
 		for text in rendered {
 			for hidden in [SECRET_ONE, SECRET_TWO, digest.as_str()] {
@@ -1969,7 +1658,7 @@ mod cache_salt {
 			cache_breakpoints: true,
 			tool_choice_none: false,
 			in_history_exposure: false,
-			..native(scope("tenant-a", 1))
+			..native(scope(WORKSPACE, 1))
 		};
 		// Act
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -2025,7 +1714,7 @@ mod cache_salt {
 				provider
 					.infer(
 						outside,
-						native(scope("tenant-a", 1)),
+						native(scope(WORKSPACE, 1)),
 						&aidash_application::ports::NoProgress,
 					)
 					.await
@@ -2052,12 +1741,12 @@ mod cache_salt {
 		use aidash_application::ports::cache::CacheProbe;
 		use aidash_domain::provider::cache::{Baseline, Cause, Previous};
 		let mut upstream = Upstream::with_disconnect(disconnect).await;
-		let tenant = scope("tenant-a", 1);
+		let workspace = scope(WORKSPACE, 1);
 		let request = ModelRequest {
 			routing_run: Some(uuid::Uuid::from_u128(17)),
-			..native(tenant.clone())
+			..native(workspace.clone())
 		};
-		let first = CacheProbe::new(tenant.clone(), Previous::First);
+		let first = CacheProbe::new(workspace.clone(), Previous::First);
 		let prior_keys = CacheSaltKeys::new(
 			&[CacheSaltKey {
 				version: 1,
@@ -2081,7 +1770,7 @@ mod cache_salt {
 		let earlier = first.take().unwrap();
 		let attempt = uuid::Uuid::new_v4();
 		let resumed = CacheProbe::new(
-			tenant,
+			workspace,
 			Previous::Known(Box::new(Baseline {
 				attempt,
 				elapsed_ms: 8 * 60 * 60 * 1000,
@@ -2115,21 +1804,21 @@ mod cache_salt {
 	}
 
 	#[tokio::test]
-	async fn a_run_keeps_one_opaque_session_id_that_names_neither_tenant_nor_run() {
+	async fn a_run_keeps_one_opaque_session_id_that_names_neither_workspace_nor_run() {
 		// Arrange
 		let mut upstream = Upstream::start().await;
 		let provider = upstream.route(Some(keys()), "vendor/model", None);
 		let run = uuid::Uuid::from_u128(7);
-		let request = |tenant: &str, run: uuid::Uuid| ModelRequest {
+		let request = |workspace: aidash_domain::WorkspaceId, run: uuid::Uuid| ModelRequest {
 			routing_run: Some(run),
-			..native(scope(tenant, 1))
+			..native(scope(workspace, 1))
 		};
 		// Act
 		for request in [
-			request("tenant-a", run),
-			request("tenant-a", run),
-			request("tenant-a", uuid::Uuid::from_u128(8)),
-			request("tenant-b", run),
+			request(WORKSPACE, run),
+			request(WORKSPACE, run),
+			request(WORKSPACE, uuid::Uuid::from_u128(8)),
+			request(OTHER, run),
 		] {
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 				|_| {},
@@ -2150,7 +1839,7 @@ mod cache_salt {
 			.collect();
 		assert_eq!(ids[0], ids[1], "the same Run stays on one key");
 		assert_ne!(ids[0], ids[2], "another Run has its own key");
-		assert_ne!(ids[0], ids[3], "another Tenant has its own key");
+		assert_ne!(ids[0], ids[3], "another Workspace has its own key");
 		let hex = ids[0]
 			.strip_prefix(aidash_domain::projection::SESSION_ID_PREFIX)
 			.unwrap();
@@ -2159,12 +1848,15 @@ mod cache_salt {
 			hex.bytes()
 				.all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 		);
-		assert!(!ids[0].contains("tenant-a") && !ids[0].contains(&run.simple().to_string()));
+		assert!(
+			!ids[0].contains(&uuid::Uuid::from_u128(1).simple().to_string())
+				&& !ids[0].contains(&run.simple().to_string())
+		);
 	}
 
 	#[rstest::rstest]
 	#[case::legacy_has_no_scope(standalone(), Some(uuid::Uuid::from_u128(7)))]
-	#[case::outside_a_run(native(scope("tenant-a", 1)), None)]
+	#[case::outside_a_run(native(scope(WORKSPACE, 1)), None)]
 	#[tokio::test]
 	async fn requests_without_a_scope_or_a_run_send_no_session_id(
 		#[case] request: ModelRequest,
@@ -2205,9 +1897,9 @@ mod cache_salt {
 			cache_breakpoints: true,
 			tool_choice_none: false,
 			in_history_exposure: false,
-			..native(scope("tenant-a", 1))
+			..native(scope(WORKSPACE, 1))
 		};
-		let expected_line = keys().line(&scope("tenant-a", 1)).unwrap();
+		let expected_line = keys().line(&scope(WORKSPACE, 1)).unwrap();
 		// Act
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -2328,7 +2020,10 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 			context: &Context,
 			_: &Value,
 		) -> Result<String> {
-			Ok(format!("aidash_{}", context.run.unwrap().simple()))
+			Ok(format!(
+				"aidash_{}",
+				context.run.unwrap().run_id.get().simple()
+			))
 		}
 		async fn resolve(
 			&self,
@@ -2342,11 +2037,10 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 				.lock()
 				.unwrap()
 				.push(context.inference.clone().unwrap());
-			Ok(Access {
-				endpoint: self.endpoint.clone(),
-				bearer: "test".to_owned().into(),
-				keyless: None,
-			})
+			Ok(Access::direct(
+				self.endpoint.clone(),
+				"test".to_owned().into(),
+			))
 		}
 		async fn check(
 			&self,
@@ -2430,14 +2124,12 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 			config,
 			access.clone(),
 			Context {
-				tenant: "tenant".into(),
-				run: Some(uuid::Uuid::new_v4()),
 				// Provider tools run only at No Restriction (#962).
 				data_protection: aidash_domain::data_protection::DataProtection {
 					level: aidash_domain::data_protection::Level::NoRestriction,
 					..Default::default()
 				},
-				..Default::default()
+				..run_context(uuid::Uuid::new_v4().into(), "openai/gpt-4.1")
 			},
 		)
 		.unwrap();
@@ -2584,153 +2276,6 @@ fn a_size_refusal_from_a_stream_or_a_plan_is_named_at_the_provider() {
 	));
 }
 
-/// #1205 decision 3: when the retained prefix is gone, the Journal rebuild
-/// carries the system prompt, tool definitions, messages and the one appended
-/// instruction, and it is sent without a cache hit.
-#[test]
-fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
-	use aidash_domain::model::CacheMode;
-
-	struct Rebuilt(ReplayRequest);
-
-	impl InferenceProgressSink for Rebuilt {
-		fn offer(&self, _: InferenceProgress) {}
-
-		fn rebuilt_request(
-			&self,
-			_: WireApi,
-			_: &str,
-			_: &str,
-		) -> aidash_application::Result<Option<ReplayRequest>> {
-			Ok(Some(self.0.clone()))
-		}
-	}
-
-	let config: ModelConfig = serde_json::from_value(json!({
-		"provider": "openrouter",
-		"model_id": "fixture",
-		"endpoint": "https://openrouter.ai/api/v1",
-		"context_window": 62000,
-		"provider_max_output_tokens": 1024,
-		"modalities": ["text"],
-		"cost": {},
-		"reasoning_effort": "low"
-	}))
-	.unwrap();
-	let request = ModelRequest {
-		instructions: "the original system prompt".into(),
-		context: aidash_domain::provider::ModelContext::native_data(&json!({"task":"journal"})),
-		tools: vec![aidash_domain::provider::ToolSpec {
-			name: "file_read".into(),
-			description: "Read a file".into(),
-			parameters: json!({"type":"object"}),
-		}],
-		response_format: Some(aidash_domain::memory::closing::Answer::response_format()),
-		..Default::default()
-	};
-	for wire in [WireApi::Chat, WireApi::Responses] {
-		let mut config = config.clone();
-		if wire == WireApi::Responses {
-			config.wire_api = Some(WireApi::Responses);
-		}
-		let body = rebuilt_closing_body(&config, &request, "extract facts").unwrap();
-		assert_eq!(body["model"], "fixture", "{wire:?}");
-		assert!(body.get("prompt_cache_key").is_none(), "{wire:?}");
-		let messages = body["messages"]
-			.as_array()
-			.or_else(|| body["input"].as_array())
-			.expect("messages");
-		let carries = |needle: &str| {
-			messages.iter().any(|message| {
-				message["content"]
-					.as_str()
-					.is_some_and(|content| content.contains(needle))
-					|| message["content"].as_array().is_some_and(|blocks| {
-						blocks.iter().any(|block| {
-							block["text"]
-								.as_str()
-								.is_some_and(|text| text.contains(needle))
-						})
-					})
-			})
-		};
-		assert!(carries("the original system prompt"), "{wire:?} {body}");
-		let tool_names = body["tools"]
-			.as_array()
-			.expect("tools")
-			.iter()
-			.flat_map(|tool| match tool["tools"].as_array() {
-				Some(inner) => inner
-					.iter()
-					.filter_map(|inner| inner["name"].as_str())
-					.collect::<Vec<_>>(),
-				None => vec![
-					tool["function"]["name"]
-						.as_str()
-						.or_else(|| tool["name"].as_str())
-						.unwrap_or_default(),
-				],
-			})
-			.collect::<Vec<_>>();
-		assert!(tool_names.contains(&"file_read"), "{wire:?} {body}");
-		if wire == WireApi::Responses {
-			// OpenRouter's framing, not the ChatGPT plan's (#2149).
-			assert_eq!(body["tools"][0]["type"], "function");
-			assert_eq!(body["tools"][0]["name"], "file_read");
-			for field in ["store", "include"] {
-				assert!(body.get(field).is_none(), "{field} {body}");
-			}
-		}
-		assert!(body["response_format"].is_object() || body["text"]["format"].is_object());
-		assert!(carries("extract facts"), "{wire:?} {body}");
-		let fallback = json!({"model":"fixture","reasoning_effort":"low"});
-		let actual = closing_replay(
-			&config,
-			wire,
-			fallback.clone(),
-			Some("run-session".into()),
-			&Rebuilt(ReplayRequest {
-				body: body.clone(),
-				session: None,
-			}),
-		)
-		.unwrap();
-		assert_eq!(actual.1, None, "{wire:?}");
-		assert_eq!(actual.0["reasoning_effort"], "low", "{wire:?}");
-		assert!(actual.0.get("prompt_cache_key").is_none(), "{wire:?}");
-		assert!(actual.0.get("prompt_cache_options").is_none(), "{wire:?}");
-
-		// A rebuild has no marker, so an explicit-only route must still be told
-		// not to write a cache entry of its own (ADR 0115).
-		for mode in [CacheMode::Explicit, CacheMode::None] {
-			let mut config = config.clone();
-			config.model_id = "openai/gpt-6.1-terra".into();
-			config.cache_mode = Some(mode);
-			let body = rebuilt_closing_body(&config, &request, "extract facts").unwrap();
-			let fallback = json!({"model": config.model_id});
-			let (sent, _) = closing_replay(
-				&config,
-				wire,
-				fallback,
-				None,
-				&Rebuilt(ReplayRequest {
-					body,
-					session: None,
-				}),
-			)
-			.unwrap();
-			assert_eq!(
-				sent["prompt_cache_options"],
-				json!({"mode":"explicit"}),
-				"{wire:?} {mode:?}"
-			);
-			for marker in ["cache_control", "prompt_cache_breakpoint"] {
-				assert!(!sent.to_string().contains(marker), "{sent}");
-			}
-		}
-	}
-}
-
 #[rstest::rstest]
 #[case::claude("model_context_window_exceeded", None)]
 #[case::openrouter("length", Some("model_context_window_exceeded"))]
@@ -2809,4 +2354,121 @@ fn broker_codes_distinguish_context_payload_body_and_uncertain_failures() {
 		rejection(413, Some(&local), &rejecting_model(false)),
 		Error::ProviderInputTooLarge { .. }
 	));
+}
+
+/// Whether an attempt without an answer left the process decides what it may
+/// have cost, on every transport.
+mod dispatch {
+	use super::*;
+	use aidash_application::{OutsideTx, model_calls, ports::NoProgress, provider_access::Access};
+	use aidash_domain::provider::usage::UsageOutcome;
+
+	#[derive(Clone, Copy, PartialEq)]
+	enum Resolve {
+		Fails,
+		Hangs,
+		/// Grants access to an endpoint that drops the request it read.
+		Grants,
+	}
+	struct FakeAccess(Resolve, String);
+	#[async_trait::async_trait]
+	impl ProviderAccess for FakeAccess {
+		async fn resolve(
+			&self,
+			_: &mut OutsideTx,
+			_: &Context,
+			_: &str,
+			_: &Source,
+		) -> Result<Access> {
+			match self.0 {
+				Resolve::Fails => Err(Error::upstream(
+					Service::SecretStore,
+					"read secret",
+					"store unavailable",
+				)),
+				Resolve::Hangs => std::future::pending().await,
+				Resolve::Grants => Ok(Access::direct(self.1.clone(), "fixture".to_owned().into())),
+			}
+		}
+		async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
+			unreachable!("inference never preflights a credential")
+		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn only_a_request_that_was_sent_has_an_unknown_cost(
+		#[values("chat", "responses", "plan", "direct")] transport: &str,
+		#[values(Resolve::Fails, Resolve::Hangs, Resolve::Grants)] resolve: Resolve,
+	) {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		let server = tokio::spawn(async move {
+			loop {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut [0; 1024]).await;
+			}
+		});
+		let (provider, endpoint, model) = match transport {
+			"plan" => ("chatgpt", "https://api.openai.com/v1", "gpt-6.3-astra"),
+			"direct" => (
+				"anthropic",
+				aidash_domain::provider_credentials::Provider::Anthropic.base_url(),
+				"claude-fixture",
+			),
+			"responses" => (
+				"openrouter",
+				"https://openrouter.ai/api/v1",
+				"openai/gpt-fixture",
+			),
+			_ => ("openrouter", url.as_str(), "openai/gpt-fixture"),
+		};
+		let mut config = json!({
+			"provider": provider, "model_id": model, "endpoint": endpoint,
+			"context_window": 100_000, "provider_max_output_tokens": 1024,
+			"modalities": ["text"], "cost": {},
+			"request_timeout_secs": if resolve == Resolve::Hangs { 1 } else { 30 },
+		});
+		match transport {
+			"plan" => config["plan_connection"] = json!("chatgpt"),
+			"direct" => config["provider_credential"] = json!("anthropic"),
+			"responses" => {
+				config["wire_api"] = json!("responses");
+				config["provider_credential"] = json!("openrouter");
+			}
+			_ => {}
+		}
+		let config: ModelConfig = serde_json::from_value(config).unwrap();
+		let access = Arc::new(FakeAccess(resolve, url.clone()));
+		let provider: Arc<dyn ModelProvider> = if transport == "plan" {
+			Arc::new(responses::ResponsesProvider {
+				clients: test_clients(),
+				config,
+				access,
+				context: run_context(uuid::Uuid::from_u128(1).into(), model),
+				cache_salt: None,
+				media_opener: None,
+			})
+		} else {
+			let mut context = run_context(uuid::Uuid::from_u128(1).into(), model);
+			context.data_protection = Default::default();
+			super::super::provider(test_clients(), config, access, context).unwrap()
+		};
+		let request = ModelRequest {
+			instructions: "Be precise.".into(),
+			context: json!({"task": "summarize"}).into(),
+			..Default::default()
+		};
+		let result = OutsideTx::test_root(async |outside| {
+			provider.infer(outside, request, &NoProgress).await
+		})
+		.await;
+		server.abort();
+		let expected = if resolve == Resolve::Grants {
+			UsageOutcome::Unknown
+		} else {
+			UsageOutcome::not_dispatched()
+		};
+		assert_eq!(model_calls::usage(&result), expected, "{result:?}");
+	}
 }

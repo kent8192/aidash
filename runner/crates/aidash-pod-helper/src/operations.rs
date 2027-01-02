@@ -1,4 +1,5 @@
 use super::*;
+use aidash_runner_protocol::job::{DELEGATED_EXEC_SOCKET_PATH, DELEGATED_EXEC_TOKEN_PATH};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
 	io::{Seek, SeekFrom},
@@ -153,19 +154,6 @@ fn batch(uid: &str, mut remaining: u64) -> Result<Value> {
 	}
 	Ok(out)
 }
-fn names(p: &Path) -> Result<Value> {
-	directory(p)?;
-	let mut entries = vec![];
-	for entry in fs::read_dir(p)?.take(4096).flatten() {
-		if let Ok(t) = entry.file_type()
-			&& !t.is_char_device()
-		{
-			entries.push((entry.file_name().to_string_lossy().into_owned(), t.is_dir()))
-		}
-	}
-	entries.sort();
-	Ok(json!(entries))
-}
 fn python(mode: &str, uid: &str) -> Result<Value> {
 	pod(uid)?;
 	let mut child = Command::new(env::current_exe()?)
@@ -217,14 +205,35 @@ pub fn run(args: &[&str]) -> Result<()> {
 			);
 			v
 		}
-		["foldscope"] => {
-			let mut v = json!({});
-			for (k, s) in [("root", ""), ("threads", "threads"), ("duties", "duties")] {
-				v[k] = names(&base().join("upper/work").join(s)).unwrap_or(json!([]))
-			}
-			v
-		}
 		["python-check", mode, uid] => python(mode, uid)?,
+		["delegated-ready", id, uid] => {
+			pod(uid)?;
+			validate(id)?;
+			if path(id, "json").try_exists()? {
+				json!({"ready": false, "ended": true})
+			} else {
+				let running = state(id, false)?["running"] == true;
+				let sock_ok = Path::new(DELEGATED_EXEC_SOCKET_PATH)
+					.symlink_metadata()
+					.is_ok_and(|m| m.file_type().is_socket());
+				let tok_ok = Path::new(DELEGATED_EXEC_TOKEN_PATH)
+					.symlink_metadata()
+					.is_ok_and(|m| m.is_file());
+				json!({"ready": running && sock_ok && tok_ok})
+			}
+		}
+		["finish-delegated", id, uid, exit_code] => {
+			pod(uid)?;
+			validate(id)?;
+			let code: i32 = exit_code.parse()?;
+			atomic(
+				&path(id, "finish"),
+				0o600,
+				json!({"exit_code": code}).to_string().as_bytes(),
+			)?;
+			let _ = state(id, true);
+			json!({"ok": true})
+		}
 		[op, id, rest @ ..] => {
 			validate(id)?;
 			match (*op, rest) {
@@ -270,6 +279,7 @@ pub fn run(args: &[&str]) -> Result<()> {
 							"json",
 							"stdout",
 							"stderr",
+							"finish",
 						] {
 							if let Err(e) = fs::remove_file(path(id, suffix))
 								&& e.kind() != io::ErrorKind::NotFound

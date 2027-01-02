@@ -116,6 +116,17 @@ pub struct Connection {
 	pub tenant_id: Option<String>,
 	pub revoked: bool,
 }
+#[cfg(server)]
+impl From<super::server::library::Connection> for Connection {
+	fn from(connection: super::server::library::Connection) -> Self {
+		Self {
+			id: connection.id.to_string(),
+			deployment_id: connection.deployment_id,
+			tenant_id: connection.tenant_id.map(|id| id.to_string()),
+			revoked: connection.revoked,
+		}
+	}
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Connections {
 	pub connections: Vec<Connection>,

@@ -1,8 +1,9 @@
 //! Durable context, inference budgeting, and pinned-context rules.
 
-// Serializable contracts for harness.
-
-use crate::agent_result::{GoalNotice, PodNotice};
+use crate::notice::TurnNotice;
+use crate::{Error, Result, exposure::ExposureState};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -12,31 +13,15 @@ pub struct MessageReadCoverage {
 	pub ranges: Vec<[usize; 2]>,
 }
 
-/// Compact, text-free byte ranges read from an immutable Drive file version
-/// (`#2565`, ADR 0274). Stored outside model history so compaction preserves it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DriveTextRead {
-	pub node: String,
-	pub path: String,
-	pub version: i64,
-	pub digest: String,
-	pub bytes: u64,
-	pub ranges: Vec<crate::goal::evidence::ByteRange>,
-}
-
-/// The contract marker of a revoked research result placeholder (ADR 0046).
-/// Nothing writes one since #987 removed Research evidence; a Context Journal
-/// recorded before then may still hold one.
+/// Identifies withheld results even when a tool also returns a `revoked` field.
 pub const REVOKED_RESULT_CONTRACT: &str = "aidash.research.revoked/1";
-/// Marks the placeholder of a research result the Research account terms no
-/// longer kept (ADR 0058). Like the revoked placeholder, only a Context
-/// Journal recorded before #987 may hold one.
+/// Marks an expired result, whose arguments are still visible.
 pub const EXPIRED_RESULT_CONTRACT: &str = "aidash.research.expired/1";
 
 /// One Context Projection event with its durable Context Journal sequence.
 /// The journal keeps the original event; the projection may later truncate it.
-#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct HistoryEntry {
 	pub seq: u64,
 	pub event: ContextEvent,
@@ -95,26 +80,7 @@ impl HistoryEntry {
 	}
 }
 
-impl<'de> Deserialize<'de> for HistoryEntry {
-	fn deserialize<D: serde::Deserializer<'de>>(
-		deserializer: D,
-	) -> std::result::Result<Self, D::Error> {
-		#[derive(Deserialize)]
-		#[serde(deny_unknown_fields)]
-		struct Stored {
-			seq: u64,
-			event: ContextEvent,
-			/// Written before #987 next to an escaped Research reference.
-			#[serde(default, rename = "inline_result")]
-			_inline_result: bool,
-		}
-		let stored = Stored::deserialize(deserializer)?;
-		Ok(Self::new(stored.seq, stored.event))
-	}
-}
-
-/// Context Journal position. Entries up to `imported_through` were recovered
-/// from a projection saved before the journal existed and may already be lossy.
+/// Position within one Run's Context Journal.
 /// Entries up to `inferred_through` were present when an inference was accepted.
 #[derive(
 	Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema,
@@ -122,7 +88,6 @@ impl<'de> Deserialize<'de> for HistoryEntry {
 #[serde(deny_unknown_fields)]
 pub struct JournalCursor {
 	pub head: u64,
-	pub imported_through: u64,
 	#[serde(default)]
 	pub inferred_through: u64,
 }
@@ -130,22 +95,7 @@ pub struct JournalCursor {
 #[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Context {
-	#[schemars(skip)]
-	pub judgment_policy: crate::goal::investigation::Policy,
-	/// Private execution checkpoint. Inspection uses the content-free report.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	#[schemars(skip)]
-	pub investigation: Option<Box<crate::goal::investigation::Investigation>>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub source_observation: Option<sources::SourceObservation>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub source_contributions: Vec<source::SourceContribution>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub source_deliveries: Vec<source::SourceDelivery>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub source_selections: Vec<source::SelectionEvidence>,
-	/// Fixed alongside the Binding snapshot at admission. Before #1627 the
-	/// only active projection was Native 3, so old contexts omit this field.
+	/// Immutable rendering policy pinned at admission.
 	#[serde(
 		default,
 		skip_serializing_if = "crate::projection::ProjectionVersion::is_original_native"
@@ -157,10 +107,6 @@ pub struct Context {
 	/// Installed before activation and retained through every execution boundary.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub binding_snapshot: Option<Box<crate::registry::bindings::BindingSnapshot>>,
-	/// Free-text `summary` of a context stored before Execution Summaries. No
-	/// current path writes one; a non-empty value stays model-visible verbatim.
-	#[serde(rename = "summary", skip_serializing_if = "String::is_empty")]
-	pub legacy_summary: String,
 	/// Opt-in Summary Stage output; absent for prune-only Context Policies.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub execution_summary: Option<Box<summary::ExecutionSummary>>,
@@ -185,16 +131,9 @@ pub struct Context {
 	#[serde(default, skip_serializing_if = "crate::media::MediaReplay::is_empty")]
 	pub media_replay: crate::media::MediaReplay,
 	/// Page images actually delivered in an accepted model request, preserved
-	/// across recovery and compaction for Work Queue evidence checks (ADR 0211).
+	/// across recovery and compaction for this Run.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub accepted_page_images: Vec<crate::media::PageImageSelection>,
-	/// Source `(path, page)` pairs whose first reading must remain isolated
-	/// until the work queue releases this Participant (ADR 0211).
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub independent_pages: Vec<(crate::media::MediaSourceRef, u32)>,
-	/// Unqualified pre-upgrade assignments remain isolated until the host resolves them.
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub unresolved_independent_pages: Vec<(String, u32)>,
 	pub history: Vec<HistoryEntry>,
 	#[serde(default)]
 	pub journal: JournalCursor,
@@ -220,96 +159,36 @@ pub struct Context {
 	#[serde(default, skip_serializing_if = "is_zero_u32")]
 	pub intake_compactions: u32,
 	/// Counts authorization- or confidentiality-driven rewrites of sent text
-	/// history (such as revoked summary restoration, withheld reasoning, or
-	/// changed `MemoryRecall` hydration). Advanced only when model-visible
-	/// history actually changes so ADR 0203 `CacheProbe` records
-	/// `Cause::Authorization` instead of `Cause::UnexpectedHistory`.
+	/// history, including revoked summaries and withheld reasoning.
 	#[serde(default, skip_serializing_if = "is_zero_u64")]
 	pub authorization_rewrites: u64,
-	/// Canonical SHA-256 digests of the last hydrated `MemoryRecall` payload
-	/// sent per Context Journal sequence. Stores no memory text; detects when
-	/// rehydration changes bytes after `content` is skipped on persistence
-	/// (#852, #2024).
-	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-	pub memory_recall_digests: BTreeMap<u64, String>,
-	// Execution proof stays out of provider context and survives Jev history
+	// Execution proof stays out of provider context and survives history
 	// compaction, which may remove the tool events that established it.
-	pub message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
+	pub message_read_coverage: BTreeMap<crate::ids::MessageId, MessageReadCoverage>,
 	// A tool read is proof only after its content survived compaction and was
 	// sent in a provider request. Keep that separate from completed tool reads.
-	pub message_inference_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
-	/// Load changes of a `deferred@1` Run; empty and absent for legacy Runs.
+	pub message_inference_coverage: BTreeMap<crate::ids::MessageId, MessageReadCoverage>,
+	/// Load changes of a `deferred@1` Run.
 	#[serde(default, skip_serializing_if = "ExposureState::is_empty")]
 	pub exposure: ExposureState,
-	#[serde(
-		default,
-		skip_serializing_if = "crate::goal::JudgingProgress::is_empty"
-	)]
-	pub goal_judging: crate::goal::JudgingProgress,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub task_outcome: Option<crate::goal::OutcomeDeclaration>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub publish_failures: Vec<crate::goal::evidence::PublishAttempt>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub drive_text_reads: Option<Box<Vec<DriveTextRead>>>,
-	// Keep Goal payloads off the stack of every worker step, including steps
-	// that run deep tool calls without ever judging or completing the Task.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub goal_transcript: Option<Box<crate::provider::ModelContext>>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub final_completion: Option<Box<crate::deliverable::Completion>>,
-	#[serde(default, skip_serializing_if = "is_zero_u32")]
-	pub completion_attempt: u32,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub goal_resume_message: Option<uuid::Uuid>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub goal_resume_settlement: Option<uuid::Uuid>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub goal_resume_operation: Option<uuid::Uuid>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	/// What this Node froze about the current attempt before it told the Home.
-	/// Only the row's value counts; a worker may hold an older one.
-	pub final_settlement: Option<Box<crate::federation::execution::settlement::FrozenSettlement>>,
 	/// The plugin tools the Run pinned at its first step (ADR 0073). `None` means not pinned yet;
 	/// a Run without Agent Plugins never sets it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub plugin_tools: Option<crate::agent_plugin::PluginTools>,
-	/// The Tenant and Node Instructions pinned when the Run was claimed
+	/// The Workspace and Duty instructions pinned when the Run was claimed
 	/// (#1010). `None` means none were pinned; editing them never changes a
 	/// Run already under way.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
+	/// What an External Agent's Run is pinned to (ADR 0291).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub role_prompt: Option<crate::role_prompts::Pinned>,
-	/// Pinned target for a direct External Agent seat Run (ADR 0252).
-	/// `None` means `RunTarget::InternalAgent`.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
-	/// Caller requested share-intended start mode, omitting Personal L0 so the
-	/// Run carries no Personal read dependencies (ADR 0241).
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub share_intended: bool,
+	pub external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
 
-/// Stored contexts written before the Context Journal carry bare history
-/// events and a `summary` string. Reinhardt's filesystem
-/// migrations only run SQL, and AGENTS.md forbids raw DML, so the upgrade
-/// happens here: bare events receive journal sequences marked as imported.
+/// Check the cache policy and history together when loading a Run's context.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredContext {
-	#[serde(default)]
-	judgment_policy: Option<crate::goal::investigation::Policy>,
-	#[serde(default)]
-	investigation: Option<Box<crate::goal::investigation::Investigation>>,
-	#[serde(default)]
-	source_observation: Option<sources::SourceObservation>,
-	#[serde(default)]
-	source_contributions: Vec<source::SourceContribution>,
-	#[serde(default)]
-	source_deliveries: Vec<source::SourceDelivery>,
-	#[serde(default)]
-	source_selections: Vec<source::SelectionEvidence>,
 	#[serde(default)]
 	native_revision: crate::projection::ProjectionVersion,
 	#[serde(default)]
@@ -320,16 +199,8 @@ struct StoredContext {
 	execution_summary: Option<Box<summary::ExecutionSummary>>,
 	#[serde(default)]
 	revoked_summary_dependencies: Option<summary::SummaryDependencies>,
-	/// Written before #987; ignored.
-	#[serde(default, rename = "research_revoked")]
-	_research_revoked: bool,
-	/// Written before #987; ignored.
-	#[serde(default, rename = "research_expired_through")]
-	_research_expired_through: Option<chrono::DateTime<chrono::Utc>>,
 	#[serde(default)]
 	reasoning_withheld_from_seq: Option<u64>,
-	#[serde(default, rename = "summary")]
-	legacy_summary: Option<String>,
 	run_message_summary: String,
 	run_message_summary_seq: i64,
 	media_inferred_seq: i64,
@@ -337,13 +208,8 @@ struct StoredContext {
 	media_replay: crate::media::MediaReplay,
 	#[serde(default)]
 	accepted_page_images: Vec<crate::media::PageImageSelection>,
-	#[serde(default)]
-	independent_pages: Vec<(crate::topology::EvidenceSource, u32)>,
-	#[serde(default)]
-	unresolved_independent_pages: Vec<(String, u32)>,
-	history: Vec<StoredHistory>,
-	#[serde(default)]
-	journal: Option<JournalCursor>,
+	history: Vec<HistoryEntry>,
+	journal: JournalCursor,
 	#[serde(default)]
 	offload_reads: offload::ReadGuard,
 	#[serde(default)]
@@ -356,63 +222,22 @@ struct StoredContext {
 	rejected_media: std::collections::BTreeSet<String>,
 	#[serde(default)]
 	ineffective_summary: Option<String>,
-	#[serde(default, rename = "estimate_diagnostics")]
-	_legacy_diagnostics: Option<serde::de::IgnoredAny>,
-	#[serde(default, rename = "estimate")]
-	_legacy_estimate: Option<serde::de::IgnoredAny>,
 	usage: Option<ContextUsage>,
 	compactions: u32,
 	#[serde(default)]
 	intake_compactions: u32,
 	#[serde(default)]
 	authorization_rewrites: u64,
-	#[serde(default)]
-	memory_recall_digests: BTreeMap<u64, String>,
-	message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
-	message_inference_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
+	message_read_coverage: BTreeMap<crate::ids::MessageId, MessageReadCoverage>,
+	message_inference_coverage: BTreeMap<crate::ids::MessageId, MessageReadCoverage>,
 	#[serde(default)]
 	exposure: ExposureState,
-	#[serde(default)]
-	goal_judging: crate::goal::JudgingProgress,
-	#[serde(default)]
-	task_outcome: Option<crate::goal::OutcomeDeclaration>,
-	#[serde(default)]
-	publish_failures: Vec<crate::goal::evidence::PublishAttempt>,
-	#[serde(default)]
-	// Boxed to keep `Context` / `Run` stack frames compact in debug builds.
-	#[allow(clippy::box_collection)]
-	drive_text_reads: Option<Box<Vec<DriveTextRead>>>,
-	#[serde(default)]
-	goal_transcript: Option<Box<crate::provider::ModelContext>>,
-	#[serde(default)]
-	final_completion: Option<Box<crate::deliverable::Completion>>,
-	#[serde(default)]
-	completion_attempt: u32,
-	#[serde(default)]
-	goal_resume_message: Option<uuid::Uuid>,
-	#[serde(default)]
-	goal_resume_settlement: Option<uuid::Uuid>,
-	#[serde(default)]
-	goal_resume_operation: Option<uuid::Uuid>,
-	#[serde(default)]
-	final_settlement: Option<Box<crate::federation::execution::settlement::FrozenSettlement>>,
 	#[serde(default)]
 	plugin_tools: Option<crate::agent_plugin::PluginTools>,
 	#[serde(default)]
 	standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
 	#[serde(default)]
-	role_prompt: Option<crate::role_prompts::Pinned>,
-	#[serde(default)]
-	external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
-	#[serde(default)]
-	share_intended: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StoredHistory {
-	Entry(HistoryEntry),
-	Legacy(ContextEvent),
+	external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
 
 impl<'de> Deserialize<'de> for Context {
@@ -435,86 +260,22 @@ impl<'de> Deserialize<'de> for Context {
 				"Native cache settings disagree with the pinned rendering",
 			));
 		}
-		let legacy = stored
-			.history
-			.iter()
-			.all(|entry| matches!(entry, StoredHistory::Legacy(_)));
-		let journaled = stored
-			.history
-			.iter()
-			.all(|entry| matches!(entry, StoredHistory::Entry(_)));
-		let (history, journal) = match stored.journal {
-			Some(journal) if journaled => {
-				let history: Vec<HistoryEntry> = stored
-					.history
-					.into_iter()
-					.filter_map(|entry| match entry {
-						StoredHistory::Entry(entry) => Some(entry),
-						StoredHistory::Legacy(_) => None,
-					})
-					.collect();
-				if history.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
-					|| history
-						.iter()
-						.any(|entry| entry.seq == 0 || entry.seq > journal.head)
-				{
-					return Err(D::Error::custom(
-						"context history is not ordered by journal sequence",
-					));
-				}
-				(history, journal)
-			}
-			None if legacy => {
-				let history: Vec<HistoryEntry> = stored
-					.history
-					.into_iter()
-					.zip(1_u64..)
-					.filter_map(|(entry, seq)| match entry {
-						StoredHistory::Legacy(event) => Some(HistoryEntry::new(seq, event)),
-						StoredHistory::Entry(_) => None,
-					})
-					.collect();
-				let head = history.len() as u64;
-				(
-					history,
-					JournalCursor {
-						head,
-						imported_through: head,
-						inferred_through: 0,
-					},
-				)
-			}
-			_ => {
-				return Err(D::Error::custom(
-					"context mixes journaled and legacy history",
-				));
-			}
-		};
-		let mut independent_pages = Vec::new();
-		let mut unresolved_independent_pages = stored.unresolved_independent_pages;
-		for (source, page) in stored.independent_pages {
-			use crate::topology::EvidenceSource;
-			match source {
-				EvidenceSource::Bound(target) => independent_pages.push((target, page)),
-				EvidenceSource::LegacyUnqualified(path) => {
-					if let Some(drive) = crate::media::MediaSourceRef::legacy_drive(&path) {
-						independent_pages.push((drive, page));
-					} else {
-						unresolved_independent_pages.push((path, page));
-					}
-				}
-				EvidenceSource::Input => return Err(D::Error::custom("unbound independent page")),
-			}
+		let history = stored.history;
+		let journal = stored.journal;
+		if journal.inferred_through > journal.head
+			|| history.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
+			|| history
+				.iter()
+				.any(|entry| entry.seq == 0 || entry.seq > journal.head)
+		{
+			return Err(D::Error::custom(
+				"context history is not ordered by journal sequence",
+			));
 		}
 		Ok(Self {
-			source_observation: stored.source_observation,
-			source_contributions: stored.source_contributions,
-			source_deliveries: stored.source_deliveries,
-			source_selections: stored.source_selections,
 			native_revision: stored.native_revision,
 			cache_pin: stored.cache_pin,
 			binding_snapshot: stored.binding_snapshot,
-			legacy_summary: stored.legacy_summary.unwrap_or_default(),
 			execution_summary: stored.execution_summary,
 			revoked_summary_dependencies: stored.revoked_summary_dependencies,
 			reasoning_withheld_from_seq: stored.reasoning_withheld_from_seq,
@@ -523,8 +284,6 @@ impl<'de> Deserialize<'de> for Context {
 			media_inferred_seq: stored.media_inferred_seq,
 			media_replay: stored.media_replay,
 			accepted_page_images: stored.accepted_page_images,
-			independent_pages,
-			unresolved_independent_pages,
 			history,
 			journal,
 			offload_reads: stored.offload_reads,
@@ -537,30 +296,12 @@ impl<'de> Deserialize<'de> for Context {
 			compactions: stored.compactions,
 			intake_compactions: stored.intake_compactions,
 			authorization_rewrites: stored.authorization_rewrites,
-			memory_recall_digests: stored.memory_recall_digests,
 			message_read_coverage: stored.message_read_coverage,
 			message_inference_coverage: stored.message_inference_coverage,
 			exposure: stored.exposure,
-			judgment_policy: stored
-				.judgment_policy
-				.unwrap_or(crate::goal::investigation::Policy::Legacy),
-			investigation: stored.investigation,
-			goal_judging: stored.goal_judging,
-			task_outcome: stored.task_outcome,
-			publish_failures: stored.publish_failures,
-			drive_text_reads: stored.drive_text_reads,
-			goal_transcript: stored.goal_transcript,
-			final_completion: stored.final_completion,
-			completion_attempt: stored.completion_attempt,
-			goal_resume_message: stored.goal_resume_message,
-			goal_resume_settlement: stored.goal_resume_settlement,
-			goal_resume_operation: stored.goal_resume_operation,
-			final_settlement: stored.final_settlement,
 			plugin_tools: stored.plugin_tools,
 			standing_instructions: stored.standing_instructions,
-			role_prompt: stored.role_prompt,
-			external_agent_seat: stored.external_agent_seat,
-			share_intended: stored.share_intended,
+			external_agent: stored.external_agent,
 		})
 	}
 }
@@ -574,63 +315,6 @@ impl Context {
 	/// history so ADR 0203 `CacheProbe` classifies it as `Cause::Authorization`.
 	pub fn record_authorization_rewrite(&mut self) {
 		self.authorization_rewrites = self.authorization_rewrites.saturating_add(1);
-	}
-
-	/// Record a UTF-8 Drive text read without retaining any source bytes (`#2565`, ADR 0274).
-	#[allow(clippy::too_many_arguments)]
-	pub fn record_drive_text_read(
-		&mut self,
-		node: String,
-		path: String,
-		version: i64,
-		digest: String,
-		bytes: u64,
-		start: u64,
-		end: u64,
-	) {
-		const MAX_TRACKED_FILES: usize = 64;
-		const MAX_TRACKED_RANGES: usize = 64;
-		if node.trim().is_empty() || path.trim().is_empty() || digest.trim().is_empty() {
-			return;
-		}
-		if start >= end || end > bytes {
-			return;
-		}
-		let range = crate::goal::evidence::ByteRange { start, end };
-		let reads = self
-			.drive_text_reads
-			.get_or_insert_with(|| Box::new(Vec::new()));
-		if let Some(entry) = reads.iter_mut().find(|entry| {
-			entry.node == node
-				&& entry.path == path
-				&& entry.version == version
-				&& entry.digest == digest
-				&& entry.bytes == bytes
-		}) {
-			if entry.ranges.len() >= MAX_TRACKED_RANGES {
-				return;
-			}
-			entry.ranges.push(range);
-			entry.ranges.sort_unstable_by_key(|r| (r.start, r.end));
-			let mut merged: Vec<crate::goal::evidence::ByteRange> =
-				Vec::with_capacity(entry.ranges.len());
-			for r in entry.ranges.drain(..) {
-				match merged.last_mut() {
-					Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
-					_ => merged.push(r),
-				}
-			}
-			entry.ranges = merged;
-		} else if reads.len() < MAX_TRACKED_FILES {
-			reads.push(DriveTextRead {
-				node,
-				path,
-				version,
-				digest,
-				bytes,
-				ranges: vec![range],
-			});
-		}
 	}
 
 	/// Install a new Run's immutable rendering policy with its capabilities.
@@ -647,27 +331,27 @@ impl Context {
 		context
 	}
 
-	/// Install a new direct External Agent seat Run without an internal
-	/// `BindingSnapshot` or Aidash model (ADR 0252).
+	/// Install a new External Agent Run without an internal `BindingSnapshot`
+	/// or Aidash model (ADR 0291).
 	pub fn admitted_external_agent(
-		seat: crate::external_agent::ExternalAgentSnapshot,
+		agent: crate::external_agent::ExternalAgentSnapshot,
 		standing: crate::standing_instructions::StandingInstructions,
 	) -> Self {
 		Self {
 			standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
-			external_agent_seat: Some(seat),
+			external_agent: Some(agent),
 			..Default::default()
 		}
 	}
 
-	/// Returns the pinned External Agent seat snapshot when this Run targets one.
-	pub fn external_agent_seat(&self) -> Option<&crate::external_agent::ExternalAgentSnapshot> {
-		self.external_agent_seat.as_ref()
+	/// Returns the ACP target pinned by this Run.
+	pub fn external_agent(&self) -> Option<&crate::external_agent::ExternalAgentSnapshot> {
+		self.external_agent.as_ref()
 	}
 
-	/// Whether this Run executes directly as an External Agent seat over ACP.
-	pub fn is_external_agent_seat(&self) -> bool {
-		self.external_agent_seat.is_some()
+	/// Whether this Run executes directly as an External Agent over ACP.
+	pub fn is_external_agent(&self) -> bool {
+		self.external_agent.is_some()
 	}
 
 	pub(crate) fn install_binding(&mut self, snapshot: crate::registry::bindings::BindingSnapshot) {
@@ -693,23 +377,13 @@ impl Context {
 			.filter(move |entry| entry.seq > persisted)
 	}
 
-	/// Model-visible summary, or `None` when there is neither an Execution
-	/// Summary nor a stored legacy summary text.
+	/// A structured summary only, never an implicit source of Workspace Memory.
 	pub fn summary_projection(&self) -> Option<Value> {
-		match (&self.execution_summary, self.legacy_summary.is_empty()) {
-			(None, true) => None,
-			(None, false) => Some(Value::String(self.legacy_summary.clone())),
-			(Some(summary), legacy_empty) => {
-				let mut view = summary.model_view();
-				if !legacy_empty {
-					view["legacy_summary"] = Value::String(self.legacy_summary.clone());
-				}
-				Some(view)
-			}
-		}
+		self.execution_summary
+			.as_ref()
+			.map(|summary| summary.model_view())
 	}
 
-	/// Provider-visible projection of this context.
 	/// Lower [`Self::reasoning_withheld_from_seq`] to the earliest result now
 	/// replaced as revoked or expired, and put the withheld form in place of
 	/// the reasoning of every turn from it on, so no reader of the projection
@@ -752,124 +426,11 @@ impl Context {
 			self.record_authorization_rewrite();
 		}
 	}
-
-	/// Whether this Run is currently confined to isolated first reading (ADR 0211).
-	pub fn is_independent_reading(&self) -> bool {
-		!self.independent_pages.is_empty() || !self.unresolved_independent_pages.is_empty()
-	}
-
-	/// Whether `name` refers to `file_read` or `work_return` (never a provider tool)
-	/// for isolated first reading.
-	pub fn permits_isolated_tool_name(&self, name: &str) -> bool {
-		if matches!(name, "file_read" | "work_return") {
-			return true;
-		}
-		let Some(snapshot) = &self.binding_snapshot else {
-			return false;
-		};
-		snapshot.bindings.iter().any(|binding| {
-			binding.excluded_reason.is_none()
-				&& binding.alias.as_deref() == Some(name)
-				&& binding.narrow.provider_tool.is_none()
-				&& binding.definition.config["provider"]
-					.as_str()
-					.and_then(crate::tool::provider_tools::declaration)
-					.is_none() && ((binding.definition.config["operation"] == "file_read"
-				&& binding.definition.config["provider"] == "core.files@1")
-				|| binding.identity.id == "aidash.work_return")
-		})
-	}
-
-	/// Return a sanitized projection of this context when [`Self::is_independent_reading`]
-	/// holds, excluding inherited Memory, summaries, declared sources, and messages/tool
-	/// history from other participants.
-	pub fn isolated_for_independent_reading(&self) -> Self {
-		if !self.is_independent_reading() {
-			return self.clone();
-		}
-		let mut isolated = self.clone();
-		isolated.source_observation = None;
-		isolated.source_contributions.clear();
-		isolated.source_deliveries.clear();
-		isolated.source_selections.clear();
-		isolated.legacy_summary.clear();
-		isolated.execution_summary = None;
-		isolated.revoked_summary_dependencies = None;
-		isolated.memory_recall_digests.clear();
-		isolated.run_message_summary.clear();
-		isolated.run_message_summary_seq = 0;
-		isolated.history = self
-			.history
-			.iter()
-			.filter_map(|entry| {
-				let event = match &entry.event {
-					ContextEvent::MemoryRecall { .. }
-					| ContextEvent::MemoryDeletionNotice { .. }
-					| ContextEvent::Human { .. }
-					| ContextEvent::ModelMediaObservation { .. }
-					| ContextEvent::TaskLayerNotice { .. } => return None,
-					ContextEvent::Evidence { items } => {
-						let kept: Vec<_> = items
-							.iter()
-							.filter(|item| item.key == "run_messages")
-							.cloned()
-							.collect();
-						if kept.is_empty() {
-							return None;
-						}
-						ContextEvent::Evidence { items: kept }
-					}
-					ContextEvent::Tool { call, result, .. } => {
-						let isolated_refusal = crate::agent_result::Recorded::read(result)
-							.and_then(crate::agent_result::Recorded::code)
-							== Some("independent_reading");
-						if !self.permits_isolated_tool_name(&call.name) && !isolated_refusal {
-							return None;
-						}
-						entry.event.clone()
-					}
-					_ => entry.event.clone(),
-				};
-				Some(HistoryEntry::new(entry.seq, event))
-			})
-			.collect();
-		isolated
-	}
-
-	/// Return a fail-closed allowlisted pinned snapshot during isolated first reading.
-	pub fn sanitize_pinned_for_independent_reading(&self, pinned: &Value) -> Value {
-		if !self.is_independent_reading() {
-			return pinned.clone();
-		}
-		let Some(fields) = pinned.as_object() else {
-			return pinned.clone();
-		};
-		const ALLOWED_KEYS: [&str; 9] = [
-			"identity",
-			"task",
-			"agent_state",
-			"run_messages",
-			"harness_requirements",
-			"turn_instructions",
-			"run_message_read_instruction",
-			"deferred_run_message_reads",
-			"snapshot_truncated",
-		];
-		let kept = fields
-			.iter()
-			.filter(|(key, _)| ALLOWED_KEYS.contains(&key.as_str()))
-			.map(|(key, value)| (key.clone(), value.clone()))
-			.collect();
-		Value::Object(kept)
-	}
 }
 
-/// Public inspection omits source content, detail routes, selection manifests
-/// and delivery receipts; these execution records require source authority.
+/// Omit internal execution details such as accepted media and provider cache policy.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct InspectionContext<'a> {
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub judgment_run: Option<crate::goal::investigation::JudgmentActivity>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub binding_snapshot: Option<&'a crate::registry::bindings::BindingSnapshot>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -881,45 +442,20 @@ pub struct InspectionContext<'a> {
 	pub journal: JournalCursor,
 	pub usage: Option<&'a ContextUsage>,
 	pub compactions: u32,
-	pub message_read_coverage: &'a BTreeMap<uuid::Uuid, MessageReadCoverage>,
-	pub message_inference_coverage: &'a BTreeMap<uuid::Uuid, MessageReadCoverage>,
+	pub message_read_coverage: &'a BTreeMap<crate::ids::MessageId, MessageReadCoverage>,
+	pub message_inference_coverage: &'a BTreeMap<crate::ids::MessageId, MessageReadCoverage>,
 	#[serde(skip_serializing_if = "ExposureState::is_empty")]
 	pub exposure: &'a ExposureState,
-	/// The most recent Goal verdict and the current no-progress count.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub goal_judging: Option<&'a crate::goal::JudgingProgress>,
 	/// The plugin tools the Run pinned, with everything left out.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub plugin_tools: Option<&'a crate::agent_plugin::PluginTools>,
-	/// The Tenant and Node Instructions the Run pinned at claim (#1010).
+	/// The Workspace and Duty instructions the Run pinned at claim (#1010).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub standing_instructions: Option<&'a crate::standing_instructions::StandingInstructions>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub role_prompt: Option<&'a crate::role_prompts::Pinned>,
 }
 impl Context {
 	pub fn inspection(&self) -> InspectionContext<'_> {
 		InspectionContext {
-			judgment_run: self.investigation.as_deref().map(|i| {
-				let mut activity = i.activity();
-				if self.goal_judging.pending.is_none()
-					&& i.attempts
-						.last()
-						.is_some_and(|a| a.outcome == crate::goal::investigation::Outcome::Verdict)
-				{
-					activity.judgment = self
-						.goal_judging
-						.last
-						.as_ref()
-						.filter(|record| record.model.is_some())
-						.map(|record| record.judgment.clone());
-				}
-				// Inspection is Run-scoped. Drive references need separate source authority.
-				for tool in &mut activity.tools {
-					tool.target = None;
-				}
-				activity
-			}),
 			binding_snapshot: self.binding_snapshot.as_deref(),
 			execution_summary: self.execution_summary.as_deref(),
 			run_message_summary: &self.run_message_summary,
@@ -932,10 +468,8 @@ impl Context {
 			message_read_coverage: &self.message_read_coverage,
 			message_inference_coverage: &self.message_inference_coverage,
 			exposure: &self.exposure,
-			goal_judging: Some(&self.goal_judging).filter(|progress| !progress.is_empty()),
 			plugin_tools: self.plugin_tools.as_ref(),
 			standing_instructions: self.standing_instructions.as_ref(),
-			role_prompt: self.role_prompt.as_ref(),
 		}
 	}
 }
@@ -948,9 +482,6 @@ pub fn serialize_inspection_context<S: serde::Serializer>(
 		.map(Context::inspection)
 		.serialize(serializer)
 }
-
-use crate::{Error, Result, exposure::ExposureState};
-use serde_json::{Value, json};
 
 /// Legacy text quotas count UTF-8 bytes. They do not predict provider usage.
 pub fn estimated_tokens(value: &str) -> usize {
@@ -981,13 +512,12 @@ pub fn tool_event_growth(context: &Context, event: &ContextEvent) -> usize {
 		}
 		.projection_bytes()
 	};
-	let base = context.isolated_for_independent_reading();
-	let mut after = base.clone();
+	let mut after = context.clone();
 	after.push(event.clone());
-	let growth = |format| estimate(&after, format).saturating_sub(estimate(&base, format));
+	let growth = |format| estimate(&after, format).saturating_sub(estimate(context, format));
 	let has_activity = |event: &ContextEvent| matches!(event, ContextEvent::Assistant { provider_activity, .. } if !provider_activity.is_empty());
 	let chat = growth(InputFormat::Chat);
-	if has_activity(event) || base.events().any(has_activity) {
+	if has_activity(event) || context.events().any(has_activity) {
 		chat.max(growth(InputFormat::Responses))
 	} else {
 		chat
@@ -1040,27 +570,9 @@ pub fn is_provider_owned(
 
 impl RequestBudget<'_> {
 	pub fn request(&self, context: &Context, pinned: &Value) -> crate::provider::ModelRequest {
-		let isolated = context.is_independent_reading();
-		let isolated_context;
-		let effective_context = if isolated {
-			isolated_context = context.isolated_for_independent_reading();
-			&isolated_context
-		} else {
-			context
-		};
-		let isolated_pinned;
-		let effective_pinned = if isolated {
-			isolated_pinned = context.sanitize_pinned_for_independent_reading(pinned);
-			&isolated_pinned
-		} else {
-			pinned
-		};
-		let context_sources = &effective_context.source_contributions;
 		let mut tools = self.tools.to_vec();
 		let mut provider_tools = Vec::new();
-		if isolated {
-			tools.retain(|spec| context.permits_isolated_tool_name(&spec.name));
-		} else if let Some(snapshot) = &effective_context.binding_snapshot {
+		if let Some(snapshot) = &context.binding_snapshot {
 			for binding in &snapshot.bindings {
 				if binding.excluded_reason.is_some()
 					|| !tools
@@ -1089,9 +601,9 @@ impl RequestBudget<'_> {
 		// uses the same wire layout and shares its prefix (ADR 0188).
 		let in_history_exposure = context.exposure.head_view().is_some();
 		let context = crate::provider::ModelContext::Native(
-			crate::projection::native::native_context(effective_context, effective_pinned),
+			crate::projection::native::native_context(context, pinned),
 		);
-		let mut request = crate::provider::ModelRequest {
+		crate::provider::ModelRequest {
 			provider_tools,
 			instructions: self.instructions.into(),
 			context,
@@ -1108,9 +620,7 @@ impl RequestBudget<'_> {
 			in_history_exposure,
 			routing_run: None,
 			input_format: self.input_format,
-		};
-		source::fit_declared(&mut request, context_sources, self.window);
-		request
+		}
 	}
 
 	pub fn remaining(&self, context: &Context, pinned: &Value) -> usize {
@@ -1120,54 +630,30 @@ impl RequestBudget<'_> {
 }
 
 /// Pinned keys that belong to the Stable Prefix part of a Native request, in
-/// send order. Every other pinned key is per-step and goes to the volatile part.
+/// send order. Other per-step keys require explicit admission.
 pub const STABLE_KEYS: [&str; 3] = ["identity", "task", "reference_documents"];
 
-/// Volatile keys in send order. Unlisted keys follow them alphabetically, so a
-/// new pinned key can never move into, or reorder, the Stable Prefix.
-const VOLATILE_KEYS: [&str; 11] = [
-	"agent_state",
-	"thread",
-	"run_messages",
-	"run_message_read_instruction",
-	"deferred_run_message_reads",
-	"deferred_skill_read",
-	"deferred_thread_observation",
-	"deferred_thread_read",
-	"snapshot_truncated",
-	"semantic_memory",
-	"turn_instructions",
-];
-
-/// The per-step part of a Native request: the volatile pinned keys
-/// in send order, then unlisted keys alphabetically, then `extra`.
-pub(crate) fn volatile_part(pinned: &Value, extra: Option<(&str, &Value)>) -> String {
-	struct Volatile<'a>(Vec<(&'a str, &'a Value)>);
-	impl Serialize for Volatile<'_> {
-		fn serialize<S: serde::Serializer>(
-			&self,
-			serializer: S,
-		) -> std::result::Result<S::Ok, S::Error> {
-			use serde::ser::SerializeMap;
-			let mut map = serializer.serialize_map(Some(self.0.len()))?;
-			for (key, value) in &self.0 {
-				map.serialize_entry(key, value)?;
-			}
-			map.end()
-		}
-	}
-	let empty = serde_json::Map::new();
-	let fields = pinned.as_object().unwrap_or(&empty);
-	let mut volatile = VOLATILE_KEYS
+/// Per-step fields allowed outside the recorded history and the stable attachments.
+/// Unknown fields, in particular an unsolicited Memory index, never reach the model.
+pub(crate) fn volatile_part(pinned: &Value) -> String {
+	const FIELDS: &[&str] = &[
+		"clock",
+		"remaining_budget",
+		"current_services",
+		"snapshot_truncated",
+		"url_intents",
+		"reference_images",
+	];
+	let fields: BTreeMap<_, _> = FIELDS
 		.iter()
-		.filter_map(|key| fields.get(*key).map(|value| (*key, value)))
-		.collect::<Vec<_>>();
-	volatile.extend(fields.iter().filter_map(|(key, value)| {
-		(!STABLE_KEYS.contains(&key.as_str()) && !VOLATILE_KEYS.contains(&key.as_str()))
-			.then_some((key.as_str(), value))
-	}));
-	volatile.extend(extra);
-	serde_json::to_string(&Volatile(volatile)).expect("serializable volatile part")
+		.filter_map(|key| {
+			pinned
+				.get(*key)
+				.filter(|value| !value.is_null())
+				.map(|value| (*key, value))
+		})
+		.collect();
+	serde_json::to_string(&fields).expect("serializable volatile fields")
 }
 
 /// Byte quota for the Stable Prefix snapshot fields of a Native request. It
@@ -1283,10 +769,8 @@ pub fn bound_snapshot(pinned: &mut Value, budget: usize) -> Result<()> {
 				if values.iter_mut().any(|(key, v)| shrink(v, key)) {
 					return true;
 				}
-				if matches!(
-					field,
-					"state" | "requirements" | "content" | "data" | "memory"
-				) && values.len() > 1
+				if matches!(field, "state" | "requirements" | "content" | "data")
+					&& values.len() > 1
 				{
 					let keys = values
 						.keys()
@@ -1313,43 +797,24 @@ pub fn bound_snapshot(pinned: &mut Value, budget: usize) -> Result<()> {
 	Ok(())
 }
 
-/// Reads and discards a removed field; it holds nothing and is never written.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LegacyUnavailable(());
-
-impl<'de> Deserialize<'de> for LegacyUnavailable {
-	fn deserialize<D: serde::Deserializer<'de>>(
-		deserializer: D,
-	) -> std::result::Result<Self, D::Error> {
-		serde::de::IgnoredAny::deserialize(deserializer).map(|_| Self(()))
-	}
+/// JSON null is a valid response. An absent field is a malformed event.
+fn required_json<'de, D: serde::Deserializer<'de>>(
+	deserializer: D,
+) -> std::result::Result<Value, D::Error> {
+	Value::deserialize(deserializer)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContextEvent {
-	MemoryDeletionNotice {
-		notice: crate::memory::DeletionNotice,
-	},
-	/// Bounded cross-Run memory recalled from the Task at Run start.
-	MemoryRecall {
-		sources: Vec<crate::memory::Evidence>,
-		/// Delivered L0 Memory Index references (without bodies) for live
-		/// hydration and Read Recheck fidelity (ADR 0241/0242).
-		#[serde(default, skip_serializing_if = "Vec::is_empty")]
-		documents: Vec<crate::memory::l0::DeliveredDocument>,
-		/// Hydrated only for a provider request; never persisted in the Journal.
-		#[serde(skip)]
-		#[schemars(skip)]
-		content: Option<Value>,
-		// Stored Runs still carry the removed `unavailable` key (#1450).
-		#[serde(default, skip_serializing, rename = "unavailable")]
-		#[schemars(skip)]
-		legacy_unavailable: LegacyUnavailable,
+	/// Delivered at a turn boundary, independently of any tool result (ADR 0290).
+	TurnNotice { notice: TurnNotice },
+	PodNotice {
+		notice: crate::agent_result::PodNotice,
 	},
 	Tool {
 		call: crate::provider::ToolCall,
-		#[serde(deserialize_with = "crate::entities::required_json")]
+		#[serde(deserialize_with = "required_json")]
 		result: Value,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		media: Option<Box<crate::media::MediaReference>>,
@@ -1357,7 +822,7 @@ pub enum ContextEvent {
 	Human {
 		request: String,
 		request_kind: String,
-		#[serde(deserialize_with = "crate::entities::required_json")]
+		#[serde(deserialize_with = "required_json")]
 		response: Value,
 	},
 	ModelMediaObservation {
@@ -1366,7 +831,7 @@ pub enum ContextEvent {
 		truncated: bool,
 	},
 	RunMessageReadRequired {
-		message_ids: Vec<uuid::Uuid>,
+		message_ids: Vec<crate::ids::MessageId>,
 	},
 	RunMessageSummaryRequired {
 		through_seq: i64,
@@ -1395,19 +860,6 @@ pub enum ContextEvent {
 		invalid: Vec<String>,
 		through_seq: i64,
 	},
-	/// A final answer was held because the only open subtasks are ones nobody
-	/// will run. Each Task is named here once; a later final answer abandons
-	/// those this Run created (#772).
-	UnassignedTasksTold {
-		tasks: Vec<ToldTask>,
-	},
-	TaskLayerNotice {
-		stint: uuid::Uuid,
-		notice: PodNotice,
-	},
-	GoalFeedback {
-		notice: GoalNotice,
-	},
 	/// The bookkeeping of a Native step (#942): the Agent's state, this
 	/// step's instructions and deferred reads, and open markers. It holds no
 	/// evidence, so no authority change ever alters it. It is recorded only
@@ -1421,12 +873,10 @@ pub enum ContextEvent {
 		harness: Option<Value>,
 	},
 	/// Evidence a Native step admitted that history did not hold yet (#942):
-	/// thread observation entries and Run messages. Like a tool result it
+	/// Board entries and Run messages. Like a tool result it
 	/// is appended once and sent at its position; only offloading or
 	/// compaction removes it.
-	Evidence {
-		items: Vec<EvidenceItem>,
-	},
+	Evidence { items: Vec<EvidenceItem> },
 	/// What a Load or Unload changed for an in-history Run (ADR 0188),
 	/// recorded where the step that made it ended. It renders only while the
 	/// Request Head it was appended to is current; the Context Journal keeps
@@ -1434,6 +884,14 @@ pub enum ContextEvent {
 	ExposureEntry {
 		entry: crate::exposure::ExposureEntry,
 	},
+}
+
+crate::text::text_enum! {
+	/// Only these sources may enter the model history as automatic evidence.
+	pub enum EvidenceKey {
+		Board => "board",
+		RunMessages => "run_messages",
+	}
 }
 
 /// One admitted piece of per-step evidence: an entry of a collection, or a
@@ -1446,8 +904,8 @@ pub struct EvidenceItem {
 	/// Original Run message number when a Journal marker replaces the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub media_message_seq: Option<i64>,
-	/// The pinned key, such as `thread` or `run_messages`.
-	pub key: String,
+	/// The pinned key, such as `board` or `run_messages`.
+	pub key: EvidenceKey,
 	/// The field of the key's object the item belongs to; absent when the key
 	/// holds a list.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1463,19 +921,18 @@ pub struct EvidenceItem {
 
 impl EvidenceItem {
 	pub fn run_message_seq(&self) -> Option<i64> {
-		if self.key != "run_messages" {
+		if self.key != EvidenceKey::RunMessages {
 			return None;
 		}
 		self.media_message_seq
 			.or_else(|| self.content["seq"].as_i64())
-			.or_else(|| self.content["content"]["seq"].as_i64())
 	}
 
-	pub fn new(key: &str, field: Option<&str>, listed: bool, content: Value) -> Self {
+	pub fn new(key: EvidenceKey, field: Option<&str>, listed: bool, content: Value) -> Self {
 		Self {
 			media: Vec::new(),
 			media_message_seq: None,
-			key: key.to_owned(),
+			key,
 			field: field.map(str::to_owned),
 			listed,
 			digest: Self::digest(key, field, &content),
@@ -1484,17 +941,9 @@ impl EvidenceItem {
 	}
 
 	/// The identity of `content` under `key` and `field`.
-	pub fn digest(key: &str, field: Option<&str>, content: &Value) -> String {
+	pub fn digest(key: EvidenceKey, field: Option<&str>, content: &Value) -> String {
 		crate::registry::rules::digest(&json!([key, field, content]))
 	}
-}
-
-/// A subtask the model was told has nobody to run it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ToldTask {
-	pub id: uuid::Uuid,
-	pub title: String,
 }
 
 /// What an elided result tells the model in place of the content it removed.
@@ -1610,13 +1059,9 @@ impl std::fmt::Display for Context {
 			.fmt(f)
 	}
 }
-use serde::{Deserialize, Serialize};
 
-pub mod observation;
 pub mod offload;
 pub mod page_images;
-
-pub mod sources;
 
 pub mod journal_export;
 pub mod journal_query;
@@ -1626,13 +1071,13 @@ pub mod recovery;
 pub mod summary;
 
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
 mod journal_tests;
 #[cfg(test)]
 mod page_images_tests;
 #[cfg(test)]
 mod plugin_tools_tests;
-
-pub mod source;
 
 fn is_zero_u32(value: &u32) -> bool {
 	*value == 0
@@ -1643,37 +1088,9 @@ fn is_zero_u64(value: &u64) -> bool {
 }
 
 #[cfg(test)]
-mod memory_recall_legacy_tests {
-	use super::ContextEvent;
+mod tests {
 	use rstest::rstest;
 	use serde_json::json;
-
-	/// Stored Runs carry `unavailable`, which no longer exists (#1450).
-	#[rstest]
-	#[case(false)]
-	#[case(true)]
-	fn a_stored_memory_recall_reads_without_its_removed_key(#[case] unavailable: bool) {
-		// Arrange
-		let stored = json!({"kind":"memory_recall","sources":[],"unavailable":unavailable});
-
-		// Act
-		let event: ContextEvent = serde_json::from_value(stored).unwrap();
-		let written = serde_json::to_value(&event).unwrap();
-
-		// Assert
-		assert!(matches!(event, ContextEvent::MemoryRecall { .. }));
-		assert_eq!(written, json!({"kind":"memory_recall","sources":[]}));
-		let schema = json!(schemars::schema_for!(ContextEvent));
-		let recall = schema["oneOf"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.map(|variant| &variant["properties"])
-			.find(|fields| fields["kind"]["const"] == "memory_recall")
-			.unwrap();
-		assert!(recall["sources"].is_object());
-		assert!(recall["unavailable"].is_null());
-	}
 
 	#[rstest]
 	fn authorization_rewrite_fields_default_omitted_and_roundtrip() {
@@ -1681,26 +1098,15 @@ mod memory_recall_legacy_tests {
 		let default = Context::default();
 		let encoded = serde_json::to_value(&default).unwrap();
 		assert!(encoded.get("authorization_rewrites").is_none());
-		assert!(encoded.get("memory_recall_digests").is_none());
 		let decoded: Context = serde_json::from_value(encoded).unwrap();
 		assert_eq!(decoded.authorization_rewrites, 0);
-		assert!(decoded.memory_recall_digests.is_empty());
 
 		let mut changed = default;
 		changed.record_authorization_rewrite();
-		changed.memory_recall_digests.insert(1, "sha256:abc".into());
 		let stored = serde_json::to_value(&changed).unwrap();
 		assert_eq!(stored["authorization_rewrites"], json!(1));
-		assert_eq!(stored["memory_recall_digests"], json!({"1": "sha256:abc"}));
 		let roundtripped: Context = serde_json::from_value(stored).unwrap();
 		assert_eq!(roundtripped.authorization_rewrites, 1);
-		assert_eq!(
-			roundtripped
-				.memory_recall_digests
-				.get(&1)
-				.map(String::as_str),
-			Some("sha256:abc")
-		);
 	}
 
 	#[rstest]
@@ -1712,8 +1118,8 @@ mod memory_recall_legacy_tests {
 		};
 		let call = |id: &str| ToolCall {
 			id: id.into(),
-			name: "workspace_read".into(),
-			arguments: json!({"id": id}),
+			name: "message_read".into(),
+			arguments: json!({"message_id": id}),
 		};
 		let mut context = Context::default();
 		context.push(ContextEvent::Assistant {
@@ -1761,260 +1167,5 @@ mod memory_recall_legacy_tests {
 		assert_eq!(context.authorization_rewrites, 2);
 		context.withhold_reasoning_after_withheld_results();
 		assert_eq!(context.authorization_rewrites, 2);
-	}
-}
-
-#[cfg(test)]
-mod independent_reading_tests {
-	use super::*;
-	use crate::{
-		context::source::{
-			CandidateIdentity, Completeness, SourceContribution, SourcePlacement, Volatility,
-		},
-		memory::{DeletionNotice, Evidence as MemoryEvidence},
-		projection::CacheScope,
-		provider::{InputFormat, ModelContext, ToolCall, ToolSpec},
-		registry::{
-			Entry,
-			bindings::{BindingOrigin, BindingSnapshot, Narrowing, QualifiedRef, ResolvedBinding},
-		},
-	};
-	use serde_json::json;
-	use uuid::Uuid;
-
-	#[test]
-	fn independent_pages_defaults_empty_and_roundtrips_with_stored_context() {
-		let default = Context::default();
-		assert!(default.independent_pages.is_empty());
-		assert!(!default.is_independent_reading());
-		let serialized = serde_json::to_value(&default).unwrap();
-		assert!(serialized.get("independent_pages").is_none());
-
-		let mut stored = serialized;
-		stored["independent_pages"] = json!([
-			["docs/scan.pdf", 2],
-			["Drive able-oak-abcd1234:/docs/book.pdf", 3]
-		]);
-		let decoded: Context = serde_json::from_value(stored).unwrap();
-		assert!(decoded.is_independent_reading());
-		assert_eq!(
-			decoded.unresolved_independent_pages,
-			vec![("docs/scan.pdf".into(), 2)]
-		);
-		assert_eq!(
-			decoded.independent_pages,
-			vec![(
-				crate::media::MediaSourceRef::drive("able-oak-abcd1234", "docs/book.pdf").unwrap(),
-				3
-			)]
-		);
-		let again: Context = serde_json::from_value(json!(decoded)).unwrap();
-		assert_eq!(again.independent_pages, decoded.independent_pages);
-		assert_eq!(
-			again.unresolved_independent_pages,
-			decoded.unresolved_independent_pages
-		);
-	}
-
-	#[test]
-	fn request_budget_strips_memory_thread_summaries_and_provider_tools_when_isolated() {
-		let provider_ref = QualifiedRef {
-			registry_deployment: String::new(),
-			id: "provider.openrouter.web_search@1".into(),
-			version: "1.0.0".into(),
-		};
-		let provider_entry: Entry = serde_json::from_value(json!({
-			"id": "provider.openrouter.web_search@1",
-			"version": "1.0.0",
-			"kind": "tool",
-			"name": {"en": "Web Search"},
-			"description": {"en": "Provider web search"},
-			"config": {"provider": "provider.openrouter.web_search@1", "operation": "web_search"}
-		}))
-		.unwrap();
-		let source_ref = QualifiedRef {
-			registry_deployment: String::new(),
-			id: "aidash.semantic_memory".into(),
-			version: "1.0.0".into(),
-		};
-		let mut context = Context {
-			independent_pages: vec![(
-				crate::media::MediaSourceRef::drive("able-oak-abcd1234", "docs/scan.pdf").unwrap(),
-				1,
-			)],
-			legacy_summary: "prior reader summary".into(),
-			run_message_summary: "other participant said hi".into(),
-			run_message_summary_seq: 3,
-			binding_snapshot: Some(Box::new(BindingSnapshot {
-				task_model: None,
-				schema_version: 1,
-				agent: QualifiedRef {
-					registry_deployment: String::new(),
-					id: "aidash.worker".into(),
-					version: "1.0.0".into(),
-				},
-				remote: false,
-				bindings: vec![ResolvedBinding {
-					identity: provider_ref,
-					definition: provider_entry,
-					digest: "d".into(),
-					origin: BindingOrigin::Explicit,
-					alias: Some("web_search".into()),
-					narrow: Narrowing {
-						provider_tool: Some(crate::tool::provider_tools::Parameters {
-							max_tool_calls: 2,
-							parameters: json!({}),
-						}),
-						..Default::default()
-					},
-					installation: None,
-					provider_contract_digest: None,
-					provider_implementation: None,
-					excluded_reason: None,
-				}],
-				definitions: vec![],
-				agent_plugins: vec![],
-			})),
-			source_contributions: vec![SourceContribution {
-				identity: CandidateIdentity {
-					source: source_ref,
-					item: "semantic_memory/0".into(),
-					revision: "1".into(),
-					range: None,
-				},
-				content: json!({"secret": "inherited memory"}),
-				provenance: vec![],
-				dependencies: vec![],
-				completeness: Completeness::Complete,
-				detail: None,
-				placement: Some(SourcePlacement {
-					slot: "semantic_memory".into(),
-					pointer: String::new(),
-					volatility: Some(Volatility::Step),
-				}),
-				mandatory: true,
-				fetched_digest: "d".into(),
-				content_digest: "d".into(),
-			}],
-			..Default::default()
-		};
-		context.push(ContextEvent::MemoryRecall {
-			sources: vec![MemoryEvidence::Publication {
-				id: Uuid::nil(),
-				revision: 1,
-			}],
-			documents: vec![],
-			content: Some(json!({"facts": ["peer transcription"]})),
-			legacy_unavailable: Default::default(),
-		});
-		context.push(ContextEvent::MemoryDeletionNotice {
-			notice: DeletionNotice {
-				deleted_unit: Uuid::nil(),
-				deleted_text: "deleted fact".into(),
-				read_deleted_unit: true,
-				marked_facts: vec![],
-			},
-		});
-		context.push(ContextEvent::Evidence {
-			items: vec![
-				EvidenceItem::new("thread", None, false, json!({"messages": ["peer answer"]})),
-				EvidenceItem::new(
-					"run_messages",
-					None,
-					true,
-					json!({"seq": 1, "content": "Read docs/scan.pdf page 1"}),
-				),
-			],
-		});
-		context.push(ContextEvent::Tool {
-			call: ToolCall {
-				id: "c1".into(),
-				name: "thread_read".into(),
-				arguments: json!({}),
-			},
-			result: json!({"content": "other reader draft"}),
-			media: None,
-		});
-		context.push(ContextEvent::Tool {
-			call: ToolCall {
-				id: "c2".into(),
-				name: "file_read".into(),
-				arguments: json!({"path": "docs/scan.pdf", "page": 1, "representation": "page_image"}),
-			},
-			result: json!({"status": "completed"}),
-			media: None,
-		});
-
-		let tools = vec![
-			ToolSpec {
-				name: "file_read".into(),
-				description: "read".into(),
-				parameters: json!({"type": "object"}),
-			},
-			ToolSpec {
-				name: "work_return".into(),
-				description: "return".into(),
-				parameters: json!({"type": "object"}),
-			},
-			ToolSpec {
-				name: "web_search".into(),
-				description: "search".into(),
-				parameters: json!({"type": "object"}),
-			},
-			ToolSpec {
-				name: "shell".into(),
-				description: "shell".into(),
-				parameters: json!({"type": "object"}),
-			},
-		];
-		let pinned = json!({
-			"identity": {"agent_id": "reader-a"},
-			"task": {"id": Uuid::nil()},
-			"run_messages": [{"seq": 1, "content": "Read docs/scan.pdf page 1"}],
-			"semantic_memory": {"facts": ["do not leak"]},
-			"thread": {"messages": ["peer text"]},
-			"subnode_results": {"items": ["peer output"]}
-		});
-		let projection = RequestProjection::Native(CacheScope {
-			tenant: "t".into(),
-			key_version: 1,
-		});
-		let budget = RequestBudget {
-			input_format: InputFormat::Chat,
-			window: 128_000,
-			instructions: "sys",
-			tools: &tools,
-
-			projection: &projection,
-		};
-
-		let request = budget.request(&context, &pinned);
-		assert!(request.provider_tools.is_empty());
-		let tool_names: Vec<_> = request.tools.iter().map(|t| t.name.as_str()).collect();
-		assert_eq!(tool_names, vec!["file_read", "work_return"]);
-
-		let serialized = serde_json::to_string(&request.context).unwrap();
-		assert!(!serialized.contains("inherited memory"));
-		assert!(!serialized.contains("peer transcription"));
-		assert!(!serialized.contains("deleted fact"));
-		assert!(!serialized.contains("peer answer"));
-		assert!(!serialized.contains("other reader draft"));
-		assert!(!serialized.contains("prior reader summary"));
-		assert!(!serialized.contains("other participant said hi"));
-		assert!(!serialized.contains("do not leak"));
-		assert!(!serialized.contains("peer text"));
-		assert!(!serialized.contains("peer output"));
-		assert!(serialized.contains("Read docs/scan.pdf page 1"));
-		assert!(serialized.contains("file_read"));
-
-		let ModelContext::Native(native) = &request.context else {
-			panic!("expected native context");
-		};
-		assert!(native.attachments.iter().all(|env| !matches!(
-			env.source,
-			crate::projection::native::Source::ExecutionSummary
-				| crate::projection::native::Source::RunMessageSummary
-				| crate::projection::native::Source::ContextSource
-		)));
 	}
 }

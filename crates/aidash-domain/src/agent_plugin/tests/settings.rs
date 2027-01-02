@@ -3,7 +3,6 @@ use crate::{
 	agent_plugin::fixtures::reference_with_servers,
 	exposure::{BindingExposure, ExposurePolicy},
 	registry::{AgentConfig, bindings::AgentBindings},
-	tool::SecretOwner,
 };
 use rstest::rstest;
 
@@ -65,7 +64,6 @@ fn secret(name: &str, header: &str) -> ServerSecret {
 		name: name.to_owned(),
 		header: header.to_owned(),
 		form: None,
-		owner: SecretOwner::Any,
 	}
 }
 
@@ -325,13 +323,12 @@ fn exposure_needs_the_deferred_policy_like_a_binding_does(
 }
 
 #[test]
-fn a_secret_defaults_to_authorization_and_any_owner() {
+fn a_secret_defaults_to_authorization() {
 	let stored: ServerSettings =
 		serde_json::from_value(json!({"secret": {"name": "docs-token"}})).unwrap();
 
 	let secret = stored.secret.unwrap();
 	assert_eq!(secret.header, SECRET_HEADER);
-	assert_eq!(secret.owner, SecretOwner::Any);
 	assert!(secret.bearer());
 	assert_eq!(
 		serde_json::to_value(&secret).unwrap(),
@@ -388,17 +385,6 @@ fn a_chosen_form_is_written_out_and_read_back() {
 	assert_eq!(serde_json::to_value(&secret).unwrap(), stored);
 }
 
-#[test]
-fn a_personal_secret_is_written_out() {
-	let mut personal = secret("token", "Authorization");
-	personal.owner = SecretOwner::Personal;
-
-	assert_eq!(
-		serde_json::to_value(&personal).unwrap(),
-		json!({"name": "token", "header": "Authorization", "owner": "personal"})
-	);
-}
-
 #[rstest]
 #[case::remote(REMOTE, true)]
 #[case::stdio(STDIO, false)]
@@ -419,7 +405,7 @@ fn only_a_remote_server_authenticates_with_a_secret(#[case] server: &str, #[case
 #[case::uppercase("Docs-Token", false)]
 #[case::empty("", false)]
 #[case::too_long("t".repeat(65), false)]
-fn a_secret_name_follows_the_tenant_secret_rule(#[case] name: String, #[case] ok: bool) {
+fn a_secret_name_follows_the_workspace_secret_rule(#[case] name: String, #[case] ok: bool) {
 	let settings = on(
 		REMOTE,
 		ServerSettings {
@@ -440,7 +426,7 @@ fn a_secret_name_follows_the_tenant_secret_rule(#[case] name: String, #[case] ok
 #[case::refused_by_the_broker_cookie("Cookie", false)]
 #[case::refused_by_the_broker_expect("Expect", false)]
 #[case::refused_by_the_broker_prefix("X-Forwarded-For", false)]
-#[case::refused_by_the_broker_aidash_prefix("X-Aidash-Tenant", false)]
+#[case::refused_by_the_broker_aidash_prefix("X-Aidash-Workspace", false)]
 #[case::refused_by_the_broker_sec_prefix("Sec-Fetch-Mode", false)]
 #[case::proxy_credentials("Proxy-Authorization", false)]
 #[case::underscore_the_broker_cannot_send("X_Api_Key", false)]

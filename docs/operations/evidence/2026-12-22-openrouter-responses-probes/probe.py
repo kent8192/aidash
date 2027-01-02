@@ -11,7 +11,7 @@ output holds usage, call names and verdict fields, never prompts or the key.
 Groups of arms:
   cache      the same synthetic history over both APIs, step by step
   lead       #1199: instructions top-level, or in the leading developer item
-  salt       a request repeated under another Tenant Cache Salt
+  salt       a request repeated under another cache salt
   loop       streamed tool loop with real calls and replayed reasoning
   format     strict structured output
   audio      each audio format Aidash can send, over both APIs

@@ -34,7 +34,12 @@ fn key() -> String {
 struct EnvironmentKey;
 #[async_trait]
 impl KeyMaterialSource for EnvironmentKey {
-	async fn access(&self, _: &str, _: &str) -> Result<SecretString, KeyMaterialError> {
+	async fn access(
+		&self,
+		_: TenantId,
+		_: &str,
+		_: &str,
+	) -> Result<SecretString, KeyMaterialError> {
 		Ok(key().into())
 	}
 }
@@ -98,11 +103,12 @@ fn provider(
 	config: ModelConfig,
 	secret: &str,
 ) -> Arc<dyn aidash_application::ports::ModelProvider> {
+	let context = cloud.context_for(&config.model_id);
 	aidash_integrations::inference::salted_provider(
 		clients(reqwest::Client::new()),
 		config,
 		cloud.access.clone(),
-		cloud.context.clone(),
+		context,
 		Some(
 			CacheSaltKeys::new(
 				&[CacheSaltKey {
@@ -170,11 +176,11 @@ async fn a_tool_loop_passes_the_broker_and_reuses_its_cache_over_both_apis(
 									}],
 									max_output_tokens: Some(2000),
 									cache_scope: Some(CacheScope {
-										tenant: cloud.context.tenant.clone(),
+										workspace_id: active_run().workspace_id,
 										key_version: 1,
 									}),
 									cache_breakpoints: explicit,
-									routing_run: cloud.context.run,
+									routing_run: cloud.context.run.map(|run| run.run_id.get()),
 									input_format,
 									..Cloud::request()
 								},
@@ -249,7 +255,7 @@ async fn a_tool_loop_passes_the_broker_and_reuses_its_cache_over_both_apis(
 	}
 }
 
-/// Gemini has Safety Retention routes only, so a Tenant that asks for strict
+/// Gemini has Safety Retention routes only, so a Workspace that asks for strict
 /// zero data retention is refused before any inference, over either API.
 #[rstest::rstest]
 #[case::chat(WireApi::Chat)]

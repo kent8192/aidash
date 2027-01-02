@@ -3,115 +3,79 @@
 // See enterprise/LICENSE.
 
 import { useQuery } from "@tanstack/react-query";
-import { Download } from "lucide-react";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { Alert } from "@/components/patterns";
-import { authenticatedFetch, apiFetch } from "@/transport";
-import { Empty, Panel, useI18n } from "@/ui";
+import { Loaded } from "@/components/form";
+import { OutsidePage } from "@/components/outside-page";
+import { Facts, Section, StateBadge, type Fact } from "@/components/patterns";
+import { useTenant } from "@/tenants/context";
+import { localized, useCopy, type StatusTone } from "@/ui";
+import { billingQuery, troubleOf, type Trouble } from "../billing";
 
-type UsageRow = {
-  tenant: string;
-  date: string;
-  pod_seconds: number;
-  storage_bytes: number | null;
-};
-type UsageReport = { from: string; to: string; rows: UsageRow[] };
-
-const copy = {
-  "ja-JP": {
-    title: "使用量",
-    tenant: "Tenant",
-    date: "日付 (UTC)",
-    pod: "Execution Pod 時間 (秒)",
-    storage: "保存バイト数",
-    csv: "CSV をダウンロード",
-    unavailable: "使用量を読み込めません。",
+const text = localized(
+  {
+    title: "Subscription plan",
+    help: "Each active Run uses one Slot across all Workspaces in this Tenant. Runs waiting on human input or external calls do not consume a Slot.",
+    plan: "Current plan",
+    state: "Status",
+    active: "Active",
+    troubles: {
+      past_due: "Past due",
+      suspended: "Suspended",
+      canceled: "Canceled",
+    },
+    slots: "Concurrent Slots",
+    portal: "Manage billing & plan",
   },
-  "en-US": {
-    title: "Usage",
-    tenant: "Tenant",
-    date: "Date (UTC)",
-    pod: "Execution Pod seconds",
-    storage: "Stored bytes",
-    csv: "Download CSV",
-    unavailable: "Usage could not be loaded.",
+  {
+    title: "ご契約プラン",
+    help: "稼働中の Run は、このテナント内の全ワークスペースを通じて 1 件につき 1 スロットを消費します。人の判断・外部処理を待機中の Run はスロットを消費しません。",
+    plan: "プラン名",
+    state: "ステータス",
+    active: "有効",
+    troubles: {
+      past_due: "支払い遅延",
+      suspended: "停止中",
+      canceled: "解約済み",
+    },
+    slots: "同時実行スロット数",
+    portal: "プラン・お支払い管理",
   },
+);
+const tones: Record<Trouble, StatusTone> = {
+  past_due: "warning",
+  suspended: "danger",
+  canceled: "danger",
 };
 
-/** The report of this month so far, as the CSV export serves it. */
-export function UsagePanel() {
-  const { locale } = useI18n();
-  const text = copy[locale];
-  const report = useQuery({
-    queryKey: ["usage"],
-    queryFn: () => apiFetch<UsageReport>("/api/usage"),
-  });
-  const download = async () => {
-    const response = await authenticatedFetch("/api/usage.csv");
-    const url = URL.createObjectURL(await response.blob());
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "usage.csv";
-    link.click();
-    URL.revokeObjectURL(url);
-  };
+/** The plan that the open Tenant pays for. */
+export const UsagePanel = () => {
+  const copy = useCopy(text);
+  const { tenant } = useTenant();
+  const billing = useQuery(billingQuery(tenant.id));
   return (
-    <Panel
-      title={text.title}
-      action={
-        <button
-          type="button"
-          onClick={() => void download()}
-          className="flex h-8 items-center gap-2 rounded-md px-2 text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
-        >
-          <Download aria-hidden className="size-3.5" />
-          {text.csv}
-        </button>
-      }
-    >
-      {report.isError ? (
-        <Alert retry={() => void report.refetch()}>{text.unavailable}</Alert>
-      ) : !report.data?.rows.length ? (
-        <Empty />
-      ) : (
-        <div className="min-w-0 rounded-md border border-border bg-surface">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{text.tenant}</TableHead>
-                <TableHead>{text.date}</TableHead>
-                <TableHead className="text-right">{text.pod}</TableHead>
-                <TableHead className="text-right">{text.storage}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {report.data.rows.map((row) => (
-                <TableRow key={`${row.tenant}:${row.date}`}>
-                  <TableCell className="font-mono text-xs">
-                    {row.tenant}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs">
-                    {row.date}
-                  </TableCell>
-                  <TableCell className="text-right font-mono">
-                    {row.pod_seconds}
-                  </TableCell>
-                  <TableCell className="text-right font-mono">
-                    {row.storage_bytes ?? ""}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </div>
-      )}
-    </Panel>
+    <Section title={copy.title} description={copy.help}>
+      <Loaded query={billing}>
+        {(data) => {
+          const trouble = troubleOf(data);
+          const facts: Fact[] = [
+            [copy.plan, data.plan],
+            [
+              copy.state,
+              <StateBadge tone={trouble ? tones[trouble] : "success"}>
+                {trouble ? copy.troubles[trouble] : copy.active}
+              </StateBadge>,
+            ],
+            [copy.slots, data.slots, true],
+          ];
+          return (
+            <>
+              <Facts items={facts} />
+              {data.portal_url && (
+                <OutsidePage url={data.portal_url}>{copy.portal}</OutsidePage>
+              )}
+            </>
+          );
+        }}
+      </Loaded>
+    </Section>
   );
-}
+};

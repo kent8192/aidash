@@ -4,7 +4,7 @@ status: accepted
 
 # Select a distinct Model Family for Goal judgment and include changed Task Layer paths in evidence
 
-Amends [ADR 0161](0161-a-goal-judged-by-a-separate-model-replaces-the-completion-gate.md), [ADR 0211](0211-evidence-for-a-work-queue-item.md), and [ADR 0238](0238-unified-goal-judgment-state-machine-and-evidence-gated-budgets.md).
+Amends [ADR 0161](0161-a-goal-judged-by-a-separate-model-replaces-the-completion-gate.md), [ADR 0211](deprecated/0211-evidence-for-a-work-queue-item.md), and [ADR 0238](0238-unified-goal-judgment-state-machine-and-evidence-gated-budgets.md).
 
 When `goal_judge_model` was unset or removed, or when a Run executed under a Remote Grant, Goal judgment fell back silently to the working Agent's own model. Two models from the same vendor family share training blind spots, and the remote branch also contradicted the documented rule that the executing Tenant supplies and pays for the judge on federated work. In addition, the judge received command outcomes, Drive publications, and the compacted transcript, but could not see which files changed inside the Task Layer unless the working Agent chose to report them.
 

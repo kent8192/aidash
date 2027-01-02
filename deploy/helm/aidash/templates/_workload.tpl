@@ -69,11 +69,7 @@ spooling is off. Takes the role name and its values. */ -}}
 {{- end -}}
 
 {{- define "aidash.workerMaxReplicas" -}}
-{{- $replicas := int .Values.worker.replicas -}}
-{{- if .Values.worker.autoscaling.enabled -}}
-{{- $replicas = max $replicas (int .Values.worker.autoscaling.maxReplicas) -}}
-{{- end -}}
-{{- $replicas -}}
+{{- ternary .Values.worker.autoscaling.maxReplicaCount .Values.worker.replicas .Values.worker.autoscaling.enabled -}}
 {{- end -}}
 
 {{- define "aidash.databaseConnectionBudget" -}}
@@ -103,6 +99,11 @@ spooling is off. Takes the role name and its values. */ -}}
   {{- fail (printf "database connection budget is %d per server/worker process (minimum 12): max_connections=%d, server+worker replicas (with rollout surge)=%d, maximum Egress replicas=%d, maximum Preview replicas=%d" $budget $maxConnections $replicas $gateways $previews) -}}
 {{- end -}}
 {{- $budget -}}
+{{- end -}}
+
+{{/* A stopping Pod still gets new connections until its Service has dropped it, so its process stops only after that. */}}
+{{- define "aidash.outlastService" -}}
+preStop: { sleep: { seconds: 5 } }
 {{- end -}}
 
 {{- define "aidash.enrolmentVolume" -}}
@@ -138,8 +139,7 @@ readOnly: true
 {{- $port := int ($db.port | default 5432) -}}
 {{- if eq $mode "cloud_sql_iam" -}}
 {{- $host := required "database.host is required when database.authMode is cloud_sql_iam" $db.host -}}
-{{- $roleKey := .iamUserKey | default (trimPrefix "aidash_" .role) -}}
-{{- if eq $roleKey "memory_recovery" -}}{{- $roleKey = "memoryRecovery" -}}{{- end -}}
+{{- $roleKey := trimPrefix "aidash_" .role -}}
 {{- $iamUser := index ($db.iamUsers | default dict) $roleKey -}}
 {{- $user := required (printf "database.iamUsers.%s is required when database.authMode is cloud_sql_iam" $roleKey) $iamUser -}}
 {{- printf "postgres://%s@%s:%d/%s?sslmode=require" (replace "@" "%40" $user) $host $port $config.databaseName -}}
@@ -186,18 +186,6 @@ readOnly: true
 exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, {{ . | toString | quote }}] }
 {{- end -}}
 
-{{- define "aidash.runnerCallers" -}}
-{{- $callers := list "server" "worker" "migration" -}}
-{{- if and .Values.preview.enabled (not .Values.preview.inProcess) .Values.execution.runner.appPods.image -}}
-{{- $callers = append $callers "preview" -}}
-{{- end -}}
-{{- toJson $callers -}}
-{{- end -}}
-
-{{- /* A gateway that signs or checks App API tokens gets their key and no other
-entry of the server's Secret. */ -}}
-{{- define "aidash.appApiKeyEnv" -}}
-{{- with .Values.server.existingSecret | default .Values.existingSecret -}}
-- { name: AIDASH_APP_API_TOKEN_KEY, valueFrom: { secretKeyRef: { name: {{ . | quote }}, key: AIDASH_APP_API_TOKEN_KEY, optional: true } } }
-{{- end -}}
+{{- define "aidash.deploymentId" -}}
+{{- .Values.deployment.id | default (printf "aidash://%s" (printf "%s/%s" .Release.Namespace .Release.Name | sha256sum)) -}}
 {{- end -}}

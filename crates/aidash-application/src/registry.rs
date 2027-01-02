@@ -1,591 +1,1198 @@
-//! Registry discovery, admission, publication and immutable Run binding.
-use crate::{
-	Error, Result,
-	ports::registry::{DefinitionLookup, DefinitionWriter, RegistrationScope, RegistryRead},
-};
+//! What a Tenant has approved for its Workspaces: Connections, Models, Skills and Agents
+//! (ADR 0285, ADR 0291).
+//!
+//! Administrators change it in a transaction of the Tenant. A Workspace reads it, and may use of it
+//! what the Connections allow there. Plugins and Script tools have repositories of their own, since
+//! their files do not belong in a locked row.
+use crate::{Error, Result, tenants::TenantState};
 use aidash_domain::{
-	context::source::SourceDeclaration,
-	model::{CacheMode, ModelConfig},
-	registry::{
-		Entry, Search,
-		fields::{self, OnRegister},
+	AgentEngine, ConnectionScope, ConnectionWorkspaceScope, ForbiddenReason, Tenant, TenantId,
+	Workspace,
+	external_agent::{Harness, IsolationFacts},
+	ids::{ConnectionId, IdentityId, PluginId, RunId},
+	model::ModelConfig,
+	offering::Offering,
+	plan_connections::Scope,
+	provider_credentials::{Grant, Provider},
+	registry::{Entry, rules},
+	task::{
+		AgentRef,
+		specialist::{NewSpecialist, WorkingSet},
 	},
-	tool::ToolConfig,
+	workspace_secrets::{endpoint_host, normalize_host},
 };
-use serde_json::{Value, json};
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
-pub mod bindings;
-pub mod office;
-mod selectors;
-pub mod system;
-pub mod validation;
-pub use validation::DefinitionValidation;
 
-pub async fn list(scope: &mut dyn RegistryRead, search: &Search) -> Result<Vec<Entry>> {
-	let rows = scope.definitions(search.kind.as_deref(), 0, None).await?;
-	let mut entries = Vec::new();
-	for row in rows {
-		let entry: Entry = serde_json::from_value(row.metadata)?;
-		if search.matches(&entry) {
-			entries.push(entry);
-		}
+/// The name that the use of a model has among the operations of a Connection.
+pub const INFERENCE: &str = "inference";
+/// The operation reserved strictly for private OCI image imports (`IM19`, `IM20`).
+pub const IMAGE_IMPORT: &str = "image_import";
+
+/// The roles that Aidash plays in a Task itself.
+pub(crate) const GOAL_JUDGE: &str = "goal-judge";
+pub(crate) const DREAMING: &str = "dreaming";
+
+pub(crate) fn host_agent(role: &str) -> AgentRef {
+	AgentRef {
+		agent_id: role.into(),
+		agent_version: "1.0.0".into(),
 	}
-	Ok(entries)
-}
-/// Runtime resource adapters read immutable documents. Executable graph
-/// selection is exclusively the persisted Run Binding snapshot.
-pub async fn get_for_run(
-	scope: &mut dyn DefinitionLookup,
-	run: impl Into<aidash_domain::RunMetadata>,
-	id: &str,
-	version: &str,
-) -> Result<Entry> {
-	let run = run.into();
-	let root = scope.definition(&run.agent_id, &run.agent_version).await?;
-	let _ = root;
-	scope.definition(id, version).await
 }
 
-pub async fn validate_references(
-	scope: &mut dyn DefinitionLookup,
-	validation: &DefinitionValidation,
-	entry: &Entry,
-	node: &str,
-) -> Result<()> {
-	validation.validate_in(entry, true)?;
-	if entry.kind == "source"
-		&& let Some(aidash_domain::registry::bindings::sources::NativeContext {
-			source:
-				aidash_domain::registry::bindings::sources::NativeSource::ReferenceAttachments {
-					references,
-				},
-			..
-		}) = aidash_domain::registry::bindings::sources::validate_definition(entry)?
-	{
-		for reference in references {
-			scope.require_reference_read(reference.reference_id).await?;
-		}
+/// Whether no Agent of a person can have this id.
+pub(crate) fn is_host_agent(id: &str) -> bool {
+	[GOAL_JUDGE, DREAMING].contains(&id)
+}
+
+/// The provider that a Connection for model calls names.
+pub fn inference_provider(name: &str) -> Option<Provider> {
+	let name = if name == "gemini" { "google" } else { name };
+	Provider::credential(name).ok()
+}
+
+/// The host that takes model calls of a known provider.
+pub fn inference_host(provider: &str) -> Option<&'static str> {
+	match inference_provider(provider)? {
+		Provider::Openrouter => Some("openrouter.ai"),
+		Provider::Anthropic => Some("api.anthropic.com"),
+		Provider::Openai => Some("api.openai.com"),
+		Provider::Google => Some("generativelanguage.googleapis.com"),
+		Provider::Chatgpt => None,
 	}
-	// A Tenant Secret goes only to the hosts it records (ADR 0051). A personal-only
-	// definition names the person's own secret: only the name is validated here and
-	// the hosts are enforced against that row at dispatch (ADR 0100).
-	if aidash_domain::tenant_secrets::definition_personal_only(entry)
-		&& let Some(name) = aidash_domain::tenant_secrets::definition_secret(entry)
-	{
-		aidash_domain::tenant_secrets::validate_name(&name)?;
-	}
-	if let Some((name, endpoint)) = aidash_domain::tenant_secrets::definition_shared_target(entry) {
-		let hosts = scope.tenant_secret_hosts(&name).await?;
-		crate::tenant_secrets::admit(&name, &endpoint, hosts.as_deref())?;
-	}
-	// A remote server of an Agent Plugin that may use the shared secret is checked as a Registry
-	// tool is; a personal-only one is checked against the person's own row at dispatch.
-	for (name, endpoint) in aidash_domain::tenant_secrets::plugin_shared_targets(entry) {
-		let hosts = scope.tenant_secret_hosts(&name).await?;
-		crate::tenant_secrets::admit(&name, &endpoint, hosts.as_deref())?;
-	}
-	if entry.kind == "bundle" {
-		let bundle: aidash_domain::registry::bindings::BundleConfig =
-			serde_json::from_value(entry.config.clone())?;
-		for member in bundle.members {
-			if member.registry_deployment != node {
-				return Err(Error::Invalid(
-					"bundle member belongs to another Registry Deployment".into(),
-				));
-			}
-			let definition = scope.definition(&member.id, &member.version).await?;
-			if !matches!(definition.kind.as_str(), "tool" | "bundle") {
-				return Err(Error::Invalid(
-					"bundle member must be a Tool or bundle".into(),
-				));
-			}
-		}
-	}
-	if entry.kind == "tool" && aidash_domain::tool::legacy_config(&entry.config)?.is_none() {
-		let descriptor: aidash_domain::tool::providers::ToolDescriptor =
-			serde_json::from_value(entry.config.clone())?;
-		if descriptor.registry_deployment != node {
-			return Err(Error::Invalid(
-				"tool belongs to another Registry Deployment".into(),
-			));
-		}
-		if let Some(lifecycle) = descriptor.lifecycle {
-			for (reference, suffix) in [(lifecycle.poll, "poll"), (lifecycle.cancel, "cancel")] {
-				let companion = scope.definition(&reference.id, &reference.version).await?;
-				let companion: aidash_domain::tool::providers::ToolDescriptor =
-					serde_json::from_value(companion.config)?;
-				let operation = format!(
-					"{}_{suffix}",
-					aidash_domain::tool::providers::lifecycle_stem(&descriptor.operation)
-				);
-				if companion.provider != descriptor.provider
-					|| companion.operation != operation
-					|| companion.lifecycle.is_some()
-				{
-					return Err(Error::Invalid(
-						"lifecycle companion differs from the provider operation".into(),
-					));
-				}
-			}
-		}
-	}
-	if entry.kind == "agent" {
-		let snapshot = bindings::resolve(
-			&mut bindings::catalog::LookupCatalog {
-				definitions: scope,
-				node,
-			},
-			validation,
-			aidash_domain::registry::bindings::QualifiedRef {
-				registry_deployment: node.into(),
-				id: entry.id.clone(),
-				version: entry.version.clone(),
-			},
-			entry,
-			false,
-		)
-		.await?;
-		if !entry.config["model"].is_null() {
-			validation.bound_prompt_headroom(&snapshot, &Value::Null)?;
-		}
-	}
-	let memory_references = match entry.kind.as_str() {
-		"memory" | "source" if entry.config.get("schema_version").is_some() => vec![],
-		"memory" => {
-			let config: aidash_domain::memory::ProviderConfig =
-				serde_json::from_value(entry.config.clone())?;
-			let mut references = Vec::new();
-			for role in [
-				config.policy.extraction,
-				config.policy.derivation,
-				config.policy.reflection,
-			] {
-				if let aidash_domain::memory::RoleModel::Entry(reference) = role {
-					references.push((reference, "model"));
-				}
-			}
-			if let Some(reference) = config.policy.embedding {
-				references.push((reference, "embedding"));
-			}
-			references.push((config.policy.reranker, "reranker"));
-			references.push((config.policy.tokenizer, "tokenizer"));
-			references
-		}
-		"source" => {
-			let config: aidash_domain::memory::SourceConfig =
-				serde_json::from_value(entry.config.clone())?;
-			vec![(config.memory, "memory")]
-		}
-		"reranker" => match serde_json::from_value::<aidash_domain::memory::RerankerConfig>(
-			entry.config.clone(),
-		)? {
-			aidash_domain::memory::RerankerConfig::Model { model } => vec![(model, "model")],
-			aidash_domain::memory::RerankerConfig::Rrf => vec![],
-		},
-		_ => vec![],
+}
+
+/// Whether the maker of a model takes calls at `host`, which a key that a person pasted pays for.
+pub fn is_makers_host(host: &str) -> bool {
+	Provider::DIRECT
+		.iter()
+		.any(|maker| inference_host(maker.id()) == Some(host))
+}
+
+/// How Aidash calls the model that `provider` names `slug`. Endpoints and grants are its own to
+/// choose, never a client's.
+pub fn definition(provider: Provider, slug: &str) -> Result<ModelConfig> {
+	let grant = match provider.grant() {
+		Grant::ProviderCredential => "provider_credential",
+		Grant::PlanConnection => "plan_connection",
 	};
-	for (reference, kind) in memory_references {
-		let referenced = scope.definition(&reference.id, &reference.version).await?;
-		// Memory role references need a Tenant Registry row. The built-in
-		// Memory and its internal roles are available only as declarations.
-		let declared_only = aidash_domain::registry::bindings::memory_defaults::definition(
-			&reference.id,
-			&reference.version,
-		)?
-		.is_some();
-		if referenced.kind != kind || referenced.installation.is_some() || declared_only {
-			return Err(Error::Invalid(format!(
-				"memory role {} requires an immutable local {kind} definition",
-				reference.id
+	Ok(serde_json::from_value(json!({
+		"model_id": slug.trim(),
+		"provider": provider.id(),
+		"endpoint": provider.base_url(),
+		grant: provider.id(),
+		"modalities": ["text"],
+		"context_window": 128_000,
+		// The reasoning of a model that always thinks counts toward this bound.
+		"provider_max_output_tokens": if provider.is_direct() { 64_000 } else { 16_384 },
+		"cost": {},
+	}))?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "TenantConnectionState")]
+pub enum ConnectionState {
+	/// Nobody has given its key or signed in yet.
+	Pending,
+	Active,
+	/// The service no longer takes the key or the sign-in.
+	NeedsReconnection,
+	Revoked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantConnection {
+	pub scope: ConnectionScope,
+	pub name: String,
+	/// The service, such as `openrouter` or `github`.
+	pub provider: String,
+	/// The account there, if the service told.
+	pub account: Option<String>,
+	pub state: ConnectionState,
+	pub created_by: Option<IdentityId>,
+	pub created_at: DateTime<Utc>,
+	pub updated_at: DateTime<Utc>,
+}
+
+impl TenantConnection {
+	pub fn id(&self) -> ConnectionId {
+		self.scope.connection_id
+	}
+
+	pub fn is_active(&self) -> bool {
+		self.state == ConnectionState::Active && self.scope.revoked_at.is_none()
+	}
+
+	/// The service refused the key. Nothing is sent with it any more, and the Runs that need it
+	/// wait until an Administrator [connects](TenantState::connect) it again.
+	///
+	/// `asked` is when the call began. What a person gave after that is not what was refused.
+	pub fn refused(&mut self, asked: DateTime<Utc>, now: DateTime<Utc>) {
+		if self.is_active() && self.updated_at <= asked {
+			self.state = ConnectionState::NeedsReconnection;
+			self.updated_at = now;
+		}
+	}
+
+	/// The host that gets the key for a call of a model.
+	pub fn inference_host(&self) -> Result<String> {
+		if let Some(host) = inference_host(&self.provider) {
+			return Ok(host.into());
+		}
+		let mut hosts = self.scope.destinations.iter();
+		match (hosts.next(), hosts.next()) {
+			(Some(only), None) => Ok(only.clone()),
+			_ => Err(Error::Invalid(format!(
+				"Connection {} has to name the one host that takes its model calls",
+				self.name
+			))),
+		}
+	}
+}
+
+#[derive(Debug, Clone)]
+pub struct TenantModel {
+	pub id: Uuid,
+	pub tenant_id: TenantId,
+	pub name: String,
+	pub connection_id: Option<ConnectionId>,
+	pub definition: ModelConfig,
+	pub enabled: bool,
+	pub created_by: Option<IdentityId>,
+	pub created_at: DateTime<Utc>,
+}
+
+impl TenantModel {
+	/// `None` if its endpoint asks for no key.
+	pub fn source(&self) -> Option<ModelSource> {
+		if self.definition.uses_plan_connection() {
+			return Some(ModelSource::ChatgptPlan);
+		}
+		self.connection_id
+			.map(|connection_id| ModelSource::Connection { connection_id })
+	}
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TenantSkill {
+	pub id: Uuid,
+	pub tenant_id: TenantId,
+	pub definition: Entry,
+	pub sha256: String,
+	pub enabled: bool,
+	pub saved_by: IdentityId,
+	pub created_at: DateTime<Utc>,
+}
+
+/// One version of an Agent. A new version leaves the earlier ones to the Tasks that pinned them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantAgent {
+	pub id: Uuid,
+	pub tenant_id: TenantId,
+	pub definition: NewSpecialist,
+	pub description: String,
+	pub removed_default_tools: BTreeSet<String>,
+	pub created_by_run_id: Option<RunId>,
+	pub saved_by: IdentityId,
+	pub created_at: DateTime<Utc>,
+}
+
+/// An account that the one person of a Personal Tenant is signed in to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Subscription {
+	ChatgptPlan,
+	ExternalAgent(Harness),
+}
+
+/// Who pays for the model calls of an engine.
+#[derive(Debug, Clone)]
+pub enum Payer<'a> {
+	/// The key of this Connection, which goes to `destination`.
+	Connection {
+		connection: &'a TenantConnection,
+		destination: String,
+	},
+	Subscription(Subscription),
+	/// The endpoint asks for no key.
+	Nobody,
+}
+
+/// A model that the operator of the deployment gives to the Configurator of one Tenant and pays for.
+/// Host Access sets it, and the key stays with the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LentModel {
+	/// What people call it.
+	pub label: String,
+	pub provider: Provider,
+	pub slug: String,
+}
+
+impl LentModel {
+	pub fn new(label: &str, provider: &str, slug: &str) -> Result<Self> {
+		check_name("The model of the Configurator", label)?;
+		let provider = Provider::credential(provider)?;
+		aidash_domain::provider_credentials::validate_model_id(slug)?;
+		Ok(Self {
+			label: label.trim().into(),
+			provider,
+			slug: slug.into(),
+		})
+	}
+
+	pub fn definition(&self) -> Result<ModelConfig> {
+		definition(self.provider, &self.slug)
+	}
+}
+
+/// The models that operators set for the Tenant Configurator (ADR 0292).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperatorModels {
+	pub deployment: Option<LentModel>,
+	/// A Model of the Tenant, which an administrator chose.
+	pub tenant: Option<Uuid>,
+}
+
+/// Deployment-level custom image and official variant settings loaded into [`Registry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageSettings {
+	pub enabled: std::result::Result<(), String>,
+	pub default_official: Option<String>,
+	pub official: BTreeMap<aidash_domain::task::specialist::BaseImage, String>,
+	pub external_agent_image: Option<String>,
+	pub grace: chrono::Duration,
+	pub dormant_days: i64,
+	pub max_image_bytes: u64,
+	pub storage_quota_bytes: u64,
+}
+
+impl Default for ImageSettings {
+	fn default() -> Self {
+		Self {
+			enabled: Err("no custom image registry is configured".into()),
+			default_official: None,
+			official: BTreeMap::new(),
+			external_agent_image: None,
+			grace: chrono::Duration::days(7),
+			dormant_days: 30,
+			max_image_bytes: 20 * 1024 * 1024 * 1024,
+			storage_quota_bytes: 0,
+		}
+	}
+}
+
+impl ImageSettings {
+	pub fn official_reference(
+		&self,
+		variant: aidash_domain::task::specialist::BaseImage,
+	) -> Option<&str> {
+		self.official.get(&variant).map(String::as_str).or_else(|| {
+			(variant == aidash_domain::task::specialist::BaseImage::Base)
+				.then_some(self.default_official.as_deref())
+				.flatten()
+		})
+	}
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Registry {
+	pub connections: BTreeMap<ConnectionId, TenantConnection>,
+	pub models: BTreeMap<Uuid, TenantModel>,
+	/// By `id@version`.
+	pub skills: BTreeMap<String, TenantSkill>,
+	pub agents: BTreeMap<AgentRef, TenantAgent>,
+	/// The Plugins that an Administrator saved and enabled.
+	pub enabled_plugins: BTreeSet<PluginId>,
+	/// Always empty in a Shared Tenant.
+	pub subscriptions: BTreeSet<Subscription>,
+	pub operator: OperatorModels,
+	pub dependencies: aidash_domain::dependency_policy::DependencyPolicy,
+	pub images: BTreeMap<Uuid, aidash_domain::custom_image::TenantImage>,
+	/// Global Deployment-revoked/retired image digests.
+	pub withdrawn_digests: BTreeMap<String, aidash_domain::custom_image::Withdrawal>,
+	pub image_settings: ImageSettings,
+}
+
+impl Registry {
+	pub fn connection(&self, id: ConnectionId) -> Result<&TenantConnection> {
+		self.connections
+			.get(&id)
+			.filter(|connection| connection.id() == id)
+			.ok_or_else(|| Error::NotFound("Connection".into()))
+	}
+
+	pub fn model(&self, id: Uuid) -> Result<&TenantModel> {
+		self.models
+			.get(&id)
+			.filter(|model| model.enabled)
+			.ok_or_else(|| Error::NotFound("Model".into()))
+	}
+
+	pub fn model_named(&self, name: &str) -> Option<&TenantModel> {
+		self.models.values().find(|model| model.name == name)
+	}
+
+	/// The newest version of each Agent, in the order of their names.
+	pub fn current_agents(&self) -> Vec<&TenantAgent> {
+		let mut newest: BTreeMap<&str, &TenantAgent> = BTreeMap::new();
+		for agent in self.agents.values() {
+			let id = agent.definition.agent.agent_id.as_str();
+			if newest.get(id).is_none_or(|other| {
+				(other.created_at, &other.definition.agent.agent_version)
+					< (agent.created_at, &agent.definition.agent.agent_version)
+			}) {
+				newest.insert(id, agent);
+			}
+		}
+		let mut agents: Vec<_> = newest.into_values().collect();
+		agents.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
+		agents
+	}
+
+	/// The newest enabled version of each Skill.
+	pub fn current_skills(&self) -> Vec<&TenantSkill> {
+		let mut newest: BTreeMap<&str, &TenantSkill> = BTreeMap::new();
+		for skill in self.skills.values().filter(|skill| skill.enabled) {
+			let id = skill.definition.id.as_str();
+			if newest
+				.get(id)
+				.is_none_or(|other| other.created_at < skill.created_at)
+			{
+				newest.insert(id, skill);
+			}
+		}
+		newest.into_values().collect()
+	}
+
+	pub fn payer(&self, engine: &AgentEngine) -> Result<Payer<'_>> {
+		match engine {
+			AgentEngine::InternalModel { model_id } => self.model_payer(self.model(*model_id)?),
+			AgentEngine::ExternalAcp {
+				harness: Harness::Codex,
+				connection_id: None,
+				..
+			} => Ok(Payer::Subscription(Subscription::ChatgptPlan)),
+			AgentEngine::ExternalAcp {
+				harness,
+				connection_id: None,
+				..
+			} => Ok(Payer::Subscription(Subscription::ExternalAgent(*harness))),
+			AgentEngine::ExternalAcp {
+				connection_id: Some(id),
+				..
+			} => {
+				let connection = self.connection(*id)?;
+				Ok(Payer::Connection {
+					destination: connection.inference_host()?,
+					connection,
+				})
+			}
+		}
+	}
+
+	pub fn model_payer(&self, model: &TenantModel) -> Result<Payer<'_>> {
+		if model.definition.uses_plan_connection() {
+			return Ok(Payer::Subscription(Subscription::ChatgptPlan));
+		}
+		let Some(id) = model.connection_id else {
+			return Ok(Payer::Nobody);
+		};
+		Ok(Payer::Connection {
+			connection: self.connection(id)?,
+			destination: endpoint_host(&model.definition.endpoint)?,
+		})
+	}
+
+	/// Whether `engine` could work for `tenant` once whoever pays is connected.
+	pub fn check_engine(
+		&self,
+		tenant: &Tenant,
+		offering: Offering,
+		isolation: IsolationFacts,
+		engine: &AgentEngine,
+	) -> Result<()> {
+		engine.auth_mode(tenant, offering, isolation)?;
+		match self.payer(engine)? {
+			Payer::Connection {
+				connection,
+				destination,
+			} => Ok(connection
+				.scope
+				.allows(INFERENCE, &destination)
+				.map_err(aidash_domain::Error::from)?),
+			Payer::Subscription(_) => Ok(tenant.require_personal_account()?),
+			Payer::Nobody => Ok(()),
+		}
+	}
+
+	/// Whether a model call on `engine` may leave now, from `workspace` if one makes it. Ask again
+	/// before each call.
+	pub fn admit_engine(
+		&self,
+		tenant: &Tenant,
+		offering: Offering,
+		isolation: IsolationFacts,
+		workspace: Option<&Workspace>,
+		engine: &AgentEngine,
+	) -> Result<Payer<'_>> {
+		self.check_engine(tenant, offering, isolation, engine)?;
+		let payer = self.payer(engine)?;
+		match &payer {
+			Payer::Connection { connection, .. } => {
+				if let Some(workspace) = workspace {
+					connection.scope.for_workspace(workspace)?;
+				}
+				if !connection.is_active() {
+					return Err(Error::ProviderUnbound {
+						provider: connection.provider.clone(),
+					});
+				}
+			}
+			Payer::Subscription(subscription) if !self.subscriptions.contains(subscription) => {
+				return Err(Error::ProviderUnbound {
+					provider: match subscription {
+						Subscription::ChatgptPlan => Provider::Chatgpt.id().into(),
+						Subscription::ExternalAgent(harness) => harness.as_str().into(),
+					},
+				});
+			}
+			Payer::Subscription(_) | Payer::Nobody => {}
+		}
+		Ok(payer)
+	}
+}
+
+/// What an Administrator, or the Tenant Configurator for them, says about a Connection. It has no
+/// place for a key: a person gives that to the server directly.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionDraft {
+	/// What people call it. An existing Connection of this name is changed.
+	pub name: String,
+	/// The service, such as `openrouter`, `anthropic`, `openai`, `google` or `github`.
+	pub provider: String,
+	/// Host names the service takes calls on. Left out, they stay as they are, or are a known
+	/// provider's own host. A key goes to them only after a person has given it for them.
+	#[serde(default)]
+	pub destinations: Option<BTreeSet<String>>,
+	/// What it may be used for, such as `inference` for model calls. Left out, it stays as it is.
+	#[serde(default)]
+	pub operations: Option<BTreeSet<String>>,
+	/// Which Workspaces may use it. Left out, it stays as it is, or is all of them.
+	#[serde(default)]
+	pub workspace_scope: Option<ConnectionWorkspaceScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelSource {
+	/// The API key of a Connection pays.
+	Connection { connection_id: ConnectionId },
+	/// The ChatGPT plan of the person whose Personal Tenant this is.
+	ChatgptPlan,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDraft {
+	/// The provider's own name for the model: `openai/gpt-6.3-astra` at OpenRouter,
+	/// `gpt-6.3-astra` at OpenAI.
+	pub slug: String,
+	/// What people call it. An existing Model of this name is changed.
+	pub label: String,
+	pub source: ModelSource,
+}
+
+impl ModelDraft {
+	/// The Connection that pays says whose API takes the calls.
+	pub fn definition(&self, registry: &Registry) -> Result<ModelConfig> {
+		let provider = match self.source {
+			ModelSource::ChatgptPlan => Provider::Chatgpt,
+			ModelSource::Connection { connection_id } => {
+				let connection = registry.connection(connection_id)?;
+				inference_provider(&connection.provider).ok_or_else(|| {
+					Error::Invalid(format!(
+						"Aidash calls no models of {}, the service of Connection {}",
+						connection.provider, connection.name
+					))
+				})?
+			}
+		};
+		definition(provider, &self.slug)
+	}
+
+	fn connection(&self) -> Option<ConnectionId> {
+		match self.source {
+			ModelSource::Connection { connection_id } => Some(connection_id),
+			ModelSource::ChatgptPlan => None,
+		}
+	}
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkillDraft {
+	/// An existing Skill of this name gets a new version.
+	pub name: String,
+	pub description: String,
+	pub instructions: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentDraft {
+	pub base_image: Option<aidash_domain::custom_image::ImageChoice>,
+	/// An existing Agent of this name gets a new version.
+	pub name: String,
+	#[serde(default)]
+	pub description: String,
+	pub instructions: String,
+	pub engine: AgentEngine,
+	#[serde(default)]
+	pub skill_ids: Vec<Uuid>,
+	#[serde(default)]
+	pub plugin_ids: Vec<PluginId>,
+	#[serde(default)]
+	pub removed_default_tools: BTreeSet<String>,
+}
+
+fn named(names: &aidash_domain::registry::Localized, name: &str) -> bool {
+	names.values().any(|known| known == name)
+}
+
+fn check_name(what: &str, name: &str) -> Result<()> {
+	if name.trim().is_empty() || name.chars().count() > 200 || name.chars().any(char::is_control) {
+		return Err(Error::Invalid(format!(
+			"{what} needs a name of up to 200 printable characters"
+		)));
+	}
+	Ok(())
+}
+
+fn normalize_all(hosts: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+	Ok(hosts
+		.iter()
+		.map(|host| normalize_host(host))
+		.collect::<aidash_domain::Result<_>>()?)
+}
+
+impl TenantState {
+	/// Who may change the Registry. The rule is the same for every item in it.
+	fn administrates(&self, person: IdentityId) -> Result<()> {
+		Ok(self.access(person)?.require_administrator(self.tenant.id)?)
+	}
+
+	/// Write down a Connection without its key, or change one of the same name.
+	///
+	/// The hosts decide who gets the key, so they are settled by the person who gives it. Once
+	/// there is one, a draft only suggests others. Returns the hosts to suggest, unless the
+	/// Connection already works as drafted.
+	pub fn draft_connection(
+		&mut self,
+		person: IdentityId,
+		draft: ConnectionDraft,
+		now: DateTime<Utc>,
+	) -> Result<(ConnectionId, Option<BTreeSet<String>>)> {
+		self.administrates(person)?;
+		check_name("A Connection", &draft.name)?;
+		check_name("A provider", &draft.provider)?;
+		let name = draft.name.trim().to_owned();
+		let provider = draft.provider.trim().to_ascii_lowercase();
+		let saved = self
+			.registry
+			.connections
+			.values()
+			.find(|c| c.name == name && c.scope.revoked_at.is_none());
+		let is_open = saved.is_none_or(|saved| saved.state == ConnectionState::Pending);
+		// Another service has nothing to do with the hosts and operations of the former one.
+		let kept = saved.filter(|connection| connection.provider == provider);
+		if kept.is_none() && !is_open {
+			return Err(Error::Conflict(format!(
+				"Connection {name} is of another service. Give this one a name of its own"
 			)));
 		}
-		validation.validate_stored(&referenced, true)?;
-		if entry.kind == "source" {
-			let source: aidash_domain::memory::SourceConfig =
-				serde_json::from_value(entry.config.clone())?;
-			let provider: aidash_domain::memory::ProviderConfig =
-				serde_json::from_value(referenced.config)?;
-			if source.max_tokens > provider.policy.bounds.max_context_tokens {
+		let host = inference_host(&provider);
+		let hosts = match (draft.destinations, kept) {
+			(Some(hosts), _) => normalize_all(&hosts)?,
+			(None, Some(kept)) => kept.scope.destinations.clone(),
+			(None, None) => host.map(str::to_owned).into_iter().collect(),
+		};
+		let operations = match (draft.operations, kept) {
+			(Some(operations), _) => operations,
+			(None, Some(kept)) => kept.scope.operations.clone(),
+			(None, None) => host.map(|_| INFERENCE.to_owned()).into_iter().collect(),
+		};
+		let workspace_scope = draft
+			.workspace_scope
+			.or_else(|| saved.map(|connection| connection.scope.workspace_scope.clone()))
+			.unwrap_or_default();
+		self.check_scope(&hosts, &operations, &workspace_scope)?;
+		let mut connection = saved.cloned().unwrap_or_else(|| TenantConnection {
+			scope: ConnectionScope {
+				connection_id: Uuid::now_v7().into(),
+				tenant_id: self.tenant.id,
+				workspace_scope: ConnectionWorkspaceScope::default(),
+				destinations: BTreeSet::new(),
+				operations: BTreeSet::new(),
+				revoked_at: None,
+			},
+			name,
+			provider: provider.clone(),
+			account: None,
+			state: ConnectionState::Pending,
+			created_by: Some(person),
+			created_at: now,
+			updated_at: now,
+		});
+		if is_open {
+			connection.provider = provider;
+			connection.scope.destinations = hosts.clone();
+		}
+		connection.scope.operations = operations;
+		connection.scope.workspace_scope = workspace_scope;
+		connection.updated_at = now;
+		let id = connection.id();
+		let works = connection.is_active() && connection.scope.destinations == hosts;
+		self.registry.connections.insert(id, connection);
+		Ok((id, (!works).then_some(hosts)))
+	}
+
+	/// Add a Connection whose key or sign-in the caller stores in the same transaction.
+	pub fn add_connection(
+		&mut self,
+		person: IdentityId,
+		connection: TenantConnection,
+	) -> Result<()> {
+		self.administrates(person)?;
+		check_name("A Connection", &connection.name)?;
+		let scope = &connection.scope;
+		if scope.tenant_id != self.tenant.id || scope.revoked_at.is_some() {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		self.check_scope(
+			&scope.destinations,
+			&scope.operations,
+			&scope.workspace_scope,
+		)?;
+		if self.registry.connections.contains_key(&connection.id()) {
+			return Err(Error::Conflict("Connection already exists".into()));
+		}
+		self.registry
+			.connections
+			.insert(connection.id(), connection);
+		Ok(())
+	}
+
+	fn check_scope(
+		&self,
+		destinations: &BTreeSet<String>,
+		operations: &BTreeSet<String>,
+		workspaces: &ConnectionWorkspaceScope,
+	) -> Result<()> {
+		if destinations.is_empty()
+			|| operations.is_empty()
+			|| destinations
+				.iter()
+				.chain(operations)
+				.any(|name| name.trim().is_empty() || name.chars().any(char::is_control))
+		{
+			return Err(Error::Invalid(
+				"A Connection needs the hosts it goes to and the operations it is for".into(),
+			));
+		}
+		if operations.contains(IMAGE_IMPORT) && operations.len() > 1 {
+			return Err(Error::Invalid(
+				"A Connection for `image_import` cannot be shared with other operations".into(),
+			));
+		}
+		if let ConnectionWorkspaceScope::SelectedWorkspaces(selected) = workspaces
+			&& (selected.is_empty() || selected.iter().any(|id| !self.workspaces.contains_key(id)))
+		{
+			return Err(Error::NotFound("Workspace of the Connection".into()));
+		}
+		Ok(())
+	}
+
+	/// A person has given the key, for these hosts, or has signed in.
+	pub fn connect(
+		&mut self,
+		person: IdentityId,
+		id: ConnectionId,
+		destinations: Option<BTreeSet<String>>,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		self.administrates(person)?;
+		let known = self.registry.connection(id)?;
+		if known.scope.revoked_at.is_some() {
+			return Err(Error::Conflict("the Connection was revoked".into()));
+		}
+		let destinations = match destinations {
+			Some(hosts) => normalize_all(&hosts)?,
+			None => known.scope.destinations.clone(),
+		};
+		self.check_scope(
+			&destinations,
+			&known.scope.operations,
+			&known.scope.workspace_scope,
+		)?;
+		let connection = self
+			.registry
+			.connections
+			.get_mut(&id)
+			.expect("just read the Connection");
+		connection.scope.destinations = destinations;
+		connection.state = ConnectionState::Active;
+		connection.updated_at = now;
+		Ok(())
+	}
+
+	/// See [`TenantConnection::refused`].
+	pub fn connection_refused(
+		&mut self,
+		id: ConnectionId,
+		asked: DateTime<Utc>,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		self.registry.connection(id)?;
+		let connection = self
+			.registry
+			.connections
+			.get_mut(&id)
+			.expect("just read the Connection");
+		connection.refused(asked, now);
+		Ok(())
+	}
+
+	/// Its calls stop at once: each one reads the Connection again. What still waits for it in a
+	/// Workspace ends with [`apply_tenant_changes`].
+	///
+	/// [`apply_tenant_changes`]: crate::coordination::WorkspaceState::apply_tenant_changes
+	pub fn revoke_connection(
+		&mut self,
+		person: IdentityId,
+		id: ConnectionId,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		self.administrates(person)?;
+		self.registry.connection(id)?;
+		let connection = self
+			.registry
+			.connections
+			.get_mut(&id)
+			.expect("just read the Connection");
+		connection.scope.revoked_at.get_or_insert(now);
+		connection.state = ConnectionState::Revoked;
+		connection.updated_at = now;
+		Ok(())
+	}
+
+	/// Whoever saves a Model answers for its payer: the plan is the person's own.
+	fn check_model(
+		&self,
+		person: IdentityId,
+		name: &str,
+		definition: &ModelConfig,
+		connection: Option<ConnectionId>,
+	) -> Result<()> {
+		check_name("A Model", name)?;
+		if definition.model_id.trim().is_empty()
+			|| definition.provider_credential.is_some() != connection.is_some()
+		{
+			return Err(Error::Invalid(
+				"A Model needs the provider's name for it and the Connection that pays".into(),
+			));
+		}
+		if definition.uses_plan_connection() {
+			Scope::of(&self.tenant, person)?;
+		}
+		if let Some(id) = connection {
+			self.registry
+				.connection(id)?
+				.scope
+				.allows(INFERENCE, &endpoint_host(&definition.endpoint)?)
+				.map_err(aidash_domain::Error::from)?;
+		}
+		definition.validate_provider_grant()?;
+		definition.validate_direct_usage()?;
+		definition.validate_plan_usage()?;
+		definition.validate_provider_route()?;
+		definition.validate_wire_api()?;
+		definition.validate_model_variant()?;
+		definition.validate_model_family()?;
+		definition.validate_cache_mode()?;
+		definition.validate_compaction_threshold()?;
+		Ok(())
+	}
+
+	pub fn register_model(
+		&mut self,
+		person: IdentityId,
+		name: String,
+		definition: ModelConfig,
+		connection: Option<ConnectionId>,
+		now: DateTime<Utc>,
+	) -> Result<TenantModel> {
+		self.administrates(person)?;
+		self.check_model(person, &name, &definition, connection)?;
+		if self.registry.model_named(&name).is_some() {
+			return Err(Error::Conflict("Model already exists".into()));
+		}
+		let model = TenantModel {
+			id: Uuid::new_v4(),
+			tenant_id: self.tenant.id,
+			name,
+			connection_id: connection,
+			definition,
+			enabled: true,
+			created_by: Some(person),
+			created_at: now,
+		};
+		self.registry.models.insert(model.id, model.clone());
+		Ok(model)
+	}
+
+	/// Agents name a Model by its id, so they follow it when it changes.
+	pub fn save_model(
+		&mut self,
+		person: IdentityId,
+		draft: &ModelDraft,
+		now: DateTime<Utc>,
+	) -> Result<TenantModel> {
+		self.administrates(person)?;
+		let (name, definition) = (
+			draft.label.trim().to_owned(),
+			draft.definition(&self.registry)?,
+		);
+		let Some(id) = self.registry.model_named(&name).map(|model| model.id) else {
+			return self.register_model(person, name, definition, draft.connection(), now);
+		};
+		self.check_model(person, &name, &definition, draft.connection())?;
+		let model = self
+			.registry
+			.models
+			.get_mut(&id)
+			.expect("just found the Model");
+		model.definition = definition;
+		model.connection_id = draft.connection();
+		model.enabled = true;
+		Ok(model.clone())
+	}
+
+	/// Runs on it wait until somebody saves a Model of that name again.
+	pub fn disable_model(&mut self, person: IdentityId, id: Uuid) -> Result<()> {
+		self.administrates(person)?;
+		self.registry.model(id)?;
+		self.registry
+			.models
+			.get_mut(&id)
+			.expect("just read the Model")
+			.enabled = false;
+		if self.registry.operator.tenant == Some(id) {
+			self.registry.operator.tenant = None;
+		}
+		Ok(())
+	}
+
+	/// Let a Model of the Tenant answer in the Configurator, or leave that to the accounts that are
+	/// connected.
+	pub fn set_configurator_model(
+		&mut self,
+		person: IdentityId,
+		model: Option<Uuid>,
+	) -> Result<()> {
+		self.administrates(person)?;
+		if let Some(model_id) = model {
+			let engine = AgentEngine::InternalModel { model_id };
+			self.registry
+				.check_engine(&self.tenant, self.offering, self.isolation, &engine)?;
+		}
+		self.registry.operator.tenant = model;
+		Ok(())
+	}
+
+	pub fn save_skill(
+		&mut self,
+		person: IdentityId,
+		definition: Entry,
+		now: DateTime<Utc>,
+	) -> Result<TenantSkill> {
+		self.administrates(person)?;
+		if definition.kind != "skill" {
+			return Err(Error::Invalid("Expected a Skill".into()));
+		}
+		rules::validate_metadata(&definition, true)?;
+		rules::validate_skill(&definition)?;
+		let key = format!("{}@{}", definition.id, definition.version);
+		if self.registry.skills.contains_key(&key) {
+			return Err(Error::Conflict("Skill version already exists".into()));
+		}
+		let saved = TenantSkill {
+			id: Uuid::new_v4(),
+			tenant_id: self.tenant.id,
+			sha256: rules::digest(&definition.config),
+			definition,
+			enabled: true,
+			saved_by: person,
+			created_at: now,
+		};
+		self.registry.skills.insert(key, saved.clone());
+		Ok(saved)
+	}
+
+	/// The first version of a Skill, or the next one of the Skill with this name.
+	pub fn write_skill(
+		&mut self,
+		person: IdentityId,
+		draft: SkillDraft,
+		now: DateTime<Utc>,
+	) -> Result<TenantSkill> {
+		check_name("A Skill", &draft.name)?;
+		let name = draft.name.trim();
+		let (id, version) = match self
+			.registry
+			.current_skills()
+			.into_iter()
+			.find(|skill| named(&skill.definition.name, name))
+		{
+			Some(former) => {
+				let mut version = semver::Version::parse(&former.definition.version)
+					.map_err(|_| Error::Conflict("the Skill's version cannot be raised".into()))?;
+				version.minor += 1;
+				version.patch = 0;
+				(former.definition.id.clone(), version.to_string())
+			}
+			None => (Uuid::new_v4().to_string(), "1.0.0".into()),
+		};
+		let definition = serde_json::from_value(json!({
+			"id": id,
+			"version": version,
+			"kind": "skill",
+			"name": {"en": name},
+			"description": {"en": draft.description},
+			"config": {"instructions": draft.instructions},
+		}))?;
+		self.save_skill(person, definition, now)
+	}
+
+	/// Agents that pinned it can no longer load it.
+	pub fn disable_skill(&mut self, person: IdentityId, id: Uuid) -> Result<()> {
+		self.administrates(person)?;
+		self.registry
+			.skills
+			.values_mut()
+			.find(|skill| skill.id == id)
+			.ok_or_else(|| Error::NotFound("Skill".into()))?
+			.enabled = false;
+		Ok(())
+	}
+
+	/// Whether everything an Agent pins is in the Registry and may be used.
+	fn check_agent(&self, definition: &NewSpecialist) -> Result<()> {
+		let pin = &definition.agent;
+		check_name("An Agent", &definition.name)?;
+		if pin.agent_id.trim().is_empty()
+			|| is_host_agent(&pin.agent_id)
+			|| pin.agent_version.trim().is_empty()
+			|| pin.agent_version == "latest"
+			|| definition.instructions.trim().is_empty()
+		{
+			return Err(Error::Invalid(
+				"An Agent needs a pinned version, a name and instructions".into(),
+			));
+		}
+		if self.registry.agents.contains_key(pin) {
+			return Err(Error::Conflict("Agent version already exists".into()));
+		}
+		self.registry.check_engine(
+			&self.tenant,
+			self.offering,
+			self.isolation,
+			&definition.engine,
+		)?;
+		let WorkingSet {
+			skills,
+			plugins,
+			connections,
+			..
+		} = &definition.uses;
+		for key in skills {
+			if !self.registry.skills.get(key).is_some_and(|s| s.enabled) {
+				return Err(Error::NotFound(format!("Skill {key}")));
+			}
+		}
+		for id in plugins {
+			let enabled = id
+				.parse()
+				.is_ok_and(|id: PluginId| self.registry.enabled_plugins.contains(&id));
+			if !enabled {
+				return Err(Error::NotFound(format!("enabled Plugin {id}")));
+			}
+		}
+		for id in connections {
+			let conn = self.registry.connection(*id)?;
+			if conn.scope.revoked_at.is_some() {
+				return Err(Error::Conflict("the Connection was revoked".into()));
+			}
+			if conn.scope.operations.contains(IMAGE_IMPORT) {
 				return Err(Error::Invalid(
-					"source context cap exceeds its memory provider cap".into(),
+					"An Agent cannot bind a Connection reserved for `image_import`".into(),
 				));
 			}
 		}
+		Ok(())
 	}
-	let transport = if entry.kind == "tool" {
-		match aidash_domain::tool::legacy_config(&entry.config)? {
-			Some(transport) => Some(transport),
-			None => {
-				serde_json::from_value::<aidash_domain::tool::providers::ToolDescriptor>(
-					entry.config.clone(),
-				)
-				.map_err(|error| Error::Invalid(error.to_string()))?
-				.transport
-			}
-		}
-	} else {
-		None
-	};
-	if let Some(ToolConfig::Agent { node_id, agent }) = transport
-		&& node_id == node
-		&& scope
-			.executor_kind(&agent.id, &agent.version)
-			.await?
-			.as_deref()
-			!= Some("agent")
-	{
-		return Err(Error::Invalid(
-			"agent tool executor must reference a local agent".into(),
-		));
-	}
-	Ok(())
-}
 
-pub async fn register(
-	scope: &mut dyn RegistrationScope,
-	validation: &DefinitionValidation,
-	mut entry: Entry,
-	key: Option<Uuid>,
-	tracked: bool,
-	node: &str,
-) -> Result<Entry> {
-	system::reject_owner_definition(&entry)?;
-	if entry.binding_normalization.is_some() {
-		return Err(Error::Invalid("Binding normalization is read-only".into()));
+	pub fn register_agent(
+		&mut self,
+		person: IdentityId,
+		definition: NewSpecialist,
+		now: DateTime<Utc>,
+	) -> Result<AgentRef> {
+		self.insert_agent(person, definition, Default::default(), None, now)
 	}
-	let selectors = selectors::has_selectors(&mut entry);
-	// Check an existing `(tenant, principal, key)` idempotency record before
-	// registration pin checks, selector pinning, and Agent normalization so
-	// retransmissions of an already-committed pre-0138 keyed request (even
-	// carrying retired fields or 1.0.0 pins) replay the stored definition while
-	// new keys stay strictly validated (ADR 0272).
-	if tracked
-		&& let Some(key) = key
-		&& let Some(saved) = scope.replay_selectors(&entry, key).await?
-	{
-		return Ok(saved);
-	}
-	validation::check_registration_pins(&entry)?;
-	if tracked && selectors {
-		scope.assign_id(&mut entry, key).await?;
-		scope.authorize(&entry).await?;
-	}
-	selectors::pin(scope, &mut entry, node).await?;
-	if tracked && !selectors {
-		scope.assign_id(&mut entry, key).await?;
-		scope.authorize(&entry).await?;
-	}
-	// The caller receives the definition as stored, defaults included.
-	apply_definition_defaults(scope, &mut entry).await;
-	bindings::normalize_agent(
-		&mut bindings::catalog::LookupCatalog {
-			definitions: scope,
-			node,
-		},
-		&mut entry,
-		node,
-	)
-	.await?;
-	let inserted = register_definition(scope, validation, &entry, node).await?;
-	if tracked && inserted {
-		scope
-			.append_event(
-				"registry.registered",
-				json!({"id":entry.id,"version":entry.version,"kind":entry.kind}),
-			)
-			.await?;
-	}
-	if !inserted && entry.kind == "agent" {
-		return scope.definition(&entry.id, &entry.version).await;
-	}
-	Ok(entry)
-}
 
-/// External services are made available to a Scratch Space, never bound by an
-/// Agent (#738). Registered versions that still carry the legacy Binding keep
-/// it, since their digests are pinned; nothing reads it any more, so it grants
-/// nothing. A new registration may not add one.
-fn reject_external_service_bindings(entry: &Entry) -> Result<()> {
-	if entry.kind != "agent" {
-		return Ok(());
-	}
-	// Read loosely: a malformed config keeps the error normalization gives it.
-	let binds_service = entry.config["bindings"].as_array().is_some_and(|bindings| {
-		bindings
-			.iter()
-			.any(|binding| binding["kind"] == "external_service")
-	});
-	if binds_service {
-		return Err(Error::Invalid(
-			"External services are made available to a Scratch Space, not bound by an Agent (#738)"
-				.into(),
-		));
-	}
-	Ok(())
-}
-
-/// New Agents omit `prompt_cache` to cache or say `off` (ADR 0115). Replaying a
-/// registration that stored `explicit` stays idempotent.
-pub(crate) async fn reject_explicit_prompt_cache(
-	scope: &mut dyn DefinitionLookup,
-	entry: &Entry,
-) -> Result<()> {
-	if !entry.says_explicit_prompt_cache()
-		|| scope
-			.definition(&entry.id, &entry.version)
-			.await
-			.is_ok_and(|stored| stored.says_explicit_prompt_cache())
-	{
-		return Ok(());
-	}
-	Err(Error::Invalid(
-		"Agent prompt_cache \"explicit\" is no longer accepted: omit prompt_cache to use prompt caching, or set \"off\""
-			.into(),
-	))
-}
-
-pub async fn register_definition(
-	scope: &mut dyn DefinitionWriter,
-	validation: &DefinitionValidation,
-	entry: &Entry,
-	node: &str,
-) -> Result<bool> {
-	system::reject_owner_definition(entry)?;
-	validation::check_registration_pins(entry)?;
-	reject_external_service_bindings(entry)?;
-	if entry.kind == "model" {
-		// A refused model reads nothing, not even for its defaults.
-		validation.validate_in(entry, true)?;
-	}
-	let mut entry = entry.clone();
-	selectors::pin(scope, &mut entry, node).await?;
-	apply_definition_defaults(scope, &mut entry).await;
-	reject_explicit_prompt_cache(scope, &entry).await?;
-	bindings::normalize_agent(
-		&mut bindings::catalog::LookupCatalog {
-			definitions: scope,
-			node,
-		},
-		&mut entry,
-		node,
-	)
-	.await?;
-	validate_references(scope, validation, &entry, node).await?;
-	scope.insert_definition(&entry).await
-}
-
-/// The versioned policies and derived wire and cache settings a new definition
-/// gets when it names none (ADR 0249, ADR 0251).
-/// The values are written into the definition, so its bytes, digest and every
-/// Binding snapshot pin them. Stored definitions are never rewritten (ADR 0093):
-/// when this id and version are already registered, a field the stored
-/// definition omits stays omitted, so replaying a registration made before these
-/// defaults remains idempotent. Applying the defaults twice changes nothing, so
-/// callers apply them to the entry they return or test, and
-/// [`register_definition`] applies them again before the insert.
-///
-/// - [`fields`] says which policies are pinned for every Agent and for the
-///   `context_source` declaration of a Source or a Memory provider.
-/// - A model on an allowlisted OpenRouter route declares `explicit` caching
-///   (ADR 0115).
-/// - An OpenRouter Provider Credential model declares the wire API its family
-///   was found at parity on, `responses` or `chat` (ADR 0251).
-/// - Agents do not get `prompt_cache`: omitted means enabled, decided per Run
-///   (ADR 0115). An Agent stored with `explicit` keeps it on replay.
-pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
-	if !may_take_defaults(entry) {
-		return;
-	}
-	let stored = stored_config(scope, entry).await;
-	write_defaults(entry, stored.as_ref());
-}
-
-/// [`apply_definition_defaults`] for a definition that is not stored under its
-/// own id yet, such as a Marketplace copy, which gets its id when it is staged.
-pub(crate) fn apply_new_definition_defaults(entry: &mut Entry) {
-	if may_take_defaults(entry) {
-		write_defaults(entry, None);
-	}
-}
-
-/// Give `copy` the values `stored` holds for every default that `declared`, the
-/// configuration both were made from, leaves out. A later release may default
-/// such a field differently, or an earlier one not at all, and neither makes an
-/// unchanged copy a different one.
-pub(crate) fn keep_stored_defaults(copy: &mut Entry, declared: &Value, stored: &Entry) {
-	let (declared, copy, stored, table) = match copy.kind.as_str() {
-		"agent" => (
-			Some(declared),
-			Some(&mut copy.config),
-			Some(&stored.config),
-			fields::AGENT_REGISTRATION,
-		),
-		"model" => (
-			Some(declared),
-			Some(&mut copy.config),
-			Some(&stored.config),
-			fields::MODEL_REGISTRATION,
-		),
-		"source" | "memory" => (
-			declared.get(DECLARATION),
-			copy.config.get_mut(DECLARATION),
-			stored.config.get(DECLARATION),
-			fields::SOURCE_REGISTRATION,
-		),
-		_ => return,
-	};
-	let (Some(declared), Some(copy), Some(stored)) = (
-		declared,
-		copy.and_then(Value::as_object_mut),
-		stored.and_then(Value::as_object),
-	) else {
-		return;
-	};
-	for (field, class) in table {
-		if !has_default(class) || !omits(declared, field) {
-			continue;
-		}
-		match stored.get(*field) {
-			Some(value) => copy.insert((*field).to_owned(), value.clone()),
-			None => copy.remove(*field),
+	/// The first version of an Agent, or the next one of the Agent with this name.
+	pub fn save_agent(
+		&mut self,
+		person: IdentityId,
+		draft: AgentDraft,
+		now: DateTime<Utc>,
+	) -> Result<AgentRef> {
+		self.administrates(person)?;
+		let name = draft.name.trim().to_owned();
+		let former = self
+			.registry
+			.current_agents()
+			.into_iter()
+			.find(|agent| agent.definition.name == name)
+			.map(|agent| agent.definition.agent.clone());
+		let agent = match former {
+			Some(former) => AgentRef {
+				agent_version: self.next_version(&former),
+				agent_id: former.agent_id,
+			},
+			None => AgentRef {
+				agent_id: Uuid::new_v4().to_string(),
+				agent_version: "1".into(),
+			},
 		};
+		let mut uses = WorkingSet {
+			base_image: draft.base_image,
+			plugins: draft.plugin_ids.iter().map(PluginId::to_string).collect(),
+			..WorkingSet::default()
+		};
+		for id in &draft.skill_ids {
+			let (key, _) = self
+				.registry
+				.skills
+				.iter()
+				.find(|(_, skill)| skill.id == *id && skill.enabled)
+				.ok_or_else(|| Error::NotFound(format!("Skill {id}")))?;
+			uses.skills.insert(key.clone());
+		}
+		// The Agent may call whatever else the Connection behind its engine is for.
+		uses.connections.extend(match &draft.engine {
+			AgentEngine::InternalModel { model_id } => {
+				self.registry.model(*model_id)?.connection_id
+			}
+			AgentEngine::ExternalAcp { connection_id, .. } => *connection_id,
+		});
+		self.insert_agent(
+			person,
+			NewSpecialist {
+				agent,
+				name,
+				instructions: draft.instructions,
+				engine: draft.engine,
+				uses,
+			},
+			(draft.description, draft.removed_default_tools),
+			None,
+			now,
+		)
 	}
-}
 
-const DECLARATION: &str = "context_source";
-
-/// Whether any default could apply. A definition without one reads nothing; a
-/// config this cannot read is reported by validation.
-fn may_take_defaults(entry: &Entry) -> bool {
-	if !entry.config.is_object() {
-		return false;
+	fn next_version(&self, former: &AgentRef) -> String {
+		let taken = |version: &str| {
+			self.registry.agents.contains_key(&AgentRef {
+				agent_id: former.agent_id.clone(),
+				agent_version: version.into(),
+			})
+		};
+		let mut next = former.agent_version.parse::<u64>().map_or(2, |n| n + 1);
+		while taken(&next.to_string()) {
+			next += 1;
+		}
+		next.to_string()
 	}
-	match entry.kind.as_str() {
-		"agent" => true,
-		"model" => omits_a_default(&entry.config, fields::MODEL_REGISTRATION),
-		"source" | "memory" => entry.config.get(DECLARATION).is_some_and(|declaration| {
-			// Serde also reads a struct from an array, which has no field to pin.
-			declaration.is_object()
-				&& omits_a_default(declaration, fields::SOURCE_REGISTRATION)
-				&& serde_json::from_value::<SourceDeclaration>(declaration.clone()).is_ok()
-		}),
-		_ => false,
-	}
-}
 
-fn write_defaults(entry: &mut Entry, stored: Option<&Value>) {
-	match entry.kind.as_str() {
-		"agent" => write_agent_defaults(&mut entry.config, stored),
-		"model" => write_model_defaults(&mut entry.config, stored),
-		"source" | "memory" => pin_policies(
-			&mut entry.config[DECLARATION],
-			stored.and_then(|stored| stored.get(DECLARATION)),
-			fields::SOURCE_REGISTRATION,
-		),
-		_ => {}
-	}
-}
-
-/// The definition already registered under this id and version. Absent or
-/// unreadable is `None`: registration reports the real error later.
-async fn stored_config(scope: &mut dyn DefinitionLookup, entry: &Entry) -> Option<Value> {
-	if entry.id.is_empty() {
-		return None;
-	}
-	scope
-		.definition(&entry.id, &entry.version)
-		.await
-		.ok()
-		.filter(|stored| stored.kind == entry.kind)
-		.map(|stored| stored.config)
-}
-
-/// An explicit `null` reads as omitted, so it pins nothing either.
-fn omits(config: &Value, field: &str) -> bool {
-	config.get(field).is_none_or(Value::is_null)
-}
-
-/// Whether registration fills the field when a definition leaves it out.
-fn has_default(class: &OnRegister) -> bool {
-	matches!(class, OnRegister::Pinned(_) | OnRegister::Derived)
-}
-
-/// Whether [`write_defaults`] could write anything into `config`.
-fn omits_a_default(config: &Value, table: &[(&str, OnRegister)]) -> bool {
-	table
-		.iter()
-		.any(|(field, class)| has_default(class) && omits(config, field))
-}
-
-/// Write every pinned policy that `config` omits, unless `stored` omits it too.
-fn pin_policies(config: &mut Value, stored: Option<&Value>, table: &[(&str, OnRegister)]) {
-	for (field, class) in table {
-		if let OnRegister::Pinned(latest) = class
-			&& omits(config, field)
-			&& !stored.is_some_and(|stored| omits(stored, field))
+	/// Keep a Task's specialist for other Tasks. Its Workspace has checked who saves it
+	/// ([`export_specialist`](crate::coordination::WorkspaceState::export_specialist)).
+	pub fn register_specialist(
+		&mut self,
+		person: IdentityId,
+		definition: NewSpecialist,
+		created_by_run_id: RunId,
+		now: DateTime<Utc>,
+	) -> Result<AgentRef> {
+		if let Some(saved) = self.registry.agents.get(&definition.agent)
+			&& saved.created_by_run_id == Some(created_by_run_id)
 		{
-			config[*field] = latest();
+			return Ok(definition.agent);
 		}
+		self.insert_agent(
+			person,
+			definition,
+			Default::default(),
+			Some(created_by_run_id),
+			now,
+		)
 	}
-}
 
-fn write_model_defaults(config: &mut Value, stored: Option<&Value>) {
-	pin_policies(config, stored, fields::MODEL_REGISTRATION);
-	let Ok(model) = serde_json::from_value::<ModelConfig>(config.clone()) else {
-		return;
-	};
-	let cache_mode = model
-		.explicit_cache_by_default()
-		.then(|| json!(CacheMode::Explicit));
-	let wire_api = model.default_wire_api().map(|api| json!(api));
-	write_derived(config, stored, "cache_mode", cache_mode);
-	write_derived(config, stored, "wire_api", wire_api);
-}
-
-fn write_agent_defaults(config: &mut Value, stored: Option<&Value>) {
-	if config.get("model").is_none() && stored.is_none_or(|stored| stored.get("model").is_some()) {
-		config["model"] = Value::Null;
+	fn insert_agent(
+		&mut self,
+		person: IdentityId,
+		definition: NewSpecialist,
+		(description, removed_default_tools): (String, BTreeSet<String>),
+		created_by_run_id: Option<RunId>,
+		now: DateTime<Utc>,
+	) -> Result<AgentRef> {
+		self.administrates(person)?;
+		self.check_agent(&definition)?;
+		let pin = definition.agent.clone();
+		self.registry.agents.insert(
+			pin.clone(),
+			TenantAgent {
+				id: Uuid::new_v4(),
+				tenant_id: self.tenant.id,
+				definition,
+				description,
+				removed_default_tools,
+				created_by_run_id,
+				saved_by: person,
+				created_at: now,
+			},
+		);
+		Ok(pin)
 	}
-	pin_policies(config, stored, fields::AGENT_REGISTRATION);
-	// Omission means enabled, so a new Agent stores nothing (ADR 0115). One
-	// stored before #2133 may say `explicit`, and a replay keeps it.
-	let kept = stored
-		.and_then(|stored| stored.get("prompt_cache"))
-		.filter(|stored| *stored == "explicit")
-		.cloned();
-	write_derived(config, stored, "prompt_cache", kept);
-}
 
-/// Write `derived` into a `field` that `config` omits. The stored definition
-/// decides when it omits the field too, down to an explicit `null`. A new
-/// definition never stores `null`: it says nothing that omission does not, and
-/// the database refuses it for `cache_mode`.
-fn write_derived(config: &mut Value, stored: Option<&Value>, field: &str, derived: Option<Value>) {
-	if !omits(config, field) {
-		return;
-	}
-	let value = match stored.filter(|stored| omits(stored, field)) {
-		Some(stored) => stored.get(field).cloned(),
-		None => derived,
-	};
-	match (value, config.as_object_mut()) {
-		(Some(value), Some(config)) => {
-			config.insert(field.to_owned(), value);
+	/// All versions go. A Run of one of them has nothing left to work by and fails.
+	pub fn remove_agent(&mut self, person: IdentityId, agent_id: &str) -> Result<()> {
+		self.administrates(person)?;
+		let before = self.registry.agents.len();
+		self.registry
+			.agents
+			.retain(|pin, _| pin.agent_id != agent_id);
+		if self.registry.agents.len() == before {
+			return Err(Error::NotFound("Agent".into()));
 		}
-		(None, Some(config)) => {
-			config.remove(field);
-		}
-		(_, None) => {}
+		Ok(())
 	}
 }
 
 #[cfg(test)]
 mod tests;
-
-pub mod personal;
-
-pub mod agent_plugin_import;
-
-pub mod skill_import;
-
-pub mod workbench;

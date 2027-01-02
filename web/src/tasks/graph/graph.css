@@ -1,0 +1,630 @@
+/*
+ * The picture of a Task. `canvas.ts` names what a figure is and how it is; how
+ * that looks is decided here, with the colours of the design system.
+ */
+
+:root {
+  /** What a tool does, on a figure as on the lanes. */
+  --graph-tool: #58d6ea;
+}
+[data-theme="light"] {
+  --graph-tool: #00708c;
+}
+
+.layer-board {
+  --layer: var(--graph-board);
+}
+.layer-claims {
+  --layer: var(--graph-claim);
+}
+.layer-artifacts {
+  --layer: var(--graph-artifact);
+}
+.layer-judgment {
+  --layer: var(--graph-judgment);
+}
+.layer-people {
+  --layer: var(--warning);
+}
+.layer-runs {
+  --layer: var(--edge);
+}
+
+.task-graph {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+
+  &:active {
+    cursor: grabbing;
+  }
+  text {
+    fill: var(--foreground);
+    font-family: var(--font-sans);
+    pointer-events: none;
+  }
+  .sector {
+    fill: var(--muted-foreground);
+    font-size: 11px;
+    text-anchor: middle;
+  }
+}
+
+/* Links ------------------------------------------------------------------ */
+
+.task-graph .arrow {
+  fill: var(--layer);
+  stroke: var(--layer);
+  stroke-linejoin: round;
+  stroke-width: 1;
+
+  &.open {
+    fill: var(--background);
+    stroke-width: 1.5;
+  }
+}
+.task-graph .wire {
+  opacity: 0.2;
+  transition: opacity 0.25s;
+
+  path {
+    fill: none;
+  }
+  .hit {
+    cursor: pointer;
+    pointer-events: stroke;
+    stroke: transparent;
+    stroke-width: 12;
+  }
+  .line {
+    stroke: var(--layer);
+    stroke-linecap: round;
+    stroke-width: 1.4;
+  }
+  .glow {
+    opacity: 0;
+    stroke: var(--layer);
+    stroke-linecap: round;
+    stroke-width: 9;
+  }
+  /* The pattern tells the layers apart where the colour cannot. */
+  &.layer-board .line {
+    stroke-dasharray: 5 3;
+  }
+  &.layer-artifacts .line {
+    stroke-dasharray: 9 4;
+  }
+  &.layer-judgment .line {
+    stroke-dasharray: 13 4 2 4;
+  }
+  &.layer-runs .line {
+    stroke-width: 1;
+  }
+  &.lasting {
+    opacity: 0.72;
+  }
+  &:hover {
+    opacity: 0.85;
+  }
+  &.lit {
+    opacity: calc(0.45 + 0.55 * var(--heat));
+
+    .glow {
+      opacity: calc(0.22 * var(--heat));
+    }
+    .line {
+      stroke-width: 2.1;
+    }
+  }
+}
+.task-graph .spark {
+  fill: var(--layer);
+  pointer-events: none;
+}
+.task-graph .verb {
+  fill: var(--foreground);
+  font-size: 11px;
+  font-weight: 500;
+  paint-order: stroke;
+  stroke: var(--background);
+  stroke-linejoin: round;
+  stroke-width: 5px;
+  text-anchor: middle;
+}
+
+/* Figures ---------------------------------------------------------------- */
+
+.task-graph .figure {
+  cursor: pointer;
+  outline: none;
+  transition: opacity 0.25s;
+
+  .shape {
+    fill: var(--raised);
+    stroke: var(--edge);
+    stroke-linejoin: round;
+    stroke-width: 1.5;
+    transition:
+      fill 0.2s,
+      stroke 0.2s;
+  }
+  .glyph {
+    fill: none;
+    pointer-events: none;
+    stroke: var(--muted-foreground);
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-width: 1.4;
+
+    &.solid {
+      fill: var(--muted-foreground);
+      stroke: none;
+    }
+  }
+  .number {
+    fill: var(--muted-foreground);
+    font-size: 12px;
+    font-weight: 600;
+    text-anchor: middle;
+  }
+  .name,
+  .note {
+    paint-order: stroke;
+    stroke: var(--background);
+    stroke-linejoin: round;
+    stroke-width: 4px;
+  }
+  .name {
+    font-size: 11px;
+    font-weight: 500;
+  }
+  .note {
+    fill: var(--muted-foreground);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  .halo {
+    fill: var(--brand-mark);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.3s;
+  }
+  .ping {
+    fill: none;
+    opacity: 0;
+    pointer-events: none;
+    stroke: var(--brand-mark);
+    stroke-width: 1.5;
+  }
+  .reticle {
+    fill: none;
+    opacity: 0;
+    stroke: var(--foreground);
+    stroke-width: 1.5;
+  }
+  .interruption {
+    display: none;
+    fill: var(--warning);
+    paint-order: stroke;
+    stroke: var(--background);
+    stroke-width: 2;
+  }
+  &.interrupted .interruption {
+    display: inline;
+  }
+  .badge {
+    display: none;
+    pointer-events: none;
+
+    rect {
+      fill: var(--badge);
+      stroke: var(--background);
+      stroke-width: 1.5;
+    }
+    path {
+      fill: none;
+      stroke: var(--background);
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      stroke-width: 1.8;
+    }
+  }
+  .is-check {
+    --badge: var(--success);
+    display: inline;
+  }
+  .is-tool {
+    --badge: var(--graph-tool);
+    display: inline;
+  }
+  .is-cross {
+    --badge: var(--destructive);
+    display: inline;
+  }
+  .is-exit {
+    --badge: var(--muted-foreground);
+    display: inline;
+  }
+  .is-pause,
+  .is-alert,
+  .is-question {
+    --badge: var(--warning);
+    display: inline;
+  }
+  &:hover .shape {
+    stroke: var(--foreground);
+  }
+  &:hover .reticle {
+    opacity: 0.25;
+  }
+  &:focus-visible .reticle {
+    opacity: 1;
+    stroke: var(--ring);
+    stroke-width: 2;
+  }
+  &.picked .reticle {
+    opacity: 1;
+  }
+}
+
+.task-graph .task {
+  .shape {
+    fill: var(--surface);
+    stroke: var(--border-strong);
+  }
+  .status {
+    font-size: 12px;
+    font-weight: 600;
+    text-anchor: middle;
+  }
+  .goal {
+    fill: var(--muted-foreground);
+    font-size: 10px;
+    text-anchor: middle;
+  }
+  .gauge,
+  .gauge-track {
+    fill: none;
+    stroke-width: 2.5;
+  }
+  .gauge-track {
+    stroke: var(--border);
+  }
+  .gauge {
+    stroke: var(--brand-mark);
+  }
+  &.completed {
+    .shape {
+      fill: color-mix(in srgb, var(--success) 18%, var(--surface));
+      stroke: var(--success);
+      stroke-width: 2.5;
+    }
+    .gauge-track {
+      stroke: var(--success);
+    }
+    .status {
+      fill: var(--success);
+    }
+  }
+  &.waiting .gauge-track {
+    stroke: var(--warning);
+  }
+  &.failed .gauge-track {
+    stroke: var(--destructive);
+  }
+}
+
+/* A Run glows while its model works, whichever engine that is. */
+.task-graph .thinking {
+  .shape {
+    fill: color-mix(in srgb, var(--brand-mark) 18%, var(--raised));
+    stroke: var(--brand-mark);
+    stroke-width: 2;
+  }
+  .glyph.solid {
+    fill: var(--foreground);
+  }
+  .glyph:not(.solid) {
+    stroke: var(--foreground);
+  }
+  .halo {
+    animation: task-graph-breathe 1.7s ease-in-out infinite;
+    opacity: 0.3;
+  }
+  .ping {
+    animation: task-graph-ping 1.7s ease-out infinite;
+  }
+}
+/* While a tool works for it, its border runs around it. */
+.task-graph .acting {
+  .shape {
+    animation: task-graph-run-around 0.7s linear infinite;
+    fill: color-mix(in srgb, var(--graph-tool) 20%, var(--raised));
+    stroke: var(--graph-tool);
+    stroke-dasharray: 7 4;
+    stroke-width: 2.5;
+  }
+  .glyph.solid {
+    fill: var(--foreground);
+  }
+  .glyph:not(.solid) {
+    stroke: var(--foreground);
+  }
+  .halo {
+    fill: var(--graph-tool);
+    opacity: 0.18;
+  }
+}
+/* Between turns a Run is still there: solid and clear, but nothing moves. */
+.task-graph .between {
+  opacity: 1;
+
+  .shape {
+    fill: var(--raised);
+    stroke: color-mix(in srgb, var(--brand-mark) 55%, var(--border-strong));
+    stroke-width: 1.75;
+  }
+  .glyph {
+    opacity: 0.88;
+  }
+  .glyph.solid {
+    fill: var(--foreground);
+  }
+  .glyph:not(.solid) {
+    stroke: var(--foreground);
+  }
+}
+.task-graph .stalled .shape,
+.task-graph .waiting:not(.task) .shape {
+  stroke: var(--warning);
+}
+/* It has left for good; one that failed is "failed" instead. */
+.task-graph .ended {
+  opacity: 0.5;
+
+  .shape {
+    fill: var(--background);
+    stroke: var(--border-strong);
+    stroke-dasharray: 3 3;
+  }
+}
+.task-graph .failed:not(.task) {
+  opacity: 0.75;
+
+  .shape {
+    stroke: var(--destructive);
+  }
+}
+.task-graph .dreaming .shape {
+  stroke-dasharray: 5 3;
+}
+
+.task-graph .claim {
+  .shape {
+    fill: var(--surface);
+    stroke: var(--border-strong);
+  }
+  .name {
+    fill: var(--muted-foreground);
+    stroke: none;
+  }
+  .lease {
+    fill: none;
+    stroke: var(--graph-claim);
+    stroke-linecap: round;
+    stroke-width: 3;
+  }
+  &.held {
+    .shape {
+      fill: color-mix(in srgb, var(--graph-claim) 14%, var(--surface));
+      stroke: var(--graph-claim);
+    }
+    .glyph {
+      stroke: var(--graph-claim);
+    }
+    .name {
+      fill: var(--foreground);
+    }
+  }
+}
+.task-graph .artifact,
+.task-graph .artifact-stack {
+  .shape,
+  .glyph {
+    stroke: var(--graph-artifact);
+  }
+  .number {
+    font-size: 10px;
+  }
+}
+.task-graph .candidate {
+  .shape {
+    stroke: var(--graph-judgment);
+  }
+  .number {
+    fill: var(--foreground);
+  }
+  &.queued .shape,
+  &.superseded .shape {
+    stroke: var(--edge);
+  }
+  &.superseded {
+    opacity: 0.5;
+  }
+}
+.task-graph .accepted .shape {
+  fill: color-mix(in srgb, var(--success) 16%, var(--raised));
+  stroke: var(--success);
+}
+.task-graph .defect_reported .shape {
+  stroke: var(--destructive);
+}
+.task-graph .needs_human_decision .shape,
+.task-graph .pending .shape {
+  fill: color-mix(in srgb, var(--warning) 16%, var(--raised));
+  stroke: var(--warning);
+}
+.task-graph .pending .number,
+.task-graph .pending .glyph {
+  fill: var(--warning);
+  stroke: none;
+}
+.task-graph .pending .glyph {
+  fill: none;
+  stroke: var(--warning);
+}
+.task-graph .settled {
+  opacity: 0.6;
+}
+.task-graph .judge.thinking .shape {
+  stroke: var(--graph-judgment);
+}
+
+/* A cluster is one surface: how many there are, and how much of it is busy. */
+.task-graph .crowd {
+  .shape {
+    fill: var(--surface);
+    stroke: var(--border-strong);
+    stroke-width: 1;
+  }
+  .number {
+    font-size: 15px;
+  }
+  .share,
+  .share-track {
+    fill: none;
+    stroke: var(--border-strong);
+    stroke-width: 3;
+    stroke-linecap: round;
+  }
+  .share {
+    stroke: var(--brand-mark);
+  }
+}
+
+.task-graph .ghost {
+  opacity: 0.3;
+
+  .shape {
+    fill: none;
+    stroke-dasharray: 3 4;
+  }
+  .lease {
+    display: none;
+  }
+}
+/* What just entered shows itself once. */
+.task-graph .fresh:not(.ended) .reticle {
+  animation: task-graph-arrive 0.9s ease-out;
+}
+.task-graph .run.fresh:not(.ended, .acting) .shape {
+  animation: task-graph-join 0.45s cubic-bezier(0.2, 1.5, 0.4, 1);
+}
+
+/* Something was picked: the rest steps back. */
+.task-graph.has-pick {
+  .figure:not(.near) {
+    opacity: 0.22;
+  }
+  .figure.near {
+    opacity: 1;
+  }
+  .wire:not(.near) {
+    opacity: 0.06;
+  }
+  .wire.near {
+    opacity: 0.85;
+  }
+}
+
+@keyframes task-graph-breathe {
+  50% {
+    opacity: 0.1;
+  }
+}
+@keyframes task-graph-run-around {
+  to {
+    stroke-dashoffset: -11;
+  }
+}
+@keyframes task-graph-join {
+  from {
+    opacity: 0;
+    transform: scale(0.3);
+  }
+}
+@keyframes task-graph-ping {
+  from {
+    opacity: 0.7;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.7);
+  }
+}
+@keyframes task-graph-arrive {
+  from {
+    opacity: 0.9;
+    transform: scale(1.5);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .task-graph,
+  .task-graph * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* The seek bar ------------------------------------------------------------ */
+
+.task-seek {
+  appearance: none;
+  background: none;
+  cursor: pointer;
+  height: 20px;
+  margin: 0;
+
+  &::-webkit-slider-runnable-track {
+    background: none;
+    height: 20px;
+  }
+  &::-moz-range-track {
+    background: none;
+    height: 20px;
+  }
+  &::-webkit-slider-thumb {
+    appearance: none;
+    background: var(--foreground);
+    border: 3px solid var(--background);
+    border-radius: 7px;
+    box-sizing: border-box;
+    height: 20px;
+    width: 14px;
+  }
+  &::-moz-range-thumb {
+    background: var(--foreground);
+    border: 3px solid var(--background);
+    border-radius: 7px;
+    box-sizing: border-box;
+    height: 20px;
+    width: 14px;
+  }
+  &:focus-visible {
+    outline: none;
+
+    &::-webkit-slider-thumb {
+      box-shadow: 0 0 0 2px var(--ring);
+    }
+    &::-moz-range-thumb {
+      box-shadow: 0 0 0 2px var(--ring);
+    }
+  }
+}

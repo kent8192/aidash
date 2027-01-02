@@ -6,6 +6,8 @@ status: accepted
 
 Decided on 2026-12-28. This replaces the single `build-rust-tests` job of ADR 0264 and ADR 0269. Their other rules stay in force.
 
+Amended on 2026-12-30: ADR 0283 retired the suites of `identity`, `persistence`, `collaboration`, `federation` and `knowledge-marketplace`. `integration` now holds only `execution`, and every partition runs in two shards. The counts below are those of the decision date.
+
 ## Context
 
 One job built all eight partition archives in sequence, and no test shard could start before the last archive was uploaded. The job took a median of 177 minutes over 13 successful runs from 2026-12-25 to 2026-12-26. `server-unit` accounted for 107 to 140 of those minutes. It compiles `aidash_server` twice, once as the library that `aidash-server-test-support` links and once as the test harness. The six integration partitions waited for the harness although they do not use it, and `foundation` waited for the server although it does not compile it.

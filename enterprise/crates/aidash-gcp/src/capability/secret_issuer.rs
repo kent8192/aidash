@@ -1,10 +1,9 @@
-//! The server's own Tenant Secret Capability Token minting (ADR 0095). It
-//! signs with a KMS key of its own, never the worker's, so the broker can tell
-//! the two issuers apart and stop either alone.
-use aidash_application::{Error, Result};
+//! Each role mints Tenant Secret capabilities with its own KMS key.
+//! The broker can revoke the server and worker independently (ADR 0095).
+use aidash_application::{Error, Result, workspace_secrets::SecretCallGrant};
 use aidash_capability::{
 	TOKEN_TTL_SECS, TokenSigner,
-	tenant_secret::{Attach, Destination, SecretClaims, SecretSubject},
+	workspace_secret::{SecretClaims, SecretSubject},
 };
 use secrecy::SecretString;
 use std::{
@@ -40,18 +39,14 @@ impl SecretIssuerConfiguration {
 	}
 }
 
-/// What a caller of a Tenant Secret supplies; the issuer stamps `iss`, `aud`,
-/// `iat`, `exp`, `jti` and `kid`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SecretRequest {
-	pub tenant: String,
-	pub secret: Uuid,
-	pub version: String,
-	pub destination: Destination,
-	pub methods: Vec<String>,
-	pub attach: Attach,
-	pub sub: SecretSubject,
-	pub max_response_bytes: Option<u64>,
+/// The Workspace that a call is for: that of its Run. Anything else acts for the Tenant.
+pub(super) fn calling_workspace(subject: &SecretSubject) -> Option<Uuid> {
+	match subject {
+		SecretSubject::Run(run) => Some(run.workspace_id),
+		SecretSubject::Configurator(_)
+		| SecretSubject::Operation { .. }
+		| SecretSubject::Workbench { .. } => None,
+	}
 }
 
 pub struct SecretTokenIssuer {
@@ -75,7 +70,7 @@ impl SecretTokenIssuer {
 		})
 	}
 
-	pub async fn mint(&self, request: &SecretRequest) -> Result<SecretString> {
+	pub async fn mint(&self, request: &SecretCallGrant) -> Result<SecretString> {
 		let now = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.map_err(|_| Error::Invalid("Tenant Secret Capability Token clock unavailable".into()))?
@@ -87,19 +82,20 @@ impl SecretTokenIssuer {
 			exp: now + TOKEN_TTL_SECS,
 			jti: Uuid::new_v4(),
 			kid: self.configuration.kid.clone(),
-			tenant: request.tenant.clone(),
-			secret: request.secret,
+			tenant_id: request.tenant_id,
+			workspace_id: calling_workspace(&request.subject),
+			secret_id: request.secret,
 			version: request.version.clone(),
 			destination: request.destination.clone(),
 			methods: request.methods.clone(),
 			attach: request.attach.clone(),
-			sub: request.sub.clone(),
+			sub: request.subject.clone(),
 			max_response_bytes: request.max_response_bytes,
 		};
 		claims
 			.validate()
 			.map_err(|_| Error::Invalid("invalid Tenant Secret Capability Token claims".into()))?;
-		let token = aidash_capability::tenant_secret::mint_secret(&claims, self.signer.as_ref())
+		let token = aidash_capability::workspace_secret::mint_secret(&claims, self.signer.as_ref())
 			.await
 			.map_err(|_| {
 				Error::upstream(
@@ -110,8 +106,8 @@ impl SecretTokenIssuer {
 			})?;
 		tracing::info!(
 			jti = %claims.jti,
-			tenant = %claims.tenant,
-			secret = %claims.secret,
+			tenant_id = %claims.tenant_id,
+			secret_id = %claims.secret_id,
 			"Tenant Secret Capability Token minted"
 		);
 		Ok(token)

@@ -60,27 +60,28 @@ pub fn digest(value: &Value) -> String {
 
 /// Syntax of a Registry digest. Content equality still requires checking the pin.
 pub fn valid_digest(digest: &str) -> bool {
-	digest.strip_prefix("sha256:").is_some_and(|hex| {
-		hex.len() == 64
-			&& hex
-				.bytes()
-				.all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-	})
+	digest.starts_with("sha256:") && super::valid_digest(digest)
+}
+
+/// Syntax shared by Registry entries and their pinned references.
+pub fn valid_identifier(id: &str) -> bool {
+	id.len() <= 100
+		&& id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+		&& id
+			.bytes()
+			.all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
 pub fn overlay_config(target: &mut Value, overrides: &Value) -> Result<()> {
 	let object = overrides
 		.as_object()
 		.ok_or_else(|| Error::Invalid("installation config must be an object".into()))?;
-	if object.contains_key("knowledge_digest")
-		|| object.contains_key("reference_embedding")
-		|| object.contains_key("core_capabilities")
+	if object.contains_key("core_capabilities")
 		|| object.contains_key("skill_attachments")
 		|| object.contains_key("skill_roots")
-		|| object.contains_key("reference_attachments")
 	{
 		return Err(Error::Invalid(
-			"installation config cannot override immutable knowledge or capability settings".into(),
+			"installation config cannot override immutable capability settings".into(),
 		));
 	}
 	let target = target
@@ -92,28 +93,12 @@ pub fn overlay_config(target: &mut Value, overrides: &Value) -> Result<()> {
 	Ok(())
 }
 
-/// Public Registry kinds that may be registered and listed.
-pub const REGISTRY_KINDS: &[&str] = &[
-	"agent",
-	"external_agent",
-	"model",
-	"tool",
-	"skill",
-	"embedding",
-	"bundle",
-	"source",
-	"external_service",
-	"playbook",
-];
+/// Public Registry kinds that may be registered and listed. An Agent is one kind, whatever
+/// [engine](crate::agent_engine::AgentEngine) it runs on (ADR 0291).
+pub const REGISTRY_KINDS: &[&str] = &["agent", "model", "tool", "skill", "bundle"];
 
 pub fn registry_kind(kind: &str) -> bool {
 	REGISTRY_KINDS.contains(&kind)
-}
-
-/// Every kind the Registry stores and a Node approves. An app version is stored
-/// by importing its checked package, so `REGISTRY_KINDS` leaves it out.
-pub fn stored_kinds() -> impl Iterator<Item = &'static str> {
-	REGISTRY_KINDS.iter().copied().chain(["app"])
 }
 
 pub fn validate_metadata(e: &Entry, local: bool) -> Result<()> {
@@ -122,7 +107,7 @@ pub fn validate_metadata(e: &Entry, local: bool) -> Result<()> {
 			"installed definitions require the Marketplace revision API".into(),
 		));
 	}
-	if !registry_kind(&e.kind) && !super::bindings::memory_defaults::definitions()?.contains(e) {
+	if !registry_kind(&e.kind) {
 		return Err(Error::Invalid(format!(
 			"unsupported Registry kind {}",
 			e.kind
@@ -145,16 +130,6 @@ pub fn validate_metadata(e: &Entry, local: bool) -> Result<()> {
 		.map_err(|e| Error::Invalid(e.to_string()))?;
 	semver::Version::parse(&e.version)
 		.map_err(|_| Error::Invalid("version must be semantic versioning".into()))?;
-	// Reserve the largest valid Node address, `/agents/`, and `@`. Every accepted
-	// agent must fit the 256-byte authorization subject limit.
-	if matches!(e.kind.as_str(), "agent" | "external_agent")
-		&& e.id.len() + e.version.len()
-			> 256 - crate::nodes::NodeAddress::MAX_LEN - "/agents/@".len()
-	{
-		return Err(Error::Invalid(
-			"qualified agent identity exceeds 256 bytes".into(),
-		));
-	}
 	for locale in e.name.keys().chain(e.description.keys()) {
 		if locale.is_empty()
 			|| !locale.split('-').all(|p| {
@@ -184,6 +159,9 @@ pub fn validate_skill(e: &Entry) -> Result<()> {
 		return Err(Error::Invalid(
 			"skill instructions exceed 64 KiB or contain NUL".into(),
 		));
+	}
+	if instructions.starts_with("---\n") || instructions.starts_with("---\r\n") {
+		crate::agent_plugin::skills::standalone(instructions)?;
 	}
 	let files = skill_files(e)?;
 	if files.len() > 64 {

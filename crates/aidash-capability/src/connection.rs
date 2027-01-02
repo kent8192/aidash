@@ -1,7 +1,8 @@
 //! Broker-owned OAuth grants. This token kind cannot authorize provider or
 //! pasted-secret calls; all payloads bind credentials to their issuer/resource.
-use crate::tenant_secret::{Attach, Destination, SecretClaims, SecretSubject};
+use crate::workspace_secret::{Attach, Destination, SecretClaims, SecretSubject};
 use crate::{Failure, PublicKeys, SignError, TOKEN_TTL_SECS, TokenSigner, jws};
+use aidash_domain::ids::TenantId;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -62,16 +63,23 @@ pub struct ConnectionClaims {
 	pub exp: u64,
 	pub jti: Uuid,
 	pub kid: String,
-	pub tenant: String,
-	pub connection: Uuid,
+	/// The Tenant whose Registry holds the Connection.
+	pub tenant_id: TenantId,
+	/// The Workspace that the call is for. An operation on the Connection itself has none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub workspace_id: Option<Uuid>,
+	pub connection_id: Uuid,
 	pub operation: ConnectionOperation,
 }
 impl ConnectionClaims {
 	pub fn validate(&self) -> Result<(), Failure> {
-		if self.tenant.is_empty() || self.tenant.len() > 256 {
+		if self.tenant_id.get().is_nil() {
 			return Err(Failure::Tenant);
 		}
-		if self.connection.is_nil() {
+		if self.workspace_id.is_some_and(|id| id.is_nil()) {
+			return Err(Failure::Workspace);
+		}
+		if self.connection_id.is_nil() {
 			return Err(Failure::ClaimViolation);
 		}
 		let subject = match &self.operation {
@@ -94,13 +102,10 @@ impl ConnectionClaims {
 				{
 					return Err(Failure::ClaimViolation);
 				}
-				if !matches!(sub, SecretSubject::Operation { .. }) {
-					return Err(Failure::ClaimViolation);
-				}
 				sub
 			}
 			ConnectionOperation::Refresh { version, sub } => {
-				if !version_valid(version) || !matches!(sub, SecretSubject::Operation { .. }) {
+				if !version_valid(version) {
 					return Err(Failure::ClaimViolation);
 				}
 				sub
@@ -119,12 +124,7 @@ impl ConnectionClaims {
 				sub,
 				max_response_bytes,
 			} => {
-				if !matches!(
-					sub,
-					SecretSubject::Run { .. }
-						| SecretSubject::Workbench { .. }
-						| SecretSubject::ScratchSpace { .. }
-				) {
+				if !matches!(sub, SecretSubject::Run(_) | SecretSubject::Workbench { .. }) {
 					return Err(Failure::ClaimViolation);
 				}
 				return SecretClaims {
@@ -134,8 +134,9 @@ impl ConnectionClaims {
 					exp: self.exp,
 					jti: self.jti,
 					kid: self.kid.clone(),
-					tenant: self.tenant.clone(),
-					secret: self.connection,
+					tenant_id: self.tenant_id,
+					workspace_id: self.workspace_id,
+					secret_id: self.connection_id,
 					version: version.clone(),
 					destination: destination.clone(),
 					methods: methods.clone(),
@@ -147,17 +148,18 @@ impl ConnectionClaims {
 			}
 		};
 		match subject {
-			SecretSubject::Operation { tenant, operation }
-				if tenant == &self.tenant && !operation.is_nil() =>
-			{
-				Ok(())
+			SecretSubject::Operation { tenant_id, .. } if *tenant_id != self.tenant_id => {
+				Err(Failure::Tenant)
 			}
-			_ => Err(Failure::Tenant),
+			SecretSubject::Operation { operation, .. } if !operation.is_nil() => Ok(()),
+			_ => Err(Failure::ClaimViolation),
 		}
 	}
 }
 pub fn version_valid(v: &str) -> bool {
-	!v.is_empty() && !v.starts_with('0') && v.bytes().all(|c| c.is_ascii_digit())
+	!v.starts_with('0')
+		&& v.bytes().all(|c| c.is_ascii_digit())
+		&& v.parse::<i64>().is_ok_and(|version| version > 0)
 }
 fn secure_uri(s: &str) -> bool {
 	let Ok(u) = url::Url::parse(s) else {
@@ -217,15 +219,18 @@ impl PublicKeys {
 pub trait ConnectionStore: Send + Sync {
 	async fn access(
 		&self,
+		tenant_id: TenantId,
 		resource: &str,
 		version: &str,
 	) -> Result<Zeroizing<Vec<u8>>, crate::KeyMaterialError>;
 	async fn latest(
 		&self,
+		tenant_id: TenantId,
 		resource: &str,
 	) -> Result<(String, Zeroizing<Vec<u8>>), crate::KeyMaterialError>;
 	async fn add_version(
 		&self,
+		tenant_id: TenantId,
 		resource: &str,
 		payload: &[u8],
 	) -> Result<String, crate::KeyMaterialError>;

@@ -185,6 +185,15 @@ class CredentialBrokerTerraformTests(unittest.TestCase):
             keys = json.loads(env["AIDASH_CAPABILITY_PUBLIC_KEYS"])
             self.assertEqual(list(keys.values()), ["PUBLIC-KEY-FIXTURE"])
             self.assertTrue(next(iter(keys)).endswith("/cryptoKeyVersions/1"))
+            self.assertFalse([name for name in env if name.startswith("AIDASH_CONFIGURATOR_")])
+
+    def test_both_brokers_ask_the_server_of_their_own_environment_without_a_secret(self):
+        services = [r["values"] for r in self.environment_states["identities_are_separated"] if r["type"] == "google_cloud_run_v2_service"]
+        self.assertEqual(len(services), 2)
+        for service in services:
+            env = {v["name"]: v["value"] for v in service["template"][0]["containers"][0]["env"]}
+            self.assertEqual(env["AIDASH_BROKER_AUTHORITY_URL"], "https://test.aidash.run/internal/broker/run-active")
+            self.assertFalse([name for name in env if "TOKEN" in name])
 
     def test_managed_rotation_updates_service_without_replacing_key_material(self):
         changes = self.lifecycle_plans["broker_rotation_plan"]
@@ -198,10 +207,12 @@ class CredentialBrokerTerraformTests(unittest.TestCase):
         self.assertEqual({tuple(r["change"]["actions"]) for r in signers}, {("no-op",)})
         worker_key = "projects/aidash-fixture/locations/us-central1/keyRings/aidash-test-capability/cryptoKeys/capability"
         server_key = "projects/aidash-fixture/locations/us-central1/keyRings/aidash-test-capability/cryptoKeys/tenant-secret"
-        by_name = {}
+        by_name, for_the_configurator = {}, {}
         for service in services:
             env = {item["name"]: item["value"] for item in service["change"]["after"]["template"][0]["containers"][0]["env"]}
             by_name[service["address"]] = json.loads(env["AIDASH_CAPABILITY_PUBLIC_KEYS"])
+            if "AIDASH_CONFIGURATOR_PUBLIC_KEYS" in env:
+                for_the_configurator[service["address"]] = (env["AIDASH_CONFIGURATOR_ISSUER"], json.loads(env["AIDASH_CONFIGURATOR_PUBLIC_KEYS"]))
         self.assertEqual(by_name['module.credential_broker["test"].google_cloud_run_v2_service.broker[0]'], {
             f"{worker_key}/cryptoKeyVersions/1": "fixture-public-key",
             f"{worker_key}/cryptoKeyVersions/2": "fixture-public-key-2",
@@ -210,6 +221,10 @@ class CredentialBrokerTerraformTests(unittest.TestCase):
             f"{server_key}/cryptoKeyVersions/1": "fixture-public-key",
             f"{worker_key}/cryptoKeyVersions/1": "fixture-public-key",
             f"{worker_key}/cryptoKeyVersions/2": "fixture-public-key-2",
+        })
+        # The Key Material broker keeps the server's key apart from the Worker's (ADR 0292).
+        self.assertEqual(for_the_configurator, {
+            'module.credential_broker["test"].google_cloud_run_v2_service.broker[0]': ("aidash-server", {f"{server_key}/cryptoKeyVersions/1": "fixture-public-key"}),
         })
 
     def test_pr_and_disabled_environments_have_no_broker_or_accessor(self):

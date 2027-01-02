@@ -1,253 +1,339 @@
 use super::*;
-use aidash_domain::registry::bindings::memory_defaults;
-use async_trait::async_trait;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use uuid::Uuid;
+use crate::{coordination::WorkspaceState, test_support::participants, workspaces::Settings};
+use aidash_domain::{
+	budgets::{Charge, NewReservation, Payment, Purpose, Reserved},
+	memory::dreaming::ReadNote,
+	task::Leave,
+};
+use chrono::Duration;
+use serde_json::json;
+use std::sync::Arc;
 
-fn policy() -> Policy {
-	let model = EntityRef {
-		id: "fixture".into(),
-		version: "1.0.0".into(),
-	};
-	Policy {
-		extraction: RoleModel::Entry(model.clone()),
-		derivation: RoleModel::Entry(model.clone()),
-		reflection: RoleModel::Entry(model.clone()),
-		embedding: Some(model.clone()),
-		reranker: model.clone(),
-		tokenizer: model,
-		semantic_link_min_similarity_millionths: 700_000,
-		decay: None,
-		diversity_lambda_millionths: None,
-		retention: Retention {
-			unit_max_age_days: None,
-			candidate_days: 7,
-			history_days: 30,
-			history_versions: 16,
-			model_result_days: 7,
-			backup_days: 7,
-			purge_after_seconds: 60,
-			purge_batch: 32,
-			max_unit_records: 128,
-			max_model_operations: 1024,
-		},
-		prices: Prices {
-			extraction: Rate {
-				input_per_million: 0,
-				output_per_million: 0,
-			},
-			derivation: Rate {
-				input_per_million: 0,
-				output_per_million: 0,
-			},
-			reflection: Rate {
-				input_per_million: 0,
-				output_per_million: 0,
-			},
-			embedding: Rate {
-				input_per_million: 0,
-				output_per_million: 0,
-			},
-			reranker: Rate {
-				input_per_million: 0,
-				output_per_million: 0,
-			},
-		},
-		bounds: Bounds {
-			max_unit_bytes: 1024,
-			max_input_bytes: 4096,
-			max_units: 32,
-			max_candidates: 8,
-			max_entities: 4,
-			max_evidence: 8,
-			max_links: 4,
-			max_graph_hops: 2,
-			max_graph_visits: 8,
-			max_results: 4,
-			max_context_tokens: 4096,
-			max_model_calls: 4,
-			max_retries: 2,
-			max_call_seconds: 30,
-		},
-		learn_from_runs: true,
-		maintain_observations: false,
-		refresh_mental_models: false,
-		thread_index_embedding: false,
+/// The one Model of the Tenant.
+fn set_model(state: &mut WorkspaceState, enabled: bool) {
+	let registry = Arc::make_mut(&mut state.registry);
+	let model = registry.models.values_mut().next().expect("a Model");
+	model.enabled = enabled;
+}
+
+fn content(text: &str) -> NoteContent {
+	NoteContent {
+		title: "Suggestion".into(),
+		body: text.into(),
+		tags: Default::default(),
 	}
 }
 
-/// Runs one learning call. `authorized` and `causal` select the case; the
-/// second value counts the model calls.
-async fn learn(
-	provider: &str,
-	source: Evidence,
-	authorized: bool,
-	causal: bool,
-) -> (Result<Learned>, usize) {
-	struct Sources(bool);
-	#[async_trait]
-	impl LearningSources for Sources {
-		async fn authorize(
-			&mut self,
-			_: &mut crate::OutsideTx,
-			_: &Bank,
-			_: &EntityRef,
-			_: &Evidence,
-		) -> Result<()> {
-			if self.0 {
-				Ok(())
-			} else {
-				Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::PolicyDenied,
-				))
-			}
-		}
-	}
-	struct Models {
-		causal: bool,
-		calls: AtomicUsize,
-	}
-	#[async_trait]
-	impl MemoryModels for Models {
-		async fn extract(
-			&self,
-			_: &mut crate::OutsideTx,
-			_: &EntityRef,
-			_: &str,
-			_: &[Evidence],
-			mode: extraction::Mode,
-			_: &Bounds,
-			hints: &[aidash_domain::memory::dreaming::TopicHint],
-			_: Allowance,
-		) -> Result<Produced<extraction::Extraction>> {
-			assert!(matches!(mode, extraction::Mode::VersionedSource));
-			assert!(hints.is_empty());
-			self.calls.fetch_add(1, Ordering::SeqCst);
-			let fact = |text: &str, evidence| extraction::ExtractedFact {
-				text: text.into(),
-				kind: extraction::ExtractedKind::World,
-				learning: Learning::Fact,
-				occurred: None,
-				entities: vec![],
-				evidence,
-			};
-			Ok(Produced {
-				output: extraction::Extraction {
-					facts: vec![
-						fact("Alice works in Tokyo / 東京", vec![0]),
-						fact("Bob works in Osaka / 大阪", vec![0]),
-						fact("cites evidence that was not supplied", vec![9]),
-					],
-					causal: if self.causal {
-						vec![extraction::CausalRelation {
-							cause: 0,
-							effect: 1,
-							weight: 0.5,
-						}]
-					} else {
-						vec![]
-					},
-					topic_slug: Some("people".into()),
-					title: Some("People".into()),
-					summary: None,
-				},
-				usage: Usage {
-					tokens: 1,
-					cost_micros: 0,
-				},
-			})
-		}
-	}
-	let provider = EntityRef {
-		id: provider.into(),
-		version: memory_defaults::VERSION.into(),
-	};
-	let bank = Bank {
-		home: "home".into(),
-		tenant: "tenant".into(),
-		thread: Uuid::from_u128(100),
-		participant: Some(Uuid::from_u128(101)),
-	};
-	let policy = policy();
-	let models = Models {
-		causal,
-		calls: AtomicUsize::new(0),
-	};
-	let learned = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Engine {
-				provider: &provider,
-				policy: &policy,
-				models: &models,
-			}
-			.learn(
-				outside,
-				&mut Sources(authorized),
-				&bank,
-				&source,
-				"Alice and Bob",
-				&[],
-			)
-			.await
-		},
-	))
-	.await;
-	(learned, models.calls.into_inner())
-}
-
-fn versioned() -> Evidence {
-	Evidence::Message {
-		id: Uuid::from_u128(1),
-		revision: 1,
-		digest: "digest".into(),
-	}
-}
-
-#[tokio::test]
-async fn learning_keeps_admissible_facts_and_counts_the_dropped_ones() {
-	let (learned, calls) = learn(memory_defaults::MEMORY_ID, versioned(), true, false).await;
-	let learned = learned.unwrap();
-	assert_eq!(calls, 1);
-	assert_eq!(learned.dropped, 1);
+#[test]
+fn dreaming_defers_then_bills_only_the_workspace_and_saves_only_supplied_facts() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, runs) = participants(1, now);
+	let owner = state.tenant.owner_identity_id;
+	let task = runs[0].task_id;
+	state.stop_task(task, owner, now).unwrap();
+	let outcome = state.tasks[&task].outcome().unwrap();
 	assert_eq!(
-		learned
-			.facts
-			.iter()
-			.map(|fact| fact.text.as_str())
-			.collect::<Vec<_>>(),
-		["Alice works in Tokyo / 東京", "Bob works in Osaka / 大阪"]
+		state.start_dreaming(task, now).unwrap(),
+		Dreaming::DisabledOrOpen
+	);
+	set_model(&mut state, false);
+	state
+		.change_settings(
+			owner,
+			Settings {
+				dreaming_enabled: Some(true),
+				..Default::default()
+			},
+			now,
+		)
+		.unwrap();
+	assert_eq!(
+		state.start_dreaming(task, now).unwrap(),
+		Dreaming::WaitsForModel
+	);
+	assert!(state.reservations.is_empty() && state.tasks[&task].dreaming_pending);
+	set_model(&mut state, true);
+	let Dreaming::Started(run) = state.start_dreaming(task, now).unwrap() else {
+		panic!("Dreaming expected")
+	};
+	assert!(!state.tasks[&task].dreaming_pending);
+	assert_eq!(
+		state.start_dreaming(task, now).unwrap(),
+		Dreaming::AlreadyScheduled(run)
+	);
+	let auth = state
+		.acquire(task, run, "learner", Duration::minutes(1), now)
+		.unwrap();
+	let (sources, _): (Vec<_>, Vec<_>) = state
+		.dreaming_inputs(auth, now)
+		.unwrap()
+		.into_iter()
+		.unzip();
+	let attempt_id = Uuid::new_v4().into();
+	let new = NewReservation {
+		attempt_id,
+		tenant_id: state.tenant.id,
+		authority: auth,
+		purpose: Purpose::Dreaming,
+		request_digest: "0".repeat(64),
+		payment: Payment::Metered,
+	};
+	assert!(matches!(
+		state.reserve(new, now).unwrap(),
+		Reserved::Fresh(_)
+	));
+	assert_eq!(state.reservations[&attempt_id].charge(), Charge::Pending);
+	assert!(state.settle(attempt_id, Some(4), now).unwrap());
+	assert_eq!(state.task_spending(task).spent_nanocredits, 0);
+	assert_eq!(state.spending(now).spent_nanocredits, 4);
+	let extracted: Extraction = serde_json::from_value(json!({"facts":[
+		{"title":"Tools","text":"Compare pages","kind":"experience","learning":"procedure","source":0},
+		{"title":"Unbound","text":"Skip","kind":"world","learning":"fact","source":99}
+	]}))
+	.unwrap();
+	let ids = state
+		.save_extraction(auth, &sources, extracted.clone(), now)
+		.unwrap();
+	assert_eq!(ids.len(), 1);
+	assert_eq!(
+		state.memory[&ids[0]].source,
+		Some(SourceItem::of_task(task))
+	);
+	let second = state
+		.create_note(
+			Principal::Person(owner),
+			content("An independent observation"),
+			None,
+			now,
+		)
+		.unwrap();
+	let conclusions=serde_json::from_value(json!([{"title":"Double check","text":"Check both observations","support":[0,1],"proposed_goal":"Check both invoices"}])).unwrap();
+	state
+		.synthesize(auth, &[(ids[0], 1), (second, 1)], conclusions, now)
+		.unwrap();
+	let proposal = *state
+		.task(task)
+		.unwrap()
+		.discovery
+		.proposals
+		.keys()
+		.next()
+		.unwrap();
+	assert!(state.pending_task(owner, task, proposal).is_ok());
+	let cached = state
+		.memory_lookup(Principal::Person(owner), &Lookup::default(), now)
+		.unwrap();
+	assert_eq!(cached.notes.len(), 3);
+	state.delete_note(owner, ids[0], 1, now).unwrap();
+	assert!(state.pending_task(owner, task, proposal).is_err());
+	let remaining = state
+		.recheck_lookup(Principal::Person(owner), cached, now)
+		.unwrap();
+	assert_eq!(remaining.notes.len(), 1);
+	assert_eq!(remaining.notes[0].id, second);
+	state.delete_note(owner, second, 1, now).unwrap();
+	assert!(
+		state
+			.save_extraction(auth, &sources, extracted, now)
+			.unwrap()
+			.is_empty()
 	);
 	assert!(
-		learned
-			.facts
-			.iter()
-			.all(|fact| fact.evidence == [versioned()])
+		state
+			.memory_lookup(Principal::Person(owner), &Lookup::default(), now)
+			.unwrap()
+			.notes
+			.is_empty()
 	);
-	assert_eq!(learned.topic_slug.as_deref(), Some("people"));
+	state.leave(auth, Leave::Done, now).unwrap();
+	assert_eq!(state.tasks[&task].outcome(), Some(outcome));
+	assert!(
+		state
+			.memory_lookup(Principal::Run(auth), &Lookup::default(), now)
+			.is_err()
+	);
 }
 
-#[tokio::test]
-async fn learning_refuses_unauthorized_input_before_the_model_call() {
-	let run = Evidence::Run {
-		id: Uuid::from_u128(1),
-		revision: 1,
-		digest: "digest".into(),
+#[test]
+fn concurrent_edits_and_distinct_sources_are_fenced_at_synthesis() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, runs) = participants(1, now);
+	let owner = state.tenant.owner_identity_id;
+	let source = runs[0].task_id;
+	let one = state
+		.create_note(Principal::Run(runs[0]), content("first"), None, now)
+		.unwrap();
+	let two = state
+		.create_note(Principal::Run(runs[0]), content("second"), None, now)
+		.unwrap();
+	let manual = state
+		.create_note(Principal::Person(owner), content("independent"), None, now)
+		.unwrap();
+	state.stop_task(source, owner, now).unwrap();
+	state
+		.change_settings(
+			owner,
+			Settings {
+				dreaming_enabled: Some(true),
+				..Default::default()
+			},
+			now,
+		)
+		.unwrap();
+	let Dreaming::Started(run) = state.start_dreaming(source, now).unwrap() else {
+		panic!("Dreaming expected")
 	};
-	for (provider, source, authorized) in [
-		(memory_defaults::MEMORY_ID, versioned(), false),
-		("another/provider", versioned(), true),
-		(memory_defaults::MEMORY_ID, run, true),
-	] {
-		let (learned, calls) = learn(provider, source, authorized, false).await;
-		assert!(matches!(learned, Err(Error::ForbiddenBecause(_))));
-		assert_eq!(calls, 0);
+	let auth = state
+		.acquire(source, run, "worker", Duration::minutes(1), now)
+		.unwrap();
+	let combine = |other, revision| Combination {
+		read: vec![
+			ReadNote { id: one, revision },
+			ReadNote {
+				id: other,
+				revision: 1,
+			},
+		],
+		content: content("merged"),
+	};
+	assert!(state.combine_notes(auth, combine(manual, 1), now).is_err());
+	let cached = state
+		.memory_lookup(Principal::Run(auth), &Lookup::default(), now)
+		.unwrap();
+	state
+		.edit_note(owner, one, 1, content("corrected"), now)
+		.unwrap();
+	assert!(state.combine_notes(auth, combine(two, 1), now).is_err());
+	state.delete_note(owner, two, 1, now).unwrap();
+	assert!(state.combine_notes(auth, combine(two, 2), now).is_err());
+	let current = state
+		.recheck_lookup(Principal::Run(auth), cached, now)
+		.unwrap();
+	assert_eq!(current.notes.len(), 1);
+	assert_eq!(current.notes[0].id, manual);
+	assert_eq!(state.memory[&one].content.body, "corrected");
+	assert!(state.memory[&two].deleted_at.is_some());
+}
+
+#[test]
+fn mixed_queries_rank_a_tagged_customer_above_a_generic_match() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, runs) = participants(1, now);
+	let owner = Principal::Person(state.tenant.owner_identity_id);
+	let mut customer = content("山田商事（A社）への請求書には発注番号が必要");
+	customer.tags.insert("invoice".into());
+	let expected = state.create_note(owner, customer, None, now).unwrap();
+	state
+		.create_note(owner, content("B社への請求書 generic invoice"), None, now)
+		.unwrap();
+	for query in ["山田商事 INVOICE", "A社 invoice", "A社への請求書"] {
+		let result = state
+			.memory_lookup(
+				Principal::Run(runs[0]),
+				&Lookup {
+					query: Some(query.into()),
+					limit: Some(1),
+					..Default::default()
+				},
+				now,
+			)
+			.unwrap();
+		assert_eq!(result.notes[0].id, expected);
+		assert!(result.has_more);
 	}
 }
 
-#[tokio::test]
-async fn learning_refuses_causal_links_between_unadmitted_facts() {
-	let (learned, calls) = learn(memory_defaults::MEMORY_ID, versioned(), true, true).await;
-	assert!(matches!(learned, Err(Error::Invalid(_))));
-	assert_eq!(calls, 1);
+#[test]
+fn manual_terms_match_without_dreaming_and_recall_respects_withdrawal_and_room() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, runs) = participants(1, now);
+	let owner = state.tenant.owner_identity_id;
+	let key = state
+		.create_note(
+			Principal::Person(owner),
+			content("山田商事への請求書"),
+			None,
+			now,
+		)
+		.unwrap();
+	let query = Lookup {
+		query: Some("invoice".into()),
+		..Default::default()
+	};
+	assert!(
+		state
+			.memory_lookup(Principal::Run(runs[0]), &query, now)
+			.unwrap()
+			.notes
+			.is_empty()
+	);
+	state
+		.discovery_policy
+		.equivalents
+		.insert(("請求書".into(), "invoice".into()));
+	let found = state
+		.memory_lookup(Principal::Run(runs[0]), &query, now)
+		.unwrap();
+	assert_eq!(found.notes[0].id, key);
+	state.task_mut(runs[0].task_id).unwrap().duty_input = Some(json!("山田商事 invoice"));
+	assert!(state.recall(runs[0], 32, now).unwrap().is_none());
+	let summary = state.recall(runs[0], 2500, now).unwrap().unwrap();
+	assert!(summary.to_string().len() <= 2500);
+	state.delete_note(owner, key, 1, now).unwrap();
+	assert!(state.recall(runs[0], 2500, now).unwrap().is_none());
+}
+
+#[test]
+fn independent_review_coalesces_manual_edits_without_selecting_a_requester() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, runs) = participants(1, now);
+	let owner = state.tenant.owner_identity_id;
+	let task = runs[0].task_id;
+	state.stop_task(task, owner, now).unwrap();
+	state.workspace.dreaming_enabled = true;
+	let first = state
+		.create_note(
+			Principal::Person(owner),
+			content("First invoice"),
+			None,
+			now,
+		)
+		.unwrap();
+	state
+		.create_note(
+			Principal::Person(owner),
+			content("Second invoice"),
+			None,
+			now,
+		)
+		.unwrap();
+	state
+		.edit_note(owner, first, 1, content("Updated invoice"), now)
+		.unwrap();
+	assert_eq!(state.tasks[&task].discovery.maintenance.len(), 1);
+	assert!(
+		state
+			.acquire_next("worker", Duration::minutes(1), now)
+			.unwrap()
+			.is_none()
+	);
+	let later = now + Duration::seconds(11);
+	let auth = state
+		.acquire_next("worker", Duration::minutes(1), later)
+		.unwrap()
+		.unwrap();
+	assert!(state.dreaming_inputs(auth, later).unwrap().is_empty());
+	let sample: Vec<_> = state
+		.learning_sample(auth, later)
+		.unwrap()
+		.iter()
+		.map(|n| (n.id, n.revision))
+		.collect();
+	assert!(sample.contains(&(first, 2)));
+	let conclusions=serde_json::from_value(json!([{"title":"Double check","text":"Check both observations","support":[0,1],"proposed_goal":"Check both invoices"}])).unwrap();
+	state.synthesize(auth, &sample, conclusions, later).unwrap();
+	assert_eq!(state.memory.len(), 3);
+	assert!(state.tasks[&task].discovery.proposals.is_empty());
+	state.stop_dreaming(later);
+	assert!(state.admit(auth, later).is_err());
 }

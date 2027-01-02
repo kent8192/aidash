@@ -1,7 +1,7 @@
 use super::*;
 use aidash_capability::{
 	InMemorySigner, PublicKeys,
-	tenant_secret::{Attach, Destination},
+	workspace_secret::{Attach, Destination},
 };
 use axum::{
 	Json, Router,
@@ -9,6 +9,9 @@ use axum::{
 	http::{HeaderMap, StatusCode, Uri},
 };
 use std::{collections::BTreeMap, sync::Mutex};
+
+const TENANT: TenantId = TenantId::new(Uuid::from_u128(123));
+
 #[tokio::test]
 async fn application_adapter_sends_connection_tokens_and_returns_only_receipts() {
 	let signer = Arc::new(InMemorySigner::new("key".into(), [3; 32]));
@@ -17,6 +20,7 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 	let keys = Arc::new(keys);
 	let paths = Arc::new(Mutex::new(Vec::new()));
 	let seen = paths.clone();
+	let verifier = keys.clone();
 	let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
 		let keys = keys.clone();
 		let seen = seen.clone();
@@ -30,7 +34,7 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 			let c = keys
 				.verify_connection(token, &issuers, "dev-tsec", now)
 				.unwrap();
-			assert_eq!(c.tenant, "tenant");
+			assert_eq!(c.tenant_id, TENANT);
 			assert!(
 				keys.verify_secret(token, &issuers, "dev-tsec", now)
 					.is_err()
@@ -69,10 +73,10 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 		signer,
 	)
 	.unwrap();
-	let id = Uuid::now_v7();
+	let id = ConnectionId::new(Uuid::now_v7());
 	let receipt = adapter
 		.exchange(
-			"tenant",
+			TENANT,
 			id,
 			ExchangeGrant {
 				configured: false,
@@ -88,14 +92,11 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 		.await
 		.unwrap();
 	assert_eq!(receipt.version, "5");
-	assert_eq!(
-		adapter.refresh("tenant", id, "5").await.unwrap().version,
-		"5"
-	);
-	adapter.revoke("tenant", id, "5").await.unwrap();
+	assert_eq!(adapter.refresh(TENANT, id, "5").await.unwrap().version, "5");
+	adapter.revoke(TENANT, id, "5").await.unwrap();
 	let route = adapter
 		.route(
-			"tenant",
+			TENANT,
 			id,
 			"5",
 			SecretCall {
@@ -105,15 +106,33 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 				},
 				methods: vec!["POST".into()],
 				attach: Attach::Bearer,
-				subject: SecretSubject::Run {
-					run: "run".into(),
+				subject: SecretSubject::Run(aidash_capability::RunSubject {
+					tenant_id: TENANT,
+					workspace_id: Uuid::new_v4(),
+					task_id: Uuid::new_v4(),
+					run_id: Uuid::new_v4(),
+					execution_generation: 3,
 					call: Uuid::new_v4(),
-				},
+				}),
 				max_response_bytes: None,
 			},
 		)
 		.await
 		.unwrap();
+	let claims = verifier
+		.verify_connection(
+			route.token.expose_secret(),
+			&BTreeMap::from([("key".into(), "server".into())]),
+			"dev-tsec",
+			chrono::Utc::now().timestamp() as u64,
+		)
+		.unwrap();
+	assert_eq!(claims.tenant_id, TENANT);
+	assert_eq!(claims.connection_id, id.get());
+	assert!(
+		matches!(claims.operation, ConnectionOperation::Forward { sub: SecretSubject::Run(subject), .. } if subject.execution_generation == 3)
+	);
+	assert_eq!(route.tenant_id, TENANT);
 	assert_eq!(route.base.as_str(), format!("{url}/v1/forward"));
 	assert_eq!(paths.lock().unwrap().len(), 3);
 	server.abort();
@@ -144,7 +163,7 @@ async fn broker_store_resolves_latest_with_checksum_and_writes_only_oauth_connec
 		previous: Some("1".into()),
 	})
 	.unwrap();
-	let remote = resource.clone();
+	let remote = format!("{resource}-{TENANT}");
 	let data = payload.to_vec();
 	let calls = Arc::new(Mutex::new(Vec::new()));
 	let seen = calls.clone();
@@ -183,14 +202,20 @@ async fn broker_store_resolves_latest_with_checksum_and_writes_only_oauth_connec
 	let mut store =
 		SecretManagerConnectionStore::new("123", "aidash-dev-tsec-", Arc::new(Tokens)).unwrap();
 	store.source.base = url;
-	let (version, bytes) = store.latest(&resource).await.unwrap();
+	let (version, bytes) = store.latest(TENANT, &resource).await.unwrap();
 	assert_eq!(version, "2");
 	assert_eq!(&*bytes, &*payload);
-	assert_eq!(store.add_version(&resource, &payload).await.unwrap(), "3");
-	assert!(store.access(&resource, "latest").await.is_err());
+	assert_eq!(
+		store
+			.add_version(TENANT, &resource, &payload)
+			.await
+			.unwrap(),
+		"3"
+	);
+	assert!(store.access(TENANT, &resource, "latest").await.is_err());
 	assert!(
 		store
-			.latest(&resource.replace("-oauth-", "-cred-"))
+			.latest(TENANT, &resource.replace("-oauth-", "-cred-"))
 			.await
 			.is_err()
 	);
@@ -201,8 +226,14 @@ async fn broker_store_resolves_latest_with_checksum_and_writes_only_oauth_connec
 		client_secret: "canary".into(),
 	})
 	.unwrap();
-	assert!(store.add_version(&resource, &client).await.is_err());
-	assert_eq!(calls.lock().unwrap().len(), 2);
+	assert!(store.add_version(TENANT, &resource, &client).await.is_err());
+	assert_eq!(
+		*calls.lock().unwrap(),
+		[
+			format!("/{resource}-{TENANT}/versions/latest:access"),
+			format!("/{resource}-{TENANT}:addVersion")
+		]
+	);
 	server.abort();
 }
 
@@ -213,6 +244,7 @@ async fn broker_faults_keep_deployment_administrator_correlation_while_invalid_g
 		("broker_unavailable", 503),
 		("connection_required", 401),
 		("upstream_unreachable", 502),
+		("refresh_uncertain", 502),
 	] {
 		let app = Router::new().fallback(move || async move {
 			(
@@ -238,7 +270,7 @@ async fn broker_faults_keep_deployment_administrator_correlation_while_invalid_g
 		)
 		.unwrap();
 		let failure = adapter
-			.refresh("tenant", Uuid::now_v7(), "1")
+			.refresh(TENANT, Uuid::now_v7().into(), "1")
 			.await
 			.err()
 			.unwrap();
@@ -252,6 +284,10 @@ async fn broker_faults_keep_deployment_administrator_correlation_while_invalid_g
 				RefreshFailure::Unavailable(Error::BrokerUnavailable { correlation }),
 			) => assert_eq!(correlation.as_deref(), Some("correlation-canary")),
 			("connection_required", RefreshFailure::Terminal) => {}
+			(
+				"refresh_uncertain",
+				RefreshFailure::Ambiguous(Error::BrokerUnavailable { correlation }),
+			) => assert_eq!(correlation.as_deref(), Some("correlation-canary")),
 			("upstream_unreachable", RefreshFailure::Unavailable(Error::Upstream(c))) => {
 				assert_eq!(c.to_string(), "connection_unavailable")
 			}

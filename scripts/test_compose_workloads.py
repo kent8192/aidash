@@ -101,6 +101,6 @@ class ComposeWorkloads(unittest.TestCase):
         else:
             self.fail(f"the worker did not acknowledge activation sequence {sequence}")
 
-        journal = execute("postgres", "pg_dump", "-U", "aidash", "-d", "aidash_a",
+        journal = execute("postgres", "pg_dump", "-U", "aidash", "-d", "aidash_workspace",
                           "--data-only", "--table=public.activation_quarantine")
         self.assertEqual(sum(row.split("\t")[:3] == expected for row in journal.splitlines()), 1)

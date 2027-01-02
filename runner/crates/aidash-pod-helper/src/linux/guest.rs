@@ -74,8 +74,8 @@ fn install(r: libc::rlimit, investigation: bool) -> Result<()> {
 	);
 	Ok(())
 }
-fn drop_caps(docker: bool) -> Result<()> {
-	let mask = filter::blocked(docker);
+fn drop_caps(docker: bool, investigation: bool) -> Result<()> {
+	let mask = filter::blocked(docker, investigation);
 	for bit in 0..32 {
 		if mask & (1 << bit) != 0 {
 			check(unsafe { libc::prctl(libc::PR_CAPBSET_DROP, bit, 0, 0, 0) })?
@@ -102,6 +102,19 @@ fn drop_caps(docker: bool) -> Result<()> {
 	})?;
 	check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })?;
 	Ok(())
+}
+fn package_environment(cmd: &mut Command) {
+	for (k, v) in [
+		("PIP_CACHE_DIR", "pip"),
+		("UV_CACHE_DIR", "uv"),
+		("npm_config_cache", "npm"),
+		("YARN_CACHE_FOLDER", "yarn"),
+		("npm_config_store_dir", "pnpm"),
+		("GOMODCACHE", "go-mod"),
+	] {
+		cmd.env(k, format!("/var/cache/aidash-packages/{v}"));
+	}
+	cmd.env("CARGO_HOME", "/var/lib/aidash-cargo");
 }
 fn environment(root: &Path, cmd: &mut Command) -> Result<()> {
 	let data = read(&root.parent().unwrap().join("environment.json"))?;
@@ -136,19 +149,13 @@ fn environment(root: &Path, cmd: &mut Command) -> Result<()> {
 	}
 	if env::var_os("HTTPS_PROXY").is_some() {
 		cmd.env("NODE_USE_ENV_PROXY", "1");
+		let inspect = env::var("AIDASH_INSPECT_DOWNLOADS").as_deref() == Ok("1");
+		for (k, v) in crate::package_env::proxy_package_vars(inspect) {
+			cmd.env(k, v);
+		}
 	}
 	if env::var_os("AIDASH_POD_PLACEMENT").is_some() {
-		for (k, v) in [
-			("PIP_CACHE_DIR", "pip"),
-			("UV_CACHE_DIR", "uv"),
-			("npm_config_cache", "npm"),
-			("YARN_CACHE_FOLDER", "yarn"),
-			("npm_config_store_dir", "pnpm"),
-			("GOMODCACHE", "go-mod"),
-		] {
-			cmd.env(k, format!("/var/cache/aidash-packages/{v}"));
-		}
-		cmd.env("CARGO_HOME", "/var/lib/aidash-cargo");
+		package_environment(cmd);
 	}
 	Ok(())
 }
@@ -221,6 +228,14 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 	} else {
 		None
 	};
+	let mut extra_env: Vec<(&str, &str)> = Vec::new();
+	while let ["--env", kv, rest @ ..] = args {
+		let (k, v) = kv.split_once('=').context("invalid --env")?;
+		if !crate::delegated::is_blocked_delegated_env(k) && !v.contains('\0') {
+			extra_env.push((k, v));
+		}
+		args = rest;
+	}
 	let [
 		mode @ ("docker" | "normal" | "investigation"),
 		root,
@@ -244,9 +259,54 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 	}
 	let mut cmd = Command::new(prog);
 	cmd.args(argv);
-	environment(root, &mut cmd)?;
+	if prog.starts_with("/.aidash-acp/") {
+		// The supervisor already constructed a clean, gateway-only environment.
+		// Do not merge any image-provided startup variables or credentials.
+		cmd.env_clear();
+		package_environment(&mut cmd);
+		for name in [
+			"HOME",
+			"PATH",
+			"XDG_STATE_HOME",
+			"XDG_CACHE_HOME",
+			"HTTP_PROXY",
+			"HTTPS_PROXY",
+			"NO_PROXY",
+			"NODE_USE_ENV_PROXY",
+			"CODEX_CONFIG",
+			"ANTHROPIC_BASE_URL",
+			"ANTHROPIC_CUSTOM_HEADERS",
+			"OPENAI_BASE_URL",
+			"OPENAI_API_KEY",
+			"AGY_ACP_ENABLE_GATEWAY_AUTH",
+			"GOOGLE_GEMINI_BASE_URL",
+			"GEMINI_API_BASE_URL",
+		] {
+			if let Some(value) = env::var_os(name) {
+				cmd.env(name, value);
+			}
+		}
+		if env::var_os("HTTPS_PROXY").is_some() {
+			let inspect = env::var("AIDASH_INSPECT_DOWNLOADS").as_deref() == Ok("1");
+			for (k, v) in crate::package_env::proxy_package_vars(inspect) {
+				cmd.env(k, v);
+			}
+		}
+	} else {
+		environment(root, &mut cmd)?;
+		for (k, v) in extra_env {
+			cmd.env(k, v);
+		}
+	}
+	let (allowed_base, is_absolute_allowed) = if *cwd == "/work" || cwd.starts_with("/work/") {
+		("/work", true)
+	} else if *cwd == "/context" || cwd.starts_with("/context/") {
+		("/context", true)
+	} else {
+		("/work", false)
+	};
 	ensure!(
-		!cwd.starts_with('/') && !cwd.split('/').any(|p| p == ".."),
+		(is_absolute_allowed || !cwd.starts_with('/')) && !cwd.split('/').any(|p| p == ".."),
 		"invalid cwd"
 	);
 	let fds = fs::read_dir("/proc/self/fd")?
@@ -254,21 +314,25 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 		.collect::<Result<Vec<_>>>()?;
 	std::os::unix::fs::chroot(root)?;
 	env::set_current_dir("/")?;
-	let work = Path::new("/work");
-	directory(work)?;
-	mkdir(&work.join("shared"))?;
-	if let Some((kind, id)) = cwd.split_once('/')
+	let base_dir = Path::new(allowed_base);
+	directory(base_dir)?;
+	if !is_absolute_allowed
+		&& let Some((kind, id)) = cwd.split_once('/')
 		&& matches!(kind, "threads" | "duties")
 		&& uuid::Uuid::parse_str(id).is_ok_and(|n| n.to_string() == id)
 	{
-		mkdir(&work.join(kind))?;
-		mkdir(&work.join(cwd))?;
+		mkdir(&base_dir.join(kind))?;
+		mkdir(&base_dir.join(cwd))?;
 	}
-	let target = work.join(cwd).canonicalize()?;
-	ensure!(target.starts_with(work), "cwd escapes work");
+	let target = if is_absolute_allowed {
+		Path::new(cwd).canonicalize()?
+	} else {
+		base_dir.join(cwd).canonicalize()?
+	};
+	ensure!(target.starts_with(base_dir), "cwd escapes allowed root");
 	env::set_current_dir(target)?;
-	ensure!(env::current_dir()?.starts_with(work), "cwd moved");
-	drop_caps(*mode == "docker")?;
+	ensure!(env::current_dir()?.starts_with(base_dir), "cwd moved");
+	drop_caps(*mode == "docker", investigation)?;
 	for fd in fds {
 		if fd > 2
 			&& unsafe { libc::close(fd) } < 0

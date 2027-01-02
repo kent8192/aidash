@@ -107,6 +107,18 @@ Runs, Tenant maintenance or delegation rooted at a service subject.
 During compaction, the Summary Stage uses the Agent's own model (ADR 0125).
 A Tenant with only a ChatGPT Plan Connection can compact without an OpenRouter binding.
 
+### Codex External Agent on ChatGPT Plan
+
+In a Personal Tenant on a Self-hosted Deployment with an Egress gateway, an
+External Agent configured with Codex and no API-key Connection also bills
+through the owner's ChatGPT Plan Connection ([ADR 0295](adr/0295-rebuild-run-environments-from-scratch-checkpoints.md)).
+The Run pins the same `personal_plan` registration as internal models, and the
+Egress gateway attaches the bearer token outside the Execution Pod so OAuth
+tokens never enter the Sandbox. Where Plan Connections are unavailable (for
+example, without the PostgreSQL Secret Store or with `forbid_plan_connections`),
+Codex personal subscription is unavailable and Codex Agents must use an API-key
+or gateway Connection instead.
+
 ## Usage, failures and lifecycle
 
 The dashboard identifies applicable calls with **Using ChatGPT plan** and links

@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|journal-outer-edges|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR] [--jobs N]
+Usage: python3 scripts/static_checks.py [all | CHECK ...] [--root DIR] [--jobs N]
 """
 
 import argparse
@@ -111,7 +111,7 @@ def check_migrations(root):
             )
     errors += check_state_only_migrations(root, graph)
     errors += check_migrations_test(root, graph, by_app)
-    errors += check_tenant_references(root)
+    errors += check_workspace_references(root)
     errors += check_migration_sql_comments(root)
     errors += check_migration_sources_are_literal(root)
     errors += check_migration_retired_extensions(root)
@@ -210,18 +210,33 @@ def check_migration_sql_comments(root):
     return errors
 
 
-def check_tenant_references(root):
-    """Catch missing declarations before the startup suite checks the live catalog."""
-    classification = root / "server/src/database/classification.rs"
-    if not classification.exists():
+def _classified_tables(root, kind):
+    database = root / "server/src/database"
+    owned = set()
+    for path in [database / "classification.rs", *(database / "classification").rglob("*.rs")]:
+        if path.is_file():
+            source = _scan_rust_lex(path.read_text())[0]
+            owned.update(re.findall(
+                rf'\btable\(\s*(?:"\w+",\s*)?"(\w+)",\s*(?:Classification::)?{kind}\b', source
+            ))
+    return owned
+
+
+def workspace_owned_tables(root):
+    return _classified_tables(root, "WorkspaceOwned")
+
+
+def tenant_owned_tables(root):
+    return _classified_tables(root, "TenantOwned")
+
+
+def _check_parent_references(root, child_tables, column, parent_table, label):
+    if not child_tables:
         return []
-    text = classification.read_text()
-    owned = set(re.findall(r'table\(\s*"\w+",\s*"(\w+)",\s*TenantOwned\b', text))
-    owned.update(re.findall(r'(?:audit|tombstone)\(\s*"\w+",\s*"(\w+)"', text))
     rooted = set()
     migrations = root / "server/migrations"
     for path in sorted(migrations.glob("*/*.rs")):
-        source = path.read_text()
+        source = _scan_rust_lex(path.read_text())[0]
         if STATE_ONLY.search(source):
             continue
         for operation in source.split("Operation::")[1:]:
@@ -233,18 +248,272 @@ def check_tenant_references(root):
                 continue
             for key in re.findall(r"Constraint::ForeignKey\s*\{([^}]+)\}", operation):
                 if (
-                    re.search(r'\bcolumns:\s*vec!\[\s*"tenant"\.(?:into|to_owned)\(\),?\s*\]', key)
-                    and re.search(r'referenced_table:\s*"tenants"', key)
-                    and re.search(r'referenced_columns:\s*vec!\[\s*"name"\.(?:into|to_owned)\(\),?\s*\]', key)
+                    re.search(rf'\bcolumns:\s*vec!\[\s*"{column}"\.(?:into|to_owned)\(\),?\s*\]', key)
+                    and re.search(rf'referenced_table:\s*"{parent_table}"', key)
+                    and re.search(r'referenced_columns:\s*vec!\[\s*"id"\.(?:into|to_owned)\(\),?\s*\]', key)
                 ):
                     rooted.add(table[1])
-    # Historical migrations also supplied foreign keys as forward SQL assets.
-    for path in migrations.glob("*/sql/forward/*.sql"):
-        rooted.update(re.findall(
-            r"ALTER TABLE (?:public\.)?(\w+)\s+ADD CONSTRAINT \w+ FOREIGN KEY \(tenant\) REFERENCES (?:public\.)?tenants\(name\)",
-            path.read_text(),
-        ))
-    return [f"{name}: missing tenant foreign key to tenants(name)" for name in sorted(owned - rooted)]
+    for path, sql in forward_sql(migrations):
+        try:
+            statements = list(sql_statements(sql))
+        except ValueError as error:
+            return [f"{path.relative_to(root)}: {error}"]
+        for statement in statements:
+            table = re.match(r"(?:alter|create) table (?:if (?:not )?exists )?(?:public \. )?(\w+) ", statement)
+            if table and re.search(
+                rf"(?:foreign key \( {column} \)|\b{column} uuid(?: not null)?) "
+                rf"references (?:public \. )?{parent_table} \( id \)", statement
+            ):
+                rooted.add(table[1])
+    return [f"{name}: missing {label} foreign key to {parent_table}(id)" for name in sorted(child_tables - rooted)]
+
+
+def check_workspace_references(root):
+    """Classified child tables need physical references to their Tenant or Workspace."""
+    ws_owned = workspace_owned_tables(root) - {"workspaces"}
+    errors = _check_parent_references(root, ws_owned, "workspace_id", "workspaces", "workspace")
+    ten_owned = tenant_owned_tables(root)
+    if ten_owned:
+        ten_children = (ten_owned - {"tenants"}) | ({"workspaces"} if "workspaces" in workspace_owned_tables(root) else set())
+        errors.extend(_check_parent_references(root, ten_children, "tenant_id", "tenants", "tenant"))
+    return errors
+
+
+def forward_sql(migrations):
+    """Read forward assets and inline Reinhardt RunSQL, excluding undo operations."""
+    for path in sorted(migrations.rglob("*")):
+        if set(path.relative_to(migrations).parts) & {"backward", "reverse", "down"}:
+            continue
+        if path.suffix == ".sql" and path.stem not in {"down", "reverse", "backward"} and not path.name.endswith(
+            (".down.sql", "_down.sql")
+        ):
+            yield path, path.read_text()
+        elif path.suffix == ".rs":
+            source = _scan_rust_lex(path.read_text())[0]
+            if STATE_ONLY.search(source):
+                continue
+            for match in re.finditer(r'\bsql\s*:\s*(?:r(?P<hash>#{0,16})"(?P<raw>.*?)"(?P=hash)|(?P<literal>"(?:[^"\\]|\\.)*"))', source, re.S):
+                if match["raw"] is not None:
+                    yield path, match["raw"]
+                else:
+                    yield path, re.sub(r'\\\n\s*', '', match["literal"][1:-1]).replace(r'\"', '"').replace(r'\n', ' ')
+
+
+def sql_statements(sql):
+    """Normalize unquoted SQL names without mistaking comments or string data for DDL."""
+    words = []
+    for token in _sql_tokens(sql):
+        if token == ";":
+            yield " ".join(words)
+            words.clear()
+        elif token.startswith("'"):
+            words.append("?")
+        else:
+            words.append(token.strip('"') if token.startswith('"') else token.lower())
+    if words:
+        yield " ".join(words)
+
+
+def workload_role_errors(root):
+    path = root / "deploy/postgres/workload-roles.sql"
+    if not path.is_file():
+        return [f"{path.relative_to(root)}: missing runtime role definitions"]
+    try:
+        sql = " ".join(_sql_tokens(path.read_text())).lower()
+    except ValueError as error:
+        return [f"{path.relative_to(root)}: {error}"]
+
+    # The bootstrap can apply one ALTER ROLE format string to a FOREACH list.
+    grants = collections.defaultdict(set)
+    for loop in re.finditer(r"foreach (\w+) in array array \[ ([^]]+) \] loop (.*?) end loop", sql):
+        for statement in re.findall(
+            rf"execute format \( 'alter (?:role|user) %i ([^']*)' , {loop[1]}\b", loop[3]
+        ):
+            for role in re.findall(r"'(\w+)'", loop[2]):
+                grants[role].update(statement.split())
+    # Count literal commands in EXECUTE, but ignore strings in diagnostics and data.
+    direct = re.sub(r"\bexecute '((?:create|alter) (?:role|user) [^']*)'", r"\1", sql)
+    direct = re.sub(r"'(?:''|[^'])*'", "?", direct)
+    for role, options in re.findall(r'\b(?:create|alter) (?:role|user) "?(\w+)"? ([^;]*)', direct):
+        grants[role].update(options.split())
+    errors = []
+    for role in ("aidash_server", "aidash_worker"):
+        if "bypassrls" in grants[role] or "nobypassrls" not in grants[role]:
+            errors.append(f"{path.relative_to(root)}: {role} requires NOBYPASSRLS and must never receive BYPASSRLS")
+    return errors
+
+
+def check_workspace_rls(root):
+    """Match each Tenant- or Workspace-owned table to its forward DDL and runtime roles (ADR 0284)."""
+    migrations = root / "server/migrations"
+    ws_classified = workspace_owned_tables(root)
+    ten_classified = tenant_owned_tables(root)
+    ws_tables = {}
+    ten_tables = {}
+    enabled, forced, ws_policies, ten_policies = set(), set(), set(), set()
+    errors = workload_role_errors(root)
+    for path in sorted(migrations.rglob("*.rs")):
+        source = _scan_rust_lex(path.read_text())[0]
+        if STATE_ONLY.search(source):
+            continue
+        for operation in source.split("Operation::")[1:]:
+            table = re.match(r'CreateTable\s*\{\s*name:\s*"(\w+)"', operation)
+            if not table:
+                continue
+            name = table[1]
+            has_ws_col = bool(re.search(r'ColumnDefinition::new\(\s*"workspace_id"', operation))
+            has_ten_col = bool(re.search(r'ColumnDefinition::new\(\s*"tenant_id"', operation))
+            if name in ws_classified or (has_ws_col and name not in ten_classified):
+                ws_tables[name] = path
+            elif name in ten_classified or (has_ten_col and name != "workspaces"):
+                ten_tables[name] = path
+
+    relation = r"(\w+(?: \. \w+)?)\b"
+
+    def table_name(identifier):
+        return identifier.replace(" . ", ".").removeprefix("public.")
+
+    for path, sql in forward_sql(migrations):
+        if not re.search(r"\b(create|alter|drop)\b", sql, re.I):
+            continue
+        try:
+            for statement in sql_statements(sql):
+                create = re.match(r"create (?:unlogged )?table (?:if not exists )?" + relation, statement)
+                if create:
+                    name = table_name(create[1])
+                    has_ws_col = bool(re.search(r"[(,] workspace_id\b", statement))
+                    has_ten_col = bool(re.search(r"[(,] tenant_id\b", statement))
+                    if name in ws_classified or (has_ws_col and name not in ten_classified):
+                        ws_tables[name] = path
+                    elif name in ten_classified or (has_ten_col and name != "workspaces"):
+                        ten_tables[name] = path
+                alter = re.match(r"alter table (?:if exists )?(?:only )?" + relation
+                                 + r" (enable|disable|force|no force) row level security\b", statement)
+                if alter:
+                    target = enabled if alter[2] in {"enable", "disable"} else forced
+                    if alter[2] in {"enable", "force"}:
+                        target.add(table_name(alter[1]))
+                    else:
+                        target.discard(table_name(alter[1]))
+                ws_policy = re.match(r"(create|drop) policy (?:if exists )?workspace_isolation on " + relation, statement)
+                if ws_policy:
+                    if ws_policy[1] == "create":
+                        ws_policies.add(table_name(ws_policy[2]))
+                    else:
+                        ws_policies.discard(table_name(ws_policy[2]))
+                ten_policy = re.match(r"(create|drop) policy (?:if exists )?tenant_isolation on " + relation, statement)
+                if ten_policy:
+                    if ten_policy[1] == "create":
+                        ten_policies.add(table_name(ten_policy[2]))
+                    else:
+                        ten_policies.discard(table_name(ten_policy[2]))
+        except ValueError as error:
+            errors.append(f"{path.relative_to(root)}: {error}")
+
+    for name, path in sorted(ws_tables.items()):
+        for clause, seen in (("ENABLE ROW LEVEL SECURITY", enabled), ("FORCE ROW LEVEL SECURITY", forced),
+                             ("CREATE POLICY workspace_isolation", ws_policies)):
+            if name not in seen:
+                errors.append(f"{path.relative_to(root)}: {name} missing {clause}")
+    for name, path in sorted(ten_tables.items()):
+        for clause, seen in (("ENABLE ROW LEVEL SECURITY", enabled), ("FORCE ROW LEVEL SECURITY", forced),
+                             ("CREATE POLICY tenant_isolation", ten_policies)):
+            if name not in seen:
+                errors.append(f"{path.relative_to(root)}: {name} missing {clause}")
+    return errors
+
+
+def worker_scalers(chart):
+    """Inspect each Helm document separately. The Egress HPA scales a different Deployment."""
+    for path in sorted(chart.rglob("*")):
+        if path.suffix not in {".yaml", ".yml", ".tpl"}:
+            continue
+        source = re.sub(r"\{\{-?\s*/\*.*?\*/\s*-?\}\}|#[^\n]*", "", path.read_text(), flags=re.S)
+        for document in re.split(r"(?m)^\s*---\s*$", source):
+            kind = re.search(r"""(?m)^\s*kind:\s*['"]?(HorizontalPodAutoscaler|ScaledObject)\b""", document)
+            if not kind:
+                continue
+            target = re.search(r"(?m)^([ \t]*)scaleTargetRef:[ \t]*(.*(?:\n\1[ \t]+.*)*)", document)
+            block = target[2] if target else document
+            name = re.search(r"\bname:\s*([^\n,]+)", block)
+            if name and re.search(r"(?:^|[^a-z0-9])workers?(?:$|[^a-z0-9])", name[1], re.I):
+                # A Helm expression or metadata alone cannot establish distinct targets.
+                literal = name[1].strip().strip("'\"") if target and "{{" not in name[1] else None
+                yield kind[1], path, literal
+
+
+MEMORY_PROMOTION_ROUTE = re.compile(
+    r'/(?:memory|memory[-_]notes|memories)/(?:[^/\s"]+/)*'
+    r'(?:promot(?:e(?:[-_](?:to[-_])?verified)?|ions?)|demote|verify|verified|verification|mark[-_]verified|confirm)(?=[/"]|$)'
+    r'|\.endpoint\(\s*[\w:]*memory::(?:promot\w*|demot\w*|verify|mark_verified|confirm)\b', re.I
+)
+
+
+def check_retired_subsystems(root):
+    """Guard the Workspace cutover, Worker scaling and Memory lookup contracts."""
+    errors = []
+    for directory in ("apps/builtin", "apps/template", "server/src/apps/tenant_apps", "server/src/apps/federation"):
+        if (root / directory).exists():
+            errors.append(f"{directory}: retired subsystem (ADR 0284)")
+    scalers = list(worker_scalers(root / "deploy/helm/aidash"))
+    for kind, hpa, target in scalers:
+        if kind != "HorizontalPodAutoscaler":
+            continue
+        for other_kind, keda, other_target in scalers:
+            if other_kind == "ScaledObject" and (not target or not other_target or target == other_target):
+                errors.append(
+                    f"{hpa.relative_to(root)}: Worker HorizontalPodAutoscaler competes "
+                    f"with the KEDA ScaledObject in {keda.relative_to(root)} (ADR 0287)"
+                )
+    for rel, path in rust_files_under(root, "server/src"):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if "memory" not in raw.lower() and "memories" not in raw.lower():
+            continue
+        source, _ = _strip_test_items(*_scan_rust_lex(raw))
+        for match in MEMORY_PROMOTION_ROUTE.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(f"{rel}:{line}: retired Memory promotion route (ADR 0285)")
+    return errors
+
+
+BOOTSTRAP = "server/src/bootstrap.rs"
+
+
+def check_program_commands(root):
+    """A deployment that calls a command that `aidash` does not have stops at its first step."""
+    dispatcher = re.search(r"match command\.as_str\(\) \{(.*?)\n\t\t_ =>", (root / BOOTSTRAP).read_text(), re.S)
+    if not dispatcher:
+        return [f"{BOOTSTRAP}: cannot find the commands of the program"]
+    commands = {name for arm in re.findall(r'^\t\t("[^=]+) =>', dispatcher[1], re.M) for name in re.findall(r'"([a-z-]+)"', arm)}
+    callers = [root / "compose.yaml", *(root / "deploy").rglob("*.y*ml"), *(root / "deploy").rglob("*.tpl"),
+               *(root / "enterprise/infra").glob("*/control/*.py")]
+    errors = []
+    for path in sorted(path for path in callers if path.is_file()):
+        rel = path.relative_to(root).as_posix()
+        text = re.sub(r"#.*", "", path.read_text())
+        # In a shell line, or as two items of a YAML list.
+        for call in re.finditer(r"(?<![\w/.-])(?:aidash|manage)(?: |\n\s*- )([a-z]+(?:-[a-z]+)*)\b", text):
+            if call[1] not in commands:
+                line = text.count("\n", 0, call.start()) + 1
+                errors.append(f"{rel}:{line}: `aidash {call[1]}` is no command of {BOOTSTRAP}")
+    return errors
+
+
+NATIVE_LABELS = "desktop/tests/labels.json"
+
+
+def check_native_labels(root):
+    """The native suites run only on three systems in CI, so the interface may lose a word that they look for."""
+    path = root / NATIVE_LABELS
+    if not path.exists():
+        return []
+    copy = "".join(source.read_text() for source in sorted((root / "web/src").rglob("*.ts*")))
+    # A label ending in a space goes on with a name.
+    return [f"{NATIVE_LABELS}: {name}: the interface no longer says {label!r}"
+            for name, label in json.loads(path.read_text()).items()
+            if (f"`{label}${{" if label.endswith(" ") else f'"{label}"') not in copy]
 
 
 def check_migrations_test(root, graph, by_app):
@@ -335,20 +604,28 @@ LEGACY_DUPLICATE_ADR_FILES = frozenset({
 
 
 def check_adr_numbers(root):
-    """Forbid new duplicate 4-digit ADR numbers across docs/adr/ (ADR 0264)."""
+    """Forbid new duplicate 4-digit ADR numbers across docs/adr/ and docs/adr/deprecated/ (ADR 0264, ADR 0284)."""
     adr_dir = root / "docs" / "adr"
     if not adr_dir.is_dir():
         return []
     by_number = {}
-    for entry in sorted(adr_dir.glob("*.md")):
-        match = re.match(r"^(\d{4})-", entry.name)
-        if match:
-            by_number.setdefault(match.group(1), []).append(entry.name)
+    scan_dirs = [adr_dir]
+    deprecated_dir = adr_dir / "deprecated"
+    if deprecated_dir.is_dir():
+        scan_dirs.append(deprecated_dir)
+    for folder in scan_dirs:
+        for entry in sorted(folder.glob("*.md")):
+            match = re.match(r"^(\d{4})-", entry.name)
+            if match:
+                rel_label = entry.name if folder == adr_dir else f"deprecated/{entry.name}"
+                by_number.setdefault(match.group(1), []).append((entry.name, rel_label))
     errors = []
-    for number, names in sorted(by_number.items()):
-        if len(names) > 1 and not all(name in LEGACY_DUPLICATE_ADR_FILES for name in names):
+    for number, items in sorted(by_number.items()):
+        names = [name for name, _ in items]
+        labels = [label for _, label in items]
+        if len(items) > 1 and not all(name in LEGACY_DUPLICATE_ADR_FILES for name in names):
             errors.append(
-                f"docs/adr/: duplicate ADR number {number} ({', '.join(names)}); "
+                f"docs/adr/: duplicate ADR number {number} ({', '.join(labels)}); "
                 "allocate a unique 4-digit ADR number"
             )
     return errors
@@ -368,6 +645,7 @@ FORBIDDEN = {
 RUNNER_SHARED_DEPENDENCIES = {
     "aidash-runner-protocol": {"serde", "serde_json", "uuid", "thiserror"},
     "aidash-runner-proof": {"aidash-runner-protocol", "sha2", "hmac", "serde_json"},
+    "aidash-scratch-archive": {"flate2", "ignore", "rustix", "sha2", "tar", "tempfile", "thiserror"},
 }
 
 
@@ -502,7 +780,7 @@ def tracked(root, *pathspecs):
     output = subprocess.run(
         ["git", "-C", str(root), "ls-files", "-z", "--", *pathspecs], check=True, capture_output=True
     ).stdout
-    return [name for name in output.decode().split("\0") if name]
+    return [name for name in output.decode().split("\0") if name and (root / name).is_file()]
 
 
 MODEL = re.compile(r"^\s*#\[(?:reinhardt::)?model(?:_config)?\b")
@@ -679,6 +957,8 @@ def _runner_production_sources(root):
 
 def check_observation_kinds(root):
     """Every Runner observation kind has a row in the server's transition table (ADR 0217)."""
+    if not (root / OBSERVATIONS).is_file():
+        return [f"{OBSERVATIONS}: missing Runner observation transition table"]
     source = (root / OBSERVATIONS).read_text()
     listed = re.search(r"OBSERVATION_KINDS: &\[&str\] = &\[(.*?)\];", source, re.S)
     known = set(re.findall(r'"([a-z_]+)"', listed.group(1))) if listed else set()
@@ -933,6 +1213,8 @@ def _rust_function(text, name):
 
 RUNNER_PROTOCOL = "crates/aidash-runner-protocol"
 RUNNER_PROOF = "crates/aidash-runner-proof"
+RUNNER_SCRATCH_ARCHIVE = "crates/aidash-scratch-archive"
+RUNNER_SHARED_CRATES = (RUNNER_PROTOCOL, RUNNER_PROOF, RUNNER_SCRATCH_ARCHIVE)
 
 
 def check_runner_identity(root):
@@ -991,7 +1273,7 @@ def check_runner_proof_boundary(root):
 def check_shared_manifests(root):
     """Crates that several workspaces and images build by path cannot inherit from one of them (#2117)."""
     errors = []
-    for crate in (RUNNER_PROTOCOL, RUNNER_PROOF):
+    for crate in RUNNER_SHARED_CRATES:
         name = f"{crate}/Cargo.toml"
         stack = [((), tomllib.loads((root / name).read_text()))]
         while stack:
@@ -1005,7 +1287,12 @@ def check_shared_manifests(root):
     return errors
 
 
-RUNNER_DOCKERFILES = ("runner/Dockerfile", "runner/control.Dockerfile", "runner/acp.Dockerfile")
+RUNNER_DOCKERFILES = (
+    "runner/Dockerfile",
+    "runner/control.Dockerfile",
+    "runner/acp.Dockerfile",
+    "runner/inspector.Dockerfile",
+)
 
 
 def _docker_stages(text):
@@ -1051,27 +1338,9 @@ def check_runner_docker_manifests(root):
                 any("runner/Cargo.toml" in run for run in runs)
                 or not {"runner", "runner/Cargo.toml"}.isdisjoint(sources)
             ):
-                for crate in (RUNNER_PROTOCOL, RUNNER_PROOF):
+                for crate in RUNNER_SHARED_CRATES:
                     if crate not in sources:
                         errors.append(f"{name}: stage {number} builds runner/Cargo.toml and must copy {crate}/")
-    return errors
-
-
-SERVER_DOCKERFILES = ("Dockerfile", "enterprise/Dockerfile")
-
-
-def check_server_image_apps(root):
-    """Every image that starts the server carries the built-in apps, without which it creates no Tenant."""
-    errors = []
-    for name in SERVER_DOCKERFILES:
-        servers = [
-            stage for stage in _docker_stages((root / name).read_text()) if ("ENTRYPOINT", '["aidash"]') in stage
-        ]
-        if not servers:
-            errors.append(f"{name}: no stage starts `aidash`; update SERVER_DOCKERFILES")
-        for stage in servers:
-            if ("COPY", "apps /app/apps") not in stage:
-                errors.append(f"{name}: `{' '.join(stage[0])}` starts the server and must `COPY apps /app/apps`")
     return errors
 
 
@@ -1100,7 +1369,7 @@ def check_runner_image_sources(root):
                 if instruction not in ("COPY", "ADD"):
                     continue
                 for source in _context_sources(arguments):
-                    if source not in (RUNNER_PROTOCOL, RUNNER_PROOF) and source.split("/")[0] != "runner":
+                    if source not in RUNNER_SHARED_CRATES and source.split("/")[0] != "runner":
                         errors.append(f"{name}: do not copy {source}; use runner/ or a shared Runner crate")
                     found = {path.name for path in root.glob(source)}
                     if not found:
@@ -1251,6 +1520,8 @@ PROVENANCE = "server/src/apps/identity/repositories/visibility/provenance.rs"
 
 def check_provenance_projection(root):
     """Both read adapters walk producer Runs for metadata only (#1603)."""
+    if not (root / PROVENANCE).is_file():
+        return []
     source = (root / PROVENANCE).read_text()
     errors = []
     for match in re.finditer(r"\bRun\s*::\s*read_in\s*\(", source):
@@ -1267,7 +1538,7 @@ DECISION_WRITER = "server/src/apps/identity/models/authorization_decisions.rs"
 
 
 def check_auxiliary_audit(root):
-    """Raw lease evaluations need a typed audit path and increments share the Tenant cursor."""
+    """Raw lease evaluations need a typed audit path and increments share the Workspace cursor."""
     errors = []
     for name in tracked(root, "server/src/*.rs", "enterprise/*/src/*.rs", "crates/*/src/*.rs"):
         source = (root / name).read_text()
@@ -1280,7 +1551,7 @@ def check_auxiliary_audit(root):
             )
         if (name != DECISION_WRITER and "authorization_decisions_sequence_seq" in source
                 and re.search(r'\b(?:nextval|setval)\s*[("]', source, re.IGNORECASE)):
-            errors.append(f"{name}: allocate audit positions only under the Tenant cursor lock in {DECISION_WRITER}")
+            errors.append(f"{name}: allocate audit positions only under the Workspace cursor lock in {DECISION_WRITER}")
     return errors
 
 
@@ -1327,37 +1598,13 @@ def check_event_writers(root):
 # Independent sweeps and protected placement (#1734, #1746). Include complete
 # modules where possible. For shared adapters check only the named functions.
 APPS = "server/src/apps"
-PODS = f"{APPS}/execution/repositories/task_pods"
-ACTIVATION = f"{APPS}/execution/activation/repositories"
-CONDUCTOR = f"{APPS}/identity/services/execution/conductor"
 SWEEP_FILES = (
-    *(f"{PODS}/{name}.rs" for name in (
-        "events", "observations", "outbox", "lifecycle", "locked", "preservation",
-        "unsaved", "pool", "wait_release", "waits", "storage/reconcile",
-        "locks", "wipe", "wait_release/placement",
-    )),
-    f"{APPS}/execution/repositories/work_queue_signals.rs",
-    f"{APPS}/execution/repositories/store/finalization.rs",
-    f"{ACTIVATION}.rs", f"{ACTIVATION}/durable.rs", f"{ACTIVATION}/scheduling.rs",
-    f"{CONDUCTOR}/work_queues.rs", f"{CONDUCTOR}/work_queues/judge.rs",
-    f"{CONDUCTOR}/work_queues/outbox.rs", f"{CONDUCTOR}/work_queues/admission.rs",
+    "server/src/worker.rs",
+    "server/src/store/demand.rs",
+    "server/src/resources/scheduler.rs",
+    "server/src/database/sweep.rs",
 )
-SWEEP_FUNCTIONS = {
-    f"{PODS}.rs": ("lock_generation", "place_locked", "retire_provisioning"),
-    f"{PODS}/storage.rs": ("history",),
-    f"{PODS}/stint.rs": ("pending", "pending_for", "park_pending", "start_locked"),
-    f"{PODS}/fold.rs": ("complete", "complete_pending", "attempt", "record", "locked_source"),
-    f"{PODS}/bases.rs": ("swap", "collect_versions"),
-    f"{PODS}/inspection.rs": ("task_info",),
-    f"{APPS}/execution/models/input_ledger.rs": ("locked_run", "queue_receiver", "locked_run_with"),
-    f"{APPS}/identity/repositories/subnodes.rs": ("lock", "lock_for_queue", "lock_pair"),
-    f"{APPS}/execution/repositories/operations/pods.rs": ("context",),
-    f"{APPS}/execution/repositories/store/run_state.rs": ("claim_failure_delivery",),
-    f"{APPS}/execution/repositories/store.rs": ("lease_run", "lease_run_in"),
-    f"{APPS}/execution/capabilities/services/operations.rs": ("task_layer_checkpoints",),
-    f"{APPS}/workspaces/repositories/scratch.rs": ("load_with_lock",),
-    f"{CONDUCTOR}/teams.rs": ("lock_open_root", "root_available"),
-}
+SWEEP_FUNCTIONS = {}
 
 # Keep offsets while separating SQL literals from Rust and comments. Match
 # the behavior on this very builder, never another lock in the same statement.
@@ -1417,8 +1664,9 @@ def lock_wait_errors(path, source, first_line=1):
 
 def check_lock_waits(root):
     paths = set(SWEEP_FILES)
-    for path in (root / CONDUCTOR / "work_queues").rglob("*.rs"):
-        if path.name != "receiver_contention.rs":  # test fixture that deliberately holds a lock
+    claims = root / APPS / "workspaces/repositories/claims"
+    for path in [claims.with_suffix(".rs"), *claims.rglob("*.rs")]:
+        if path.is_file() and not is_test_rs(str(path.relative_to(root))):
             paths.add(str(path.relative_to(root)))
     errors = []
     for path in sorted(paths | SWEEP_FUNCTIONS.keys()):
@@ -1481,12 +1729,8 @@ PROTOCOLS = {
         "record_registry_reads": {"commit_read_membership"},
     },
     "execution/repositories/context_journal.rs": {"read_journal": {"commit_read_membership"}},
-    "identity/services/peer/reads.rs": {"track_discovery": {"commit_read_membership"}},
-    "identity/models/tenant_administration.rs": {"record_denial": {"begin_audit"}},
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
     "marketplace/services/management.rs": {"record_denial": {"begin_audit"}},
-    "identity/services/node_purge/copy.rs": {"check": {"serializable_in_cell", "begin_in_cell", "in_other_cell"}},
-    "identity/services/node_purge/copy/shared.rs": {"subscribe": {"begin_in_cell"}, "refresh_in": {"serializable_in_cell"}, "refresh_under_claim": {"serializable_in_cell"}},
     "execution/repositories/egress/attachment.rs": {"authorize": {"begin_in_cell"}},
 }
 NON_CODE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|r(#+)"[\s\S]*?"\1|"(?:[^"\\]|\\.)*"|\'[{}]\'')
@@ -1536,10 +1780,6 @@ def check_transaction_ownership(root):
                 if call[1] not in permitted:
                     report(call.start(), f"{call[1]} requires an explicit ownership protocol")
             for owner in OWNER.finditer(code, start, end):
-                # The restoration claim is a dedicated lease held through retirement (ADR 0061).
-                if (relative == "identity/services/tenant_deletions.rs" and match[1] == "restore"
-                        and ".restoration_pool." in owner[0]):
-                    continue
                 tail = code[owner.end():end]
                 call = CHECKOUT.search(tail)
                 if not call:
@@ -1549,39 +1789,6 @@ def check_transaction_ownership(root):
                 if not re.search(close, tail[:call.start()]) and re.search(close, tail[call.end():]):
                     report(owner.end() + call.start(), f"finish {owner[1]} before another checkout")
     return errors
-
-
-CONDUCTOR_DIR = "server/src/apps/identity/services/execution/conductor"
-EFFECT_APPLIER = "journal/effects.rs"
-
-QUEUE_WRITE = re.compile(
-    r"\.(?:state\.items|executions)\s*(?:\.\s*(?:get_mut|insert|remove|clear|retain|values_mut|iter_mut|entry)\s*\(|=(?!=))"
-    r"|&\s*mut\s+[\w.()\[\]]*\.(?:state\.items|executions)\b"
-    r"|\.(?:state\.(?:close|enqueue_entries|set_source_task)|on_item_settled)\s*\("
-    r"|\.phase\s*=(?!=)"
-    r"|\.judge_(?:until|generation|not_yet_attempts)\s*(?:[+-]=|=(?!=))"
-    r"|\.status\s*=\s*(?:[a-z_][a-z0-9_]*::)*(?:QueueItemStatus|ItemParticipantStatus)::"
-)
-JUDGE_INLINE_DISPATCH = re.compile(r"\bdispatch_queue_batch(?:_at|_inner)?\s*\(")
-TASK_SQL_BUILDER_UPDATE = re.compile(
-    r"\.table\s*\(\s*(?:Alias::new\s*\(\s*)?\"tasks\"[^;]*?\.value(?:_expr)?\s*\(\s*(?:Alias::new\s*\(\s*)?\"status\"",
-    re.DOTALL,
-)
-TASK_SQL_RAW_UPDATE = re.compile(
-    r"\bUPDATE\s+(?:[\"`]?public[\"`]?\.)?[\"`]?tasks[\"`]?\b[^;]*\bSET\b[^;]*\bstatus\b\s*=",
-    re.IGNORECASE | re.DOTALL,
-)
-TRANSITION_ITEM_TASK = re.compile(r"\.transition_item_task_in\s*\(")
-RUN_CONTROL_IN = re.compile(r"\.control_in\s*\(")
-# Catch direct calls at review time. The Stream also checks the actual
-# decision before persisting a receipt, including commands passed by value.
-STORELESS_EFFECT_CHANGE = re.compile(
-    r"\.(?:change|append)\s*\(\s*[^,;()]+,\s*(?:\w+::)*(?:JournalChange|Change)::"
-    r"(?:MemberTaskEnded|Settled|Stopped|QueuesClosed|NodeStopRequested)\s*\{"
-)
-# Member-seat lifecycle transitions in teams.rs (`apply_team`, `complete_returned_members`,
-# late-registering member run on a stopped team) are not Work Queue / Journal effects.
-CONTROL_IN_ALLOWED = {EFFECT_APPLIER, "teams.rs"}
 
 
 def _strip_comments(source):
@@ -1665,181 +1872,10 @@ def _strip_cfg_test_items(source):
     return "".join(out)
 
 
-def _conductor_production_sources(root):
-    """Yield (relative_posix_path, comment_and_test_stripped_text) under conductor/."""
-    base = root / CONDUCTOR_DIR
-    if not base.exists():
-        return
-    for path in sorted(base.rglob("*.rs")):
-        rel = path.relative_to(base).as_posix()
-        if "tests" in path.relative_to(base).parts[:-1]:
-            continue
-        cleaned = _strip_cfg_test_items(_strip_comments(path.read_text()))
-        yield rel, cleaned
-
-
-def check_conductor_queue_writes(root):
-    """Queue items and executions are written only by domain decide(), never host code (#1732)."""
-    errors = []
-    for rel, cleaned in _conductor_production_sources(root):
-        if rel == "work_queues/judge.rs" or rel.startswith("work_queues/judge/"):
-            for match in JUDGE_INLINE_DISPATCH.finditer(cleaned):
-                line = cleaned.count("\n", 0, match.start()) + 1
-                errors.append(
-                    f"{CONDUCTOR_DIR}/{rel}:{line}: commit settlement before admission. "
-                    "Use continue_pending after the transaction owner returns (#1673)"
-                )
-        for match in QUEUE_WRITE.finditer(cleaned):
-            line = cleaned.count("\n", 0, match.start()) + 1
-            errors.append(
-                f"{CONDUCTOR_DIR}/{rel}:{line}: do not write queue items or executions directly "
-                "under conductor/; mutate queue state only through Journal commands (decide) (#1732)"
-            )
-    return errors
-
-
-# A write of the team wait key: an object field, an indexed assignment, or a map edit.
-# Reading it (`receipt.get("team_wait")`, `receipt["team_wait"] == false`) is allowed.
-HOST_RECEIPT_TEAM_WAIT = re.compile(
-    r'"team_wait"\s*:(?!:)'
-    r'|\[\s*"team_wait"\s*\]\s*=(?![=>])'
-    r'|\.\s*(?:insert|entry|remove)\s*\(\s*"team_wait"'
-)
-
-
-def check_host_receipt_continuations(root):
-    """Host tool receipts announce a team wait only through typed domain outcomes (ADR 0240 §4).
-
-    A raw `"team_wait"` key in a conductor receipt builder let a handler
-    contradict itself (`team_wait: false` with `wait_seconds: 3600`) and park a
-    Participant that still had work (defects #7, #8). Receipts must come from
-    `ToolOutcome::receipt` / `write_receipt`. Reading a receipt stays allowed.
-
-    Only `team_wait` is checked: no tool takes it as an argument, so a write of
-    it is always a receipt. `wait_seconds` is a receipt field and an argument
-    (an operation poll) alike, and telling them apart needs the callee's type,
-    not a variable name. There the type is the guard: `ToolContinuation` writes
-    it and the Run reads it, and a team receipt without `team_wait` never parks.
-    """
-    sources = [(f"{CONDUCTOR_DIR}/{rel}", cleaned) for rel, cleaned in _conductor_production_sources(root)]
-    parent = root / f"{CONDUCTOR_DIR}.rs"
-    if parent.exists():
-        sources.append((f"{CONDUCTOR_DIR}.rs", _strip_cfg_test_items(_strip_comments(parent.read_text()))))
-    errors = []
-    for name, cleaned in sources:
-        if name.endswith("_tests.rs") or "/tests/" in name:
-            continue
-        for match in HOST_RECEIPT_TEAM_WAIT.finditer(cleaned):
-            line = cleaned.count("\n", 0, match.start()) + 1
-            errors.append(
-                f'{name}:{line}: do not write "team_wait" into a host tool receipt; derive it '
-                "from a typed aidash_domain::ToolOutcome (receipt / write_receipt) (ADR 0240 §4)"
-            )
-    return errors
-
-
-WORK_QUEUE_REQUEST_OP = re.compile(r'"(?:topology_request|conductor_ask)"')
-WORK_QUEUE_REQUEST_BYPASS = re.compile(
-    r"\b(?:notify_run_caused|notify_run|relay_run_text|deliver_notice_in|deliver_notice|deliver_local"
-    r"|publish_message|RunInput::\w+)\s*\("
-)
-WORK_QUEUE_REQUEST_INTAKE = "intake::participant_request("
-
-
-def check_work_queue_request_intake(root):
-    """Work Queue item requests reach the Conductor only through the shared intake (ADR 0240 §1).
-
-    A Work Queue `topology_request` once sent an untyped notice straight to the
-    Conductor: no Subnode Journal route, no Card ledger request, and nothing
-    ever woke the asking item Participant (defect #1). Every Work Queue branch
-    that handles `topology_request` or `conductor_ask` must call
-    `requests::intake::participant_request` before any direct notice or inbox
-    write. The intake also relays the plain Topology Request of a Card under an
-    older contract (ADR 0240 §8), so a branch for it here is a bypass too.
-    """
-    errors = []
-    for rel, cleaned in _conductor_production_sources(root):
-        if rel != "work_queues.rs" and not rel.startswith("work_queues/"):
-            continue
-        for match in WORK_QUEUE_REQUEST_OP.finditer(cleaned):
-            line = cleaned.count("\n", 0, match.start()) + 1
-            open_brace = cleaned.find("{", match.end())
-            body = cleaned[open_brace : _closing_brace(cleaned, open_brace)] if open_brace != -1 else ""
-            intake = body.find(WORK_QUEUE_REQUEST_INTAKE)
-            bypass = WORK_QUEUE_REQUEST_BYPASS.search(body)
-            if intake == -1 or (bypass is not None and bypass.start() < intake):
-                errors.append(
-                    f"{CONDUCTOR_DIR}/{rel}:{line}: route Work Queue {match.group()} through "
-                    "requests::intake::participant_request (Subnode Journal + Card Writer), never a "
-                    "direct Conductor notice (ADR 0240 §1)"
-                )
-    return errors
-
-
-def check_conductor_task_sql(root):
-    """Task status under conductor/ must not be updated via raw SQL or SeaQuery (#1732)."""
-    errors = []
-    for rel, cleaned in _conductor_production_sources(root):
-        for pattern in (TASK_SQL_BUILDER_UPDATE, TASK_SQL_RAW_UPDATE):
-            for match in pattern.finditer(cleaned):
-                line = cleaned.count("\n", 0, match.start()) + 1
-                errors.append(
-                    f"{CONDUCTOR_DIR}/{rel}:{line}: do not update tasks.status via raw SQL under "
-                    "conductor/; emit Journal effects handled by conductor/journal/effects.rs (#1732)"
-                )
-    return errors
-
-
-def check_conductor_effect_applier(root):
-    """Item/Participant Task status and Journal-effect Run control belong only in effects.rs (#1732)."""
-    errors = []
-    for rel, cleaned in _conductor_production_sources(root):
-        if rel == EFFECT_APPLIER:
-            continue
-        for match in STORELESS_EFFECT_CHANGE.finditer(cleaned):
-            line = cleaned.count("\n", 0, match.start()) + 1
-            errors.append(
-                f"{CONDUCTOR_DIR}/{rel}:{line}: use change_in or append_in with a Store "
-                "for Journal commands that can emit effects (#1732)"
-            )
-        for match in TRANSITION_ITEM_TASK.finditer(cleaned):
-            line = cleaned.count("\n", 0, match.start()) + 1
-            errors.append(
-                f"{CONDUCTOR_DIR}/{rel}:{line}: call transition_item_task_in only in "
-                f"{CONDUCTOR_DIR}/{EFFECT_APPLIER} (#1732)"
-            )
-        if rel not in CONTROL_IN_ALLOWED:
-            for match in RUN_CONTROL_IN.finditer(cleaned):
-                line = cleaned.count("\n", 0, match.start()) + 1
-                errors.append(
-                    f"{CONDUCTOR_DIR}/{rel}:{line}: call control_in for Journal effects only in "
-                    f"{CONDUCTOR_DIR}/{EFFECT_APPLIER} (#1732)"
-                )
-    return errors
-
-
-ENTRY_POINT_IDS = re.compile(r"\.\s*entry_points\b")
-RUNTIME_MEMBERS = re.compile(r"\bruntime\s*\.\s*members\b")
 RUN_INPUT_ADMISSION = re.compile(
     r"\bRunInput\s*::\s*(?:team_message|admit\w*)\s*\(|\badmit_(?:notice|to_run)\s*\("
 )
 BESIDE_CALL = re.compile(r"\bbeside\s*\(")
-
-
-def check_conductor_entry_points(root):
-    """An Entry Point ID is not always a persistent member (#2116, ADR 0260)."""
-    errors = []
-    base = root / CONDUCTOR_DIR
-    for path in sorted(base.rglob("*.rs")) if base.exists() else []:
-        with_strings, code = _strip_test_items(*_scan_rust_lex(path.read_text()))
-        for name, line, _, _, body in _iter_rust_functions(with_strings, code):
-            if ENTRY_POINT_IDS.search(body) and RUNTIME_MEMBERS.search(body):
-                errors.append(
-                    f"{path.relative_to(root).as_posix()}:{line}: {name} must not look up "
-                    "document.entry_points in runtime.members. A Work Queue member or a Node has "
-                    "no member Task. Match every EntryPoint of classified_entry_points() (#2116)"
-                )
-    return errors
 
 
 def check_run_input_admission(root):
@@ -1889,7 +1925,7 @@ RUST_STRUCT_FIELDS = re.compile(
     r"(?:\{([^{}]*)\}|\(([^;{}]*)\)\s*;)"
 )
 LOCK_TAKE_CALLS = re.compile(
-    r"\bLocked\s*::|\.\s*select_for_update\b|\.\s*lock\s*\(\s*(?:\w+::)*LockType::|(?i:\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b)|\bpg_advisory_xact_lock\b"
+    r"\bLocked\s*::|\.\s*select_for_update\b|\.\s*lock\s*\(\s*(?:\w+::)*LockType::|(?i:\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b)|\bpg_advisory_xact_lock\b|\.\s*(?:try_)?(?:session_)?advisory_lock(?:_timeout)?\s*\("
 )
 LOCK_PARAM_TYPES = re.compile(r"\b(?:Access|AccessTransaction|Locked|Transaction|TransactionExecutor)\b")
 RUNNER_CALL_TOKENS = re.compile(
@@ -2248,8 +2284,6 @@ OWN_TASK_CALL = re.compile(r"\b(?:try_)?(?:isolated_\w+|spawn\w*)\s*\(")
 # the futures it builds to tasks of their own.
 ROOTS_ON_OTHER_TASKS = {
     ("server/src/apps/identity/services/plan_connections.rs", "start"),
-    ("server/src/apps/identity/services/credential_cells.rs", "authenticate"),
-    ("server/src/apps/identity/services/credential_cells.rs", "open_revocation"),
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "maintain_read_recheck_targets"),
     ("server/src/database/cells.rs", "refresh"),
     ("server/src/database/cells.rs", "thread"),
@@ -2441,7 +2475,6 @@ FIXTURE_OPENER_FILES = frozenset(
     {
         "server/src/database/fixture.rs",
         "server/src/apps/identity/services/execution/testing.rs",
-        "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs",
         # `#[cfg(test)] mod contention;` in `server/src/apps/knowledge/repositories.rs`.
         "server/src/apps/knowledge/repositories/contention.rs",
     }
@@ -2886,40 +2919,6 @@ def check_old_visibility_calls(root):
     return errors
 
 
-WORK_QUEUES_PREFIX = "server/src/apps/identity/services/execution/conductor/work_queues"
-AUDIENCE_THREAD = re.compile(r"\bAudience\s*::\s*Thread\s*\(")
-# A started Work Queue item always has a child Task; a missing one is an error, not a Thread.
-ITEM_FALLBACK = re.compile(r"\bAudience\s*::\s*Item\s*\)\s*\.\s*unwrap_or")
-
-
-def check_work_queue_audiences(root):
-    """Work Queue item paths must use Audience::Item or Audience::Run, never Audience::Thread (ADR 0221)."""
-    targets = []
-    top = root / f"{WORK_QUEUES_PREFIX}.rs"
-    if top.is_file():
-        targets.append((f"{WORK_QUEUES_PREFIX}.rs", top))
-    sub = root / WORK_QUEUES_PREFIX
-    if sub.is_dir():
-        for path in sorted(sub.rglob("*.rs")):
-            targets.append((path.relative_to(root).as_posix(), path))
-    errors = []
-    for rel, path in targets:
-        cleaned = strip_rust_comments(path.read_text())
-        for match in AUDIENCE_THREAD.finditer(cleaned):
-            line = cleaned.count("\n", 0, match.start()) + 1
-            errors.append(
-                f"{rel}:{line}: do not use Audience::Thread in work_queues; item paths use Audience::Item or Audience::Run, and a post on a Card link uses teams::card_link_audience (ADR 0221)"
-            )
-    for path in sorted((root / "server" / "src").rglob("*.rs")):
-        cleaned = strip_rust_comments(path.read_text())
-        for match in ITEM_FALLBACK.finditer(cleaned):
-            line = cleaned.count("\n", 0, match.start()) + 1
-            errors.append(
-                f"{path.relative_to(root).as_posix()}:{line}: an Item Audience never falls back; return an error when the item has no child Task (ADR 0221)"
-            )
-    return errors
-
-
 EXTERNAL_AGENT_FORBIDDEN_TOKENS = re.compile(
     r"\b(?:EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED|EXTERNAL_AGENT_UNKNOWN_DISCONNECT"
     r"|SIGN_IN_TOKEN|ALLOWANCE_TOKEN|DISCONNECT_TOKEN)\b"
@@ -2980,22 +2979,6 @@ def check_external_agent_tokens(root):
     return errors
 
 
-JOURNAL = "server/src/apps/identity/services/execution/conductor/journal.rs"
-
-
-def check_journal_replay(root):
-    """Replay owns its state. Only live writes need rollback on refusal (#1671)."""
-    source = (root / JOURNAL).read_text()
-    errors = []
-    for match in re.finditer(r"(?<!\.)\bstate\s*\.\s*apply\s*\(", source):
-        line = source.count("\n", 0, match.start()) + 1
-        errors.append(
-            f"{JOURNAL}:{line}: use journal::fold or State::appended during replay "
-            "to avoid cloning the entire state for every event."
-        )
-    return errors
-
-
 OUTSIDE_TX_ROOT_DEF = "crates/aidash-application/src/outside_tx.rs"
 OUTSIDE_TX_RUN_ROOT_DEF = "server/src/database/provider_io.rs"
 OUTSIDE_TX_SCAN_ROOTS = (
@@ -3018,575 +3001,28 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
-    ("server/src/apps/execution/views/acp_control.rs", "run_outside"): 1,
-    ("server/src/apps/tenant_apps/pod_runtime.rs", "run"): 1,
-    ("server/src/apps/collections/app_api_script/model.rs", "generate_with_model"): 1,
-    ("server/src/apps/execution/repositories/scope_egress.rs", "admit_app_api"): 1,
-    ("server/src/apps/execution/repositories/scope_egress.rs", "app_api_active"): 1,
-    ("server/src/apps/execution/repositories/previews.rs", "app"): 1,
-    ("server/src/apps/execution/repositories/previews.rs", "app_events"): 1,
-    ("server/src/apps/execution/repositories/previews.rs", "app_touch"): 1,
-    ("server/src/apps/execution/repositories/previews.rs", "next"): 1,
-    ("server/src/apps/tenant_apps/tools.rs", "execute"): 1,
-    ("server/src/apps/tenant_apps/views.rs", "rooted"): 1,
-    ("server/src/apps/registry/views/script_tools.rs", "effects"): 1,
-    ("server/src/apps/registry/views/script_tools.rs", "tests"): 1,
-    ("server/src/apps/registry/views/script_tools.rs", "invocations"): 1,
-    ("server/src/apps/registry/views/script_tools.rs", "data_flows"): 1,
-    ("server/src/apps/registry/views/script_tools.rs", "decide_data_flow"): 1,
-    ("server/src/apps/registry/views/script_tools.rs", "try_script"): 1,
-    ("enterprise/server/src/billing/service.rs", "change_tier"): 1,
-    ("enterprise/server/src/billing/service.rs", "consent"): 1,
-    ("enterprise/server/src/billing/views.rs", "account_usage"): 1,
-    ("enterprise/server/src/billing/views.rs", "accounts"): 1,
-    ("enterprise/server/src/billing/views.rs", "administrator_consent"): 1,
-    ("enterprise/server/src/billing/views.rs", "change_tier"): 1,
-    ("enterprise/server/src/billing/views.rs", "create_account"): 1,
-    ("enterprise/server/src/billing/views.rs", "owner_consent"): 1,
-    ("enterprise/server/src/billing/views.rs", "tiers"): 1,
-    ("enterprise/server/src/billing/views.rs", "usage"): 1,
-    ("enterprise/server/src/billing/views.rs", "usage_csv"): 1,
-    ("enterprise/server/src/gcip/views.rs", "exchange"): 1,
-    ("enterprise/server/src/gcip/views.rs", "transaction"): 1,
-    ("server/src/apps/collections/drive_content.rs", "drive_content"): 1,
-    ("server/src/apps/collections/graphql.rs", "turn"): 1,
-    ("server/src/apps/drives/index.rs", "run_plan"): 1,
-    ("server/src/apps/drives/views.rs", "browse_inner"): 1,
-    ("server/src/apps/drives/views.rs", "download"): 1,
-    ("server/src/apps/drives/views.rs", "mutation"): 1,
-    ("server/src/apps/drives/views.rs", "upload"): 1,
-    ("server/src/apps/execution/capabilities/services/federation_previews.rs", "inspect"): 1,
-    ("server/src/apps/execution/capabilities/services/federation_previews.rs", "issue"): 1,
-    ("server/src/apps/execution/capabilities/services/operations.rs", "read_recheck_maintenance"): 2,
-    ("server/src/apps/execution/capabilities/services/reclamation.rs", "join_isolated_under"): 1,
-    ("server/src/apps/execution/capabilities/views/capacity.rs", "allocations"): 1,
-    ("server/src/apps/execution/views/management.rs", "decide_completion_review"): 1,
-    ("server/src/apps/workspaces/views/management.rs", "completion_reviews"): 1,
-    ("server/src/apps/execution/capabilities/views/capacity.rs", "list"): 1,
-    ("server/src/apps/execution/capabilities/views/capacity.rs", "outages"): 1,
-    ("server/src/apps/execution/capabilities/views/capacity.rs", "remove_tenant"): 1,
-    ("server/src/apps/execution/capabilities/views/capacity.rs", "set_deployment"): 1,
-    ("server/src/apps/execution/capabilities/views/capacity.rs", "set_tenant"): 1,
-    ("server/src/apps/execution/capabilities/views/live_previews.rs", "handover_ticket"): 1,
-    ("server/src/apps/execution/capabilities/views/live_previews.rs", "live_preview"): 1,
-    ("server/src/apps/execution/capabilities/views/live_previews.rs", "live_preview_stop"): 1,
-    ("server/src/apps/execution/capabilities/views/live_previews.rs", "live_ticket"): 1,
-    ("server/src/apps/execution/capabilities/views/live_previews.rs", "preview_limits"): 1,
-    ("server/src/apps/execution/capabilities/views/live_previews.rs", "set_preview_limits"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "apply_patch"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "approval_decide"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "approval_list"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "approval_revoke"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "area_for_run"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "areas"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "command_output_download"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "configure_agent"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "file_read"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "file_search"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "grant_revoke"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "operation_history"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "outbound_get"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "outbound_history"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "python"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "python_cancel"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "python_poll"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "reference_create"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "reference_download"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "reference_inspect"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "reference_list"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "reference_revocation"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "reference_revoke"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "session"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "shell"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "shell_cancel"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "shell_poll"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "skill_import"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "steer"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "thread_delete"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "thread_run"): 1,
-    ("server/src/apps/execution/capabilities/views/previews.rs", "remote_inspect"): 1,
-    ("server/src/apps/execution/capabilities/views/previews.rs", "remote_ticket"): 1,
-    ("server/src/apps/execution/generation/services/foreign.rs", "prepare_at"): 1,
-    ("server/src/apps/execution/generation/views/foreign.rs", "cancel"): 1,
-    ("server/src/apps/execution/generation/views/foreign.rs", "request"): 1,
-    ("server/src/apps/execution/generation/views/peer.rs", "cancel_generation"): 1,
-    ("server/src/apps/execution/generation/views/peer.rs", "describe_generation"): 1,
-    ("server/src/apps/execution/generation/views/peer.rs", "finalize_usage"): 1,
-    ("server/src/apps/execution/generation/views/peer.rs", "reserve_usage"): 1,
-    ("server/src/apps/execution/generation/views/peer.rs", "verify_usage"): 1,
-    ("server/src/apps/execution/generation/views/requests.rs", "assign"): 1,
-    ("server/src/apps/execution/generation/views/requests.rs", "control"): 1,
-    ("server/src/apps/execution/generation/views/requests.rs", "history"): 1,
-    ("server/src/apps/execution/generation/views/requests.rs", "policies"): 1,
-    ("server/src/apps/execution/generation/views/requests.rs", "requests"): 1,
-    ("server/src/apps/execution/generation/views/requests.rs", "set_policy"): 1,
-    ("server/src/apps/execution/generation/views/requests.rs", "spec"): 1,
-    ("server/src/apps/execution/generation/views/requests.rs", "usage"): 1,
-    ("server/src/apps/execution/repositories/context_journal/archive.rs", "run_journal_maintenance"): 1,
-    ("server/src/apps/execution/repositories/egress.rs", "admit"): 1,
-    ("server/src/apps/execution/repositories/egress.rs", "admit_agent_call"): 1,
-    ("server/src/apps/execution/repositories/egress.rs", "check_active"): 1,
-    ("server/src/apps/execution/repositories/egress.rs", "external_agent_gateway_active"): 1,
-    ("server/src/apps/execution/repositories/egress.rs", "finish"): 1,
-    ("server/src/apps/execution/repositories/egress.rs", "record_and_recheck"): 1,
-    ("server/src/apps/execution/repositories/egress/attachment.rs", "authorize"): 1,
-    ("server/src/apps/execution/repositories/inference.rs", "close_orphaned_inference"): 1,
-    ("server/src/apps/execution/repositories/operations/read_recheck.rs", "maintain_read_recheck_targets"): 2,
-    ("server/src/apps/execution/repositories/previews.rs", "exchange"): 1,
-    ("server/src/apps/execution/repositories/previews.rs", "live"): 1,
-    ("server/src/apps/execution/repositories/previews.rs", "served"): 1,
+    ("enterprise/server/src/provider_credentials/provider.rs", "check_run"): 1,
+    ("enterprise/server/src/provider_credentials/provider.rs", "get"): 1,
+    ("server/src/acp.rs", "route"): 3,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "account"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_connection"): 1,
-    ("server/src/apps/execution/repositories/scope_egress.rs", "charge"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "admit_external"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "check_active"): 1,
-    ("server/src/apps/execution/repositories/scope_egress.rs", "debit"): 1,
-    ("server/src/apps/execution/repositories/scope_egress.rs", "initialize"): 1,
-    ("server/src/apps/execution/repositories/scope_egress.rs", "notify_many_hosts"): 1,
-    ("server/src/apps/execution/repositories/scope_egress.rs", "record"): 1,
-    ("server/src/apps/execution/repositories/scope_egress.rs", "record_refusals"): 1,
-    ("server/src/apps/execution/repositories/scope_egress.rs", "refund_usage"): 1,
-    ("server/src/apps/execution/repositories/scope_egress.rs", "report_forwarded"): 1,
-    ("server/src/apps/execution/repositories/scope_egress/authority.rs", "authenticate"): 1,
-    ("server/src/apps/execution/repositories/scope_egress/authority.rs", "current"): 1,
-    ("server/src/apps/execution/repositories/settle.rs", "start"): 1,
-    ("server/src/apps/execution/repositories/settle.rs", "sweep"): 2,
-    ("server/src/apps/execution/repositories/settle.rs", "wake_interventions"): 1,
-    ("server/src/apps/execution/repositories/task_pods/storage/reconcile.rs", "tick"): 1,
-    ("server/src/apps/execution/repositories/tools/configurator.rs", "perform"): 1,
-    ("server/src/apps/execution/repositories/tools/configurator.rs", "scratch_space"): 1,
-    ("server/src/apps/execution/services/execution_pod_command.rs", "try_place"): 2,
-    ("server/src/apps/execution/services/management.rs", "events"): 1,
-    ("server/src/apps/execution/services/management.rs", "human_answer"): 1,
-    ("server/src/apps/execution/services/management.rs", "run_media_message"): 1,
-    ("server/src/apps/execution/services/management.rs", "run_message"): 1,
-    ("server/src/apps/execution/services/management.rs", "setting_answer"): 1,
-    ("server/src/apps/execution/services/management.rs", "state"): 1,
-    ("server/src/apps/execution/services/metrics.rs", "sample_outages"): 1,
-    ("server/src/apps/execution/services/metrics.rs", "sample_runner"): 1,
-    ("server/src/apps/execution/services/runtime.rs", "deliver_terminal_messages_until"): 1,
-    ("server/src/apps/execution/services/runtime.rs", "run_worker_with_settings"): 1,
-    ("server/src/apps/execution/services/runtime.rs", "step_once"): 1,
-    ("server/src/apps/execution/services/worker.rs", "run"): 1,
-    ("server/src/apps/execution/views/external_agent_history.rs", "get"): 1,
-    ("server/src/apps/execution/views/external_agent_history.rs", "list"): 1,
-    ("server/src/apps/execution/views/external_agent_history.rs", "put"): 1,
-    ("server/src/apps/execution/views/external_agent_sign_in.rs", "callback"): 1,
-    ("server/src/apps/execution/views/external_agent_sign_in.rs", "challenge"): 1,
-    ("server/src/apps/execution/views/lifecycle.rs", "ready"): 1,
-    ("server/src/apps/execution/views/management.rs", "health"): 1,
-    ("server/src/apps/execution/views/management.rs", "human_requests"): 1,
-    ("server/src/apps/execution/views/management.rs", "run_control"): 1,
-    ("server/src/apps/execution/views/management.rs", "run_inference_stream"): 1,
-    ("server/src/apps/execution/views/management.rs", "run_subnodes"): 1,
-    ("server/src/apps/execution/views/management.rs", "stream"): 1,
-    ("server/src/apps/execution/views/management.rs", "subnode_dissolve"): 1,
-    ("server/src/apps/execution/views/management.rs", "task_runs"): 1,
-    ("server/src/apps/execution/views/management.rs", "thread_runs"): 1,
-    ("server/src/apps/federation/peer/views/management.rs", "discover"): 1,
-    ("server/src/apps/federation/remote/services/local.rs", "rooted"): 1,
-    ("server/src/apps/federation/remote/views/management.rs", "task_delegate"): 1,
-    ("server/src/apps/federation/transactions/views/protocol.rs", "abort"): 1,
-    ("server/src/apps/federation/transactions/views/protocol.rs", "authority_ticket"): 1,
-    ("server/src/apps/federation/transactions/views/protocol.rs", "decision"): 1,
-    ("server/src/apps/federation/transactions/views/protocol.rs", "details"): 1,
-    ("server/src/apps/federation/transactions/views/protocol.rs", "finish"): 1,
-    ("server/src/apps/federation/transactions/views/protocol.rs", "participants"): 1,
-    ("server/src/apps/federation/transactions/views/protocol.rs", "prepare"): 1,
-    ("server/src/apps/federation/transactions/views/protocol.rs", "read_access"): 1,
-    ("server/src/apps/federation/transactions/views/protocol.rs", "reserve"): 1,
-    ("server/src/apps/identity/services/bootstrap_command.rs", "execute"): 1,
-    ("server/src/apps/identity/services/boundary.rs", "process"): 3,
-    ("server/src/apps/identity/services/credential_cells.rs", "authenticate"): 1,
-    ("server/src/apps/identity/services/credential_cells.rs", "search_owners"): 1,
-    ("server/src/apps/identity/services/demo_data.rs", "execute"): 1,
-    ("server/src/apps/identity/services/deployment_administrator_token.rs", "execute"): 1,
-    ("server/src/apps/identity/services/embedding_settings_command.rs", "execute"): 1,
-    ("server/src/apps/identity/services/execution.rs", "claim"): 1,
-    ("server/src/apps/identity/services/execution.rs", "live_preview_start"): 1,
-    ("server/src/apps/identity/services/execution.rs", "operation_may_act"): 1,
-    ("server/src/apps/identity/services/execution.rs", "retained_after_read"): 1,
-    ("server/src/apps/identity/services/execution.rs", "sampling_approval"): 1,
-    ("server/src/apps/identity/services/execution.rs", "suspension_paused"): 1,
-    ("server/src/apps/identity/services/execution.rs", "use_recheck_blocks"): 1,
-    ("server/src/apps/identity/services/execution/conductor/migration/nodes.rs", "handle_apply_decision"): 1,
-    ("server/src/apps/identity/services/execution/conductor/migration/nodes.rs", "handle_prepare"): 1,
-    ("server/src/apps/identity/services/execution/conductor/migration/nodes.rs", "handle_reread"): 1,
-    ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "evaluation_pass_at"): 1,
-    ("server/src/apps/identity/services/execution/conductor/work_queues/judge/command.rs", "execute"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "under_tool_lease"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "delegate_external"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "message_limit_in_transaction"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "recheck_admitting_run"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "replace_projected_topology"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "stage_queue_correction"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "start_conducted_handoff"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "work_queue_settle_ready_items"): 1,
-    ("server/src/apps/identity/services/node_purge/copy.rs", "execute"): 1,
-    ("server/src/apps/identity/services/peer.rs", "discover_for"): 1,
-    ("server/src/apps/identity/services/peer.rs", "task_models_for"): 1,
-    ("server/src/apps/identity/services/peer.rs", "tools_discover_for"): 1,
-    ("server/src/apps/identity/services/peer/dependencies.rs", "verify"): 1,
-    ("server/src/apps/identity/services/peer/execution.rs", "inspect"): 1,
-    ("server/src/apps/identity/services/peer/reads.rs", "verify"): 1,
-    ("server/src/apps/identity/services/plan_connections.rs", "start"): 1,
-    ("server/src/apps/identity/services/policies.rs", "create_request"): 1,
-    ("server/src/apps/identity/services/provider_credential_command.rs", "execute"): 1,
-    ("server/src/apps/identity/services/remote.rs", "snapshot"): 1,
-    ("server/src/apps/identity/services/remote.rs", "verify"): 1,
-    ("server/src/apps/identity/services/remote/execution/commands.rs", "allow_attachment"): 1,
-    ("server/src/apps/identity/services/remote/execution/commands.rs", "handle_once"): 1,
-    ("server/src/apps/identity/services/secret_store_recovery.rs", "execute"): 1,
-    ("server/src/apps/identity/services/subject_credential_command.rs", "execute"): 1,
-    ("server/src/apps/identity/views/admissions.rs", "admit"): 1,
-    ("server/src/apps/identity/views/admissions.rs", "verify"): 1,
-    ("server/src/apps/identity/views/approval_preferences.rs", "add_rule"): 1,
-    ("server/src/apps/identity/views/approval_preferences.rs", "decider"): 1,
-    ("server/src/apps/identity/views/approval_preferences.rs", "delete_rule"): 1,
-    ("server/src/apps/identity/views/approval_preferences.rs", "preferences"): 1,
-    ("server/src/apps/identity/views/approval_preferences.rs", "rules"): 1,
-    ("server/src/apps/identity/views/approval_preferences.rs", "set_thread_mode"): 1,
-    ("server/src/apps/identity/views/approval_preferences.rs", "settings_of"): 1,
-    ("server/src/apps/identity/views/approval_preferences.rs", "thread_mode"): 1,
-    ("server/src/apps/identity/views/approval_preferences.rs", "update_preferences"): 1,
-    ("server/src/apps/identity/views/budgets.rs", "create"): 1,
-    ("server/src/apps/identity/views/budgets.rs", "list"): 1,
-    ("server/src/apps/identity/views/budgets.rs", "remove"): 1,
-    ("server/src/apps/identity/views/budgets.rs", "update"): 1,
-    ("server/src/apps/identity/views/data_protection.rs", "get_policy"): 1,
-    ("server/src/apps/identity/views/data_protection.rs", "impact"): 1,
-    ("server/src/apps/identity/views/data_protection.rs", "impact_preview"): 1,
-    ("server/src/apps/identity/views/data_protection.rs", "update_policy"): 1,
-    ("server/src/apps/identity/views/desktop.rs", "authorize"): 1,
-    ("server/src/apps/identity/views/desktop.rs", "consent"): 1,
-    ("server/src/apps/identity/views/desktop.rs", "exchange"): 1,
-    ("server/src/apps/identity/views/desktop.rs", "refresh"): 1,
-    ("server/src/apps/identity/views/desktop.rs", "revoke"): 1,
-    ("server/src/apps/identity/views/desktop.rs", "start"): 1,
-    ("server/src/apps/identity/views/embedding_settings.rs", "get"): 1,
-    ("server/src/apps/identity/views/embedding_settings.rs", "update"): 1,
-    ("server/src/apps/identity/views/execution_settings.rs", "conductor_get"): 1,
-    ("server/src/apps/identity/views/execution_settings.rs", "conductor_update"): 1,
-    ("server/src/apps/identity/views/execution_settings.rs", "configurator_thread"): 1,
-    ("server/src/apps/identity/views/execution_settings.rs", "get"): 1,
-    ("server/src/apps/identity/views/execution_settings.rs", "judge_get"): 1,
-    ("server/src/apps/identity/views/execution_settings.rs", "judge_update"): 1,
-    ("server/src/apps/identity/views/execution_settings.rs", "update"): 1,
-    ("server/src/apps/identity/views/invitations.rs", "inspect"): 1,
-    ("server/src/apps/identity/views/invitations.rs", "issue"): 1,
-    ("server/src/apps/identity/views/invitations.rs", "list"): 1,
-    ("server/src/apps/identity/views/invitations.rs", "redeem"): 1,
-    ("server/src/apps/identity/views/invitations.rs", "revoke"): 1,
-    ("server/src/apps/identity/views/manual_keys.rs", "registration_change"): 1,
-    ("server/src/apps/identity/views/manual_keys.rs", "registration_status"): 1,
-    ("server/src/apps/identity/views/mcp_oauth.rs", "authorize"): 1,
-    ("server/src/apps/identity/views/mcp_oauth.rs", "consent"): 1,
-    ("server/src/apps/identity/views/mcp_oauth.rs", "consent_page"): 1,
-    ("server/src/apps/identity/views/mcp_oauth.rs", "entrance_get"): 1,
-    ("server/src/apps/identity/views/mcp_oauth.rs", "entrance_post"): 1,
-    ("server/src/apps/identity/views/mcp_oauth.rs", "list_clients"): 1,
-    ("server/src/apps/identity/views/mcp_oauth.rs", "revoke"): 1,
-    ("server/src/apps/identity/views/mcp_oauth.rs", "revoke_client"): 1,
-    ("server/src/apps/identity/views/mcp_oauth.rs", "token"): 1,
-    ("server/src/apps/identity/views/node_registrations.rs", "answer_tool_ask"): 1,
-    ("server/src/apps/identity/views/node_registrations.rs", "history"): 1,
-    ("server/src/apps/identity/views/node_registrations.rs", "list"): 1,
-    ("server/src/apps/identity/views/node_registrations.rs", "remote_tools"): 1,
-    ("server/src/apps/identity/views/node_registrations.rs", "set"): 1,
-    ("server/src/apps/identity/views/node_registrations.rs", "set_tool_lists"): 1,
-    ("server/src/apps/identity/views/node_registrations.rs", "tool_asks"): 1,
-    ("server/src/apps/identity/views/nodes.rs", "create"): 1,
-    ("server/src/apps/identity/views/nodes.rs", "delete"): 1,
-    ("server/src/apps/identity/views/nodes.rs", "list"): 1,
-    ("server/src/apps/identity/views/nodes.rs", "make_default"): 1,
-    ("server/src/apps/identity/views/nodes.rs", "purge"): 1,
-    ("server/src/apps/identity/views/nodes.rs", "relabel"): 1,
-    ("server/src/apps/identity/views/nodes.rs", "restore"): 1,
-    ("server/src/apps/identity/views/oauth_clients.rs", "ceiling"): 1,
-    ("server/src/apps/identity/views/oauth_clients.rs", "delete_ceiling"): 1,
-    ("server/src/apps/identity/views/oauth_clients.rs", "delete_record"): 1,
-    ("server/src/apps/identity/views/oauth_clients.rs", "get_record"): 1,
-    ("server/src/apps/identity/views/oauth_clients.rs", "list"): 1,
-    ("server/src/apps/identity/views/oauth_clients.rs", "put_ceiling"): 1,
-    ("server/src/apps/identity/views/oauth_clients.rs", "put_collection"): 1,
-    ("server/src/apps/identity/views/oauth_clients.rs", "put_record"): 1,
-    ("server/src/apps/identity/views/oauth_connections.rs", "callback"): 1,
-    ("server/src/apps/identity/views/oauth_connections.rs", "disconnect"): 1,
-    ("server/src/apps/identity/views/oauth_connections.rs", "force_disconnect"): 1,
-    ("server/src/apps/identity/views/oauth_connections.rs", "list"): 1,
-    ("server/src/apps/identity/views/oauth_connections.rs", "members"): 1,
-    ("server/src/apps/identity/views/oauth_connections.rs", "probe"): 1,
-    ("server/src/apps/identity/views/oauth_connections.rs", "start"): 1,
-    ("server/src/apps/identity/views/org_chart.rs", "chart"): 1,
-    ("server/src/apps/identity/views/org_chart.rs", "stop_flow"): 1,
-    ("server/src/apps/identity/views/peer_execution.rs", "activate"): 1,
-    ("server/src/apps/identity/views/peer_execution.rs", "control"): 1,
-    ("server/src/apps/identity/views/peer_execution.rs", "decline_call"): 1,
-    ("server/src/apps/identity/views/peer_execution.rs", "message"): 1,
-    ("server/src/apps/identity/views/peer_execution.rs", "status"): 1,
-    ("server/src/apps/identity/views/peer_mappings.rs", "history"): 1,
-    ("server/src/apps/identity/views/peer_mappings.rs", "list"): 1,
-    ("server/src/apps/identity/views/peer_mappings.rs", "set"): 1,
-    ("server/src/apps/identity/views/plan_connections.rs", "complete"): 1,
-    ("server/src/apps/identity/views/plan_connections.rs", "disconnect"): 1,
-    ("server/src/apps/identity/views/plan_connections.rs", "models"): 1,
-    ("server/src/apps/identity/views/plan_connections.rs", "received"): 1,
-    ("server/src/apps/identity/views/plan_connections.rs", "start"): 1,
-    ("server/src/apps/identity/views/plan_connections.rs", "status"): 1,
-    ("server/src/apps/identity/views/policies.rs", "approve_catalog"): 1,
-    ("server/src/apps/identity/views/policies.rs", "catalog"): 1,
-    ("server/src/apps/identity/views/policies.rs", "catalog_impact"): 1,
-    ("server/src/apps/identity/views/policies.rs", "catalog_mail_preference"): 1,
-    ("server/src/apps/identity/views/policies.rs", "catalog_requests_mine"): 1,
-    ("server/src/apps/identity/views/policies.rs", "catalog_requests_pending"): 1,
-    ("server/src/apps/identity/views/policies.rs", "catalog_requests_pending_count"): 1,
-    ("server/src/apps/identity/views/policies.rs", "catalog_review"): 1,
-    ("server/src/apps/identity/views/policies.rs", "create_catalog_request"): 1,
-    ("server/src/apps/identity/views/policies.rs", "credentials"): 1,
-    ("server/src/apps/identity/views/policies.rs", "decisions"): 1,
-    ("server/src/apps/identity/views/policies.rs", "decline_catalog_request"): 1,
-    ("server/src/apps/identity/views/policies.rs", "evaluate"): 1,
-    ("server/src/apps/identity/views/policies.rs", "issue_credential"): 1,
-    ("server/src/apps/identity/views/policies.rs", "replace"): 1,
-    ("server/src/apps/identity/views/policies.rs", "revisions"): 1,
-    ("server/src/apps/identity/views/policies.rs", "revoke_credential"): 1,
-    ("server/src/apps/identity/views/policies.rs", "safety_stops"): 1,
-    ("server/src/apps/identity/views/policies.rs", "set_catalog"): 1,
-    ("server/src/apps/identity/views/policies.rs", "set_catalog_mail_preference"): 1,
-    ("server/src/apps/identity/views/policies.rs", "simulate"): 1,
-    ("server/src/apps/identity/views/policies.rs", "snapshot"): 1,
-    ("server/src/apps/identity/views/policies.rs", "submit_catalog_review"): 1,
-    ("server/src/apps/identity/views/policies.rs", "transaction_revocations"): 1,
-    ("server/src/apps/identity/views/policies.rs", "withdraw_catalog_request"): 1,
-    ("server/src/apps/identity/views/provider_authorizations.rs", "callback"): 1,
-    ("server/src/apps/identity/views/provider_authorizations.rs", "start"): 1,
-    ("server/src/apps/identity/views/provider_credentials.rs", "delete_record"): 1,
-    ("server/src/apps/identity/views/provider_credentials.rs", "get_binding"): 1,
-    ("server/src/apps/identity/views/provider_credentials.rs", "get_record"): 1,
-    ("server/src/apps/identity/views/provider_credentials.rs", "list"): 1,
-    ("server/src/apps/identity/views/provider_credentials.rs", "list_bindings"): 1,
-    ("server/src/apps/identity/views/provider_credentials.rs", "revoke"): 1,
-    ("server/src/apps/identity/views/provider_credentials.rs", "supply"): 1,
-    ("server/src/apps/identity/views/provider_credentials.rs", "update_binding"): 1,
-    ("server/src/apps/identity/views/remote_commands.rs", "delivery_chunk"): 1,
-    ("server/src/apps/identity/views/remote_commands.rs", "delivery_commit"): 1,
-    ("server/src/apps/identity/views/remote_commands.rs", "delivery_prepare"): 1,
-    ("server/src/apps/identity/views/remote_execution.rs", "activate"): 1,
-    ("server/src/apps/identity/views/remote_execution.rs", "activation_binding"): 1,
-    ("server/src/apps/identity/views/remote_execution.rs", "control"): 1,
-    ("server/src/apps/identity/views/remote_execution.rs", "decline_call"): 1,
-    ("server/src/apps/identity/views/remote_execution.rs", "message"): 1,
-    ("server/src/apps/identity/views/remote_grants.rs", "agent_inspection"): 1,
-    ("server/src/apps/identity/views/remote_grants.rs", "describe"): 1,
-    ("server/src/apps/identity/views/remote_grants.rs", "prepare"): 1,
-    ("server/src/apps/identity/views/remote_grants.rs", "revoke"): 1,
-    ("server/src/apps/identity/views/remote_grants.rs", "task_models"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "activity"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "admin_approve"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "admin_disable_mapping"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "admin_erase_display"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "admin_identities"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "admin_identity"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "admin_mappings"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "admin_registrations"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "admin_reject"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "admin_restore_identity"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "backchannel_logout"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "callback"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "deployment_administrator_grant"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "deployment_administrator_grants"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "login"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "login_discovery"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "logout"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "logout_all"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "registration_create"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "registration_status"): 1,
-    ("server/src/apps/identity/views/sessions.rs", "session_info"): 1,
-    ("server/src/apps/identity/views/site_signins.rs", "administer"): 1,
-    ("server/src/apps/identity/views/site_signins.rs", "delete_mine"): 1,
-    ("server/src/apps/identity/views/site_signins.rs", "mine"): 1,
-    ("server/src/apps/identity/views/standing_instructions.rs", "node"): 1,
-    ("server/src/apps/identity/views/standing_instructions.rs", "node_update"): 1,
-    ("server/src/apps/identity/views/standing_instructions.rs", "tenant"): 1,
-    ("server/src/apps/identity/views/standing_instructions.rs", "tenant_update"): 1,
-    ("server/src/apps/identity/views/state_management.rs", "control"): 1,
-    ("server/src/apps/identity/views/state_management.rs", "get"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "approve"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "cache_diagnostics"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "credential_maximum"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "disable_mapping"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "invitation_approvals"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "leave"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "mappings"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "overview"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "registrations"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "reject"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "set_credential_maximum"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "set_subnode_limits"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "subnode_limits"): 1,
-    ("server/src/apps/identity/views/tenant_administration.rs", "update_memberships"): 1,
-    ("server/src/apps/identity/views/tenant_secrets.rs", "delete_record"): 1,
-    ("server/src/apps/identity/views/tenant_secrets.rs", "get_record"): 1,
-    ("server/src/apps/identity/views/tenant_secrets.rs", "list"): 1,
-    ("server/src/apps/identity/views/tenant_secrets.rs", "put_record"): 1,
-    ("server/src/apps/identity/views/tenants.rs", "create"): 1,
-    ("server/src/apps/identity/views/tenants.rs", "delete"): 1,
-    ("server/src/apps/identity/views/tenants.rs", "list"): 1,
-    ("server/src/apps/identity/views/tenants.rs", "purge"): 1,
-    ("server/src/apps/identity/views/tenants.rs", "recreate_personal"): 1,
-    ("server/src/apps/identity/views/tenants.rs", "relabel"): 1,
-    ("server/src/apps/identity/views/tenants.rs", "restore"): 1,
-    ("server/src/apps/identity/views/time_zones.rs", "mine"): 1,
-    ("server/src/apps/identity/views/time_zones.rs", "set_mine"): 1,
-    ("server/src/apps/identity/views/time_zones.rs", "set_tenant_default"): 1,
-    ("server/src/apps/knowledge/services/service.rs", "search"): 1,
-    ("server/src/apps/knowledge/services/worker.rs", "run"): 1,
-    ("server/src/apps/knowledge/services/worker.rs", "run_reembedding"): 1,
-    ("server/src/apps/knowledge/services/worker.rs", "sweep"): 1,
-    ("server/src/apps/knowledge/views/entries.rs", "cleanup"): 1,
-    ("server/src/apps/knowledge/views/entries.rs", "configure"): 1,
-    ("server/src/apps/knowledge/views/entries.rs", "delete"): 1,
-    ("server/src/apps/knowledge/views/entries.rs", "entries"): 1,
-    ("server/src/apps/knowledge/views/entries.rs", "history"): 1,
-    ("server/src/apps/knowledge/views/entries.rs", "index"): 1,
-    ("server/src/apps/knowledge/views/entries.rs", "put"): 1,
-    ("server/src/apps/knowledge/views/entries.rs", "reindex"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "assign"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "assignment"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "grant_unshare"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "grants_list"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "learning"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "participant"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "participants"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "promotion_create"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "promotion_preview"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_counter_evidence_acknowledge"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_counter_evidence_list"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_pin_clear"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_supersession_undo"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_supersessions_list"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "update_learning"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "upgrade"): 1,
-    ("server/src/apps/knowledge/views/peer.rs", "query"): 1,
-    ("server/src/apps/knowledge/views/peer.rs", "verify"): 1,
-    ("server/src/apps/knowledge/views/provenance.rs", "run_receipt"): 1,
-    ("server/src/apps/marketplace/services/duty_templates.rs", "draft"): 1,
-    ("server/src/apps/marketplace/services/duty_templates.rs", "install"): 1,
-    ("server/src/apps/marketplace/services/duty_templates.rs", "publish"): 1,
-    ("server/src/apps/marketplace/services/duty_templates.rs", "update"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "activate"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "administration"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "approve_set"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "browse"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "change_audience"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "configure"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "detail"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "install"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "installation"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "list_installations"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "publication_access"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "publish"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "read_consent"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "recall"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "secret_readiness"): 1,
-    ("server/src/apps/marketplace/services/management.rs", "sources"): 1,
-    ("server/src/apps/registry/services/agent_plugin_import.rs", "import"): 1,
-    ("server/src/apps/registry/services/agent_plugin_import.rs", "list_tools"): 1,
-    ("server/src/apps/registry/services/knowledge.rs", "cancel_document"): 1,
-    ("server/src/apps/registry/services/knowledge.rs", "create"): 1,
-    ("server/src/apps/registry/services/knowledge.rs", "documents"): 1,
-    ("server/src/apps/registry/services/knowledge.rs", "retry_document"): 1,
-    ("server/src/apps/registry/services/management.rs", "import_playbook"): 1,
-    ("server/src/apps/registry/services/management.rs", "mcp_tool_hint"): 1,
-    ("server/src/apps/registry/services/management.rs", "registry_create"): 1,
-    ("server/src/apps/registry/services/management.rs", "registry_get"): 1,
-    ("server/src/apps/registry/services/management.rs", "registry_list"): 1,
-    ("server/src/apps/registry/services/management.rs", "registry_versions"): 1,
-    ("server/src/apps/registry/services/management.rs", "secret_readiness"): 1,
-    ("server/src/apps/registry/services/management.rs", "skill_import"): 1,
-    ("server/src/apps/registry/services/management.rs", "source_revocations"): 1,
-    ("server/src/apps/registry/services/reference_documents.rs", "validate_claim_tenant"): 1,
-    ("server/src/apps/registry/workbench/services/test.rs", "start"): 3,
-    ("server/src/apps/registry/workbench/views/audit.rs", "audit"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "archive"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "create"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "duplicate"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "get"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "list"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "register"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "save"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "share"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "shares"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "transfer"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "validate"): 1,
-    ("server/src/apps/registry/workbench/views/drafts.rs", "versions"): 1,
-    ("server/src/apps/registry/workbench/views/incident.rs", "create"): 1,
-    ("server/src/apps/registry/workbench/views/incident.rs", "events"): 1,
-    ("server/src/apps/registry/workbench/views/incident.rs", "get"): 1,
-    ("server/src/apps/registry/workbench/views/incident.rs", "list"): 1,
-    ("server/src/apps/registry/workbench/views/incident.rs", "update"): 1,
-    ("server/src/apps/registry/workbench/views/profile.rs", "administered"): 1,
-    ("server/src/apps/registry/workbench/views/profile.rs", "list"): 1,
-    ("server/src/apps/registry/workbench/views/profile.rs", "put"): 1,
-    ("server/src/apps/registry/workbench/views/test.rs", "answer_approval"): 1,
-    ("server/src/apps/registry/workbench/views/test.rs", "get_limits"): 1,
-    ("server/src/apps/registry/workbench/views/test.rs", "sessions"): 1,
-    ("server/src/apps/registry/workbench/views/test.rs", "set_limits"): 1,
-    ("server/src/apps/registry/workbench/views/test.rs", "stop"): 1,
-    ("server/src/apps/registry/workbench/views/test.rs", "tenant_limits"): 1,
-    ("server/src/apps/registry/workbench/views/trust.rs", "inspect"): 1,
-    ("server/src/apps/registry/workbench/views/trust.rs", "permission_context"): 1,
-    ("server/src/apps/registry/workbench/views/trust.rs", "report"): 1,
-    ("server/src/apps/uploads/views.rs", "append"): 1,
-    ("server/src/apps/uploads/views.rs", "create"): 1,
-    ("server/src/apps/uploads/views.rs", "status"): 1,
-    ("server/src/apps/uploads/views.rs", "terminate"): 1,
-    ("server/src/apps/workspaces/repositories/scratch.rs", "wipe_pending_thread"): 1,
-    ("server/src/apps/workspaces/services/channels.rs", "describe"): 1,
-    ("server/src/apps/workspaces/services/channels.rs", "download"): 1,
-    ("server/src/apps/workspaces/services/channels.rs", "history"): 1,
-    ("server/src/apps/workspaces/services/channels.rs", "post_message"): 1,
-    ("server/src/apps/workspaces/services/duties.rs", "execute_inner"): 1,
-    ("server/src/apps/workspaces/services/duty_events.rs", "execute_inner"): 1,
-    ("server/src/apps/workspaces/services/duty_events.rs", "receive"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "kanban"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "lift_send_hold"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "queue_breaker"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "queue_limit"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "queue_pilot"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "save_playbook_draft"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "save_topology"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "set_thread_visibility"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "task_abandon"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "task_call_acknowledge"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "task_create"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "task_goal"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "task_list"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "thread_correct"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "thread_create"): 2,
-    ("server/src/apps/workspaces/services/management.rs", "thread_get"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "thread_update"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "topology"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "topology_history"): 1,
-    ("server/src/apps/workspaces/services/management.rs", "topology_request"): 1,
-    ("server/src/apps/workspaces/services/scratch.rs", "allocation"): 1,
-    ("server/src/apps/workspaces/services/scratch.rs", "changes"): 1,
-    ("server/src/apps/workspaces/services/scratch.rs", "execute_inner"): 1,
-    ("server/src/apps/workspaces/services/scratch.rs", "reset_system"): 1,
-    ("server/src/apps/workspaces/views/channels.rs", "channel_attachment_upload"): 1,
-    ("server/src/apps/workspaces/views/duty_events.rs", "node_event"): 1,
-    ("server/src/apps/workspaces/views/management.rs", "reports"): 1,
-    ("server/src/apps/workspaces/views/management.rs", "thread_list"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "resolve"): 1,
     ("server/src/bin/local-dev-db.rs", "main"): 1,
-    ("server/src/bootstrap.rs", "initialize_as"): 4,
-    ("server/src/bootstrap.rs", "spawn_activation_service"): 1,
-    ("server/src/bootstrap.rs", "spawn_activation_workers"): 1,
-    ("server/src/bootstrap.rs", "start"): 19,
-    ("server/src/bootstrap/management.rs", "run"): 1,
-    ("server/src/bootstrap/workload/attachment.rs", "handle"): 2,
-    ("server/src/database/cells.rs", "follow"): 1,
-    ("server/src/database/cells.rs", "refresh"): 1,
-    ("server/src/database/cells.rs", "thread"): 1,
+    ("server/src/bootstrap.rs", "execute"): 1,
     ("server/src/database/contention.rs", "sample_holder"): 1,
     ("server/src/database/provider_io.rs", "test_root"): 1,
+    ("server/src/http/configurator.rs", "respond"): 1,
+    ("server/src/http/events.rs", "news"): 1,
+    ("server/src/http/transport.rs", "route"): 1,
+    ("server/src/preview/gateway.rs", "exchange"): 1,
+    ("server/src/preview/gateway.rs", "live"): 1,
+    ("server/src/preview/gateway.rs", "served"): 1,
+    ("server/src/preview/gateway.rs", "view"): 1,
+    ("server/src/preview/remote.rs", "answer"): 1,
+    ("server/src/preview/remote.rs", "live"): 1,
+    ("server/src/preview/remote.rs", "view"): 1,
 }
 OUTSIDE_TX_HINT_TOKENS = (
     "with_root",
@@ -4113,7 +3549,7 @@ HELD_BLOB_IO_CALL = re.compile(
     r"\bblob_io_beside_siblings\s*(?:::\s*<[^;{}()]*>\s*)?\("
     r"|\.\s*(?:put_held|store_verified_held|begin_object|begin_object_converting)\s*\("
     r"|\b(?:blobs|blob_store)\s*\(\s*\)(?:\s*\.\s*await)?\s*\??\s*\.\s*"
-    r"(?:get|exists|put_if_absent|put_stream|delete|delete_tenant)\s*\("
+    r"(?:get|exists|put_if_absent|put_stream|delete|delete_workspace)\s*\("
     r"|\bcapabilities\s*\.\s*(?:read|read_range|read_chunk)\s*\("
     r"|\bspace_base\s*::\s*read_manifest\s*\("
 )
@@ -4123,55 +3559,7 @@ HELD_BLOB_IO_BINDING = re.compile(
     r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*[^;{}]*?\bblob_store\s*\(\s*\)"
     r"|\b(\w+)\s*:\s*(?:&\s*(?:'\w+\s+)?)?(?:(?:std::sync::)?Arc\s*<\s*)?dyn\s+(?:\w+\s*::\s*)*BlobStore\b"
 )
-HELD_BLOB_IO_SITES = {
-    "asserts that no transaction is open; typed with the BlobStore seal (#2101, #1903)": {
-        ("server/src/apps/drives/jobs/reconcile.rs", "resolve", "get"): 1,
-        ("server/src/apps/federation/remote/services/home_files.rs", "deliver_completion_attachments", "get"): 1,
-        ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "hash", "get"): 1,
-        ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "manifest", "read_manifest"): 1,
-        ("server/src/apps/execution/repositories/task_pods/fold.rs", "load_base_with", "read_manifest"): 1,
-        ("server/src/apps/execution/repositories/task_pods/fold.rs", "blob_with", "get"): 1,
-        ("server/src/apps/execution/repositories/task_pods/snapshot.rs", "stream_verified_blob", "get"): 1,
-        ("server/src/apps/execution/repositories/task_pods/snapshot.rs", "spool_reserved_blob", "get"): 1,
-    },
-    "after its last transaction, on the owner's OutsideTx; typed with the BlobStore seal (#2101, #1903)": {
-        ("server/src/apps/identity/services/tenant_purge.rs", "release_objects", "delete_tenant"): 1,
-    },
-    "on a task of its own beside a transaction (ADR 0255)": {
-        ("server/src/apps/execution/repositories/task_pods/outbox.rs", "abandon_isolated", "blob_io_beside_siblings"): 1,
-        ("server/src/apps/execution/repositories/task_pods/outbox.rs", "inspect_copy", "blob_io_beside_siblings"): 1,
-        ("server/src/apps/execution/repositories/task_pods/outbox.rs", "stage_snapshot", "blob_io_beside_siblings"): 1,
-        ("server/src/apps/identity/services/node_purge/objects.rs", "erase", "blob_io_beside_siblings"): 1,
-    },
-    "inside the transaction that reads their row (#2267)": {
-        ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "resolve_manifest_path", "get"): 1,
-        ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "load_space_manifest", "read_manifest"): 1,
-        ("server/src/apps/execution/repositories/approvals.rs", "read", "read"): 1,
-        ("server/src/apps/execution/repositories/capability_projection.rs", "read", "read"): 1,
-        ("server/src/apps/execution/repositories/goal_evidence.rs", "shell_observation", "read_range"): 2,
-    },
-    "between the writes of one transaction (#2267)": {
-        ("server/src/apps/execution/repositories/capability_objects.rs", "begin_object", "begin_object_converting"): 1,
-        ("server/src/apps/execution/repositories/capability_objects.rs", "put", "begin_object"): 1,
-        ("server/src/apps/execution/repositories/capability_objects.rs", "seal_verified_in", "store_verified_held"): 1,
-        ("server/src/apps/execution/repositories/capability_objects.rs", "store_verified_held", "blob_io_beside_siblings"): 1,
-        ("server/src/apps/execution/repositories/capability_objects/transfer.rs", "put_held", "store_verified_held"): 1,
-        ("server/src/apps/execution/repositories/transfer.rs", "put_staging", "begin_object_converting"): 1,
-        ("server/src/apps/execution/repositories/transfer.rs", "read_file", "read"): 1,
-        ("server/src/apps/execution/repositories/skills.rs", "read_skill_file", "read"): 1,
-        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "post_message", "begin_object_converting"): 1,
-        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "post_message", "read"): 1,
-        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "stage_completion", "begin_object_converting"): 1,
-        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "stage_completion", "read"): 1,
-        ("server/src/apps/uploads/service.rs", "transfer", "put_held"): 1,
-        ("server/src/apps/uploads/service.rs", "receive_attachment", "blob_io_beside_siblings"): 1,
-        ("server/src/apps/workspaces/services/attachments.rs", "read_upload", "get"): 1,
-    },
-    "the untyped reads the entries above go through (#2267)": {
-        ("server/src/apps/execution/repositories/capability_objects.rs", "open_object", "get"): 1,
-        ("server/src/apps/execution/repositories/capability_objects.rs", "read_range", "get"): 1,
-    },
-}
+HELD_BLOB_IO_SITES = {}
 
 
 def _held_blob_io_calls(clean):
@@ -4181,7 +3569,7 @@ def _held_blob_io_calls(clean):
     if names:
         bound = re.compile(
             rf"\b(?:{'|'.join(sorted(names))})\s*(?:\.\s*as_ref\s*\(\s*\)\s*)?\.\s*"
-            r"(?:get|exists|put_if_absent|put_stream|delete|delete_tenant)\s*\("
+            r"(?:get|exists|put_if_absent|put_stream|delete|delete_workspace)\s*\("
         )
         found.update((match.start(), match.group(0)) for match in bound.finditer(clean))
     return sorted(found.items())
@@ -5228,70 +4616,10 @@ def check_service_loops(root):
 
 
 DA_MUTATING_ROUTE_CHECKS = {
-    ("server/src/apps/identity/urls.rs", "super::views::tenant_administration::approve"): (
-        "rejects-da",
-        "server/src/apps/identity/services/tenant_administration.rs",
-        "impl TenantAdministrations::administrator",
-    ),
-    ("server/src/apps/identity/urls.rs", "super::views::tenant_administration::reject"): (
-        "rejects-da",
-        "server/src/apps/identity/services/tenant_administration.rs",
-        "impl TenantAdministrations::administrator",
-    ),
-    ("server/src/apps/identity/urls.rs", "super::views::tenant_administration::disable_mapping"): (
-        "rejects-da",
-        "server/src/apps/identity/services/tenant_administration.rs",
-        "impl TenantAdministrations::administrator",
-    ),
-    ("server/src/apps/identity/urls.rs", "super::views::time_zones::set_tenant_default"): (
-        "rejects-da",
-        "server/src/apps/identity/services/time_zones.rs",
-        "impl TimeZoneSettings::set_tenant_default",
-    ),
-    ("server/src/apps/identity/urls.rs", "super::views::tenants::relabel"): (
-        "rejects-da",
-        "server/src/apps/identity/services/tenants.rs",
-        "impl Tenants::relabel",
-    ),
-    ("server/src/apps/identity/urls.rs", "super::views::tenants::delete"): (
-        "checks-da",
-        "server/src/apps/identity/services/tenant_deletions.rs",
-        "impl Steward::authorize",
-    ),
-    ("server/src/apps/identity/urls.rs", "super::views::tenants::purge"): (
-        "checks-da",
-        "server/src/apps/identity/services/tenant_deletions.rs",
-        "impl Steward::authorize",
-    ),
-    ("server/src/apps/identity/urls.rs", "super::views::nodes::purge"): (
-        "checks-da",
-        "server/src/apps/identity/services/nodes.rs",
-        "impl Nodes::change",
-    ),
-    ("server/src/apps/identity/urls.rs", "super::views::invitations::issue"): (
-        "checks-da",
-        "server/src/apps/identity/services/invitations.rs",
-        "impl Issuer::authorize",
-    ),
-    ("server/src/apps/identity/urls.rs", "super::views::invitations::revoke"): (
-        "checks-da",
-        "server/src/apps/identity/services/invitations.rs",
-        "impl Issuer::authorize",
-    ),
     ("server/src/apps/identity/urls.rs", "super::views::state_management::control"): (
         "checks-da",
         "server/src/apps/identity/services/execution/safety_stop.rs",
         "stop",
-    ),
-    ("server/src/apps/identity/urls.rs", "policies::replace"): (
-        "checks-da",
-        "server/src/apps/identity/services/policies.rs",
-        "impl PolicyAdministration::replace",
-    ),
-    ("server/src/apps/identity/urls.rs", "policies::evaluate"): (
-        "checks-da",
-        "server/src/apps/identity/services/policies.rs",
-        "impl PolicyAdministration::evaluate",
     ),
     ("server/src/apps/identity/urls.rs", "sessions::admin_restore_identity"): (
         "checks-da",
@@ -5328,16 +4656,6 @@ DA_MUTATING_ROUTE_CHECKS = {
         "server/src/apps/execution/repositories/capacity_limits.rs",
         "set",
     ),
-    ("server/src/apps/execution/capabilities/urls.rs", "super::views::capacity::set_tenant"): (
-        "checks-da",
-        "server/src/apps/execution/repositories/capacity_limits.rs",
-        "set",
-    ),
-    ("server/src/apps/execution/capabilities/urls.rs", "super::views::capacity::remove_tenant"): (
-        "checks-da",
-        "server/src/apps/execution/repositories/capacity_limits.rs",
-        "remove",
-    ),
     ("server/src/apps/marketplace/urls.rs", "management::recall"): (
         "checks-da",
         "server/src/apps/marketplace/services/storage.rs",
@@ -5345,18 +4663,7 @@ DA_MUTATING_ROUTE_CHECKS = {
     ),
 }
 
-DA_PUBLIC_MUTATING_ROUTE_CHECKS = {
-    ("server/src/apps/identity/urls.rs", "super::views::tenants::create"): (
-        "checks-da",
-        "server/src/apps/identity/services/tenants.rs",
-        "impl Tenants::create",
-    ),
-    ("server/src/apps/identity/urls.rs", "super::views::tenants::restore"): (
-        "checks-da",
-        "server/src/apps/identity/services/tenant_deletions.rs",
-        "impl Steward::authorize",
-    ),
-}
+DA_PUBLIC_MUTATING_ROUTE_CHECKS = {}
 
 _DA_ENDPOINT_RE = re.compile(
     r"\.endpoint\(\s*([a-zA-Z0-9_:]+)\s*\)\s*"
@@ -5454,7 +4761,6 @@ STEP_TOOL_CALLS = frozenset(
         "owner",
         # Another method of the same tool operations.
         "message",
-        "tenant_secret_for",
         # Work on the lease itself, or in a transaction under it.
         "ask_lost_call",
         "ask_participant",
@@ -5463,11 +4769,7 @@ STEP_TOOL_CALLS = frozenset(
         "call_record",
         "conduct_from_tool",
         "filter_exposure_specifications",
-        "read_subnode_record_chunk",
         "receiving_card",
-        "subnode_command",
-        "subnode_coordination",
-        "subnode_create",
         # Give the lease up themselves and take it back.
         "copy_thread_attachment",
         "delegate_selected",
@@ -5515,12 +4817,10 @@ STEP_LEASE_SITES = (
                 "ask",
                 "complete",
                 "complete_prepared",
-                "conductor_context",
                 "handoff_answer",
                 "judgment_target",
                 "observation",
                 "observation_fitted",
-                "pending_playbook_omissions",
                 "plan_wake",
                 "task",
             }
@@ -5534,7 +4834,7 @@ STEP_LEASE_SITES = (
     (
         "server/src/apps/execution/repositories/worker.rs",
         "async fn invoke",
-        frozenset({"advance", "open_stint"}),
+        frozenset({"advance"}),
     ),
     # File calls take the lease first; their visibility check reads beside it.
     (
@@ -6176,7 +5476,6 @@ def check_boundary_mapper_causes(root):
 # in-place wait uses crate::database::retry, which backs off with jitter and
 # reports a long wait (#1847). Raise a count only for another classification.
 TRANSIENT_CALLERS = {
-    "server/src/apps/execution/models/subnode_journal/batch.rs": 1,
     "server/src/apps/execution/repositories/live_previews.rs": 1,
     # A browser credential read that the database refused only for now is
     # propagated so the step waits, instead of starting the Pod without it.
@@ -6189,13 +5488,6 @@ TRANSIENT_CALLERS = {
     "server/src/apps/execution/repositories/task_pods/materialize.rs": 1,
     "server/src/apps/execution/repositories/worker.rs": 1,
     "server/src/apps/identity/repositories/secret_store.rs": 1,
-    "server/src/apps/identity/services/execution/conductor.rs": 1,
-    # Both sweeps only choose the log level: queue evaluation and External
-    # Agent profile wakes retry on the next tick (#2076).
-    "server/src/apps/identity/services/execution/conductor/work_queues.rs": 2,
-    "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs": 1,
-    "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs": 4,
-    "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs": 2,
     "server/src/apps/knowledge/repositories/engine_jobs.rs": 1,
     "server/src/apps/knowledge/repositories/engine_jobs/managed.rs": 2,
     "server/src/apps/knowledge/repositories/purge.rs": 1,
@@ -6230,23 +5522,21 @@ def check_tier2_protocols(root):
     apps = root / "server/src/apps"
     paths = [
         domains / name for name in (
-            "transactions/coordination.rs", "transactions/management.rs",
-            "generation/dispatch.rs", "generation/remote.rs", "generation/requests.rs",
-            "semantic/remote/journal.rs", "semantic/indexing.rs",
+            "work_claims.rs", "external_operations.rs",
+            "generation/dispatch.rs", "generation/requests.rs",
+            "semantic/indexing.rs",
         )
     ] + [
         apps / name for name in (
             "execution/capabilities/models/live_previews.rs",
             "execution/generation/models/generation_requests.rs",
             "execution/generation/models/generation_history.rs",
-            "execution/models/generation_remote_dispatches.rs",
-            "execution/models/generation_remote_usage.rs",
+            "workspaces/models/work_claims.rs",
+            "workspaces/models/external_operations.rs",
             "drives/models.rs", "knowledge/models/memory_records.rs",
-            "knowledge/models/embedding_attempt.rs", "knowledge/models/semantic_remote_attempts.rs",
-            "knowledge/models/semantic_remote_operations.rs", "knowledge/repositories/receiver_caches.rs",
+            "knowledge/models/embedding_attempt.rs",
         )
     ]
-    paths.extend((apps / "federation/transactions/models").glob("*.rs"))
     untyped = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:state|status|phase)\s*:\s*(?:Option\s*<\s*)?String\b")
     for path in sorted(paths):
         if not path.is_file():
@@ -6302,12 +5592,12 @@ def check_side_effect_states(root):
 # ADR 0256. Count occurrences, not files. A second identical acquisition in
 # an existing repository is a new lock site. Delete entries as callers migrate.
 CORE_TABLES = (
-    r"card_heads|subnodes|threads|tasks|task_executions|memory_banks|"
-    r"memory_participants|run_inbox_heads"
+    r"tasks|task_runs|work_claims|work_claim_renewals|external_operations|messages|"
+    r"memory_notes|completion_candidates|artifacts|task_executions|run_inbox_heads"
 )
 CORE_MODELS = (
-    r"CardHead|Subnode(?:Record)?|Thread(?:Record)?|Task(?:Record)?|Run(?:Record)?|"
-    r"MemoryBank|MemoryParticipant|RunInbox"
+    r"Task(?:Record|Run)?|Run(?:Record)?|WorkClaim|WorkClaimRenewal|ExternalOperation|"
+    r"MemoryNote|CompletionCandidate|Artifact|RunInbox"
 )
 ORM_WRITE = (
     r"::(?:objects\(\)[^;]*?\.)?"
@@ -6316,11 +5606,11 @@ ORM_WRITE = (
 LOCK_SITE = re.compile(
     r"\bLockType\s*::\s*(?:\w+|\{[^}]*\}|\*)|\bFOR\s+(?:NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b"
     r"|\b(?:public\s*\.\s*)?aidash_lock_(?!refusals_total\b)\w+|\bpg_(?:try_)?advisory_xact_lock\w*"
-    r"|\.(?:select_for_update|lock_exclusive|lock_shared|for_update|for_share)\s*\("
+    r"|\.(?:select_for_update|lock_exclusive|lock_shared|for_update|for_share|(?:try_)?(?:session_)?advisory_lock(?:_timeout)?)\s*\("
     rf'|\b(?:UPDATE|DELETE\s+FROM|INSERT\s+INTO)\s+(?:"?\w+"?\s*\.\s*)?"?(?:{CORE_TABLES})\b'
     rf'|\.(?:table|into_table|from_table)\s*\(\s*(?:Alias::new\s*\(\s*)?"?(?:{CORE_TABLES}|{CORE_MODELS})\b'
     rf'|\bQuery::delete\s*\(\s*\)\s*\.from(?:_table)?\s*\(\s*(?:Alias::new\s*\(\s*)?"?(?:{CORE_TABLES}|{CORE_MODELS})\b'
-    r"|\b(?:CardHead|RunInbox)::lock\s*\(|\bbump_bank\s*\(",
+    r"|\b(?:WorkClaim|RunInbox)::lock\s*\(|\bbump_bank\s*\(",
     re.I,
 )
 MODEL_WRITE = re.compile(rf"\b(?:{CORE_MODELS}){ORM_WRITE}")
@@ -6332,88 +5622,17 @@ SELF_WRITE = re.compile(r"Self" + ORM_WRITE + r"|\.(?:table|into_table|from_tabl
 # is rejected. Add an entry only for pure SQL builders, non-Remembering
 # connections, deliberate test-only DDL/upgrade simulations, or string assertions.
 LOCK_ORDER_ALLOWLIST = {
-    # Pure SQL migration-seed string builders (never execute directly).
-    "server/src/apps/operations/services/migration_seeds/playbooks.rs threads_forward .table(Alias::new(\"threads": 1,
-    "server/src/apps/operations/services/migration_seeds/playbooks.rs threads_backward .table(Alias::new(\"threads": 1,
-    "server/src/apps/workspaces/services/duty_start_backfill.rs forward .table(Alias::new(\"tasks": 1,
-    # Raw non-Remembering connections (migrations & pre-transaction probes).
-    "server/src/bootstrap/migrations.rs run pg_advisory_xact_lock": 1,
-    "server/src/database/authority_change.rs is_clear pg_try_advisory_xact_lock_shared": 1,
-    "server/src/database/authority_change.rs sentinel_try_acquire_authority pg_try_advisory_xact_lock_shared": 1,
-    "server/src/database/visibility.rs share_in pg_try_advisory_xact_lock_shared": 1,
-    # Test-only ad-hoc DDL tables / ledger marker locks inside database tests.
-    "server/src/apps/collections/aidash_data_tests.rs v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing UPDATEtasks": 1,
-    "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORUPDATE": 1,
+    "server/src/bootstrap/migrations.rs run .advisory_lock(": 1,
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORSHARE": 1,
+    "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORUPDATE": 1,
     "server/src/database/contention/tests.rs row_lock FORUPDATE": 1,
-    "server/src/database/native/ownership/tests.rs a_transaction_beside_a_held_one_refuses_its_locks FORUPDATE": 1,
-    # Deliberate mid-check Share -> Update upgrade simulation in test.
-    "server/src/apps/identity/services/access/read_recheck_tests.rs a_write_a_subnode_fences_is_checked_afresh_inside_a_check UPDATEsubnodes": 1,
-    # Tests that change a live fact inside the transaction under test. The change is not one of its locks.
-    "server/src/apps/execution/tests/settlements.rs a_resume_reads_every_live_fact_in_its_own_transaction UPDATEtask_executions": 1,
-    "server/src/apps/execution/tests/settlements.rs a_resume_reads_every_live_fact_in_its_own_transaction UPDATEthreads": 1,
-    "server/src/apps/execution/tests/settlements.rs the_executing_node_checks_a_resume_again_before_it_restarts UPDATEtask_executions": 1,
-    # A stand-in table of a migration test, which has only the migrated column.
-    "server/src/apps/execution/tests/migrations.rs the_retired_query_policy_refuses_the_upgrade_while_still_stored INSERTINTOpublic.task_executions": 1,
-    "server/src/apps/execution/tests/migrations.rs the_retired_query_policy_refuses_the_upgrade_while_still_stored DELETEFROMpublic.task_executions": 1,
-    # Fixture statements that change one row and commit alone, or wait for nothing else in their transaction.
-    "server/src/apps/execution/tests/settle_writer.rs a_deleted_cards_broken_stop_effect_is_given_up UPDATEthreads": 1,
-    "server/src/apps/execution/tests/settle_writer.rs a_delegated_allowance_wait_shares_the_outage_of_its_account UPDATEtask_executions": 1,
-    "server/src/apps/execution/tests/settle_writer.rs settle_wait_preserves_resume_state_stint_and_all_four_gates UPDATEtask_executions": 4,
-    "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs defer_inputs UPDATEtask_executions": 2,
-    "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs show_assigned_pages UPDATEtask_executions": 1,
-    "server/src/apps/execution/repositories/task_pods/materialize/tests.rs a_checkpoint_wait_progresses_only_while_its_tree_is_pending UPDATEtask_executions": 1,
-    "server/src/apps/execution/repositories/task_pods/tests/final_completion.rs a_fold_is_recorded_on_the_completion_it_belongs_to UPDATEthreads": 1,
-    "server/src/apps/execution/repositories/task_pods/tests/final_completion.rs a_fold_is_recorded_on_the_completion_it_belongs_to UPDATEtasks": 1,
-    "server/src/apps/execution/repositories/task_pods/tests/machines.rs leased INSERTINTOtask_executions": 1,
-    "server/src/apps/execution/repositories/task_pods/tests/machines.rs take_over UPDATEtask_executions": 1,
-    "server/src/apps/execution/repositories/task_pods/tests/machines.rs a_run_without_authority_is_neither_placed_nor_mounted UPDATEtask_executions": 2,
-    "server/src/apps/execution/repositories/task_pods/tests/retry.rs run .into_table(\"task_executions": 1,
-    "server/src/apps/execution/tests/agent_recheck.rs provider_completion_cancels_open_recheck UPDATEtask_executions": 1,
-    "server/src/apps/execution/tests/settle_writer.rs save UPDATEtask_executions": 1,
-    "server/src/apps/execution/tests/settle_writer.rs a_seat_that_a_person_ended_settles_from_its_wait UPDATEtask_executions": 1,
-    "server/src/apps/identity/services/execution/conductor/work_queues/pass_tests.rs dispatched_item INSERTINTOtask_executions": 1,
-    # Rows of an earlier schema, which the current helpers and models cannot write.
-    "server/src/apps/execution/tests/migrations.rs settle_wait_migration_upgrades_in_flight_requests_and_rolls_back INSERTINTOthreads": 1,
-    "server/src/apps/execution/tests/migrations.rs settle_wait_migration_upgrades_in_flight_requests_and_rolls_back INSERTINTOtasks": 1,
-    "server/src/apps/execution/tests/migrations.rs settle_wait_migration_upgrades_in_flight_requests_and_rolls_back INSERTINTOtask_executions": 1,
-    "server/src/apps/execution/tests/migrations.rs checkpoint_trees_refuse_inconsistent_rows_and_an_undrained_downgrade INSERTINTOthreads": 2,
-    "server/src/apps/execution/tests/migrations.rs checkpoint_trees_refuse_inconsistent_rows_and_an_undrained_downgrade INSERTINTOtasks": 2,
-    # Locks on the file of the recovery ledger, not on a row.
-    "server/src/apps/knowledge/repositories/memory_documents/phase2/tests.rs readers_of_the_withdrawal_ledger_do_not_exclude_each_other .lock_shared(": 1,
-    "server/src/apps/knowledge/repositories/recovery.rs read_lock .lock_shared(": 1,
-    # Observers of a disposal test: one lock in a transaction of their own, to see whether the abandoned one is gone.
-    "server/src/apps/execution/capabilities/services/reclamation.rs drop .lock_exclusive(": 1,
-    "server/src/apps/execution/capabilities/services/reclamation.rs drop LockType::Update": 1,
-    "server/src/apps/execution/capabilities/services/reclamation.rs join_isolated_drains_physical_rollback_before_propagating_panic LockType::Update": 1,
-    "server/src/apps/execution/tests/agent_recheck.rs provider_completion_cancels_open_recheck LockType::Update": 1,
-    "server/src/apps/execution/tests/agent_recheck.rs provider_completion_cancels_open_recheck FORUPDATE": 2,
-    "server/src/database/disposal.rs nowait_label_sql LockType::Update": 1,
-    "server/src/database/disposal.rs failover_probe_to_standby_with_same_cluster_id_keeps_hold_until_original_terminates LockType::Update": 1,
     "server/src/database/disposal.rs failover_probe_to_standby_with_same_cluster_id_keeps_hold_until_original_terminates FORUPDATE": 2,
-    "server/src/database/disposal.rs try_exclusive_gate_lock pg_try_advisory_xact_lock": 1,
-    "server/src/database/native/tests/outside_tx.rs lock_label LockType::Update": 1,
+    "server/src/database/disposal.rs failover_probe_to_standby_with_same_cluster_id_keeps_hold_until_original_terminates LockType::Update": 1,
+    "server/src/database/disposal.rs nowait_label_sql LockType::Update": 1,
+    "server/src/database/native/ownership/tests.rs a_transaction_beside_a_held_one_refuses_its_locks FORUPDATE": 1,
     "server/src/database/native/tests/outside_tx.rs cancelled_atomic_and_in_scope_operations_poison_the_root LockType::Update": 1,
-    # Tests that probe or hold one lock on a connection of their own, to show what a rollback, an
-    # external call or another writer keeps locked. They never wait for a second lock.
-    "server/src/apps/execution/tests/tool_batch_drain.rs a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back LockType::Update": 1,
-    "server/src/apps/identity/services/execution/conductor/work_queues/pass_tests.rs invoke LockType::Update": 2,
-    "server/src/apps/identity/services/execution/conductor/work_queues/pass_tests.rs resume_visibility LockType::Update": 2,
-    "server/src/apps/identity/services/tenant_purge/tests.rs nothing_is_held pg_try_advisory_xact_lock": 1,
-    "server/src/apps/identity/services/tenant_purge/tests.rs nothing_is_held FORUPDATE": 1,
-    "server/src/apps/identity/tests/plan_connections/serialization.rs oidc_http_refresh_runs_with_no_open_database_transaction FORUPDATE": 2,
-    "server/src/apps/identity/tests/secret_readiness.rs agent_readiness_reports_every_status_and_repair pg_advisory_xact_lock": 1,
-    "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs fence_inputs UPDATEtask_executions": 1,
-    # A gateway function that a test replaces in its own database, to pause its caller there.
-    "server/src/apps/identity/tests/execution_authorization.rs pause_at_child_approval public.aidash_lock_catalog_approval": 3,
-    # String assertions / pg_stat_activity LIKE patterns in tests.
-    "server/src/apps/identity/tests/execution_authorization.rs child_execution_retains_parent_authority_and_supports_credential_rotation_and_cancellation aidash_lock_catalog_approval": 1,
-    "server/src/apps/identity/services/access/read_recheck_tests.rs auxiliary_counts_follow_the_cursor_across_two_rechecks_and_an_effect pg_advisory_xact_lock": 1,
-    "server/src/apps/identity/tests/execution_authorization.rs child_execution_retains_parent_authority_and_supports_credential_rotation_and_cancellation pg_advisory_xact_lock": 1,
-    "server/src/apps/identity/tests/execution_authorization.rs a_call_after_the_end_is_refused FORSHARE": 1,
-    "server/src/apps/marketplace/tests/marketplace_authorization.rs revoked_authority_cannot_commit_a_waiting_installation aidash_lock_credential": 1,
-    "server/src/apps/marketplace/tests/marketplace_authorization.rs revoked_authority_cannot_commit_a_waiting_installation aidash_lock_policy": 1,
-    "server/src/apps/marketplace/tests/marketplace_authorization.rs live_dependency_and_consent_leases_order_installation_with_revocation aidash_lock_policy": 1,
+    "server/src/database/native/tests/outside_tx.rs lock_label LockType::Update": 1,
+    "server/src/tasks/tests.rs a_run_taken_right_after_a_stop_or_a_redo_is_shown_as_of_one_moment UPDATEpublic.task_runs": 1,
 }
 RUST_IMPL_FOR_LOCK_TYPE = re.compile(r"\bimpl\b[^\n;\"{}]*\bfor\s+(?:Update|Share)\s*(?:<|\{|where\b)")
 
@@ -6432,41 +5651,9 @@ CONSTANT_TABLE_DML = re.compile(
 )
 STRING_CONSTANT = re.compile(r"""\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&(?:'static\s+)?str\s*=\s*"(\w+)"\s*;""")
 # Reviewed statements whose table is a run-time value: path -> count. None of
-# them can name a core table, except in the purges and the Node copy. The purges
-# run theirs through lock_order::execute_table_dml. The Node copy writes a
-# target Cell whose rows clear_previous has locked in rank order.
+# them can name a core table except purges through lock_order::execute_table_dml.
 # Name a core table to a lock_order helper instead of adding an entry.
-RUNTIME_TABLE_ALLOWLIST = {
-    "server/src/apps/collections/maintenance.rs": 1,
-    "server/src/apps/drives/dependencies.rs": 1,
-    "server/src/apps/drives/repository.rs": 4,
-    "server/src/apps/execution/models/run_leases.rs": 2,
-    "server/src/apps/execution/repositories/reclamation.rs": 1,
-    "server/src/apps/execution/services/area_queue_sleep_backfill.rs": 1,
-    "server/src/apps/federation/remote/models/federation_token_ids.rs": 2,
-    "server/src/apps/federation/services/transaction_journal_reset.rs": 1,
-    "server/src/apps/federation/transactions/repositories/authority/persistence.rs": 2,
-    "server/src/apps/identity/repositories/catalog_carry.rs": 1,
-    "server/src/apps/identity/repositories/catalog_mutation.rs": 3,
-    "server/src/apps/identity/repositories/catalog_node_copy.rs": 1,
-    "server/src/apps/identity/repositories/manual_keys.rs": 1,
-    "server/src/apps/identity/repositories/receiving_keys.rs": 1,
-    "server/src/apps/identity/repositories/standing_instructions.rs": 1,
-    "server/src/apps/identity/repositories/tool_asks.rs": 1,
-    "server/src/apps/identity/services/data_protection_backfill.rs": 3,
-    "server/src/apps/identity/services/node_purge/copy/shared.rs": 3,
-    "server/src/apps/identity/services/node_purge/copy/stage.rs": 1,
-    "server/src/apps/identity/services/node_purge/rows.rs": 1,
-    "server/src/apps/identity/services/node_purge.rs": 1,
-    "server/src/apps/knowledge/repositories/memory_lookup.rs": 2,
-    "server/src/apps/knowledge/repositories/paid/admission.rs": 5,
-    "server/src/apps/marketplace/repositories/storage.rs": 2,
-    "server/src/apps/registry/services/keyless_provider_backfill.rs": 2,
-    "server/src/apps/uploads/maintenance.rs": 1,
-    "server/src/apps/uploads/repository.rs": 2,
-    "server/src/apps/workspaces/services/thread_backfill.rs": 1,
-    "server/src/database/purge.rs": 2,
-}
+RUNTIME_TABLE_ALLOWLIST = {}
 
 
 def is_test_source(path):
@@ -6581,11 +5768,9 @@ def tables_without_lock_resource(root):
             continue
         source = strip_rust_comments(classification.read_text())
         tables = re.findall(r'\btable\(\s*"\w+",\s*"(\w+)",\s*(\w+)', source)
-        required.extend(table for table, owner in tables if owner != "DeploymentWide")
-        # Table::purged also includes Deployment-wide tables with names_tenant.
-        required.extend(re.findall(r'\bnamed\(\s*"\w+",\s*"(\w+)"', source))
+        required.extend(table for table, owner in tables if owner == "WorkspaceOwned")
     return [
-        f"server/src/database/lock_order/resources.rs: {table} has no LockResource, so no Tenant or Node can be purged"
+        f"server/src/database/lock_order/resources.rs: {table} has no LockResource, so the Workspace cannot be purged"
         for table in required
         if table not in ranked
     ]
@@ -6596,21 +5781,11 @@ def check_runtime_tables(root):
     return runtime_table_errors(root)
 
 
-PURGE_EXCLUDED_PATHS = (
-    "server/src/apps/identity/services/node_purge.rs",
-    "server/src/apps/identity/services/tenant_purge.rs",
-)
-PURGE_EXCLUDED_PREFIXES = (
-    "server/src/apps/identity/services/node_purge/",
-    "server/src/apps/identity/services/tenant_purge/",
-)
-
-
 def check_purge_settlement_exclusion(root):
-    """ADR 0233 §4: node_purge and tenant_purge must stay outside LeasedSettlement."""
+    """Workspace purges must stay outside LeasedSettlement (ADR 0233 §4)."""
     errors = []
-    for path, file in rust_files_under(root, "server/src/apps/identity/services"):
-        if path not in PURGE_EXCLUDED_PATHS and not path.startswith(PURGE_EXCLUDED_PREFIXES):
+    for path, file in rust_files_under(root, "server/src/apps"):
+        if "/workspace_purge/" not in path and not path.endswith("/workspace_purge.rs"):
             continue
         clean = strip_rust_comments(file.read_text())
         for match in re.finditer(r"\bleased_settlement\b", clean):
@@ -6619,87 +5794,6 @@ def check_purge_settlement_exclusion(root):
                 f"{path}:{line}: purge services are intentionally excluded from "
                 "leased_settlement to preserve in-transaction Restore exclusion (ADR 0233 §4)"
             )
-    return errors
-
-
-def check_interventions(root):
-    """ADR 0227. The Run writes facts and appends requests. Only Card Writer receipts mutate."""
-    base = "server/src/apps/execution/repositories/"
-    owner = base + "interventions.rs"
-    writer = base + "settle/interventions.rs"
-    if not (root / owner).exists():
-        return ["missing Intervention persistence boundary"]
-    errors = []
-    for name in tracked(root, "server/src/*.rs"):
-        if _is_test_path(name):
-            continue
-        source = (root / name).read_text()
-        projection = name.endswith(("/kanban.rs", "/conductor/plan.rs", "/conductor/work_queues.rs"))
-        if name not in (writer, owner) and not projection and not re.search(r"intervention|Intervention", source):
-            continue
-        source = _strip_comments(_without_test_module(source))
-        for statement in source.split(";"):
-            for table, model in (("run_interventions", "RunIntervention"),
-                                 ("card_intervention_requests", "CardInterventionRequest")):
-                handoff = table.startswith("card_")
-                resource = "LockResource::" + model + "s"
-                if table not in statement and model not in statement and resource not in statement and not (
-                    handoff and name == writer and "REQUESTS" in statement
-                ):
-                    continue
-                insert = re.search(r"\.into_table\s*\(|\binsert\s+into\b|\.create\w*\(|\bexecute_\w*insert\w*\(", statement, re.I)
-                change = re.search(r"Query::(?:update|delete)\(|\.table\(|\b(?:update|delete\s+from)\s+(?:public\.)?" + table +
-                                   r"|\.(?:update|delete|save|on_conflict)\w*\(|\bon\s+conflict\b|\bexecute_\w*(?:update|delete)\w*\(", statement, re.I)
-                if (insert and name != owner) or (change and name != (writer if handoff else owner)):
-                    errors.append(f"{name}: unauthorized write to {table} (ADR 0227)")
-                if handoff and re.search(r"on[_ ]conflict|upsert", statement, re.I):
-                    errors.append(f"{name}: Intervention handoff must never upsert")
-                if not handoff and re.search(r"\.lock\(|select_for_update|\bfor\s+(?:no key )?(?:update|share)\b|LockResource::", statement, re.I):
-                    errors.append(f"{name}: Intervention projections must use MVCC")
-        if projection:
-            for item in re.split(r"(?m)^(?=(?:pub(?:\([^)]*\))? )?(?:async )?fn )", source):
-                if re.match(r".*fn (?:progress|member_details|plan_participants|batch_member_runs|has_intervention)\(", item):
-                    if re.search(r"\.lock\(LockType|\.lock\(reinhardt|select_for_update|FOR (?:NO KEY )?(?:UPDATE|SHARE)|locked_run|LockResource::", item):
-                        errors.append(f"{name}: Task Plan and Kanban progress must use MVCC")
-        if name == writer:
-            if re.search(r"control_in|interventions::transition|locked_run|task_protected|LockResource::TaskExecutions", source):
-                errors.append(f"{name}: Card delivery cannot control or lock the source Run")
-            for statement in source.split(";"):
-                if "task_executions" in statement and re.search(
-                    r"\.lock\(|select_for_update|Query::(?:update|delete)|(?:update|delete from)\s+(?:public\.)?task_executions|\bfor\s+(?:no key )?(?:update|share)", statement, re.I
-                ):
-                    errors.append(f"{name}: use MVCC to read source Runs")
-        if name == owner:
-            projection = source.split("pub(crate) async fn protected(")[0]
-            if re.search(r"\.lock\(|select_for_update|LockResource::|card_heads|run_inbox_heads|control_revision|current_timestamp", projection, re.I):
-                errors.append(f"{name}: Run handoff and projections must be lock-free and generation-based")
-    sql = (root / "server/migrations/execution/sql/forward/0317_run_interventions.sql").read_text()
-    sql = " ".join(sql.lower().split())
-    classification = (root / "server/src/database/classification.rs").read_text()
-    node = (root / "server/src/database/classification/node.rs").read_text()
-    for table in ("run_interventions", "card_intervention_requests"):
-        if f'table("execution", "{table}", TenantOwned)' not in classification or not re.search(
-            rf'"{table}"[^=]*=> Link\("run_id", Run\)', node
-        ):
-            errors.append(f"{table}: register TenantOwned and Run-based Node scope")
-        for required in (f"alter table public.{table} enable row level security",
-                         f"alter table public.{table} force row level security",
-                         f"create policy tenant_isolation on public.{table}",
-                         f"alter table public.{table} add constraint {table}_run_fkey foreign key (tenant, run_id) "
-                         "references public.task_executions (tenant, id) on delete cascade on update restrict",
-                         f"alter table public.{table} add constraint {table}_tenant_fkey foreign key (tenant) references public.tenants(name)"):
-            if required not in sql:
-                errors.append(f"{table}: missing {required}")
-    if any(field in (root / "server/src/apps/execution/models/run_interventions.rs").read_text()
-           for field in ("delivered_at", "delivered_to", "notified_conductor", "hold_applied")):
-        errors.append("Run history must not own Card receipts")
-    if sql.count("references ") != 4 or sql.count("tenant = (select public.aidash_scope_tenant())") != 4:
-        errors.append("Intervention tables must reference only Tenant and Run and isolate reads and writes")
-    if ("unique (tenant, run_id, generation)" not in sql or
-            "unique (tenant, intervention_id, generation, change_kind)" not in sql or
-            "unique index run_interventions_open_idx on public.run_interventions (tenant, run_id) where state = 'open'" not in sql or
-            re.search(r"unique[^;]*\([^)]*card_id", sql)):
-        errors.append("expected one open Intervention per Run and per-change handoff uniqueness")
     return errors
 
 
@@ -6779,7 +5873,6 @@ RUN_LIFECYCLE_WRITERS = {
     "server/src/apps/execution/repositories/settle.rs",
     "server/src/apps/execution/repositories/settlement/terminal.rs",
     "server/src/apps/execution/activation/repositories/scheduling.rs",
-    "server/src/apps/execution/repositories/subnodes.rs",
     "server/src/apps/execution/models/runs.rs",
 }
 RUN_LIFECYCLE_COLS = ("phase", "control", "control_source", "control_revision", "lease_owner")
@@ -6840,103 +5933,12 @@ def check_run_lifecycle_writes(root):
     return errors
 
 
-def check_journal_outer_edges(root):
-    """Enforce PR 4 outer-edge invariants (ADR 0227 §6): no ACP string heuristics, no PAUSED-as-terminal, no blanket migration refusal, no Intervention->circuit_breaker coupling."""
-    errors = []
-    wq = root / "server/src/apps/identity/services/execution/conductor/work_queues.rs"
-    if wq.is_file():
-        cleaned = _strip_comments(_without_test_module(wq.read_text()))
-        for token in (
-            "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED",
-            "EXTERNAL_AGENT_SIGN_IN",
-            "EXTERNAL_AGENT_UNKNOWN_DISCONNECT",
-        ):
-            for match in re.finditer(re.escape(token), cleaned):
-                line = cleaned.count("\n", 0, match.start()) + 1
-                errors.append(
-                    f"server/src/apps/identity/services/execution/conductor/work_queues.rs:{line}: "
-                    f"do not sniff {token} in Completion strings; drive SharedOutageHold from typed "
-                    "WaitingState::ExternalAgentAllowance transitions (ADR 0227 §6)"
-                )
-    expert = root / "server/src/apps/identity/services/execution/conductor/work_queues/expert.rs"
-    if expert.is_file():
-        cleaned = _strip_comments(_without_test_module(expert.read_text()))
-        for match in re.finditer(r"\bfn\s+run_is_terminal\s*\(", cleaned):
-            line = cleaned.count("\n", 0, match.start()) + 1
-            errors.append(
-                f"server/src/apps/identity/services/execution/conductor/work_queues/expert.rs:{line}: "
-                "do not use raw-string run_is_terminal; classify seats with six-axis ExecutionLifecycle / "
-                "InputAdmission / ProgressContract (ADR 0227 §2, §6)"
-            )
-    outbox = root / "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs"
-    if outbox.is_file():
-        cleaned = _strip_comments(_without_test_module(outbox.read_text()))
-        for pattern, message in (
-            (
-                r"\brun\.phase\(\)\.is_terminal\(\)|\brun\.control\s*==\s*RunControl::Cancelled|\brun\.state\.failure_delivery\(\)|\binput_ledger::closing\(&run\)",
-                "use six-axis run.input_admission(...) / derive_progress(...) instead of raw phase/control checks (ADR 0227 §2, §6)",
-            ),
-            (
-                r"RunControl::Paused[^;]{0,80}BLOCKER_ENDED",
-                "do not classify PAUSED as BLOCKER_ENDED in outbox.rs (ADR 0227 §6)",
-            ),
-        ):
-            for match in re.finditer(pattern, cleaned):
-                line = cleaned.count("\n", 0, match.start()) + 1
-                errors.append(
-                    f"server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs:{line}: {message}"
-                )
-    migration = root / "server/src/apps/identity/services/execution/conductor/migration.rs"
-    if migration.is_file():
-        cleaned = _strip_comments(_without_test_module(migration.read_text()))
-        # A positive predicate gating the whole handoff on Active excludes
-        # eligible system pauses just like an early rejection of non-Active.
-        for match in re.finditer(
-            r"\bsource\.control\s*(?:!=\s*RunControl::Active\b|"
-            r"==\s*RunControl::Active\s*&&\s*source\.lease_owner\.is_none\(\))",
-            cleaned,
-        ):
-            line = cleaned.count("\n", 0, match.start()) + 1
-            errors.append(
-                f"server/src/apps/identity/services/execution/conductor/migration.rs:{line}: "
-                "do not refuse local migration with a blanket Active-only gate; "
-                "use typed derive_handoff_readiness (ADR 0227 §6)"
-            )
-    domain_wq = root / "crates/aidash-domain/src/topology/work_queue.rs"
-    if domain_wq.is_file():
-        cleaned = _strip_comments(_without_test_module(domain_wq.read_text()))
-        for fn_name in ("park_for_intervention", "record_acp_allowance_exhausted"):
-            m = re.search(rf"\bpub\s+fn\s+{fn_name}\s*\(", cleaned)
-            if not m:
-                continue
-            body_start = cleaned.find("{", m.end())
-            if body_start == -1:
-                continue
-            depth, i = 0, body_start
-            while i < len(cleaned):
-                if cleaned[i] == "{":
-                    depth += 1
-                elif cleaned[i] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                i += 1
-            body = cleaned[body_start : i + 1]
-            if "circuit_breaker" in body:
-                line = cleaned.count("\n", 0, m.start()) + 1
-                errors.append(
-                    f"crates/aidash-domain/src/topology/work_queue.rs:{line}: "
-                    f"{fn_name} must not feed into circuit_breaker; use separate InterventionHold (ADR 0227 §6)"
-                )
-    return errors
-
-
 def check_wait_resolvers(root):
     """ADR 0231. Forbid diagnostic current_wait.detail gates and unauthorized direct PAUSED writes."""
     allowed_paused_writers = {
         "server/src/apps/execution/repositories/store.rs",
         "server/src/apps/execution/repositories/store/run_state.rs",
-        "server/src/apps/identity/repositories/tenant_deletions.rs",
+        "server/src/apps/workspaces/repositories/workspace_deletions.rs",
         "server/src/apps/identity/models/dashboard_execution_origins.rs",
     }
     errors = []
@@ -6966,8 +5968,8 @@ def check_wait_resolvers(root):
                 errors.append(
                     f"{name}: unauthorized direct PAUSED write to task_executions; route through authorized transition boundary (ADR 0231)"
                 )
-            # Tenant Deletion owns a bulk pause fenced by pending.tenant_deletion.
-            elif name != "server/src/apps/identity/repositories/tenant_deletions.rs" and not re.search(
+            # Workspace deletion owns the bulk pause.
+            elif name != "server/src/apps/workspaces/repositories/workspace_deletions.rs" and not re.search(
                 r'(?:\.value(?:_expr)?\s*\([^,]*"control_revision"[^,]*,|\bcontrol_revision\s*=)'
                 r'[^;]*?(?:\bcontrol_revision\s*\+\s*1\b|Expr::col\("control_revision"\)\s*\.add\(Expr::value\(1(?:_i64)?\)\))',
                 statement, re.I,
@@ -7488,16 +6490,31 @@ POLICY_EXCEPTIONS = {
 
 
 def _default_tools(root, name, declaration):
+    if not (root / name).is_file():
+        return None
     match = re.search(declaration + r"\s*(?:&)?\[(.*?)\]", _strip_comments((root / name).read_text()), re.S)
-    return re.findall(r'"(\w+)"', match.group(1)) if match else None
+    if not match:
+        return None
+    items = re.findall(r'"(\w+)"', match.group(1))
+    if items:
+        return items
+    builtin_file = root / "crates/aidash-domain/src/tool/builtin.rs"
+    if not builtin_file.is_file():
+        return items
+    mapping = dict(re.findall(r"\b([A-Z]\w*)\s*=\s*\"(\w+)\"", _strip_comments(builtin_file.read_text())))
+    resolved = []
+    for variant in re.findall(r"\bBuiltinTool\s*::\s*([A-Z]\w*)\s*\.\s*name\s*\(\s*\)", match.group(1)):
+        if variant not in mapping:
+            return None
+        resolved.append(mapping[variant])
+    return resolved
 
 
 def check_registry_policies(root):
     """New definitions take their policy versions from registration alone (ADR 0249)."""
     errors, enums, found = [], set(), set()
-    # Agent registration refuses these fields (#1022) and uses `thread_read`
-    # instead of the retired `workspace_read` operation. Other examples, such
-    # as Source definitions, still use schema_version. Leave evidence alone.
+    # Agent registration refuses these fields (#1022). Other definitions
+    # still use schema_version. Leave historical evidence alone.
     retired_agent_fields = {"tool_parallelism", "schema_version", "max_steps"}
     non_agent_keys = {
         "source",
@@ -7517,8 +6534,7 @@ def check_registry_policies(root):
         for match in re.finditer(r"`workspace_read`", text):
             line = text.count("\n", 0, match.start()) + 1
             errors.append(
-                f"{name}:{line}: documentation advertises retired `workspace_read`; "
-                "use `thread_read`, `human_request`, and `task_outcome` for newly registered Agents"
+                f"{name}:{line}: documentation advertises retired `workspace_read`"
             )
         for block in re.finditer(r"(?ms)^```json[ \t]*\n(.*?)^```", text):
             try:
@@ -7594,114 +6610,11 @@ def check_registry_policies(root):
         if (name, finding) not in found
     ]
     return errors
-TENANT_APP_TEMPLATE_REQUIRED_FILES = (
-    "app.json",
-    "server.ts",
-    "lib/html.ts",
-    "lib/htmx.ts",
-    "lib/page.ts",
-    "lib/router.ts",
-    "lib/app_api.ts",
-    "lib/forms.ts",
-    "lib/format.ts",
-    "api/queries.ts",
-    "api/client.ts",
-    "domain/model.ts",
-    "views/components.ts",
-    "views/main.ts",
-    "views/drawers.ts",
-    "routes/index.ts",
-    "routes/views.ts",
-    "routes/actions.ts",
-    "static/index.html",
-    "static/styles.css",
-    "tests/lib_test.ts",
-    "tests/server_test.ts",
-)
-
-# The helpers a built-in app copies from the template. They are the same bytes in
-# every app, so that a fix to one of them reaches all. An app's own helpers live beside.
-SHARED_TENANT_APP_LIBS = (
-    "html.ts", "htmx.ts", "page.ts", "router.ts", "app_api.ts", "forms.ts", "format.ts",
-)
-MAX_TENANT_APP_SERVER_LINES = 400
-
-
-def check_tenant_apps(root):
-    errors = []
-    template_dir = root / "apps" / "template"
-    if not template_dir.is_dir():
-        errors.append("apps/template: missing Tenant App template directory")
-    else:
-        for rel in TENANT_APP_TEMPLATE_REQUIRED_FILES:
-            if not (template_dir / rel).is_file():
-                errors.append(f"apps/template/{rel}: missing required template file")
-
-    app_dirs = []
-    if template_dir.is_dir():
-        app_dirs.append(("template", template_dir))
-    builtin_root = root / "apps" / "builtin"
-    if builtin_root.is_dir():
-        for entry in sorted(builtin_root.iterdir()):
-            if entry.is_dir() and (entry / "app.json").is_file():
-                app_dirs.append((entry.name, entry))
-
-    for _, app_dir in app_dirs:
-        rel_dir = app_dir.relative_to(root).as_posix()
-        for path in sorted(app_dir.rglob("*")):
-            if path.is_file() and path.suffix.lower() in {".graphql", ".gql", ".graphqls"}:
-                errors.append(
-                    f"{path.relative_to(root).as_posix()}: GraphQL files are forbidden in Tenant App packages"
-                )
-        server_path = app_dir / "server.ts"
-        if not server_path.is_file():
-            errors.append(f"{rel_dir}/server.ts: missing entrypoint")
-        else:
-            line_count = len(server_path.read_text(encoding="utf-8").splitlines())
-            if line_count > MAX_TENANT_APP_SERVER_LINES:
-                errors.append(
-                    f"{rel_dir}/server.ts: {line_count} lines exceeds limit {MAX_TENANT_APP_SERVER_LINES}; split routes/views/api/lib following apps/template/"
-                )
-        for required_subdir in ("lib", "views", "routes", "static"):
-            if not (app_dir / required_subdir).is_dir():
-                errors.append(
-                    f"{rel_dir}/{required_subdir}: missing required modular directory (scaffold from apps/template/ via scripts/new-app.sh)"
-                )
-        for required_util in ("lib/html.ts", "lib/router.ts"):
-            if not (app_dir / required_util).is_file():
-                errors.append(
-                    f"{rel_dir}/{required_util}: missing required template utility (use auto-escaping html and URLPattern Router)"
-                )
-        for shared in SHARED_TENANT_APP_LIBS:
-            copy, original = app_dir / "lib" / shared, template_dir / "lib" / shared
-            if (
-                copy.is_file()
-                and original.is_file()
-                and copy.read_bytes() != original.read_bytes()
-            ):
-                errors.append(
-                    f"{rel_dir}/lib/{shared}: differs from apps/template/lib/{shared}; change the template and copy it"
-                )
-    return errors
 
 
 SCRIPT_TRANSPORT = "crates/aidash-domain/src/tool.rs"
 
 
-# This is a deliberately narrow static recognizer, not a SQL interpreter.
-# Pin the executable token shapes of the two known migrations (including the
-# backup/delegation statements). Only the real 0137 rejection guard's array may
-# vary. A change to the validator's control flow must update this checker.
-SCRIPT_DESCRIPTOR_BASE = "0140_script_tools_descriptor.sql"
-SCRIPT_DESCRIPTOR_WRAPPER = "0146_app_kind_and_tools.sql"
-SCRIPT_DESCRIPTOR_BASE_SHAPE = "2974a0f2f612ec68151f4b816b7ffb6089c7c34477c1fbd025f897d2af43c440"
-SCRIPT_DESCRIPTOR_WRAPPER_SHAPE = "7306bc589675a53ef7482698929792a707dbf7c70281b2af0382b292276f03bb"
-# Later migrations that preserve the Script descriptor validator chain unchanged
-# (0144 alters only registry_model_config; 0145 delegates all transport descriptors).
-SCRIPT_DESCRIPTOR_PASSTHROUGH_SHAPES = {
-    "0144_model_family.sql": "1a19eddc83b4f9e5ef2a9e033c3c3ec4ca1ec7a7ab73f50c98d477488bfe3c21",
-    "0145_deferred_exposure.sql": "c96e999b5a18562540c18d42bd1ca590b274c41ca20faae3f345c9e2d413932c",
-}
 _SQL_TOKEN = re.compile(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|[A-Za-z_]\w*|\$\w*\$|[^\s]""")
 _SQL_DOLLAR_TAG = re.compile(r"\$\w*\$")
 _SCRIPT_GUARD = re.compile(
@@ -7709,7 +6622,7 @@ _SCRIPT_GUARD = re.compile(
 )
 
 
-def _descriptor_sql_tokens(sql):
+def _sql_tokens(sql):
     """Preserve literals and executable tokens; discard actual SQL comments.
 
     Recurse into dollar-quoted PL/pgSQL bodies, whose comments are SQL too.
@@ -7748,7 +6661,7 @@ def _descriptor_sql_tokens(sql):
                 end = sql.find(token, i)
                 if end < 0:
                     raise ValueError("unterminated SQL body")
-                tokens.extend([token, *_descriptor_sql_tokens(sql[i:end]), token])
+                tokens.extend([token, *_sql_tokens(sql[i:end]), token])
                 i = end + len(token)
             elif token in {"'", '"'}:
                 raise ValueError("unterminated SQL quote")
@@ -7757,55 +6670,35 @@ def _descriptor_sql_tokens(sql):
     return tokens
 
 
-def _descriptor_shape(tokens):
-    return hashlib.sha256(tokens.encode()).hexdigest()
-
-
 def check_script_descriptor(root):
-    """Check keys accepted by the current, recognized Script validator chain."""
-    path = root / SCRIPT_TRANSPORT
-    source = path.read_text(encoding="utf-8") if path.is_file() else ""
-    variant = re.search(r"^\tScript \{\n(.*?)^\t\},", source, re.M | re.S)
-    if variant is None:
-        return [f"{SCRIPT_TRANSPORT}: the Script transport is no longer here; update this check"]
-    known = set()
-    failures = []
-    forward = root / "server/migrations/registry/sql/forward"
-    for sql in sorted(forward.glob("*.sql")):
-        if sql.name < SCRIPT_DESCRIPTOR_BASE:
+    """Compare standalone Script keys with the database validator when the schema defines one."""
+    known = None
+    for path, sql in forward_sql(root / "server/migrations"):
+        if "aidash_descriptor_is_valid" not in sql:
             continue
         try:
-            tokens = " ".join(_descriptor_sql_tokens(sql.read_text(encoding="utf-8")))
+            tokens = " ".join(_sql_tokens(sql))
         except ValueError as error:
-            failures.append(f"{sql.name}: cannot recognize descriptor SQL: {error}")
-            continue
-        if sql.name == SCRIPT_DESCRIPTOR_BASE:
-            guards = list(_SCRIPT_GUARD.finditer(tokens))
-            if len(guards) == 1:
-                guard = guards[0]
-                shape = tokens[:guard.start(1)] + "<allowed_keys>" + tokens[guard.end(1):]
-                if _descriptor_shape(shape) == SCRIPT_DESCRIPTOR_BASE_SHAPE:
-                    known = set(re.findall(r"'([a-z_]+)'", guard[1]))
-                    continue
-            failures.append(f"{sql.name}: unrecognized Script descriptor rejection guard; update this check")
-        elif sql.name == SCRIPT_DESCRIPTOR_WRAPPER:
-            if _descriptor_shape(tokens) == SCRIPT_DESCRIPTOR_WRAPPER_SHAPE and known:
-                # 0146 checks that data_flows is an array, strips that key, and
-                # delegates to a backup of the preceding validator.
-                known.add("data_flows")
-            else:
-                failures.append(f"{sql.name}: unrecognized Script descriptor strip/delegate chain; update this check")
-        elif sql.name in SCRIPT_DESCRIPTOR_PASSTHROUGH_SHAPES:
-            if _descriptor_shape(tokens) != SCRIPT_DESCRIPTOR_PASSTHROUGH_SHAPES[sql.name]:
-                failures.append(f"{sql.name}: unrecognized later descriptor SQL; update this check")
-        elif re.search(r"\baidash_descriptor_\w+\b|\bEXECUTE\b", tokens, re.I):
-            # Later changes to the validator or opaque dynamic SQL may override
-            # or bypass the checked chain. Do not credit any older allowlist.
-            failures.append(f"{sql.name}: unrecognized later descriptor SQL; update this check")
-    return failures + [
-        f"{SCRIPT_TRANSPORT}: no registry migration lets aidash_descriptor_is_valid accept"
-        f" the Script transport key `{field}`"
-        for field in re.findall(r"^\t\t([a-z_]+):", variant[1], re.M)
+            return [f"{path.relative_to(root)}: cannot recognize descriptor SQL: {error}"]
+        for definition in re.split(
+            r"\bCREATE (?:OR REPLACE )?FUNCTION (?:public \. )?aidash_descriptor_is_valid\b", tokens, flags=re.I
+        )[1:]:
+            if "'integration.script@1'" not in definition and known is None:
+                continue
+            guards = _SCRIPT_GUARD.findall(definition)
+            if len(guards) != 1:
+                return [f"{path.relative_to(root)}: unrecognized Script descriptor validator"]
+            known = set(re.findall(r"'([a-z_]+)'", guards[0]))
+    if known is None:
+        return []
+    path = root / SCRIPT_TRANSPORT
+    source = path.read_text() if path.is_file() else ""
+    variant = re.search(r"^\s*Script \{\n(.*?)^\s*\},", source, re.M | re.S)
+    if variant is None:
+        return [f"{SCRIPT_TRANSPORT}: cannot locate Script fields for the database validator"]
+    return [
+        f"{SCRIPT_TRANSPORT}: database validator rejects Script transport key {field}"
+        for field in re.findall(r"^\s*([a-z_]+):", variant[1], re.M)
         if field not in known
     ]
 
@@ -8291,14 +7184,13 @@ PREVIEW_READ_CHECK = (
 )
 # Named in those files by code that no gateway request reaches.
 PREVIEW_READ_CHECK_EXEMPT = {
-    "app_read_audit": "written when an App reads data",
     "marketplace_audiences": "read for the event page",
     "marketplace_installations": "batch of a page of Runs",
     "marketplace_revisions": "batch of a page of Runs",
 }
 
 
-def _preview_read_check_errors(root, grants, sql):
+def _preview_read_check_errors(root, grants, sql, models):
     """The tables that the read check names and `aidash_preview` cannot read."""
     granted = {
         table
@@ -8307,14 +7199,9 @@ def _preview_read_check_errors(root, grants, sql):
         )
         for table in re.findall(r"'([a-z0-9_]+)'", relations)
     }
-    # The Tenant's columns are classified on their own below.
-    granted.add("tenants")
-    models = {
-        struct: table
-        for path in (root / "server/src/apps").rglob("*.rs")
-        if "table_name" in (raw := path.read_text())
-        for struct, (table, _) in _orm_models([(str(path), raw, *_scan_rust_lex(raw))]).items()
-    }
+    if "workspace_columns" in sql:
+        granted.add("workspaces")
+    models = {k: v[0] for k, v in models.items()}
     tables, errors = set(models.values()), []
     for source in PREVIEW_READ_CHECK:
         for path in (root / source).rglob("*.rs") if (root / source).is_dir() else [root / source]:
@@ -8336,30 +7223,55 @@ def _preview_read_check_errors(root, grants, sql):
 
 
 def check_gateway_grants(root):
-    """Classify every Tenant ORM field before workers load the full model (#2285).
-
-    gateway_row_locks checks the migrated schema and effective role privileges.
-    """
-    model = "server/src/apps/identity/models/tenants.rs"
+    """Compare preview access to the physical Workspace projection when granted."""
     grants = "deploy/postgres/gateway-grants.sql"
-    raw = (root / model).read_text()
-    models = _orm_models([(model, raw, *_scan_rust_lex(raw))])
-    table, fields = models.get("Tenant", (None, {}))
-    if table != "tenants" or not fields:
-        return [f"{model}: cannot determine the Tenant projection"]
+    if not (root / grants).is_file():
+        return []
     sql = re.sub(r"--[^\n]*", "", (root / grants).read_text())
-    policy = re.search(r"VALUES\s+([^;]+?)\)\s+AS tenant_columns\b", sql, re.I)
+    models = {}
+    for path in (root / "server/src").rglob("*.rs"):
+        raw = path.read_text()
+        if "table_name" in raw:
+            models.update(_orm_models([(str(path), raw, *_scan_rust_lex(raw))]))
+    errors = _preview_read_check_errors(root, grants, sql, models)
+    policy = re.search(r"VALUES\s+([^;]+?)\)\s+AS workspace_columns\b", sql, re.I)
+    fields = next((fields for table, fields in models.values() if table == "workspaces"), None)
     if not policy:
-        return [f"{grants}: missing tenant_columns classification"]
+        if fields and "aidash_preview" in sql:
+            errors.append(f"{grants}: missing workspace_columns classification")
+        return errors
+    if not fields:
+        return errors + [f"{grants}: cannot determine the Workspace projection"]
     columns = re.findall(r"\(\s*'([a-z0-9_]+)'\s*,\s*(?:true|false)\s*\)", policy[1], re.I)
-    errors = []
-    if "home_cell" in fields.values() or "home_cell" in columns:
-        errors.append(f"{grants}: home_cell must stay server-only")
     if len(columns) != len(set(columns)):
-        errors.append(f"{grants}: duplicate Tenant column classification")
+        errors.append(f"{grants}: duplicate Workspace column classification")
     for name in sorted(set(fields.values()) ^ set(columns)):
-        errors.append(f"{grants}: Tenant projection and column policy disagree on {name}")
-    return errors + _preview_read_check_errors(root, grants, sql)
+        errors.append(f"{grants}: Workspace projection and column policy disagree on {name}")
+    worker = r"ON\s+TABLE\s+public\.workspaces\s+TO\s[^;]*\baidash_worker\b"
+    reads = re.search(rf"GRANT\s+SELECT\s+{worker}", sql, re.I)
+    updates_all = re.search(rf"GRANT\s[^;(]*\b(?:UPDATE|ALL)\b[^;(]*{worker}", sql, re.I)
+    if "updated_at" not in fields.values():
+        # Without a column of its own for the lock, a Worker needs the whole table.
+        if not reads or not updates_all:
+            errors.append(
+                f"{grants}: aidash_worker requires table-level SELECT and UPDATE on public.workspaces for RLS generated workspace_id and SELECT FOR UPDATE locks"
+            )
+        return errors
+    if not reads:
+        errors.append(
+            f"{grants}: aidash_worker requires table-level SELECT on public.workspaces for the generated workspace_id"
+        )
+    writable = re.findall(r"\(\s*'([a-z0-9_]+)'\s*,\s*true\s*\)", policy[1], re.I)
+    locks = re.search(rf"GRANT\s+UPDATE\s*\(\s*%I\s*\)\s+{worker}", sql, re.I)
+    if writable != ["updated_at"] or not locks:
+        errors.append(
+            f"{grants}: aidash_worker requires UPDATE on public.workspaces.updated_at alone, for SELECT FOR UPDATE locks"
+        )
+    if updates_all:
+        errors.append(
+            f"{grants}: aidash_worker must not update every column of public.workspaces; only the server changes one"
+        )
+    return errors
 
 
 def _brace_block(lexed, start_brace):
@@ -8550,27 +7462,98 @@ def check_browser_evidence_mapping(root):
     return errors
 
 
+def check_acp_isolation(root):
+    """ACP adapter pins match Harness::verified_adapter() and jobs expose no profile archive (ADR 0295 OA7)."""
+    errors = []
+    domain_rel = "crates/aidash-domain/src/external_agent.rs"
+    domain_text = (root / domain_rel).read_text()
+    fn_match = re.search(
+        r"pub\s+const\s+fn\s+verified_adapter\s*\([^)]*\)[^{]*\{(.*?)\n\t\}",
+        domain_text,
+        re.S,
+    )
+    if not fn_match:
+        return [f"{domain_rel}: missing Harness::verified_adapter()"]
+    body = fn_match.group(1)
+    pins = dict(
+        re.findall(r"Self::(ClaudeCode|Codex|Antigravity)\s*=>\s*\"([^\"]+)\"", body)
+    )
+    pkg_rel = "runner/acp/package.json"
+    pkg_deps = json.loads((root / pkg_rel).read_text()).get("dependencies", {})
+    dockerfile_rel = "runner/acp.Dockerfile"
+    dockerfile = (root / dockerfile_rel).read_text()
+    agy_match = re.search(r"^\s*ARG\s+AGY_RELEASE=(\S+)", dockerfile, re.M)
+    expected = {
+        "ClaudeCode": (pkg_deps.get("@agentclientprotocol/claude-agent-acp"), pkg_rel),
+        "Codex": (pkg_deps.get("@agentclientprotocol/codex-acp"), pkg_rel),
+        "Antigravity": (agy_match.group(1) if agy_match else None, dockerfile_rel),
+    }
+    for variant, (wanted, source) in expected.items():
+        if not wanted:
+            errors.append(f"{source}: missing pinned adapter version for {variant}")
+            continue
+        got = pins.get(variant)
+        if got != wanted:
+            errors.append(
+                f"{domain_rel}: Harness::{variant}.verified_adapter() is {got!r}, "
+                f"must equal {wanted!r} from {source} (ADR 0295 OA7)"
+            )
+    acp_rel = "server/src/acp.rs"
+    acp_code = _without_test_module(strip_rust_comments((root / acp_rel).read_text()))
+    turn_match = re.search(r"impl\s+Turn\s*\{(.*)", acp_code, re.S)
+    if not turn_match:
+        errors.append(f"{acp_rel}: missing impl Turn route block")
+    elif re.search(r'"profile"', turn_match.group(1)):
+        errors.append(
+            f'{acp_rel}: Turn::route must not expose any "profile" archive route (ADR 0295 OA1)'
+        )
+    archives_rel = "server/src/acp/archives.rs"
+    archives_code = _without_test_module(
+        strip_rust_comments((root / archives_rel).read_text())
+    )
+    kind_match = re.search(r"enum\s+Kind\s*\{([^}]*)\}", archives_code, re.S)
+    if not kind_match:
+        errors.append(f"{archives_rel}: missing enum Kind")
+    else:
+        variants = set(re.findall(r"\b([A-Z][A-Za-z0-9_]*)\b", kind_match.group(1)))
+        if "Profile" in variants or not variants.issubset({"Session", "Work"}):
+            errors.append(
+                f"{archives_rel}: Kind must allow only Session/Work archives (found {sorted(variants)}, ADR 0295 OA1)"
+            )
+    parse_match = re.search(
+        r"pub\s+fn\s+parse\s*\([^)]*\)[^{]*\{(.*?)\n\t\}", archives_code, re.S
+    )
+    if not parse_match:
+        errors.append(f"{archives_rel}: missing Kind::parse()")
+    else:
+        parsed_names = set(re.findall(r'"([^"]+)"', parse_match.group(1)))
+        if "profile" in parsed_names or not parsed_names.issubset({"session", "work"}):
+            errors.append(
+                f"{archives_rel}: Kind::parse must allow only session/work archives (found {sorted(parsed_names)}, ADR 0295 OA1)"
+            )
+    return errors
+
+
 CHECKS = {
-    "browser-evidence": check_browser_evidence_mapping,
+    "workspace-rls": check_workspace_rls,
+    "retired-subsystems": check_retired_subsystems,
+    "program-commands": check_program_commands,
+    "native-labels": check_native_labels,
     "gateway-grants": check_gateway_grants,
     "run-lifecycle-writes": check_run_lifecycle_writes,
     "tier2-protocols": check_tier2_protocols,
     "side-effect-states": check_side_effect_states,
     "egress-scope-forwarding": check_egress_scope_forwarding,
-    "graphql-serial-resolvers": check_graphql_serial_resolvers,
-    "da-revocation": check_da_revocation,
     "lent-lease": check_lent_lease,
     "step-lease": check_step_lease,
     "lock-order": check_lock_order,
     "runtime-table-dml": check_runtime_tables,
     "purge-settlement-exclusion": check_purge_settlement_exclusion,
     "run-fsm-guards": check_run_fsm_guards,
-    "journal-outer-edges": check_journal_outer_edges,
     "task-wait-entry": check_task_wait_entry,
     "no-completion-message-retry": check_no_completion_message_retry,
     "boundary-mapper-wildcards": check_boundary_mapper_wildcards,
     "boundary-mapper-causes": check_boundary_mapper_causes,
-    "interventions": check_interventions,
     "wait-resolvers": check_wait_resolvers,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
@@ -8584,21 +7567,13 @@ CHECKS = {
     "outside-deadlines": check_outside_deadlines,
     "service-loops": check_service_loops,
     "no-access-suspend": check_no_access_suspend,
-    "drive-index-single-send": check_drive_index_single_send_sole_callers,
-    "conductor-queue-writes": check_conductor_queue_writes,
-    "conductor-task-sql": check_conductor_task_sql,
-    "conductor-effect-applier": check_conductor_effect_applier,
-    "conductor-entry-points": check_conductor_entry_points,
     "run-input-admission": check_run_input_admission,
-    "host-receipt-continuations": check_host_receipt_continuations,
-    "work-queue-request-intake": check_work_queue_request_intake,
-    "journal-replay": check_journal_replay,
     "provenance-projection": check_provenance_projection,
     "message-publish": check_message_publish,
     "run-input-writes": check_run_input_writes,
     "old-visibility-calls": check_old_visibility_calls,
-    "work-queue-audiences": check_work_queue_audiences,
     "external-agent-tokens": check_external_agent_tokens,
+    "acp-isolation": check_acp_isolation,
     "runner-codes": check_runner_codes,
     "runner-refusals": check_runner_refusals,
     "observation-kinds": check_observation_kinds,
@@ -8614,7 +7589,6 @@ CHECKS = {
     "cargo-locks": check_cargo_locks,
     "runner-docker-manifests": check_runner_docker_manifests,
     "runner-image-sources": check_runner_image_sources,
-    "server-image-apps": check_server_image_apps,
     "runner-python-imports": check_runner_python_imports,
     "runner-fixtures": check_runner_fixtures,
     "flattened-errors": check_flattened_errors,
@@ -8630,9 +7604,9 @@ CHECKS = {
     "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,
     "markers": check_markers,
-    "tenant-apps": check_tenant_apps,
     "registry-policies": check_registry_policies,
     "script-descriptor": check_script_descriptor,
+    "browser-evidence": check_browser_evidence_mapping,
 }
 
 
@@ -8643,7 +7617,7 @@ def run_check(name, root):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("check", nargs="?", default="all", choices=["all", *CHECKS])
+    parser.add_argument("check", nargs="*", default="all", choices=["all", *CHECKS])
     parser.add_argument("--root", type=pathlib.Path, default=ROOT)
     parser.add_argument(
         "--write-baseline", action="store_true", help="record removed and moved queries before `orm-queries` runs"
@@ -8654,7 +7628,7 @@ def main(argv=None):
         parser.error("--jobs must be positive")
     if args.write_baseline and not write_orm_query_baseline(args.root.resolve()):
         print("the baseline does not take new queries")
-    names = list(CHECKS) if args.check == "all" else [args.check]
+    names = list(CHECKS) if "all" in args.check else list(dict.fromkeys(args.check))
     root = args.root.resolve()
     if args.jobs == 1:
         results = map(run_check, names, repeat(root))

@@ -1,5 +1,5 @@
 //! Example tests of a Script tool (`/v2/script-tests`), each in an isolated Pod
-//! of its own: no network, no credential, mocked models.
+//! of its own: no network or credential.
 //!
 //! A test has no effects, so one whose Runner stopped is run again once its old
 //! Pod is confirmed gone.
@@ -119,10 +119,10 @@ impl Controller {
 				language: test.program.language,
 				source: &test.program.source,
 				effects: &test.program.effects,
-				bundled_app: test.program.bundled_app,
-				node: None,
+				workspace_id: None,
+				operation_id: operation,
+				run_id: None,
 				input: &test.input,
-				mock_models: Some(&test.mock_models),
 				seconds,
 				artifacts: &test.program.artifacts,
 			}

@@ -224,9 +224,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # images.py builds app/sandbox from source; control/nats from the
-        # trusted checkout; caddy is a reviewed upstream digest (ADR 0276, 0277).
-        image: [app, sandbox, nats, control, caddy]
+        # images.py builds app/sandbox from source; control/nats/inspector from the
+        # trusted checkout; caddy is a reviewed upstream digest (ADR 0276, 0277, 0295).
+        image: [app, sandbox, nats, control, caddy, inspector]
     permissions:
       contents: read
     steps:
@@ -315,7 +315,6 @@ jobs:
       AIDASH_RUNTIME_TEST: ${{ secrets.GCP_TEST_RUNTIME_CONFIG }}
       AIDASH_RUNTIME_PR: ${{ secrets.GCP_PR_RUNTIME_CONFIG }}
       AIDASH_GCIP_IDP_SECRETS: ${{ secrets.GCP_GCIP_IDP_SECRETS }}
-      AIDASH_DEMO_DATA: ${{ secrets.GCP_DEMO_DATA }}
       TF_IN_AUTOMATION: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

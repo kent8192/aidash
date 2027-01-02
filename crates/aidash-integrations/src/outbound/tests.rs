@@ -26,7 +26,7 @@ async fn an_origin_outside_the_committed_grant_is_denied_before_dns_resolution()
 	assert!(matches!(
 		result,
 		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied
+			aidash_domain::ForbiddenReason::NotGranted
 		))
 	));
 }
@@ -56,7 +56,7 @@ async fn a_private_dns_answer_is_denied_before_any_http_channel_is_created() {
 	assert!(matches!(
 		result,
 		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied
+			aidash_domain::ForbiddenReason::NotGranted
 		))
 	));
 }

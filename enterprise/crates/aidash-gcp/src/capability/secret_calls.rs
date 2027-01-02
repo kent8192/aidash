@@ -1,8 +1,7 @@
-//! The server-side Tenant Secret call adapter (ADR 0095). It mints a Tenant
-//! Secret Capability Token and returns the broker base; it never reads a value.
-use super::secret_issuer::{SecretIssuerConfiguration, SecretRequest, SecretTokenIssuer};
+//! Forward Tenant Secret calls through the broker without reading the value.
+use super::secret_issuer::{SecretIssuerConfiguration, SecretTokenIssuer};
 use super::{KmsTokenSigner, MetadataTokenSource};
-use aidash_application::tenant_secrets::{SecretCallGrant, SecretCalls, SecretRoute};
+use aidash_application::workspace_secrets::{SecretCallGrant, SecretCalls, SecretRoute};
 use aidash_application::{Error, Result};
 use aidash_capability::TokenSigner;
 use async_trait::async_trait;
@@ -48,18 +47,9 @@ impl SecretCallsAdapter {
 #[async_trait]
 impl SecretCalls for SecretCallsAdapter {
 	async fn route(&self, grant: SecretCallGrant) -> Result<SecretRoute> {
-		let request = SecretRequest {
-			tenant: grant.tenant,
-			secret: grant.secret,
-			version: grant.version,
-			destination: grant.destination,
-			methods: grant.methods,
-			attach: grant.attach,
-			sub: grant.subject,
-			max_response_bytes: grant.max_response_bytes,
-		};
-		let token = self.issuer.mint(&request).await?;
+		let token = self.issuer.mint(&grant).await?;
 		Ok(SecretRoute {
+			tenant_id: grant.tenant_id,
 			base: self.base.clone(),
 			token,
 		})

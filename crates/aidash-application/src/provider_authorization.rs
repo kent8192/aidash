@@ -49,14 +49,14 @@ pub fn challenge(verifier: &SecretString) -> String {
 }
 
 /// The label shown for the issued key in the provider's key list.
-pub fn key_label(tenant: &str) -> String {
-	let label = format!("Aidash · {tenant}");
+pub fn key_label(workspace_label: &str) -> String {
+	let label = format!("Aidash · {workspace_label}");
 	label.chars().take(KEY_LABEL_MAX_CHARS).collect()
 }
 
 /// Starts one authorization for `provider`, returning the consent URL to
 /// which the browser is sent. The callback must be the host's own URL.
-pub fn begin(provider: Provider, callback_url: &str, tenant: &str) -> Result<Request> {
+pub fn begin(provider: Provider, callback_url: &str, workspace_label: &str) -> Result<Request> {
 	// Plan Connections use Sign in with ChatGPT, never this flow.
 	provider.require_credential()?;
 	let callback = url::Url::parse(callback_url)
@@ -72,13 +72,15 @@ pub fn begin(provider: Provider, callback_url: &str, tenant: &str) -> Result<Req
 	}
 	let state = SecretString::from(random_secret());
 	let verifier = SecretString::from(random_secret());
-	let mut url = url::Url::parse(provider.authorization_url())
-		.map_err(|_| Error::Invalid("invalid Provider Authorization URL".into()))?;
+	let mut url = provider
+		.authorization_url()
+		.and_then(|url| url::Url::parse(url).ok())
+		.ok_or_else(|| Error::Invalid("this provider has no Provider Authorization".into()))?;
 	url.query_pairs_mut()
 		.append_pair("callback_url", callback.as_str())
 		.append_pair("code_challenge", &challenge(&verifier))
 		.append_pair("code_challenge_method", "S256")
-		.append_pair("key_label", &key_label(tenant))
+		.append_pair("key_label", &key_label(workspace_label))
 		.append_pair("state", state.expose_secret());
 	Ok(Request {
 		state,

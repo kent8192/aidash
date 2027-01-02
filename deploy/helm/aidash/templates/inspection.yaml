@@ -1,0 +1,289 @@
+{{- $e := .Values.execution -}}
+{{- $i := $e.inspection -}}
+{{- if $i.enabled -}}
+{{- if not (has $i.provider (list "bundled" "http")) -}}{{ fail "execution.inspection.provider must be bundled or http" }}{{- end -}}
+{{- if ge (int $i.reservedSlots) (int $i.slots) -}}{{ fail "execution.inspection.reservedSlots must be less than execution.inspection.slots" }}{{- end -}}
+{{- if eq $i.provider "http" -}}
+{{- if not (regexMatch "^https://[^[:space:]]+$" (toString $i.endpoint)) -}}{{ fail "execution.inspection.endpoint must be an https:// URL when provider is http" }}{{- end -}}
+{{- else -}}
+{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $i.image)) -}}{{ fail "execution.inspection.image must be pinned by digest when execution.inspection.provider is bundled" }}{{- end -}}
+{{- if gt (len (printf "%s-inspection-feeds" .Release.Name)) 63 -}}{{ fail "release name is too long: the inspection feeds Service name must fit a 63-character DNS label" }}{{- end -}}
+{{- $runtime := include "aidash.runtimeClassName" . -}}
+{{- if eq $runtime "gvisor" -}}{{ fail "Use an Aidash RuntimeClass, not the GKE Sandbox gvisor RuntimeClass" }}{{- end -}}
+{{- $selector := mergeOverwrite (deepCopy .Values.nodeSelector) .Values.environment.nodeSelector -}}
+{{- $tolerations := concat .Values.tolerations .Values.environment.tolerations -}}
+{{- $inspectorName := printf "%s-inspector" .Release.Name -}}
+{{- $feedsName := printf "%s-inspection-feeds" .Release.Name -}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $inspectorName }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $feedsName }}
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $inspectorName }}
+  labels:
+    app.kubernetes.io/name: aidash
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    app.kubernetes.io/component: inspector
+spec:
+  replicas: {{ int $i.replicas }}
+  progressDeadlineSeconds: 300
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels:
+      aidash.run/inspector: {{ .Release.Name | quote }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aidash
+        app.kubernetes.io/instance: {{ .Release.Name | quote }}
+        app.kubernetes.io/component: inspector
+        aidash.run/inspector: {{ .Release.Name | quote }}
+        # Exclude from the additive namespace metadata-egress policy so only the
+        # inspector's own egress NetworkPolicy applies (DNS, workload-issuer, and
+        # feeds only; never the metadata server or the internet).
+        aidash.run/metadata-server: isolated
+      annotations:
+        checksum/inspection: {{ toJson $i | sha256sum }}
+    spec:
+      runtimeClassName: {{ $runtime | quote }}
+      hostNetwork: false
+      serviceAccountName: {{ $inspectorName }}
+      automountServiceAccountToken: false
+      {{- with $selector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: inspector
+          image: {{ $i.image | quote }}
+          imagePullPolicy: {{ $e.imagePullPolicy }}
+          command: {{ include "aidash.enrolCommand" (dict "root" $ "role" "inspector") }}
+          args: ["/opt/aidash/aidash-inspector", "serve"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          env:
+            - { name: AIDASH_INSPECTOR_LISTEN, value: "0.0.0.0:8951" }
+            - { name: AIDASH_INSPECTOR_AUTH, value: "workload" }
+            - { name: AIDASH_INSPECTOR_WORK_DIR, value: "/work" }
+            - { name: AIDASH_INSPECTOR_SLOTS, value: {{ $i.slots | int | toString | quote }} }
+            - { name: AIDASH_INSPECTOR_RESERVED_SLOTS, value: {{ $i.reservedSlots | int | toString | quote }} }
+            - { name: AIDASH_FEEDS_URL, value: {{ printf "http://%s:8952" $feedsName | quote }} }
+            - { name: AIDASH_WORKLOAD_DIR, value: "/run/aidash/workload" }
+            - { name: GRYPE_DB_AUTO_UPDATE, value: "false" }
+            - { name: GRYPE_DB_CACHE_DIR, value: "/work/grype-db" }
+          ports:
+            - { name: https, containerPort: 8951 }
+          resources: {{ toYaml $i.resources | nindent 12 }}
+          startupProbe:
+            tcpSocket: { port: https }
+            periodSeconds: 5
+            failureThreshold: 120
+          livenessProbe:
+            {{- include "aidash.workloadReady" 8951 | nindent 12 }}
+            periodSeconds: 10
+            failureThreshold: 6
+          readinessProbe:
+            {{- include "aidash.workloadReady" 8951 | nindent 12 }}
+            periodSeconds: 5
+          volumeMounts:
+            {{- include "aidash.materialMounts" $ | nindent 12 }}
+            - {{ include "aidash.enrolmentMount" $ | nindent 14 | trim }}
+            - { name: work, mountPath: /work }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        {{- include "aidash.materialVolumes" $ | nindent 8 }}
+        - {{ include "aidash.enrolmentVolume" $ | nindent 10 | trim }}
+        - { name: work, emptyDir: { sizeLimit: {{ $i.workspaceSize | quote }} } }
+        - { name: tmp, emptyDir: { sizeLimit: 1Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $inspectorName }}
+spec:
+  selector:
+    aidash.run/inspector: {{ .Release.Name | quote }}
+  ports:
+    - { name: https, port: 8951, targetPort: https }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $feedsName }}
+  labels:
+    app.kubernetes.io/name: aidash
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    app.kubernetes.io/component: inspection-feeds
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 300
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels:
+      aidash.run/inspection-feeds: {{ .Release.Name | quote }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aidash
+        app.kubernetes.io/instance: {{ .Release.Name | quote }}
+        app.kubernetes.io/component: inspection-feeds
+        aidash.run/inspection-feeds: {{ .Release.Name | quote }}
+      annotations:
+        checksum/feeds: {{ toJson $i.feeds | sha256sum }}
+    spec:
+      hostNetwork: false
+      serviceAccountName: {{ $feedsName }}
+      automountServiceAccountToken: false
+      {{- with $selector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: feeds
+          image: {{ $i.image | quote }}
+          imagePullPolicy: {{ $e.imagePullPolicy }}
+          args: ["feeds"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          env:
+            - { name: AIDASH_FEEDS_LISTEN, value: "0.0.0.0:8952" }
+            - { name: AIDASH_FEEDS_DIR, value: "/feeds" }
+            - { name: AIDASH_GRYPE_UPSTREAM_URL, value: {{ $i.feeds.grypeUrl | quote }} }
+            {{- if $i.feeds.clamavMirror }}
+            - { name: AIDASH_CLAMAV_MIRROR, value: {{ $i.feeds.clamavMirror | quote }} }
+            {{- end }}
+          ports:
+            - { name: http, containerPort: 8952 }
+          resources: {{ toYaml $i.feeds.resources | nindent 12 }}
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+          volumeMounts:
+            - { name: feeds, mountPath: /feeds }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: feeds, emptyDir: { sizeLimit: {{ $i.feeds.storageSize | quote }} } }
+        - { name: tmp, emptyDir: { sizeLimit: 256Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $feedsName }}
+spec:
+  selector:
+    aidash.run/inspection-feeds: {{ .Release.Name | quote }}
+  ports:
+    - { name: http, port: 8952, targetPort: http }
+---
+# Only server Pods may reach the inspector over mTLS on 8951.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $inspectorName }}-ingress
+spec:
+  podSelector:
+    matchLabels:
+      aidash.run/inspector: {{ .Release.Name | quote }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name | quote }}
+              app.kubernetes.io/component: server
+      ports:
+        - { protocol: TCP, port: 8951 }
+---
+# The inspector may only reach DNS, the workload issuer (for mTLS enrolment),
+# and this release's inspection-feeds Service; no internet or metadata egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $inspectorName }}-egress
+spec:
+  podSelector:
+    matchLabels:
+      aidash.run/inspector: {{ .Release.Name | quote }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              aidash.run/inspection-feeds: {{ .Release.Name | quote }}
+      ports:
+        - { protocol: TCP, port: 8952 }
+    - to:
+        - podSelector:
+            matchLabels:
+              aidash.run/workload-issuer: {{ .Release.Name | quote }}
+      ports:
+        - { protocol: TCP, port: 8443 }
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+# Only inspector Pods may pull mirrored signature databases from feeds on 8952.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $feedsName }}-ingress
+spec:
+  podSelector:
+    matchLabels:
+      aidash.run/inspection-feeds: {{ .Release.Name | quote }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              aidash.run/inspector: {{ .Release.Name | quote }}
+      ports:
+        - { protocol: TCP, port: 8952 }
+{{- end }}
+{{- end }}

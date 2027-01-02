@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     mkdir -p /out && \
     if [ "$CARGO_PROFILE" = dev ]; then directory=debug; else directory="$CARGO_PROFILE"; fi && \
     cp "enterprise/target/$directory/aidash" "enterprise/target/$directory/manage" /out/ && \
-    /out/aidash openapi > /out/aidash.json
+    AIDASH_DEPLOYMENT_SETTINGS=enterprise/server/openapi-settings.json /out/aidash openapi > /out/aidash.json
 
 FROM node:24.12.0-bookworm-slim AS web
 WORKDIR /build/web
@@ -41,8 +41,6 @@ COPY runner/workload_enrol.py /opt/aidash/workload_enrol.py
 COPY --from=rust /out/aidash /usr/local/bin/aidash
 COPY --from=rust /out/manage /usr/local/bin/manage
 COPY server/migrations /app/server/migrations
-COPY deploy/demo-data/structure.json /app/deploy/demo-data/structure.json
-COPY apps /app/apps
 COPY enterprise/server/migrations /app/enterprise/server/migrations
 COPY server/settings/base.example.toml /app/server/settings/base.toml
 # Aidash's Environments run the Cloud Offering; a Dedicated Deployment

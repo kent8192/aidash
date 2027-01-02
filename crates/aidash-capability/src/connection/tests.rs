@@ -1,25 +1,34 @@
 use super::*;
+use crate::tests::{TENANT, run_subject};
 use crate::{
 	InMemorySigner,
-	tenant_secret::{Attach, mint_secret},
+	workspace_secret::{Attach, mint_secret},
 };
 use secrecy::ExposeSecret;
 fn subject() -> SecretSubject {
 	SecretSubject::Operation {
 		operation: Uuid::new_v4(),
-		tenant: "tenant".into(),
+		tenant_id: TENANT,
 	}
 }
 fn claims(operation: ConnectionOperation) -> ConnectionClaims {
+	let workspace_id = match &operation {
+		ConnectionOperation::Forward {
+			sub: SecretSubject::Run(run),
+			..
+		} => Some(run.workspace_id),
+		_ => None,
+	};
 	ConnectionClaims {
 		iss: "server".into(),
-		aud: "tsec".into(),
+		aud: "workspace-secret".into(),
 		iat: 100,
 		exp: 160,
 		jti: Uuid::new_v4(),
 		kid: "key".into(),
-		tenant: "tenant".into(),
-		connection: Uuid::now_v7(),
+		tenant_id: TENANT,
+		workspace_id,
+		connection_id: Uuid::now_v7(),
 		operation,
 	}
 }
@@ -57,10 +66,7 @@ async fn connection_tokens_round_trip_all_operations_and_are_separate_from_other
 			version: "3".into(),
 			destination: destination.clone(),
 			methods: vec!["POST".into()],
-			sub: SecretSubject::Run {
-				run: "run".into(),
-				call: Uuid::new_v4(),
-			},
+			sub: SecretSubject::Run(run_subject()),
 			max_response_bytes: Some(1024),
 		},
 	];
@@ -68,20 +74,20 @@ async fn connection_tokens_round_trip_all_operations_and_are_separate_from_other
 		let c = claims(op);
 		let token = mint_connection(&c, &signer).await.unwrap();
 		assert_eq!(
-			keys.verify_connection(token.expose_secret(), &issuers, "tsec", 100)
+			keys.verify_connection(token.expose_secret(), &issuers, "workspace-secret", 100)
 				.unwrap(),
 			c
 		);
 		assert!(
-			keys.verify_secret(token.expose_secret(), &issuers, "tsec", 100)
+			keys.verify_secret(token.expose_secret(), &issuers, "workspace-secret", 100)
 				.is_err()
 		);
 		assert!(
-			keys.verify(token.expose_secret(), "server", "tsec", 100)
+			keys.verify(token.expose_secret(), "server", "workspace-secret", 100)
 				.is_err()
 		);
 		assert!(
-			keys.verify_connection(token.expose_secret(), &issuers, "tsec", 160)
+			keys.verify_connection(token.expose_secret(), &issuers, "workspace-secret", 160)
 				.is_err()
 		);
 		assert!(
@@ -91,13 +97,14 @@ async fn connection_tokens_round_trip_all_operations_and_are_separate_from_other
 	}
 	let secret = SecretClaims {
 		iss: "server".into(),
-		aud: "tsec".into(),
+		aud: "workspace-secret".into(),
 		iat: 100,
 		exp: 160,
 		jti: Uuid::new_v4(),
 		kid: "key".into(),
-		tenant: "tenant".into(),
-		secret: Uuid::now_v7(),
+		tenant_id: TENANT,
+		workspace_id: None,
+		secret_id: Uuid::now_v7(),
 		version: "1".into(),
 		destination,
 		methods: vec!["POST".into()],
@@ -107,7 +114,7 @@ async fn connection_tokens_round_trip_all_operations_and_are_separate_from_other
 	};
 	let token = mint_secret(&secret, &signer).await.unwrap();
 	assert!(
-		keys.verify_connection(token.expose_secret(), &issuers, "tsec", 100)
+		keys.verify_connection(token.expose_secret(), &issuers, "workspace-secret", 100)
 			.is_err()
 	);
 }
@@ -126,10 +133,7 @@ fn exchange_cannot_hide_endpoints_or_use_a_run_subject() {
 	json["operation"]["token_endpoint"] = "https://evil.example/token".into();
 	assert!(serde_json::from_value::<ConnectionClaims>(json).is_err());
 	if let ConnectionOperation::Exchange { sub, .. } = &mut c.operation {
-		*sub = SecretSubject::Run {
-			run: "run".into(),
-			call: Uuid::new_v4(),
-		};
+		*sub = SecretSubject::Run(run_subject());
 	}
 	assert!(c.validate().is_err());
 	c.operation = ConnectionOperation::Refresh {
@@ -137,14 +141,19 @@ fn exchange_cannot_hide_endpoints_or_use_a_run_subject() {
 		sub: subject(),
 	};
 	assert!(c.validate().is_err());
-	c.operation = ConnectionOperation::Refresh {
-		version: "1".into(),
-		sub: SecretSubject::Operation {
-			operation: Uuid::new_v4(),
-			tenant: "other".into(),
-		},
-	};
-	assert!(c.validate().is_err());
+	for (operation, tenant_id, expected) in [
+		(Uuid::new_v4(), Uuid::from_u128(8).into(), Failure::Tenant),
+		(Uuid::nil(), TENANT, Failure::ClaimViolation),
+	] {
+		c.operation = ConnectionOperation::Refresh {
+			version: "1".into(),
+			sub: SecretSubject::Operation {
+				operation,
+				tenant_id,
+			},
+		};
+		assert_eq!(c.validate(), Err(expected));
+	}
 }
 #[test]
 fn sealed_clients_bind_issuer_client_id_redirect_and_refuse_unknown_kinds_versions() {
@@ -176,7 +185,7 @@ fn sealed_clients_bind_issuer_client_id_redirect_and_refuse_unknown_kinds_versio
 }
 
 #[test]
-fn scratch_scope_authorizes_forwarding_only_in_its_tenant() {
+fn forwarding_requires_the_runs_tenant_workspace_and_execution_generation() {
 	let mut claim = claims(ConnectionOperation::Forward {
 		version: "3".into(),
 		destination: Destination {
@@ -184,14 +193,24 @@ fn scratch_scope_authorizes_forwarding_only_in_its_tenant() {
 			path_prefix: "/mcp/".into(),
 		},
 		methods: vec!["POST".into()],
-		sub: SecretSubject::ScratchSpace {
-			tenant: "tenant".into(),
-			node: "node".into(),
-			space: Uuid::new_v4(),
-		},
+		sub: SecretSubject::Run(run_subject()),
 		max_response_bytes: None,
 	});
 	assert!(claim.validate().is_ok());
-	claim.tenant = "other".into();
-	assert!(claim.validate().is_err());
+	for other in [None, Some(Uuid::from_u128(11))] {
+		claim.workspace_id = other;
+		assert_eq!(claim.validate(), Err(Failure::Workspace));
+	}
+	claim.workspace_id = Some(run_subject().workspace_id);
+	claim.tenant_id = Uuid::from_u128(8).into();
+	assert_eq!(claim.validate(), Err(Failure::Tenant));
+	claim.tenant_id = TENANT;
+	if let ConnectionOperation::Forward {
+		sub: SecretSubject::Run(run),
+		..
+	} = &mut claim.operation
+	{
+		run.execution_generation = 0;
+	}
+	assert_eq!(claim.validate(), Err(Failure::ClaimViolation));
 }

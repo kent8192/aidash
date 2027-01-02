@@ -3,15 +3,17 @@
 // See enterprise/LICENSE.
 
 //! Google Cloud REST adapters. Signing and Key Material reads use separate identities.
+pub mod caller;
 pub mod connections;
-pub mod deployment_key;
-pub mod issuer;
+pub mod run_use;
 pub mod secret_calls;
 pub mod secret_issuer;
 pub mod webhooks;
 use aidash_capability::{
-	KeyMaterialError, KeyMaterialSource, SignError, TokenSigner, tenant_secret::SealedSecretSource,
+	KeyMaterialError, KeyMaterialSource, SignError, TokenSigner,
+	connection::version_valid as numeric_version, workspace_secret::SealedSecretSource,
 };
+use aidash_domain::TenantId;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use secrecy::{ExposeSecret, SecretString};
@@ -19,6 +21,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// OAuth access to GCP, distinct from the worker's Capability Token.
@@ -91,11 +94,43 @@ impl AccessTokenSource for MetadataTokenSource {
 
 fn client() -> Result<reqwest::Client, SignError> {
 	reqwest::Client::builder()
+		.retry(reqwest::retry::never())
 		.redirect(reqwest::redirect::Policy::none())
 		.connect_timeout(Duration::from_secs(3))
 		.timeout(Duration::from_secs(15))
 		.build()
 		.map_err(|_| SignError)
+}
+
+/// The shared inference issuer passes the exact JWS input to the signer.
+/// Record the same typed identifiers as the broker after a successful mint.
+pub struct AuditedSigner(pub Arc<dyn TokenSigner>);
+
+#[async_trait]
+impl TokenSigner for AuditedSigner {
+	fn kid(&self) -> &str {
+		self.0.kid()
+	}
+
+	async fn sign(&self, input: &[u8]) -> Result<[u8; 64], SignError> {
+		#[derive(Deserialize)]
+		struct Audit {
+			jti: Uuid,
+			sub: aidash_capability::TokenSubject,
+		}
+
+		let (_, payload) = std::str::from_utf8(input)
+			.map_err(|_| SignError)?
+			.split_once('.')
+			.ok_or(SignError)?;
+		let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+			.decode(payload)
+			.map_err(|_| SignError)?;
+		let audit: Audit = serde_json::from_slice(&bytes).map_err(|_| SignError)?;
+		let signature = self.0.sign(input).await?;
+		tracing::info!(jti = %audit.jti, subject = ?audit.sub, "Capability Token minted");
+		Ok(signature)
+	}
 }
 
 /// Ed25519 KMS requires raw JWS input in `data`, never a precomputed digest.
@@ -234,18 +269,20 @@ impl SecretManagerKeyMaterialSource {
 }
 #[async_trait]
 impl KeyMaterialSource for SecretManagerKeyMaterialSource {
-	async fn access(&self, secret: &str, version: &str) -> Result<SecretString, KeyMaterialError> {
+	async fn access(
+		&self,
+		tenant_id: TenantId,
+		secret: &str,
+		version: &str,
+	) -> Result<SecretString, KeyMaterialError> {
 		let id = secret
 			.strip_prefix(&self.resource_prefix)
-			.map(|suffix| {
-				suffix
-					.strip_prefix(aidash_capability::webhook::SECRET_PREFIX)
-					.unwrap_or(suffix)
-			})
-			.and_then(|id| uuid::Uuid::parse_str(id).ok());
+			.and_then(|id| Uuid::parse_str(id).ok());
 		if id.is_none_or(|id| id.is_nil()) || !numeric_version(version) {
 			return Err(KeyMaterialError::Unavailable);
 		}
+		let secret = crate::secret_manager::scoped_resource(tenant_id, secret)
+			.ok_or(KeyMaterialError::Unavailable)?;
 		let token = self
 			.tokens
 			.token()
@@ -300,13 +337,13 @@ impl KeyMaterialSource for SecretManagerKeyMaterialSource {
 /// Production Tenant Secret source. The Tenant Secret broker identity alone
 /// receives versions.access on the `-tsec-` prefix, and the payload stays
 /// sealed until the broker opens it.
-pub struct SecretManagerTenantSecretSource {
+pub struct SecretManagerWorkspaceSecretSource {
 	resource_prefix: String,
 	base: String,
 	client: reqwest::Client,
 	tokens: Arc<dyn AccessTokenSource>,
 }
-impl SecretManagerTenantSecretSource {
+impl SecretManagerWorkspaceSecretSource {
 	pub fn new(
 		project_number: &str,
 		secret_prefix: &str,
@@ -329,22 +366,33 @@ impl SecretManagerTenantSecretSource {
 			tokens,
 		})
 	}
-}
-impl SecretManagerTenantSecretSource {
+
 	async fn access_version(
 		&self,
+		tenant_id: TenantId,
 		secret: &str,
 		version: &str,
 		allow_latest: bool,
 	) -> Result<(String, Zeroizing<Vec<u8>>), KeyMaterialError> {
 		let id = secret
 			.strip_prefix(&self.resource_prefix)
-			.and_then(|id| uuid::Uuid::parse_str(id).ok());
+			.map(|suffix| {
+				if self.resource_prefix.ends_with("-tsec-") {
+					suffix
+						.strip_prefix(aidash_capability::webhook::SECRET_PREFIX)
+						.unwrap_or(suffix)
+				} else {
+					suffix
+				}
+			})
+			.and_then(|id| Uuid::parse_str(id).ok());
 		if id.is_none_or(|id| id.is_nil())
 			|| !(numeric_version(version) || (allow_latest && version == "latest"))
 		{
 			return Err(KeyMaterialError::Unavailable);
 		}
+		let secret = crate::secret_manager::scoped_resource(tenant_id, secret)
+			.ok_or(KeyMaterialError::Unavailable)?;
 		let token = self
 			.tokens
 			.token()
@@ -401,25 +449,30 @@ impl SecretManagerTenantSecretSource {
 	}
 }
 #[async_trait]
-impl SealedSecretSource for SecretManagerTenantSecretSource {
+impl SealedSecretSource for SecretManagerWorkspaceSecretSource {
 	async fn access(
 		&self,
+		tenant_id: TenantId,
 		secret: &str,
 		version: &str,
 	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
-		self.access_version(secret, version, false)
+		self.access_version(tenant_id, secret, version, false)
 			.await
 			.map(|(_, bytes)| bytes)
 	}
 }
 
-fn numeric_version(value: &str) -> bool {
-	!value.is_empty() && !value.starts_with('0') && value.bytes().all(|b| b.is_ascii_digit())
-}
 async fn bounded_json<T: DeserializeOwned>(
-	mut response: reqwest::Response,
+	response: reqwest::Response,
 	limit: usize,
 ) -> Result<T, SignError> {
+	serde_json::from_slice(&bounded_body(response, limit).await?).map_err(|_| SignError)
+}
+
+async fn bounded_body(
+	mut response: reqwest::Response,
+	limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, SignError> {
 	if !response.status().is_success()
 		|| response.content_length().is_some_and(|n| n > limit as u64)
 	{
@@ -432,7 +485,7 @@ async fn bounded_json<T: DeserializeOwned>(
 		}
 		body.extend_from_slice(&chunk);
 	}
-	serde_json::from_slice(&body).map_err(|_| SignError)
+	Ok(body)
 }
 
 #[cfg(test)]

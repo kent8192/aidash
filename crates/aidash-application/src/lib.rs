@@ -1,82 +1,51 @@
-//! Authorized use cases and the external capabilities they require.
-pub mod accounts;
-pub mod apps;
-pub mod authorization;
-pub mod browser;
-pub mod catalog;
+//! Use cases of Tenants and their Workspaces, and the external services they require.
 pub mod collections;
-pub mod connection_calls;
-pub mod connection_wait;
-pub mod context;
-pub mod decision;
-pub mod deliverables;
-pub mod deployment;
-pub mod drive;
+pub mod configurator;
+pub mod coordination;
+pub mod dependencies;
 pub mod duties;
-pub mod embedding;
-pub mod execution;
-pub mod external_agent;
-pub mod federation;
-pub mod flows;
-pub mod lifecycle;
+pub mod egress;
+pub mod external_operations;
+pub mod images;
+pub mod inbox;
 pub mod mcp_listing;
 pub mod memory;
 pub mod model_calls;
-pub mod nodes;
 pub mod oauth_connections;
-pub mod org_chart;
 pub mod outside_tx;
-pub use outside_tx::{Held, OutsideTx};
-pub mod task_group;
-pub use task_group::{TaskGroup, spawn_isolated};
+pub mod packages;
 pub mod plan_connections;
 pub mod plugin_stdio;
 pub mod plugin_tools;
+pub mod plugins;
 pub mod ports;
 pub mod preview;
 pub mod provider_access;
 pub mod provider_authorization;
 pub mod provider_credentials;
+pub mod provider_tools;
 pub mod recovery;
-/// Keyed suppression of repeated warnings (#1428).
+pub mod registry;
 pub mod repeats;
-pub mod research;
 pub mod route_refusal;
-pub mod safety_stop;
-pub mod scratch;
 pub mod script_tools;
-pub mod settlement_mappers;
-pub mod site_signins;
-pub mod subnode_journal;
-pub mod tenancy;
-pub mod tenant_secrets;
+pub mod sign_in;
+pub mod task_group;
+pub mod tenants;
 pub mod upstream;
-pub mod usage;
-pub mod web_request;
+pub mod work_claims;
 pub mod worker_budget;
+pub mod workspace_files;
+pub mod workspace_secrets;
+pub mod workspaces;
+
+pub use outside_tx::{Held, OutsideTx};
+pub use task_group::{TaskGroup, spawn_isolated};
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub type Result<T> = std::result::Result<T, Error>;
-
-/// A required placement resource was busy before this Pod could be used.
-/// A retry needs a new authorization boundary. The caller must still reconcile
-/// any other effects already issued for the invocation or its siblings.
-#[derive(Debug, thiserror::Error)]
-#[error("Task Pod placement is busy")]
-pub struct PlacementContention {
-	pub space: uuid::Uuid,
-	#[source]
-	source: Box<dyn std::error::Error + Send + Sync>,
-}
-
-impl PlacementContention {
-	pub fn new(space: uuid::Uuid, source: impl std::error::Error + Send + Sync + 'static) -> Self {
-		Self {
-			space,
-			source: Box::new(source),
-		}
-	}
-}
-
 /// Nothing ran, so the harness answers the call as `rejected`.
 impl From<aidash_domain::capabilities::faults::PodFault> for Error {
 	fn from(fault: aidash_domain::capabilities::faults::PodFault) -> Self {
@@ -97,17 +66,15 @@ impl From<aidash_domain::Error> for Error {
 	}
 }
 
-impl From<PlacementContention> for Error {
-	fn from(contention: PlacementContention) -> Self {
-		Self::TemporaryDatabase(Box::new(contention))
-	}
-}
-
 /// Errors at the use-case boundary contain no transport or database types.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-	#[error(transparent)]
-	TaskModel(#[from] aidash_domain::TaskModelRefusal),
+	#[error("Submission changed, active candidate {current:?} at Goal revision {goal_revision}")]
+	StaleCandidate {
+		current: Option<aidash_domain::CandidateId>,
+		goal_revision: aidash_domain::ids::GoalRevision,
+	},
+
 	/// The transport proved the operation did not execute; never inferred from tool JSON.
 	#[error("{}", .0.code())]
 	Connection(aidash_domain::agent_plugin::ConnectionCause),
@@ -117,52 +84,12 @@ pub enum Error {
 	Json(#[from] serde_json::Error),
 	#[error("{0}")]
 	Invalid(String),
-	/// A document the caller supplied failed its own rules. Each violation
-	/// names the path to fix; the HTTP envelope lists them under `violations`.
-	#[error("the document has {} violations", .0.len())]
-	InvalidDocument(Vec<aidash_domain::topology::Violation>),
 	#[error("{0}")]
 	Conflict(String),
-	/// The Home checked the children under the parent lock and refused this
-	/// completion. The Run may only act on children its own reads disclose.
-	#[error("task has unresolved children")]
-	UnresolvedChildren,
-	#[error(
-		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
-	)]
-	StaleTaskPodRead,
-	#[error("{0}")]
-	RecipientInputLimit(String),
-	#[error("QUEUE_LIMIT")]
-	QueueLimit,
-	#[error("Waiting for Task Pod capacity: {}", .0.reason)]
-	TaskPodCapacityPending(CapacityPending),
-	/// The Task's completion was accepted and left to its Card Writer, which
-	/// settles the work the Task held and ends the Run (Settle Wait, ADR
-	/// 0222). The worker no longer holds the Run and stops here.
-	#[error("SETTLING")]
-	Settling,
-	/// Someone else decided the approval first (ADR 0135). Only a person who
-	/// may decide it now is told who and how.
-	#[error("APPROVAL_ALREADY_DECIDED")]
-	ApprovalDecided {
-		decided_by: String,
-		outcome: aidash_domain::capabilities::approvals::DecidedOutcome,
-	},
 	#[error("{0}")]
 	NotFound(String),
-	/// The request is well formed and the facts it names do not hold, such as a
-	/// Deployment that does not publish the key it was registered with.
 	#[error("{0}")]
 	Unprocessable(String),
-	/// `[deployment] federation` is off, or this Deployment holds no Deployment
-	/// Key, so nothing is sent to another Deployment.
-	#[error("federation_disabled")]
-	FederationDisabled,
-	/// The Card Writer refused a Conductor's wait or completion (ADR 0240 §6).
-	/// The Conductor thinks again with the denial as Goal feedback.
-	#[error(transparent)]
-	ConductorWaitDenied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
 	/// See [`aidash_domain::Error::ToolRefused`]. Nothing ran, so the harness answers the call
 	/// with a `rejected` result.
 	#[error("{}", .0.message())]
@@ -172,25 +99,10 @@ pub enum Error {
 	Refused(String),
 	#[error("unauthorized")]
 	Unauthorized,
-	/// A refusal and why it was made. HTTP callers and other Nodes read plain `forbidden`; only
-	/// code and logs inside this Node see the reason.
 	#[error("forbidden")]
 	ForbiddenBecause(aidash_domain::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
-	/// The Run's authority refused a tool call; it pauses naming the tool and
-	/// the check. Everywhere else it is a [`Error::ForbiddenBecause`].
-	#[error("forbidden")]
-	AuthorityRefused(Box<aidash_domain::tool::AuthorityRefusal>),
-	/// A person may resume the Run, but something it read stands in the way.
-	#[error("{0}")]
-	ResumeBlocked(aidash_domain::run_state::RunReadsBlock),
-	/// A person's policy allows the Run, but something it read hides it. It says
-	/// why; everywhere else a hidden Run is refused like any other.
-	#[error("forbidden")]
-	RunHidden(aidash_domain::run_state::RunReadsBlock),
-	#[error("{0}")]
-	RemoteExecutionRefused(aidash_domain::federation::execution::Refusal),
 	/// A call to an outside service failed (ADR 0196). It shows the source's
 	/// own text; the service and operation go to logs.
 	#[error(transparent)]
@@ -203,10 +115,6 @@ pub enum Error {
 	/// configuration or a stopped supervisor.
 	#[error("{0}")]
 	Unavailable(String),
-	/// A Runner refusal with the call it answered (#1428). It is handled
-	/// like [`Error::Upstream`]; only logs read the call.
-	#[error(transparent)]
-	Runner(Box<ports::capabilities::execution_pod::RunnerRefusal>),
 	#[error("OAuth Client secret storage is unavailable")]
 	OAuthClientSecretsUnavailable,
 	/// This Deployment's Secret Store cannot hold MCP OAuth Connections.
@@ -219,12 +127,6 @@ pub enum Error {
 		message: String,
 		retry_after: Option<std::time::Duration>,
 	},
-	/// Another Node of this Tenant did not answer a check the call depends
-	/// on, so the call is neither allowed nor refused (#751). `after_effect`
-	/// is set when the check ran after the call took effect, where running it
-	/// again could repeat the effect.
-	#[error("Node {node} could not be reached to confirm this. Try again.")]
-	NodeUnreachable { node: String, after_effect: bool },
 	/// An MCP HTTP endpoint answered with a failure before protocol decoding.
 	#[error("tool service returned HTTP {status}")]
 	ToolServiceStatus {
@@ -258,32 +160,20 @@ pub enum Error {
 	},
 	#[error("Kubernetes observations unavailable; check service account and API connectivity")]
 	OrchestrationUnavailable,
-	#[error("OpenRouter returned {status}: {reason}")]
+	#[error("the model provider returned {status}: {reason}")]
 	ProviderRejected { status: u16, reason: String },
 	/// A streamed response produced no data within the stall timeout.
 	#[error("model provider stream stalled")]
 	InferenceStalled,
 	#[error("semantic backend unavailable or invalid; inspect index status and retry")]
 	SemanticUnavailable,
-	/// The Tenant had no Provider Credential bound for `provider` when the
+	/// The Workspace had no Provider Credential bound for `provider` when the
 	/// Run was admitted, so the Run holds no pin for it (ADR 0041). This is
 	/// a missing binding, not a missing permission (#1476).
 	#[error(
-		"PROVIDER_UNAVAILABLE: the Tenant has no Provider Credential bound for provider {provider}, so this Run cannot use it; this is not an access problem and retrying will not help"
+		"PROVIDER_UNAVAILABLE: the Workspace has no Provider Credential bound for provider {provider}, so this Run cannot use it; this is not an access problem and retrying will not help"
 	)]
 	ProviderUnbound { provider: String },
-	/// Native memory of this Home is closed while a write's outcome is unknown
-	/// (ADR 0083). It reopens by itself once reconciled, so a Run waits for it
-	/// (ADR 0129).
-	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
-	MemoryClosed,
-	#[error("journal_expired")]
-	JournalExpired,
-	/// A Budget that covers the Run is at its Hard Limit (#1012). `stop`
-	/// pauses the Run for a person; otherwise it sleeps until the Budget has
-	/// room again.
-	#[error("{message}")]
-	BudgetExhausted { stop: bool, message: String },
 	#[error("external identity status is unavailable")]
 	IdentityStatusUnavailable,
 	#[error("external identity disabled")]
@@ -291,18 +181,11 @@ pub enum Error {
 	/// An authenticated authority identified the suspension epoch stopping a Run.
 	#[error("account suspended")]
 	AccountSuspended { epoch: u64 },
-	#[error("{0}")]
-	RemoteSemantic(aidash_domain::semantic::Failure),
 	/// Typed context-recovery pause; never retried as transport.
 	#[error("{0}")]
 	Context(aidash_domain::context::recovery::Failure),
 	#[error("The Summary Allowance is exhausted")]
 	SummaryExhausted(aidash_domain::context::recovery::SummaryBlock),
-	/// Every Decider Route was unavailable in this decision. The step is
-	/// retried a bounded number of times before it pauses as
-	/// `decider_unavailable` (ADR 0066).
-	#[error("every Decider Route is unavailable")]
-	DeciderOutage,
 	/// A truncated or refused provider completion. It pauses like `Context`;
 	/// its usage still settles the call's reservation, and no tool call from
 	/// it is ever dispatched.
@@ -329,37 +212,18 @@ pub enum Error {
 	/// A stored Agent definition or Binding snapshot pins a retired or omitted Exposure policy.
 	#[error("EXPOSURE_RETIRED: {0}")]
 	ExposureRetired(String),
-	#[error("atomic transaction visibility pending; retry after recovery")]
-	TransactionPending,
-	/// An Atomic Transaction committed while the work was in progress: it
-	/// starts again from fresh state (ADR 0153). Recurring work leaves the rest
-	/// for its next pass.
-	#[error(
-		"an atomic transaction committed while this work was in progress; retrying from fresh state"
-	)]
-	VisibilityChanged,
-	/// Running work did not finish within the limit of an Authority Change,
-	/// which was not applied. Recurring work leaves it for its next pass.
-	#[error("POLICY_BUSY")]
-	PolicyBusy { retry_after: u64 },
-	/// Another transaction holds the Run row during an activation claim.
-	#[error("Run row lock contended")]
-	RunLockContended,
-	/// An activation delivery must retry the exact obligation after rollback.
-	#[error("Activation obligation busy")]
-	ActivationObligationBusy,
-	/// The Tenant Secret broker could not serve the call. A person cannot repair
+	/// The broker that keeps the stored secrets could not serve the call. A person cannot repair
 	/// this: the message names no broker reason, only the Deployment Administrator-side fault
 	/// and the correlation the broker logged.
 	#[error(
-		"Tenant Secret calls are unavailable because of a Deployment Administrator issue (correlation: {})",
+		"Calls with a stored secret are unavailable because of a Deployment Administrator issue (correlation: {})",
 		correlation.as_deref().unwrap_or("none")
 	)]
 	BrokerUnavailable { correlation: Option<String> },
-	/// The Tenant Secret broker refused the call as its Deployment Administrator configured it.
+	/// The broker that keeps the stored secrets refused the call as its Deployment Administrator configured it.
 	/// The reason stays in server logs; the caller sees only the correlation.
 	#[error(
-		"Tenant Secret calls were refused because of a Deployment Administrator issue (correlation: {})",
+		"Calls with a stored secret were refused because of a Deployment Administrator issue (correlation: {})",
 		correlation.as_deref().unwrap_or("none")
 	)]
 	BrokerRejected { correlation: Option<String> },
@@ -374,8 +238,19 @@ pub enum Error {
 }
 
 impl Error {
-	/// [`Error::ForbiddenBecause`], here or in the domain. Refusals that callers see differently,
-	/// such as [`Error::AuthorityRefused`], are not included.
+	/// Refusals are decided before commit. Other failures may hide a committed write.
+	pub(crate) fn is_refusal(&self) -> bool {
+		self.is_forbidden()
+			|| matches!(
+				self,
+				Self::Conflict(_)
+					| Self::Invalid(_)
+					| Self::NotFound(_)
+					| Self::ToolRefused(_)
+					| Self::Unauthorized
+			)
+	}
+
 	pub fn is_forbidden(&self) -> bool {
 		match self {
 			Self::ForbiddenBecause(_) => true,
@@ -405,109 +280,11 @@ impl Error {
 		}
 	}
 
-	/// Whether a tool call that ends with this error can be recorded as `rejected`, which tells
-	/// the Agent that nothing ran. The harness records no other error that way. A call that has
-	/// already kept a part of its work answers with a receipt for these instead.
-	#[deny(clippy::wildcard_enum_match_arm)]
-	pub fn reads_as_nothing_ran(&self) -> bool {
-		match self {
-			Self::Invalid(_)
-			| Self::Refused(_)
-			| Self::ToolRefused(_)
-			| Self::Json(_)
-			| Self::NotFound(_)
-			| Self::ForbiddenBecause(_)
-			| Self::Unauthorized
-			| Self::AuthorityRefused(_)
-			| Self::Connection(_)
-			| Self::StaleTaskPodRead
-			| Self::RecipientInputLimit(_)
-			| Self::TaskModel(_) => true,
-			Self::Domain(error) => match error {
-				aidash_domain::Error::Invalid(_)
-				| aidash_domain::Error::ForbiddenBecause(_)
-				| aidash_domain::Error::ToolRefused(_) => true,
-				aidash_domain::Error::ScratchSettings(_)
-				| aidash_domain::Error::Conflict(_)
-				| aidash_domain::Error::ExposureRetired(_)
-				| aidash_domain::Error::UnsupportedState(_) => false,
-			},
-			Self::InvalidDocument(_)
-			| Self::Conflict(_)
-			| Self::UnresolvedChildren
-			| Self::QueueLimit
-			| Self::TaskPodCapacityPending(_)
-			| Self::Settling
-			| Self::ApprovalDecided { .. }
-			| Self::Unprocessable(_)
-			| Self::FederationDisabled
-			| Self::ConductorWaitDenied(_)
-			| Self::ScratchAccessDenied(_)
-			| Self::ResumeBlocked(_)
-			| Self::RunHidden(_)
-			| Self::RemoteExecutionRefused(_)
-			| Self::Upstream(_)
-			| Self::Internal(_)
-			| Self::Unavailable(_)
-			| Self::Runner(_)
-			| Self::OAuthClientSecretsUnavailable
-			| Self::ConnectionStoreUnavailable
-			| Self::ToolNotDelivered { .. }
-			| Self::NodeUnreachable { .. }
-			| Self::ToolServiceStatus { .. }
-			| Self::ToolRetry { .. }
-			| Self::ProviderRouteUnavailable { .. }
-			| Self::DataProtectionRoute { .. }
-			| Self::MediaRouteUnavailable { .. }
-			| Self::OrchestrationUnavailable
-			| Self::ProviderRejected { .. }
-			| Self::InferenceStalled
-			| Self::SemanticUnavailable
-			| Self::ProviderUnbound { .. }
-			| Self::MemoryClosed
-			| Self::JournalExpired
-			| Self::BudgetExhausted { .. }
-			| Self::IdentityStatusUnavailable
-			| Self::IdentityDisabled
-			| Self::AccountSuspended { .. }
-			| Self::RemoteSemantic(_)
-			| Self::Context(_)
-			| Self::SummaryExhausted(_)
-			| Self::DeciderOutage
-			| Self::TerminalResponse(..)
-			| Self::Plan(_)
-			| Self::ContextOverflow
-			| Self::BrokerRequestBodyTooLarge
-			| Self::ProviderInputTooLarge { .. }
-			| Self::ProjectionRetired(_)
-			| Self::ExposureRetired(_)
-			| Self::TransactionPending
-			| Self::VisibilityChanged
-			| Self::PolicyBusy { .. }
-			| Self::RunLockContended
-			| Self::ActivationObligationBusy
-			| Self::BrokerUnavailable { .. }
-			| Self::BrokerRejected { .. }
-			| Self::Port(_)
-			| Self::TemporaryDatabase(_) => false,
-		}
+	/// Whether the provider does not know the key that a model call came with. No time cures that.
+	pub fn refuses_the_key(&self) -> bool {
+		matches!(self, Self::ProviderRejected { status: 401, .. })
 	}
 
-	/// Whether a repository refused a change with this error. It then decided so
-	/// before it asked for a commit, so nothing was stored. After any other
-	/// error the commit may have taken effect.
-	pub(crate) fn is_refusal(&self) -> bool {
-		self.is_forbidden()
-			|| matches!(
-				self,
-				Self::Conflict(_)
-					| Self::UnresolvedChildren
-					| Self::Invalid(_)
-					| Self::NotFound(_)
-					| Self::ToolRefused(_)
-					| Self::Unauthorized
-			)
-	}
 	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
 		match self {
 			Self::ForbiddenBecause(reason) => Some(*reason),
@@ -516,41 +293,15 @@ impl Error {
 		}
 	}
 
-	/// Only the placement owner can identify the resource that caused a wait.
-	pub fn placement_contention(&self) -> Option<&PlacementContention> {
-		match self {
-			Self::TemporaryDatabase(source) => source.downcast_ref(),
-			_ => None,
-		}
-	}
-
-	pub fn is_placement_contention(&self) -> bool {
-		self.placement_contention().is_some()
-	}
-
 	/// An outside call failed, a Runner refused, or a local failure occurred
 	/// that recovery treats the same way (ADR 0196).
 	pub fn is_external(&self) -> bool {
 		matches!(
 			self,
-			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_) | Self::Runner(_)
+			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_)
 		)
 	}
 
-	/// Why the Runner refused a request, when this is such a refusal.
-	pub fn runner_code(
-		&self,
-	) -> Option<&ports::capabilities::execution_pod::ExecutionPodErrorCode> {
-		match self {
-			Self::Runner(refusal) => Some(&refusal.code),
-			_ => None,
-		}
-	}
-
-	/// The text of a failure that was once `External(String)`: an outside
-	/// call, a broken invariant or an unavailable dependency. Code that still
-	/// compares such text uses this so every kind takes the same branch, as
-	/// `External` did (ADR 0196).
 	pub fn flattened_text(&self) -> Option<String> {
 		match self {
 			Self::Upstream(failure) => Some(failure.to_string()),
@@ -577,36 +328,24 @@ impl Error {
 			service, operation, source,
 		)))
 	}
-
-	/// What makes two failures "the same" for [`repeats::Repeats`]: a Runner
-	/// refusal's code and Task, otherwise the start of the message.
-	pub fn repeat_key(&self) -> String {
-		match self {
-			Self::Runner(refusal) => refusal.repeat_key(),
-			error => error.to_string().chars().take(160).collect(),
-		}
-	}
-
-	/// The transport stopped answering after dispatch. The invocation journal must
-	/// reconcile this call before another worker considers replay.
-	pub fn answer_may_be_lost(&self) -> bool {
-		match self {
-			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_) | Self::Runner(_) => true,
-			Self::Port(source) => {
-				source.is::<ports::capabilities::execution_pod::RunnerTimeout>()
-					|| source
-						.downcast_ref::<ports::capabilities::execution_pod::PodOutage>()
-						.is_some_and(|outage| outage.may_have_run)
-			}
-			_ => false,
-		}
-	}
-
 	/// Admission and request encoding can both stop a call before provider I/O.
 	pub fn provider_dispatch_blocked(&self) -> bool {
 		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>()
-			|| source.is::<ports::execution::media::RemoteAttachmentChanged>()
+			|| source.is::<recovery::BeforeProviderDispatch>()
+			|| source.is::<ports::InputWithdrawn>()
 			|| source.is::<ports::cache::PrefixViolation>())
+	}
+
+	/// Record that the adapter had not sent its request when this happened.
+	/// Only the kinds that a sent request also ends with need the mark. The
+	/// others keep their variant, on which callers decide.
+	pub fn before_provider_dispatch(self) -> Self {
+		match self {
+			Self::Upstream(_) | Self::InferenceStalled => {
+				Self::Port(Box::new(recovery::BeforeProviderDispatch(self)))
+			}
+			error => error,
+		}
 	}
 
 	/// The provider answered a sent request with a failure that opened or joined
@@ -656,62 +395,5 @@ impl Error {
 			Self::TerminalResponse(failure, _) => Self::Context(failure),
 			error => error,
 		}
-	}
-}
-
-pub mod events;
-
-pub mod tools;
-
-pub mod registry;
-
-pub mod threads;
-
-pub mod marketplace;
-
-/// Preserve portable contract failures at the transport/use-case boundary.
-impl From<aidash_domain::semantic::remote::ContractError> for Error {
-	fn from(error: aidash_domain::semantic::remote::ContractError) -> Self {
-		use aidash_domain::semantic::remote::ContractError;
-		match error {
-			ContractError::Domain(error) => error.into(),
-			ContractError::Json(error) => error.into(),
-			ContractError::Semantic(reason) => Self::RemoteSemantic(reason),
-		}
-	}
-}
-
-pub mod generation;
-
-pub mod semantic;
-
-pub mod capabilities;
-
-pub mod transactions;
-
-pub mod activation;
-
-#[cfg(test)]
-pub(crate) mod test_support;
-
-pub mod egress;
-
-pub mod oauth_clients;
-pub mod provider_tools;
-pub mod subnodes;
-
-/// Why a Task waits for room for its Task Pod, and how long it has waited
-/// (#1384 decision 10).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CapacityPending {
-	pub reason: String,
-	pub waited_seconds: u64,
-}
-
-impl CapacityPending {
-	/// How long to wait before trying again: as long as the Task has already
-	/// waited, from 1 to 30 seconds, so the wait doubles (#1384 decision 10).
-	pub fn retry_after(&self) -> std::time::Duration {
-		std::time::Duration::from_secs(self.waited_seconds.clamp(1, 30))
 	}
 }

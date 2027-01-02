@@ -5,7 +5,9 @@ use super::{
 };
 use crate::secret_manager::SecretManager;
 use aidash_application::{
-	Error, Result, duties::ManagedWebhookSecrets, provider_credentials::Store,
+	Error, Result,
+	duties::{DutyWebhook, ManagedWebhookSecrets},
+	provider_credentials::Store,
 };
 use aidash_capability::{TOKEN_TTL_SECS, TokenSigner, webhook};
 use aidash_domain::duties::events::MAX_EVENT_BYTES;
@@ -76,69 +78,82 @@ fn unavailable() -> Error {
 
 #[async_trait::async_trait]
 impl ManagedWebhookSecrets for WebhookSecrets {
-	fn resource(&self, trigger: Uuid) -> String {
-		self.store.webhook_resource(trigger)
+	fn resource(&self, webhook: DutyWebhook) -> String {
+		self.store.webhook_resource(webhook.duty_id)
 	}
 
 	async fn add_version(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		trigger: Uuid,
+		webhook: DutyWebhook,
 		secret: &SecretString,
 	) -> Result<String> {
-		self.store
-			.add_webhook_version(tenant, trigger, secret)
-			.await
+		self.store.add_webhook_version(webhook, secret).await
 	}
 
 	async fn disable(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		trigger: Uuid,
+		webhook: DutyWebhook,
 		version: &str,
 	) -> Result<()> {
-		let resource = self.store.webhook_resource(trigger);
+		let resource = self.store.webhook_resource(webhook.duty_id);
 		self.store
-			.disable(outside, tenant, &format!("{resource}/versions/{version}"))
+			.disable(
+				outside,
+				webhook.tenant_id,
+				&format!("{resource}/versions/{version}"),
+			)
 			.await
 	}
 
 	async fn destroy(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		trigger: Uuid,
+		webhook: DutyWebhook,
 		version: &str,
 	) -> Result<()> {
-		let resource = self.store.webhook_resource(trigger);
+		let resource = self.store.webhook_resource(webhook.duty_id);
 		self.store
-			.destroy(outside, tenant, &format!("{resource}/versions/{version}"))
+			.destroy(
+				outside,
+				webhook.tenant_id,
+				&format!("{resource}/versions/{version}"),
+			)
 			.await
 	}
 
 	async fn retire_older(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		trigger: Uuid,
+		webhook: DutyWebhook,
 		version: &str,
 		previous: Option<&str>,
 	) -> Result<()> {
 		let pinned = version.parse::<u64>().map_err(|_| unavailable())?;
-		if let Some(previous) = previous {
-			self.disable(outside, tenant, trigger, previous).await?;
+		if !aidash_capability::connection::version_valid(version)
+			|| previous.is_some_and(|v| !v.parse::<u64>().is_ok_and(|prev| prev < pinned))
+		{
+			return Err(Error::Invalid("invalid webhook version order".into()));
 		}
-		let resource = self.store.webhook_resource(trigger);
-		for version in self.store.versions(outside, tenant, &resource).await? {
+		if let Some(previous) = previous {
+			self.disable(outside, webhook, previous).await?;
+		}
+		let resource = self.store.webhook_resource(webhook.duty_id);
+		for version in self
+			.store
+			.versions(outside, webhook.tenant_id, &resource)
+			.await?
+		{
 			let number = version.rsplit('/').next();
 			if number != previous
 				&& number
 					.and_then(|id| id.parse::<u64>().ok())
 					.is_some_and(|id| id < pinned)
 			{
-				self.store.disable(outside, tenant, &version).await?;
+				self.store
+					.disable(outside, webhook.tenant_id, &version)
+					.await?;
 			}
 		}
 		Ok(())
@@ -146,8 +161,7 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 
 	async fn verify(
 		&self,
-		tenant: &str,
-		trigger: Uuid,
+		webhook: DutyWebhook,
 		version: &str,
 		body: &[u8],
 		signature: Option<&str>,
@@ -156,6 +170,13 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 			return Err(Error::Invalid(format!(
 				"an event body may be at most {MAX_EVENT_BYTES} bytes"
 			)));
+		}
+		if webhook.tenant_id.get().is_nil()
+			|| webhook.workspace_id.get().is_nil()
+			|| webhook.duty_id.get().is_nil()
+			|| !aidash_capability::connection::version_valid(version)
+		{
+			return Err(Error::Invalid("invalid webhook verification scope".into()));
 		}
 		let now = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
@@ -168,8 +189,9 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 			exp: now + TOKEN_TTL_SECS,
 			jti: Uuid::new_v4(),
 			kid: self.configuration.kid.clone(),
-			tenant: tenant.to_owned(),
-			trigger,
+			tenant_id: webhook.tenant_id,
+			workspace_id: webhook.workspace_id.get(),
+			duty_id: webhook.duty_id.get(),
 			version: version.to_owned(),
 		};
 		let token = webhook::mint(&claims, self.signer.as_ref())
@@ -200,11 +222,14 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 	async fn delete(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		trigger: Uuid,
+		webhook: DutyWebhook,
 	) -> Result<()> {
 		self.store
-			.delete(outside, tenant, &self.store.webhook_resource(trigger))
+			.delete(
+				outside,
+				webhook.tenant_id,
+				&self.store.webhook_resource(webhook.duty_id),
+			)
 			.await
 	}
 }

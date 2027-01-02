@@ -1,11 +1,10 @@
-//! What a build's migrations must do with row-level policies (#264, #266).
+//! What a build's migrations must do with row-level policies (ADR 0284).
 //!
 //! This file is test source, not part of the library, shared by `#[path]`
 //! like `classification/comparison.rs`: Community's unit tests run it on
 //! Community's migrations, and the Enterprise build's tests run it on theirs.
-use aidash_server::database::classification::{Classification, Table};
-#[path = "assets.rs"]
-mod assets;
+use aidash_server::database::classification::Table;
+use aidash_server::database::policy::{Policy, disable, enable};
 use regex::Regex;
 use reinhardt::db::migrations::{FilesystemSource, Migration, MigrationSource, Operation};
 use std::collections::BTreeSet;
@@ -28,16 +27,17 @@ pub fn statements(migration: &Migration) -> impl Iterator<Item = (&str, Option<&
 		})
 }
 
-/// The names of the Tenant-owned tables among `tables`.
-pub fn tenant_owned(tables: &[Table]) -> BTreeSet<&'static str> {
+/// The names of the tables among `tables` that a Tenant or a Workspace owns.
+fn owned(tables: &[Table]) -> BTreeSet<&'static str> {
 	tables
 		.iter()
-		.filter(|table| table.classification == Classification::TenantOwned)
+		.filter(|table| Policy::of(table.classification).is_some())
 		.map(|table| table.name)
 		.collect()
 }
 
-/// The tables a forward policy statement enables, in statement order.
+/// The names of the tables a forward policy statement enables, in statement
+/// order.
 fn enabled(sql: &str) -> Vec<String> {
 	Regex::new(r"(?m)^ALTER TABLE public\.([a-z0-9_]+) ENABLE ROW LEVEL SECURITY;$")
 		.unwrap()
@@ -46,94 +46,71 @@ fn enabled(sql: &str) -> Vec<String> {
 		.collect()
 }
 
-/// Every policy migration runs the rendered template. Together they enable
-/// the `owned` tables and the `retired` ones, which a later migration drops;
-/// a `renamed` table keeps the policy enabled under its former name.
-/// Returns how many operations enable tables.
+/// Every operation that touches row security is exactly the rendered template
+/// of the tables it names, forward and backward, each with the policy of its
+/// classification in `tables`. Together the operations enable each owned table
+/// once, in the migration that creates it, so no table is ever committed without
+/// its policy. Returns how many operations enable tables.
 pub fn assert_policy_migrations_run_the_rendered_template(
 	migrations: &[Migration],
-	owned: &BTreeSet<&str>,
-	retired: &[&str],
-	renamed: &[(&str, &str)],
+	tables: &[Table],
 ) -> usize {
 	let mut covered = BTreeSet::new();
 	let mut policies = 0;
-	// A schema migration can carry its table's policy asset as well. Inspect
-	// operations rather than requiring a separate policy migration filename.
 	for migration in migrations {
+		let label = format!("{}.{}", migration.app_label, migration.name);
+		let created = migration
+			.operations
+			.iter()
+			.filter_map(|operation| match operation {
+				Operation::CreateTable { name, .. } => Some(name.as_str()),
+				_ => None,
+			})
+			.collect::<BTreeSet<_>>();
 		for (sql, reverse_sql) in statements(migration) {
-			let tables = enabled(sql);
-			if tables.is_empty() {
+			let names = enabled(sql);
+			if names.is_empty() {
+				assert!(
+					!sql.to_uppercase().contains("ROW LEVEL SECURITY")
+						&& !sql.to_uppercase().contains("CREATE POLICY"),
+					"{label} changes row security outside the template: {sql}"
+				);
 				continue;
 			}
 			policies += 1;
-			let tables = tables.iter().map(String::as_str).collect::<Vec<_>>();
-			let label = format!("{}.{}", migration.app_label, migration.name);
-			assets::assert_template(&label, &tables, sql, reverse_sql);
-			for table in tables {
-				if !covered.insert(table.to_owned()) {
-					// This migration drops and recreates these undeployed object
-					// tables, so their policies have to be installed again.
-					assert!(
-						label == "execution.0113_content_object_references"
-							&& matches!(
-								table,
-								"core_objects" | "core_quotas" | "core_retention_files"
-							),
-						"{table} is enabled twice"
-					);
-				}
+			let named = names
+				.iter()
+				.map(|name| {
+					*tables
+						.iter()
+						.find(|table| table.name == name)
+						.unwrap_or_else(|| panic!("{label} enables {name}, which is unclassified"))
+				})
+				.collect::<Vec<_>>();
+			assert_eq!(sql, enable(&named), "{label} departs from the template");
+			assert_eq!(
+				reverse_sql,
+				Some(disable(&named).as_str()),
+				"{label} reversed departs from the template"
+			);
+			for table in named {
+				assert!(
+					created.contains(table.name),
+					"{label} enables {}, which another migration creates",
+					table.name
+				);
+				assert!(
+					covered.insert(table.name),
+					"{} is enabled twice",
+					table.name
+				);
 			}
 		}
 	}
-	// A renamed table keeps its policy: it is covered under its new name.
-	for &(former, current) in renamed {
-		assert!(
-			covered.remove(former),
-			"renamed table has no historical policy: {former}"
-		);
-		assert!(
-			migrations
-				.iter()
-				.flat_map(|migration| &migration.operations)
-				.any(
-					|operation| matches!(operation, Operation::RenameTable { old_name, new_name }
-					if old_name.as_str() == former && new_name.as_str() == current)
-				),
-			"renamed table has no rename migration: {former} -> {current}"
-		);
-		covered.insert(current.to_owned());
-	}
-	// Retired tables were removed after their policy migration ran. Validate
-	// their historical templates above but do not require them in today's
-	// classification. State-only model removals do not prove physical removal.
-	for &table in retired {
-		assert!(
-			!owned.contains(table),
-			"retired table is still classified: {table}"
-		);
-		assert!(
-			migrations
-				.iter()
-				.flat_map(|migration| &migration.operations)
-				.any(|operation| match operation {
-					Operation::DropTable { name } => name.as_str() == table,
-					Operation::RunSQL { sql, .. } => sql
-						.lines()
-						.any(|line| line == format!("DROP TABLE public.{table};")),
-					_ => false,
-				}),
-			"retired table has no migration removal: {table}"
-		);
-		assert!(
-			covered.remove(table),
-			"retired table has no historical policy: {table}"
-		);
-	}
-	let expected: BTreeSet<String> = owned.iter().copied().map(str::to_owned).collect();
 	assert_eq!(
-		covered, expected,
-		"left: tables the policy migrations enable; right: Tenant-owned tables of the classification"
+		covered,
+		owned(tables),
+		"left: tables the policy migrations enable; right: owned tables of the classification"
 	);
 	policies
 }
@@ -162,17 +139,19 @@ pub fn without_function_bodies(text: &str) -> String {
 }
 
 /// A policy raises only when a statement scans a row, so a migration that
-/// writes Tenant-owned rows after their policy exists passes on an empty
-/// database and fails on a Deployment with data. Seed such rows from the
-/// server, inside a scope, or edit the table's baseline definition.
+/// writes the rows of a Tenant or a Workspace passes on an empty database and
+/// fails on an installation with data. Seed such rows from the server, inside a
+/// scope, or edit the table's definition.
 ///
-/// Panics unless the migration directions in `migrations` that write `owned`
-/// rows are exactly `known`, written `app.name forward` or `app.name backward`.
-pub fn assert_no_migration_writes_tenant_owned_rows(
+/// Panics unless the migration directions in `migrations` that write rows of the
+/// owned tables among `tables` are exactly `known`, written `app.name forward` or
+/// `app.name backward`.
+pub fn assert_no_migration_writes_owned_rows(
 	migrations: &[Migration],
-	owned: &BTreeSet<&str>,
+	tables: &[Table],
 	known: &[&str],
 ) {
+	let owned = owned(tables);
 	let statement = Regex::new(
 		r#"(?i)\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?|MERGE\s+INTO|COPY)\s+(?:ONLY\s+)?(?:"?public"?\.)?"?([a-z_][a-z0-9_]*)"#,
 	)
@@ -200,6 +179,6 @@ pub fn assert_no_migration_writes_tenant_owned_rows(
 		.collect::<BTreeSet<_>>();
 	assert_eq!(
 		writers, known,
-		"left: migration directions that write Tenant-owned rows; right: the known writers"
+		"left: migration directions that write owned rows; right: the known writers"
 	);
 }

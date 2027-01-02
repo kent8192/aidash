@@ -12,18 +12,18 @@ use uuid::Uuid;
 pub enum Purpose {
 	CompactionSummary,
 	GoalJudge,
-	ReopenJudge,
-	MemoryRole,
-	WorkbenchTest,
+	Dreaming,
+	PluginTest,
 	McpSampling,
 	ScriptTool,
 }
 
 impl Purpose {
-	pub const ALL: [Self; 5] = [
+	pub const ALL: [Self; 6] = [
+		Self::GoalJudge,
 		Self::CompactionSummary,
-		Self::MemoryRole,
-		Self::WorkbenchTest,
+		Self::Dreaming,
+		Self::PluginTest,
 		Self::McpSampling,
 		Self::ScriptTool,
 	];
@@ -31,10 +31,10 @@ impl Purpose {
 	pub const fn as_str(self) -> &'static str {
 		match self {
 			Self::GoalJudge => "goal_judge",
-			Self::ReopenJudge => "reopen_judge",
+
 			Self::CompactionSummary => "compaction_summary",
-			Self::MemoryRole => "memory_role",
-			Self::WorkbenchTest => "workbench_test",
+			Self::Dreaming => "dreaming",
+			Self::PluginTest => "plugin_test",
 			Self::McpSampling => "mcp_sampling",
 			Self::ScriptTool => "script_tool",
 		}
@@ -45,14 +45,12 @@ impl Purpose {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "ModelCallOwner")]
 pub enum Owner {
-	Stint {
-		/// The Stint that first dispatched the logical Model Call.
-		stint_id: Uuid,
-		run_id: Uuid,
+	Run {
+		workspace_id: crate::WorkspaceId,
+		run_id: crate::RunId,
 	},
-	Node {
-		tenant: String,
-		node: String,
+	Workspace {
+		workspace_id: crate::WorkspaceId,
 	},
 }
 
@@ -165,19 +163,6 @@ impl Dispatch {
 	}
 }
 
-/// One awake stretch and its auxiliary requests in execution inspection.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Stint {
-	pub id: Uuid,
-	pub node: String,
-	pub agent_id: String,
-	pub agent_version: String,
-	pub started_at: DateTime<Utc>,
-	pub ended_at: Option<DateTime<Utc>>,
-	pub end_reason: Option<String>,
-	pub model_calls: Vec<ModelCall>,
-}
-
 /// Counts and reported consumption for one purpose outside a Run.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "ModelCallUsageByPurpose")]
@@ -198,17 +183,16 @@ mod tests {
 	#[test]
 	fn a_call_has_one_owner_on_the_wire() {
 		let id = Uuid::new_v4();
-		let owner = Owner::Stint {
-			stint_id: id,
-			run_id: id,
+		let owner = Owner::Run {
+			workspace_id: id.into(),
+			run_id: id.into(),
 		};
 		let mut encoded = serde_json::to_value(&owner).unwrap();
 		assert_eq!(
 			serde_json::from_value::<Owner>(encoded.clone()).unwrap(),
 			owner
 		);
-		encoded["tenant"] = json!("acme");
-		encoded["node"] = json!("acme");
+		encoded["kind"] = json!("workspace");
 		assert!(serde_json::from_value::<Owner>(encoded).is_err());
 	}
 
@@ -243,5 +227,63 @@ mod tests {
 			Purpose::ScriptTool
 		);
 		assert!(Purpose::ALL.contains(&Purpose::ScriptTool));
+	}
+
+	#[test]
+	fn every_purpose_and_outcome_has_its_wire_name() {
+		for purpose in Purpose::ALL {
+			assert_eq!(
+				serde_json::to_value(purpose).unwrap(),
+				json!(purpose.as_str())
+			);
+		}
+		for outcome in [Outcome::Accepted, Outcome::Failed, Outcome::Refused] {
+			assert_eq!(
+				serde_json::to_value(outcome).unwrap(),
+				json!(outcome.as_str())
+			);
+		}
+	}
+
+	#[test]
+	fn stored_media_is_identified_by_its_hash_and_place_without_reading_it() {
+		let handle = |digit: &str| {
+			ContentPart::Handle(Box::new(crate::media::MediaHandle {
+				media_type: "image/png".into(),
+				size_bytes: 9,
+				sha256: digit.repeat(64),
+				source: crate::media::MediaSource::ScratchSpace {
+					scratch_path: "/scratch/a.png".into(),
+				},
+				rendition: crate::media::MediaRendition::Original,
+				anchor: None,
+			}))
+		};
+		let digest = |parts: Vec<ContentPart>| {
+			let request = ModelRequest {
+				content_parts: parts,
+				..Default::default()
+			};
+			Dispatch::new(Purpose::GoalJudge, &request)
+				.unwrap()
+				.request_digest
+		};
+		let text = || ContentPart::Text("caption".into());
+		let first = digest(vec![handle("a"), text()]);
+		assert_eq!(first, digest(vec![handle("a"), text()]));
+		assert_ne!(first, digest(vec![handle("b"), text()]));
+		assert_ne!(first, digest(vec![text(), handle("a")]));
+	}
+
+	#[test]
+	fn a_retry_key_is_kept_only_as_its_digest() {
+		let dispatch = Dispatch::new(Purpose::Dreaming, &ModelRequest::default()).unwrap();
+		assert_eq!(dispatch.retry_key, None);
+		let keyed = dispatch.clone().with_retry_key("run:7");
+		assert_eq!(keyed.request_digest, dispatch.request_digest);
+		assert_eq!(
+			keyed.retry_key,
+			Some(crate::registry::rules::digest(&json!("run:7")))
+		);
 	}
 }

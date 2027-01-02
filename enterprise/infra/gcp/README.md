@@ -37,7 +37,8 @@ stateless `Deployment` with zero retained PVCs (ADR 0276). Each Environment owns
 - one isolated logical database and per-role `CLOUD_IAM_SERVICE_ACCOUNT` users
   on the Private IP Cloud SQL for PostgreSQL 17 instance (ADR 0277), plus
   dedicated GCS buckets (`-capabilities` for capability blobs and upload staging,
-  and versioned `-memory-ledger` for the independent Home revocation ledger).
+  and versioned `-memory-ledger` for the Workspace Memory ledger, which no
+  process writes yet: [#2848](https://github.com/kent8192/aidash/issues/2848)).
 
 A small untainted E2 system pool runs one node per zone, two in production, only
 while any Environment runs.
@@ -184,9 +185,7 @@ configured. The project is never inferred from a developer's `gcloud` default.
      grant `roles/cloudsql.client` and `roles/cloudsql.instanceUser` at project
      level (alongside `roles/container.defaultNodeServiceAccount`).
    - `memory_bucket_create` and `external_storage_bucket_configure` apply
-     unconditionally for the mandatory `-capabilities` and `-memory-ledger`
-     buckets even when `memory_recovery_nonproduction_enabled` is false (while
-     `-memory-history` and `-memory-archives` stay behind that flag).
+     to the `-capabilities` and `-memory-ledger` buckets.
    - Nonproduction bootstrap also grants `external_storage_bucket_delete`
      (`storage.buckets.delete`, `storage.objects.list`, `storage.objects.delete`)
      strictly on `-capabilities` and `-memory-ledger` so `force_destroy` teardown
@@ -238,34 +237,9 @@ configured. The project is never inferred from a developer's `gcloud` default.
 | Secret   | `GCP_DEVELOP_RUNTIME_CONFIG`     | Google/provider configuration JSON for develop                                          |
 | Secret   | `GCP_TEST_RUNTIME_CONFIG`        | Google/provider configuration JSON for test                                             |
 | Secret   | `GCP_PR_RUNTIME_CONFIG`          | Google/provider configuration JSON for PR staging                                       |
-| Secret   | `GCP_DEMO_DATA`                  | People for Demo data (optional, `nonproduction` only)                                   |
 
 The optional `node_count` map in `AIDASH_GCP_CONFIG` (keys `develop`, `test`,
 `pr`) sets the Environment node pool size per kind; omitted kinds use one node.
-
-The optional `recovery_protected` map in `AIDASH_GCP_CONFIG` opts exact
-nonproduction Environment IDs into independent Home recovery on their next
-authorized deployment, for example `{"test": true, "pr-42": true}`. First
-enable `memory_recovery_nonproduction_enabled` in bootstrap. The controller
-retains provisioned protection through updates and stop/resume even if the
-opt-in is later omitted or set to `false`. Production always requires it. See
-[Home ledger recovery](../../../docs/operations/home-ledger-recovery.md).
-
-The optional `GCP_DEMO_DATA` Environment secret of `nonproduction` holds the real
-people for Demo data (ADR 0080) as one JSON object:
-`{"people":[{"email":"a@example.com","tenant":"acme","subject":"alex","role":"administrator"}]}`.
-`tenant` names a `key` in `deploy/demo-data/structure.json`, and `role` is
-`administrator` or `member`. The apply job passes it to the controller as
-`AIDASH_DEMO_DATA`, which stores it as the `app-demo-data` Secret and mounts it
-read-only into the migration Job only, never into a server or worker, then
-deletes it when the Job ends. Every Environment except production puts
-`AIDASH_DEMO_DATA_ENABLED=true` in the `app-runtime` Secret, which the server,
-the workers and the copied migration Job read through `envFrom`; the Job runs
-`aidash demo-data`, and the servers may then fulfil Demo Reservations at
-sign-in. Without the people secret the Job loads only the structure. An
-Environment built from a fork never receives the people. Production never
-loads Demo data: it never sets the variable, its migration Job has no command,
-and `gcp-production.yml` cannot read the `nonproduction` secret.
 
 Without GCIP, each runtime JSON contains string values for `AIDASH_OIDC_CLIENT_ID` and
 `AIDASH_OIDC_CLIENT_SECRET`, plus required provider credentials named
@@ -295,7 +269,6 @@ Job starts before dependencies and is removed once an ordinary server is ready. 
 Job's Cell-bound certificate maps solely to `aidash_observer`. The controller provisions
 its existing SELECT grants and `pg_read_all_stats` through PostgreSQL's local peer socket.
 The observer enrols before the writer drain and reads activity only after its named release.
-The backup and prune Jobs enrol as `memory-recovery` and retain the bounded recovery role.
 Terraform creates secret
 metadata only. The controller uploads an initial secret version via stdin, reads
 the allowlisted keys (`AIDASH_OIDC_*`, `AIDASH_SECRET_*`,
@@ -508,8 +481,8 @@ managed descriptor uses `fingerprint_key = {env = "AIDASH_PROVIDER_FINGERPRINT_K
 and `store.kind = "secret_manager"`; the fingerprint reference stays outside the
 Registry-accessible `AIDASH_SECRET_*` namespace. Store-only environments use null
 `broker` and `tenant_secret_broker` descriptors; enabled brokers add their
-non-secret endpoint, issuer, audience and signing-key version to the same settings
-source. `tenant_secret_broker` is required when the Store is a Secret Manager
+non-secret endpoint, issuer, audience, signing-key version and service account to
+the same settings source. `tenant_secret_broker` is required when the Store is a Secret Manager
 Store and either `broker` is configured or `execution.egress.enabled` is set.
 
 The deploy identity's BYOK role contains only `resourcemanager.projects.get`,
@@ -583,7 +556,16 @@ as `aidash-<id>-tsec` and reads `-tsec-`. The Tenant Secret service receives
 mapping each verification kid to the issuer its tokens must carry
 (`aidash-server` for the server key, `aidash-worker` for the worker key). The
 server configuration exports the bare Cloud Run URI; the Rust side appends
-`/v1/forward`.
+`/v1/forward`. The Credential Broker keeps the worker's keys in
+`AIDASH_CAPABILITY_PUBLIC_KEYS` and gets the server's apart from them, in
+`AIDASH_CONFIGURATOR_PUBLIC_KEYS` with `AIDASH_CONFIGURATOR_ISSUER`, because that
+key may speak for the Tenant Configurator only. This adds no IAM grant.
+
+Both services get `AIDASH_BROKER_AUTHORITY_URL`,
+`https://<environment hostname>/internal/broker/run-active`. They ask the server
+there whether a Run may still use a credential, over the public edge and with an
+ID token of their own service account, so there is no secret to store or rotate.
+The deny policy below keeps the deploy identity from making such a token.
 
 ### Deploy pipeline boundary
 
@@ -847,7 +829,7 @@ The descriptor creates no KMS/IAM resources and does not reuse capability/broker
 keys. Actual metadata-token signing and rollover acceptance still require those
 resources and live verification. GCP Environment kinds remain unchanged and do
 not provision Dedicated deployments. Use the [generic chart's Dedicated
-configuration](../../deploy/helm/aidash/README.md#deployment-offering-and-initial-kms-key)
+configuration](../../../deploy/helm/aidash/README.md#deployment-offering-and-initial-kms-key)
 with a separate Deployment identity, namespace and database for Dedicated.
 
 ## GCIP sign-in

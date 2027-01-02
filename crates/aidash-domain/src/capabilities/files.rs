@@ -1,7 +1,11 @@
-//! File selections, cursors and envelopes contain no filesystem or HTTP implementation.
-use super::operations::FileScope;
+//! What the file tools take. A file with an id is named by its scope and id, a file of the
+//! Run's own Scratch Space by its path.
+use super::{
+	extraction::VisualOptions,
+	operations::{FileScope, MountedFile},
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::json;
 use uuid::Uuid;
 
 /// The least one `file_read` call or one search page returns, whatever the
@@ -28,13 +32,47 @@ pub fn window_read_bytes(context_window: Option<usize>) -> usize {
 		.clamp(WINDOW_READ_FLOOR_BYTES, WINDOW_READ_CAP_BYTES)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchMode {
 	Literal,
 	Regex,
+	/// Match the paths instead of the text. An empty query lists every file.
 	Path,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Representation {
+	Text,
+	Metadata,
+	ModelInput,
+	/// A document page, slide or worksheet location read on the Runner.
+	PageImage,
+}
+
+/// A `file_read` of a file that has an id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRead {
+	pub scope: FileScope,
+	pub file_id: Uuid,
+	/// The newest version when none is named. A Reference Document has only the pinned one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub version: Option<i32>,
+	pub representation: Representation,
+	pub offset: Option<usize>,
+	pub max_bytes: Option<usize>,
+	pub expected_digest: Option<String>,
+	/// The page a `page_image` read draws, counted from 1.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub page: Option<u32>,
+	/// Select an Excel sheet and optionally a cell range, or explicitly include a hidden slide.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub visual: Option<VisualOptions>,
+}
+
+/// A `file_search` of the files of one scope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileSearch {
@@ -45,59 +83,51 @@ pub struct FileSearch {
 	pub cursor: Option<String>,
 	pub limit: Option<usize>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Representation {
-	Text,
-	Metadata,
-	ModelInput,
-	/// A document page, slide or worksheet location read on the Runner.
-	PageImage,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileRead {
-	/// Select an Excel sheet and optionally a cell range, or explicitly include a hidden slide.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub visual: Option<crate::capabilities::extraction::VisualOptions>,
 
-	pub file_id: Uuid,
-	pub representation: Representation,
-	pub offset: Option<usize>,
-	pub max_bytes: Option<usize>,
-	pub expected_digest: Option<String>,
-	/// The page a `page_image` read draws, counted from 1.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub page: Option<u32>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Where the next page of a search starts. It holds for the same query over the same file
+/// versions only, so a file that changed in between is searched again from the start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cursor {
-	pub area: uuid::Uuid,
-	pub generation: i64,
-	pub revision: i64,
+	/// [`searched`] over the files of the first page.
+	pub files: String,
 	pub query: String,
 	pub file: usize,
 	pub line: usize,
 }
-#[derive(Debug)]
-pub struct Envelope {
-	pub operation_id: String,
-	pub status: String,
-	pub policy_revision: i64,
-	pub area_id: Uuid,
-	pub generation: i64,
-	pub revision: i64,
-	pub result: Value,
+
+/// The identity of the file versions a search covers, in the order it reads them.
+pub fn searched(files: &[MountedFile]) -> String {
+	let versions: Vec<_> = files
+		.iter()
+		.map(|file| json!([file.scope, file.file_id, file.version, file.digest]))
+		.collect();
+	crate::registry::rules::digest(&json!(versions))
 }
-/// The Scratch Space, as a `file_search` scope (#745).
+
+/// Copy a file version into the Run's Scratch Space, where commands can read it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileImport {
+	pub idempotency_key: Uuid,
+	pub scope: FileScope,
+	pub file_id: Uuid,
+	/// The newest version when none is named.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub version: Option<i32>,
+	/// Where in the Scratch Space the copy goes. Its own path when none is named.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub path: Option<String>,
+}
+
+/// The Run's own Scratch Space, as a `file_search` scope (#745).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ScratchScope {
 	Scratch,
 }
-/// A `file_read` of a path in the Run's Scratch Space (#745). Paths are relative
-/// to the Scratch Space root.
+
+/// A `file_read` of a path in the Run's Scratch Space (#745). Paths are relative to its root.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScratchRead {
@@ -106,16 +136,14 @@ pub struct ScratchRead {
 	pub expected_digest: Option<String>,
 	pub offset: Option<u64>,
 	pub max_bytes: Option<usize>,
-	/// Accepted so a `page_image` read of a Scratch Space path is refused by
-	/// name rather than as an unknown field.
+	/// Accepted so a `page_image` read of a Scratch Space path is refused by name rather than as an
+	/// unknown field.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub page: Option<u32>,
-	/// Read another Task's Task Layer: its Card number or Task id (#1384).
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub task: Option<String>,
 }
-/// A `file_search` of the Run's Scratch Space (#745). `path` narrows it to a
-/// directory or file and `glob` to matching paths.
+
+/// A `file_search` of the Run's Scratch Space (#745). `path` narrows it to a directory or file and
+/// `glob` to matching paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScratchSearch {
@@ -128,62 +156,7 @@ pub struct ScratchSearch {
 	#[serde(default)]
 	pub cursor: Option<String>,
 	pub limit: Option<usize>,
-	/// Search another Task's Task Layer: its Card number or Task id (#1384).
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub task: Option<String>,
 }
-/// Register Scratch Space files in the Working Area (#745). Each of `paths` is
-/// a file or a directory; `include` beats `exclude`, which beats the rules of
-/// `ignore_files`. With `sync`, registered files under `paths` that the
-/// selection no longer holds are removed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScratchSave {
-	pub idempotency_key: Uuid,
-	pub paths: Vec<String>,
-	#[serde(default = "default_ignore_files")]
-	pub ignore_files: Vec<String>,
-	#[serde(default)]
-	pub exclude: Vec<String>,
-	#[serde(default)]
-	pub include: Vec<String>,
-	#[serde(default)]
-	pub sync: bool,
-	pub expected_revision: Option<i64>,
-}
-/// File selection shared by Scratch exports and Drive publication.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct FileSelector {
-	pub paths: Vec<String>,
-	#[serde(default = "default_ignore_files")]
-	pub ignore_files: Vec<String>,
-	#[serde(default)]
-	pub exclude: Vec<String>,
-	#[serde(default)]
-	pub include: Vec<String>,
-	#[serde(default)]
-	pub sync: bool,
-}
-pub fn default_ignore_files() -> Vec<String> {
-	vec![".gitignore".into()]
-}
-/// Remove registered files, or every file under a directory, from the Working Area.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkingRemove {
-	pub idempotency_key: Uuid,
-	pub paths: Vec<String>,
-	pub expected_revision: Option<i64>,
-}
-/// Copy registered Working Area files into the Scratch Space at the same
-/// paths, or under `destination` (#745).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkingCopy {
-	pub idempotency_key: Uuid,
-	pub paths: Vec<String>,
-	pub destination: Option<String>,
-}
+
 #[cfg(test)]
 mod tests;

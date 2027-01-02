@@ -93,6 +93,11 @@ struct SlowCommit {
 
 #[async_trait]
 impl TransactionExecutor for SlowCommit {
+	fn event_hooks(
+		&self,
+	) -> Option<std::sync::Arc<dyn reinhardt::db::backends::ConnectionEventHooks>> {
+		None
+	}
 	async fn execute(&mut self, _: &str, _: Vec<QueryValue>) -> DriverResult<QueryResult> {
 		unreachable!("no statement is sent")
 	}
@@ -149,15 +154,15 @@ async fn a_commit_is_unknown_only_after_its_own_limit(
 	#[case] reply: Duration,
 	#[case] answered: bool,
 ) {
-	use crate::apps::execution::models::event_records::publication::Publication;
 	use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementError, retry_settlement};
 	// Arrange
 	let sent = Arc::new(AtomicUsize::new(0));
 	let started = tokio::time::Instant::now();
 	// Act
 	let result = retry_settlement("late_commit", DEFAULT_POLICY, |_| {
-		let tx = slow_commit(reply, &sent);
-		async move { crate::Result::Ok(Publication::default().committed(tx.commit().await)?) }
+		let tx: Box<dyn TransactionExecutor> =
+			Box::new(Remembering::new(slow_commit(reply, &sent)));
+		async move { crate::Result::Ok(tx.commit().await?) }
 	})
 	.await;
 	// Assert: the COMMIT was sent once, whatever its answer.
@@ -256,38 +261,15 @@ fn a_refused_connection_keeps_its_sqlstate_and_opened_nothing(#[case] code: &str
 	assert!(error.is_database_unreachable());
 }
 
-/// A child that inherited an expected Visibility Epoch cannot read rows that
-/// were never compared with it, in any build. Nothing is sent to the database.
-#[tokio::test]
-async fn a_checked_child_cannot_open_an_autocommit_stream() {
-	use aidash_application::task_group::visibility::{
-		ExpectedVisibilityEpoch, scope_expected_epoch,
-	};
-	let backend = pool_backend_with_deadline(
-		sqlx::postgres::PgPoolOptions::new()
-			.connect_lazy("postgres://unused@127.0.0.1:1/unused")
-			.unwrap(),
-		None,
-		None,
-		crate::apps::execution::models::event_records::publication::Mode::Commit,
-		None,
-	);
-	let open = || {
-		DatabaseBackend::fetch_stream(backend.as_ref(), "SELECT 1".into(), vec![], 1).map(|_| ())
-	};
-	let (outcome, _) = scope_expected_epoch(ExpectedVisibilityEpoch(7), async { open() }).await;
-	let refused = outcome.expect_err("a checked child opens a transaction instead");
-	assert_eq!(
-		refused.database_error().unwrap().kind(),
-		DatabaseErrorKind::Unsupported
-	);
-	open().expect("an unchecked caller may stream");
-}
-
 struct HangingTx;
 
 #[async_trait]
 impl TransactionExecutor for HangingTx {
+	fn event_hooks(
+		&self,
+	) -> Option<std::sync::Arc<dyn reinhardt::db::backends::ConnectionEventHooks>> {
+		None
+	}
 	async fn execute(&mut self, _sql: &str, _params: Vec<QueryValue>) -> DriverResult<QueryResult> {
 		std::future::pending().await
 	}
@@ -324,9 +306,6 @@ impl TransactionExecutor for HangingTx {
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn unanswered_rollback_reports_unconfirmed_disposal_and_stays_transient() {
-	use crate::apps::execution::repositories::worker::classify_failure;
-	use aidash_application::recovery::ExecutionFailure;
-
 	let mut tx = Box::new(BoundedTransaction {
 		inner: Box::new(HangingTx),
 		deadline: Some(Duration::from_secs(1)),
@@ -342,27 +321,16 @@ async fn unanswered_rollback_reports_unconfirmed_disposal_and_stays_transient() 
 	let rollback_error = crate::Error::from(tx.rollback().await.unwrap_err());
 	assert!(rollback_error.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
 	assert!(rollback_error.is_transient_database());
-	assert!(matches!(
-		classify_failure(&rollback_error),
-		ExecutionFailure::DatabaseUnavailable
-	));
 }
 
 #[rstest]
 fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
-	use crate::apps::execution::repositories::worker::classify_failure;
-	use aidash_application::recovery::ExecutionFailure;
-
 	let connection_drop: reinhardt::core::exception::Error =
 		DatabaseError::new(DatabaseErrorKind::Connection, "connection reset").into();
 	let wrapped = crate::Error::from(unconfirmed_rollback(connection_drop));
 	assert!(wrapped.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
 	assert!(wrapped.is_transient_database());
 	assert!(wrapped.is_database_unreachable());
-	assert!(matches!(
-		classify_failure(&wrapped),
-		ExecutionFailure::DatabaseUnavailable
-	));
 
 	// Re-wrapping keeps the single wrapper and preserves classification.
 	let rewrapped = match wrapped {
@@ -374,7 +342,7 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 	assert!(rewrapped.is_database_unreachable());
 
 	// Non-transient preparation error followed by a connection failure on rollback
-	// must still classify as DatabaseUnavailable.
+	// must still say that the database is unreachable.
 	let cause = crate::Error::Invalid("preparation aborted".into());
 	let rollback_drop: reinhardt::core::exception::Error =
 		DatabaseError::new(DatabaseErrorKind::Connection, "lost during rollback").into();
@@ -382,10 +350,6 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 	assert!(combined.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
 	assert!(combined.is_transient_database());
 	assert!(combined.is_database_unreachable());
-	assert!(matches!(
-		classify_failure(&combined),
-		ExecutionFailure::DatabaseUnavailable
-	));
 
 	// Retryable SQLSTATE cause wrapped alongside a non-connection rollback error
 	// remains transient via source inspection.
@@ -400,10 +364,6 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 	assert!(retryable.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
 	assert!(retryable.is_transient_database());
 	assert!(!retryable.is_database_unreachable());
-	assert!(matches!(
-		classify_failure(&retryable),
-		ExecutionFailure::DatabaseUnavailable
-	));
 
 	// Truly non-transient errors stay non-transient while keeping the marker.
 	let bad_data = crate::Error::Framework(
@@ -417,27 +377,98 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 	assert!(terminal.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
 	assert!(!terminal.is_transient_database());
 	assert!(!terminal.is_database_unreachable());
-	assert!(matches!(
-		classify_failure(&terminal),
-		ExecutionFailure::Database(_)
-	));
 }
 
-#[test]
-fn worker_recovery_uses_only_observed_database_codes() {
-	use crate::apps::execution::repositories::worker::recovery_sqlstate;
-	use aidash_application::Error;
-	for code in ["40P01", "55P03", "40001"] {
-		let native = crate::Error::Framework(
-			DatabaseError::new(DatabaseErrorKind::Transaction, "redacted")
-				.with_code(code)
-				.into(),
-		);
-		assert_eq!(recovery_sqlstate(&native.into()).as_deref(), Some(code));
+mod outcomes;
+
+/// SQLx retries these startup refusals until PoolTimedOut, hiding the SQLSTATE.
+/// Answer real startup packets without requiring a second PostgreSQL cluster.
+#[rstest]
+#[case("53300", "database_connections_exhausted")]
+#[case("57P03", "database_connection_failed")]
+#[tokio::test]
+async fn a_pool_timeout_reports_the_postgres_refusal(
+	#[case] state: &'static str,
+	#[case] expected: &str,
+) {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let options = PgConnectOptions::new()
+		.host("127.0.0.1")
+		.port(listener.local_addr().unwrap().port())
+		.ssl_mode(sqlx::postgres::PgSslMode::Disable);
+	let server = tokio::spawn(async move {
+		let fields = format!("SFATAL\0C{state}\0Mstartup refused\0\0");
+		while let Ok((mut client, _)) = listener.accept().await {
+			let Ok(length) = client.read_u32().await else {
+				continue;
+			};
+			let mut request = vec![0; length as usize - 4];
+			if client.read_exact(&mut request).await.is_err() {
+				continue;
+			}
+			let mut reply = vec![b'E'];
+			reply.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+			reply.extend_from_slice(fields.as_bytes());
+			let _ = client.write_all(&reply).await;
+		}
+	});
+	let driver = sqlx::postgres::PgPoolOptions::new()
+		.max_connections(1)
+		.acquire_timeout(Duration::from_millis(200))
+		.connect_lazy_with(options);
+	let backend = pool_backend(driver.clone(), Some("work"), None);
+	let error = backend
+		.run(async { driver.acquire().await.map(drop).map_err(map_sqlx_error) })
+		.await
+		.unwrap_err();
+	let startup = startup_error(&driver.connect_options(), sqlx::Error::PoolTimedOut).await;
+	server.abort();
+	let startup_body: serde_json::Value =
+		serde_json::from_slice(&startup.http_response().body).unwrap();
+	assert_eq!(startup_body["code"], expected, "{startup_body}");
+	let error = crate::Error::from(error);
+	assert!(error.is_transient_database(), "{error:?}");
+	let response = error.http_response();
+	assert_eq!(response.status, reinhardt::StatusCode::SERVICE_UNAVAILABLE);
+	let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+	assert_eq!(body["code"], expected, "{body}");
+}
+
+/// A gate can fill up with borrowers whose connection attempts never finish.
+/// Only the diagnostic connection should reach this silent endpoint.
+#[tokio::test(start_paused = true)]
+async fn concurrent_gate_timeouts_share_one_bounded_connection_check() {
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	listener.set_nonblocking(true).unwrap();
+	let options = PgConnectOptions::new()
+		.host("127.0.0.1")
+		.port(listener.local_addr().unwrap().port())
+		.ssl_mode(sqlx::postgres::PgSslMode::Disable);
+	let driver = sqlx::postgres::PgPoolOptions::new()
+		.max_connections(1)
+		.connect_lazy_with(options);
+	let fair = Arc::new(FairShare::new(1));
+	let _occupied = fair.borrow().await.unwrap();
+	let backend = pool_backend(driver, Some("work"), Some(fair));
+	let mut first = Box::pin(backend.admit());
+	let mut second = Box::pin(backend.admit());
+	assert!(futures_util::poll!(&mut first).is_pending());
+	assert!(futures_util::poll!(&mut second).is_pending());
+	tokio::time::advance(super::super::fair_share::ACQUIRE_TIMEOUT).await;
+	tokio::time::resume();
+	assert!(futures_util::poll!(&mut first).is_pending());
+	assert!(futures_util::poll!(&mut second).is_pending());
+	for result in [first.await, second.await] {
+		let error = result.err().expect("the database is unreachable");
+		assert!(!crate::database::native::is_unconfirmed_disposal_framework(
+			&error
+		));
+		assert!(crate::Error::from(error).is_database_unreachable());
 	}
+	assert!(listener.accept().is_ok());
 	assert_eq!(
-		recovery_sqlstate(&Error::Conflict("worker lease lost".into())),
-		None
+		listener.accept().unwrap_err().kind(),
+		std::io::ErrorKind::WouldBlock
 	);
-	assert_eq!(recovery_sqlstate(&Error::TransactionPending), None);
 }

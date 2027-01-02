@@ -6,9 +6,10 @@
 mod bound;
 mod layer;
 mod lifecycle;
-mod live;
+pub(crate) mod live;
 mod observations;
 mod reservation;
+mod scratch;
 mod storage;
 mod thread_wipe;
 use crate::{
@@ -24,8 +25,8 @@ use aidash_runner_protocol::task::{PoolRequest, PoolResponse, TaskRequest};
 use axum::http::StatusCode;
 pub(crate) use bound::{Bound, Gate};
 pub(crate) use live::{Placed, Volume};
-pub(crate) use observations::{ObservationState, out_of_memory, unschedulable};
-pub(crate) use reservation::{memory_bytes, reservation};
+pub(crate) use observations::{ObservationState, out_of_memory, terminal_reason, unschedulable};
+pub(crate) use reservation::{base_reservation, memory_bytes, reservation};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -136,10 +137,12 @@ fn validate(p: &V, task: &str) -> Reply<()> {
 	}
 	Ok(())
 }
-/// A lease the server granted for this call: at most 30 seconds ahead.
-fn granted(p: &V, expires: u64) -> Reply<()> {
-	let t = now();
-	if expires <= t || expires > t + 31 {
+/// How far ahead a lease can end: the 30 seconds that the server grants by its own clock, and 10 for
+/// how far that clock can be ahead of the one here.
+const MAX_LEASE_SECONDS_WITH_SKEW: u64 = 30 + 10;
+/// A lease the server granted for this call, which arrives at `t`.
+fn granted(p: &V, expires: u64, t: u64) -> Reply<()> {
+	if expires <= t || expires > t + MAX_LEASE_SECONDS_WITH_SKEW {
 		return Err(stale_placement(p, "invalid_lease"));
 	}
 	Ok(())
@@ -158,6 +161,7 @@ fn accept<T>(task: Uuid, request: &TaskRequest<T>) -> Reply<V> {
 	granted(
 		&p,
 		u64::try_from(request.lease_expires_at).map_err(|_| bad())?,
+		now(),
 	)?;
 	Ok(p)
 }
@@ -165,22 +169,71 @@ fn accept<T>(task: Uuid, request: &TaskRequest<T>) -> Reply<V> {
 fn renew(folder: &Path, gen_id: u64, expires: u64) -> Reply<()> {
 	let f = folder.join(format!("lease-{gen_id}.json"));
 	let old = load(&f)?.as_u64().unwrap_or(0);
-	if old < expires || old > now() + 31 {
+	if old < expires || old > now() + MAX_LEASE_SECONDS_WITH_SKEW {
 		store(&f, &expires.into())?
 	}
 	Ok(())
 }
 impl Controller {
 	fn task_folder(&self, p: &V) -> Reply<PathBuf> {
-		Ok(self.root.join("task-pods").join(id(&p["pod_id"])?))
+		Ok(self.global_root.join("task-pods").join(id(&p["pod_id"])?))
 	}
-	async fn renew_lease(&self, p: &V, deadline: u64) -> Reply<()> {
-		let _lock = self.task_lock.lock().await;
+	/// A different Pod row can claim the same layer. Serialize writer checks
+	/// with creation and deletion, always after taking the Pod lock.
+	fn layer_lock(&self, p: &V) -> Reply<crate::controller::Lock> {
+		self.session_lock(format!("layer:{}", id(&p["layer_id"])?))
+	}
+
+	/// Operations also renew outside the Pod lock. Keep the check and write
+	/// atomic with suspension, independently of storage and base transfers.
+	pub(crate) fn lease_lock(&self, p: &V) -> Reply<crate::controller::Lock> {
+		self.session_lock(format!("lease:{}", id(&p["pod_id"])?))
+	}
+
+	pub(crate) async fn renew_lease(&self, p: &V, deadline: u64) -> Reply<()> {
+		let _lock = self.lease_lock(p)?.lock_owned().await;
+		self.require_running(p)?;
+		if deadline <= now() {
+			return Err(stale());
+		}
 		renew(
 			&self.task_folder(p)?,
 			positive(&p["pod_generation"])?,
 			deadline,
 		)
+	}
+	/// The previous generation's later grant must not extend this one.
+	pub(crate) async fn replace_lease(&self, p: &V, deadline: u64) -> Reply<()> {
+		let _lock = self.lease_lock(p)?.lock_owned().await;
+		if deadline <= now() {
+			return Err(stale());
+		}
+		let generation = positive(&p["pod_generation"])?;
+		store(
+			&self
+				.task_folder(p)?
+				.join(format!("lease-{generation}.json")),
+			&json!(deadline),
+		)
+	}
+	/// Re-verify live placement, non-suspended state, and the latest renewed
+	/// lease after a potentially slow archive upload finishes (ADR 0295).
+	pub(super) async fn confirm_live_restore(&self, p: &V) -> Reply<()> {
+		self.live_placement(p).await?;
+		let _lease = self.lease_lock(p)?.lock_owned().await;
+		self.require_running(p)?;
+		let generation = positive(&p["pod_generation"])?;
+		let stored = load(
+			&self
+				.task_folder(p)?
+				.join(format!("lease-{generation}.json")),
+		)?
+		.as_u64()
+		.unwrap_or(0);
+		if stored <= now() {
+			return Err(stale_placement(p, "lease_expired_while_waiting"));
+		}
+		Ok(())
 	}
 	pub(crate) async fn pool(&self, request: PoolRequest) -> Reply<PoolResponse> {
 		let (pod_id, generation, space, settings) = match request {
@@ -204,7 +257,8 @@ impl Controller {
 		let own = name(&placement);
 		let claim_name = live::claim_name(&own);
 
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.pod_lock(&pod_id)?.lock_owned().await;
+		let _layer = self.layer_lock(&placement)?.lock_owned().await;
 		let pods = if settings.is_some() {
 			self.pods_of(&pod_id).await?
 		} else {
@@ -261,11 +315,13 @@ impl Controller {
 			let request = json!({"placement":p});
 			self.execution_scope(&request)?.stop_pod(&request).await?;
 		}
+		let runtime = self.runtime(settings.runtime)?;
+		runtime.admit(&settings.accelerators)?;
 		let mut body = serde_json::to_value(settings).map_err(|_| bad())?;
 		body["scratch_space_id"] = space.into();
 		body["placement"] = placement;
 		self.execution_scope(&body)?
-			.ensure_pod(&body, &Volume::New)
+			.ensure_pod(&body, &Volume::New, runtime.as_ref(), None)
 			.await?;
 		Ok(PoolResponse {
 			accepted: true,
@@ -324,138 +380,46 @@ impl Controller {
 	}
 }
 
-impl Controller {
-	pub(crate) async fn fold_notice(&self, r: &mut V) {
-		use base64::{Engine, engine::general_purpose::STANDARD};
-		let Some(cwd) = r["cwd"].as_str() else { return };
-		let Some(pod) = r["pod"].as_str() else { return };
-		let mut parts = cwd.split('/');
-		let (Some(kind @ ("threads" | "duties")), Some(own)) = (parts.next(), parts.next()) else {
-			return;
-		};
-		if matches!(own, "" | ".") {
-			return;
-		}
-		// Two commands of one Pod can end together and would both warn.
-		let key = hex::encode(Sha256::digest(r["pod_uid"].as_str().unwrap_or(pod)));
-		let Ok(lock) = self.session_lock(format!("fold:{key}")) else {
-			return;
-		};
-		let _warning = lock.lock().await;
-		let result = self
-			.kube
-			.exec(Exec {
-				pod: pod.into(),
-				container: "execution".into(),
-				command: vec!["/opt/aidash/aidash-pod-helper".into(), "foldscope".into()],
-				input: vec![],
-				cap: 4 << 20,
-				deadline: Duration::from_secs(5),
-			})
-			.await;
-		if result.stdout.truncated
-			|| !matches!(result.outcome,Outcome::Remote(status) if status.status.as_deref()==Some("Success"))
-		{
-			return;
-		}
-		let Ok(found) = serde_json::from_slice::<V>(&result.stdout.data) else {
-			return;
-		};
-		let Some(mut paths) = outside_fold_paths(&found, kind, own, r["duty_thread_id"].as_str())
-		else {
-			return;
-		};
-		if paths.is_empty() {
-			return;
-		}
-		let file = self.root.join("fold-warnings").join(key);
-		let mut warned = load(&file)
-			.ok()
-			.and_then(|v| v.as_array().cloned())
-			.unwrap_or_default();
-		paths.retain(|p| !warned.iter().any(|v| v == p.as_str()));
-		if paths.is_empty() {
-			return;
-		}
-		let Ok(mut stdout) = STANDARD.decode(r["stdout"].as_str().unwrap_or("")) else {
-			return;
-		};
-		if !stdout.is_empty() && !stdout.ends_with(b"\n") {
-			stdout.push(b'\n')
-		}
-		for path in paths.iter().take(10) {
-			let safe = path.replace(|c: char| c.is_ascii_control(), "?");
-			stdout.extend_from_slice(format!("Not in the Fold Scope, so it will not survive this Task: {safe}. Move it into {kind}/{own}/ or /work/shared.\n").as_bytes());
-			warned.push(path.clone().into());
-		}
-		if paths.len() > 10 {
-			stdout.extend_from_slice(
-				format!(
-					"and {} more paths are not in the Fold Scope.\n",
-					paths.len() - 10
-				)
-				.as_bytes(),
-			)
-		}
-		let _ = store(&file, &V::Array(warned));
-		r["stdout"] = STANDARD.encode(stdout).into();
-	}
-}
-
-fn outside_fold_paths(
-	found: &V,
-	kind: &str,
-	own: &str,
-	duty_thread: Option<&str>,
-) -> Option<Vec<String>> {
-	let mut paths = vec![];
-	for section in ["root", "threads", "duties"] {
-		let list = found[section].as_array()?;
-		if section == "threads" && kind == "duties" && duty_thread.is_none() {
-			continue;
-		}
-		for entry in list.iter().take(4096) {
-			let n = entry[0].as_str()?;
-			if matches!(
-				n,
-				"node_modules" | "target" | ".venv" | "__pycache__" | "dist" | "build" | ".cache"
-			) || section == "root" && matches!(n, "threads" | "duties" | "shared" | ".aidash")
-				|| section == kind && n == own
-				|| kind == "duties" && section == "threads" && duty_thread == Some(n)
-			{
-				continue;
-			}
-			let prefix = if section == "root" {
-				String::new()
-			} else {
-				format!("{section}/")
-			};
-			let suffix = if entry[1] == true { "/" } else { "" };
-			paths.push(format!("/work/{prefix}{n}{suffix}"));
-		}
-	}
-	Some(paths)
-}
-
 #[cfg(test)]
-mod fold_tests {
+mod tests {
 	use super::*;
+	use std::sync::Arc;
 
+	/// Regression: a server whose clock was two seconds ahead had every full lease refused.
 	#[test]
-	fn a_duty_warns_only_for_another_threads_directory() {
-		let found = json!({
-			"root": [["shared", true]],
-			"duties": [["daily", true]],
-			"threads": [["own", true], ["other", true]]
-		});
-		assert_eq!(
-			outside_fold_paths(&found, "duties", "daily", Some("own")).unwrap(),
-			["/work/threads/other/"]
+	fn a_lease_by_a_clock_somewhat_ahead_is_taken_and_one_far_ahead_is_not() {
+		let folder = tempfile::tempdir().unwrap();
+		let log = folder.path().join("log");
+		let _subscriber = tracing::subscriber::set_default(
+			tracing_subscriber::fmt()
+				.with_ansi(false)
+				.with_writer(Arc::new(fs::File::create(&log).unwrap()))
+				.finish(),
 		);
-		assert!(
-			outside_fold_paths(&found, "duties", "daily", None)
-				.unwrap()
-				.is_empty()
-		);
+		let placement = json!({"pod_id": Uuid::new_v4(), "pod_generation": 1});
+		let t = 1_800_000_000;
+		for ahead in [1, 30, 32, 35, 40] {
+			assert!(granted(&placement, t + ahead, t).is_ok(), "{ahead}");
+		}
+		assert_eq!(fs::read_to_string(&log).unwrap(), "");
+		for (refusals, expires) in (1..).zip([t + 41, t + 3600, t, t - 1]) {
+			let refused = granted(&placement, expires, t).unwrap_err();
+			assert_eq!(refused.code(), &Code::StaleGeneration);
+			let log = fs::read_to_string(&log).unwrap();
+			assert_eq!(log.matches("invalid_lease").count(), refusals, "{log}");
+		}
+	}
+
+	/// Regression: such a lease was taken for a broken one, so an older call could shorten it.
+	#[test]
+	fn an_older_call_shortens_only_a_lease_that_is_too_far_ahead() {
+		let folder = tempfile::tempdir().unwrap();
+		let file = folder.path().join("lease-1.json");
+		let t = now();
+		for (stored, kept) in [(t + 35, t + 35), (t + 3600, t + 20)] {
+			store(&file, &stored.into()).unwrap();
+			renew(folder.path(), 1, t + 20).unwrap();
+			assert_eq!(load(&file).unwrap(), json!(kept));
+		}
 	}
 }

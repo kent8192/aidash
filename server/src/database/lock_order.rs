@@ -1,6 +1,6 @@
 //! ADR 0256. A scope checks local order at monomorphization. Reopening a
 //! scope cannot reset the physical executor's high-water mark.
-#![allow(dead_code)] // Remaining repository callers migrate in #2016 PRs 3–4.
+#![allow(dead_code)] // The Workspace repositories (ADR 0284) take locks through this set.
 
 pub(crate) mod late;
 pub(crate) mod queries;
@@ -9,19 +9,18 @@ mod resources;
 mod survey;
 use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
-pub(crate) use queries::{
-	GatewayLock, advisory_xact_late, execute_built_row_update, execute_checked_child_insert_for,
-	execute_checked_insert_for, execute_fresh_row_returning_optional,
-	execute_insert_returning_optional, execute_ordered_update, execute_ordered_update_ids,
-	execute_row_update, execute_table_dml, execute_update_returning_optional, gateway_found,
-	gateway_found_late, gateway_rows, lock_event_keys, locked_ids, query_all_models,
-	query_optional_columns,
-};
 pub use queries::{
 	advisory_xact, advisory_xact_shared, execute_delete_for, execute_fresh_row,
 	execute_insert_for_mode, execute_update_for, execute_update_for_mode, query_all, query_one,
 	query_optional, scalar_all, scalar_one, scalar_optional, try_advisory_xact,
 	try_advisory_xact_shared,
+};
+pub(crate) use queries::{
+	advisory_xact_late, execute_built_row_update, execute_checked_child_insert_for,
+	execute_checked_insert_for, execute_fresh_row_returning_optional,
+	execute_insert_returning_optional, execute_ordered_update, execute_ordered_update_ids,
+	execute_row_update, execute_update_returning_optional, locked_ids, query_all_models,
+	query_optional_columns,
 };
 use reinhardt::db::backends::{Row, TransactionExecutor};
 use reinhardt::query::{
@@ -118,18 +117,21 @@ macro_rules! entities {
         }
     )*}
 }
-entities!(CardHeads => "card_id", Threads => "id", AuthorizationThreads => "thread_id",
-    AuthorizationRemoteGrants => "id", OauthConnections => "id", Tasks => "id",
-    TaskExecutions => "id", Subnodes => "id", Messages => "id", HumanRequests => "id",
-    Drives => "id", DriveEntries => "id", DriveIndexRequests => "id",
-    DriveIndexBuilds => "id", DriveIndexInputs => "id",
-    MemoryBanks => "id", MemoryTaskParticipants => "task_id",
-    MemoryRunBindings => "run_id", MemoryParticipants => "id",
-    SemanticIndexes => "thread_id", SemanticEntries => "id", SemanticPoints => "id",
-    SemanticVectors => "id", MemoryJournalProofs => "id", MemoryRemoteReadGates => "grant_id",
-    MemoryLearningEnrollments => "id", MemoryModelOperations => "id",
-    MemoryModelAttempts => "id", SemanticRemoteOperations => "id", MemoryEngineJobs => "id",
-    RunInboxHeads => "run_id");
+// Every ranked table whose primary key is the single column `id`.
+entities!(Identities => "id", OidcExchanges => "id", McpClientSessions => "id", McpProtocolSessions => "id", Tenants => "id", Workspaces => "id",
+    TenantInvitations => "id", ConfiguratorSessions => "id", PlanConnections => "id",
+    ExternalAgentProfiles => "id", TenantConnections => "id", TenantModels => "id",
+    TenantSkills => "id", TenantScriptTools => "id", TenantImages => "id",
+    TenantDependencyExceptions => "id", PackageCacheEntries => "id",
+    TenantAuditEvents => "id", Duties => "id",
+    DutyAdvanceConsents => "id", DutyEvents => "id", Tasks => "id", TaskRuns => "id", TaskStateEvents => "id",
+    TaskSpecialists => "id", TaskHelpRequests => "id", ScriptCalls => "id", WorkClaims => "id",
+    Messages => "id", RunNotices => "id", CompletionCandidates => "id",
+    JudgmentAttempts => "id", ToolConsents => "id", InferenceAttempts => "id",
+    ExternalOperations => "id", RunActivities => "id", RunPackageEvents => "id", RunPhaseTransitions => "id", TenantAgents => "id",
+    TenantPlugins => "id", Uploads => "id", MemoryNotes => "id", Collections => "id",
+    CollectionRules => "id", CollectionRecords => "id", ConfiguratorMessages => "id");
+entities!(ExecutionPods => "run_id");
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SortedIds<T>(Vec<T>);
@@ -166,34 +168,7 @@ pub(crate) struct LockProof<'tx, E, M> {
 	kind: PhantomData<&'tx (E, M)>,
 }
 
-/// Owned handle for a verified row lock carried across mutable `Lease` borrows.
-/// Still bound at runtime to the owning physical transaction, entity ID,
-/// savepoint mark, and PostgreSQL lock-mode lattice.
-pub(crate) struct HeldProof<E, M> {
-	owner: u64,
-	id: Uuid,
-	mark: SavepointMark,
-	kind: PhantomData<(E, M)>,
-}
-
 impl<E: Entity, M: Mode> LockProof<'_, E, M> {
-	pub fn id(&self) -> Uuid {
-		self.id
-	}
-	pub fn into_held(self) -> HeldProof<E, M> {
-		HeldProof {
-			owner: self.owner,
-			id: self.id,
-			mark: self.mark,
-			kind: PhantomData,
-		}
-	}
-	pub fn require<N: Mode>(&self, tx: &mut Transaction, id: Uuid) -> Result<()> {
-		require_proof::<E, M, N>(tx, self.owner, self.id, &self.mark, id)
-	}
-}
-
-impl<E: Entity, M: Mode> HeldProof<E, M> {
 	pub fn id(&self) -> Uuid {
 		self.id
 	}
@@ -286,26 +261,6 @@ pub(crate) fn late(
 		.late(keys.iter().map(|key| (resource, key)))
 }
 
-/// Nonwaiting checks performed by the event gateway and statement trigger
-/// in 0305_event_publication.sql. Neither takes the publication sequence.
-pub(crate) enum LateGuard {
-	EventKeys,
-	AtomicGate,
-}
-impl LateGuard {
-	pub fn targets(self) -> (&'static [LockResource], LockMode, NonBlocking) {
-		use LockResource::*;
-		match self {
-			Self::EventKeys => (
-				&[Tenants, NodeNames, Threads],
-				LockMode::KeyShare,
-				NonBlocking::Nowait,
-			),
-			Self::AtomicGate => (&[AtomicGate], LockMode::Share, NonBlocking::Nowait),
-		}
-	}
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NonBlocking {
 	Nowait,
@@ -384,17 +339,12 @@ pub(crate) async fn lock_erased<E: Entity, M: Mode>(
 	acquire(tx, ids, None).await
 }
 
-/// Lock one entity row inside a transaction and return an owned proof handle.
-pub(crate) async fn lock_one_held<E: Entity, M: Mode>(
-	tx: &mut Transaction,
-	id: Uuid,
-) -> Result<Option<HeldProof<E, M>>> {
-	let ids: SortedIds<Uuid> = [id].into_iter().collect();
-	Ok(acquire::<E, M>(tx.as_mut(), ids, None)
-		.await?
-		.into_iter()
-		.next()
-		.map(LockProof::into_held))
+/// Lock entity rows in sorted primary-key order under the active tracker.
+pub(crate) async fn lock_rows<'tx, E: Entity, M: Mode>(
+	tx: &'tx mut dyn TransactionExecutor,
+	ids: SortedIds<Uuid>,
+) -> Result<Vec<LockProof<'tx, E, M>>> {
+	acquire(tx, ids, None).await
 }
 
 impl<'tx, R: Level> LockedTx<'tx, R> {
@@ -477,16 +427,16 @@ struct Receipt {
 	ids: Vec<Uuid>,
 }
 type Reply = Arc<std::sync::OnceLock<Result<Receipt>>>;
-enum ReturnedKeys {
-	Uuids(LockResource, LockMode, &'static str),
-	Definitions,
-}
+/// The resource and mode of the locked rows, and the column that names them.
+type KeyColumn = (LockResource, LockMode, &'static str);
 
 pub(super) struct Request {
 	entries: Vec<RequestEntry>,
 	blocking: bool,
-	proof_column: Option<&'static str>,
-	returned_keys: Option<ReturnedKeys>,
+	/// Every row must name its key here: the caller gets a proof of each.
+	proof_column: Option<KeyColumn>,
+	/// A row that names its key here is recorded as held.
+	returned_keys: Option<KeyColumn>,
 	record_true_only: bool,
 	record_if_affected: bool,
 	fresh_insert: Option<FreshInsert>,
@@ -541,7 +491,7 @@ async fn acquire<'tx, E: Entity, M: Mode>(
 			})
 			.collect(),
 		blocking,
-		proof_column: Some("locked_id"),
+		proof_column: Some((E::RESOURCE, M::MODE, "locked_id")),
 		returned_keys: None,
 		record_true_only: false,
 		record_if_affected: false,
@@ -585,7 +535,7 @@ impl Drop for IdentityLock {
 			mode = ?self.mode,
 			wait_us = self.wait.as_micros() as u64,
 			held_us = self.acquired.elapsed().as_micros() as u64,
-			"dashboard identity lock interval ended"
+			"identity lock interval ended"
 		);
 	}
 }
@@ -757,7 +707,7 @@ impl Tracker {
 			&& let Some(entry) = request
 				.entries
 				.iter()
-				.find(|entry| entry.resource == LockResource::DashboardIdentities)
+				.find(|entry| entry.resource == LockResource::Identities)
 		{
 			self.identity_wait = Some((entry.mode, std::time::Instant::now()));
 		}
@@ -800,49 +750,21 @@ impl Tracker {
 			self.record_identity_lock();
 		}
 		let mut ids = Vec::new();
-		if let Some(col) = request.proof_column {
+		if let Some((resource, mode, column)) = request.proof_column {
 			ids.reserve(rows.len());
 			for row in rows {
-				let Ok(id) = row.get::<Uuid>(col) else {
+				let Ok(id) = row.get::<Uuid>(column) else {
 					let _ = request.reply.set(Err(Error::LockOrderViolation));
-					let resource = request
-						.entries
-						.first()
-						.map_or(LockResource::Threads, |entry| entry.resource);
 					return self.reject(resource);
 				};
-				let resource = request
-					.entries
-					.first()
-					.map_or(LockResource::Threads, |entry| entry.resource);
-				let mode = request
-					.entries
-					.first()
-					.map_or(LockMode::Share, |entry| entry.mode);
 				Arc::make_mut(&mut self.history.held)
 					.entry((resource, LockKey::Uuid(id)))
 					.or_insert(mode);
 				ids.push(id);
 			}
-		} else if let Some(ReturnedKeys::Definitions) = request.returned_keys {
-			// A missing pin has no lock. Recording every requested key would
-			// allow a later request to wait for it out of rank.
+		} else if let Some((resource, mode, column)) = request.returned_keys {
 			for row in rows {
-				let (Ok(id), Ok(version)) = (row.get::<String>("id"), row.get::<String>("version"))
-				else {
-					let _ = request.reply.set(Err(Error::LockOrderViolation));
-					return self.reject(LockResource::Registry);
-				};
-				Arc::make_mut(&mut self.history.held)
-					.entry((
-						LockResource::Registry,
-						LockKey::Text(format!("{id}@{version}")),
-					))
-					.or_insert(LockMode::Share);
-			}
-		} else if let Some(ReturnedKeys::Uuids(resource, mode, col)) = request.returned_keys {
-			for row in rows {
-				if let Ok(id) = row.get::<Uuid>(col) {
+				if let Ok(id) = row.get::<Uuid>(column) {
 					let key = (resource, LockKey::Uuid(id));
 					if !self.history.created.contains(&key)
 						&& let Some(existing) = self.history.held.get(&key)

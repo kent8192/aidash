@@ -142,7 +142,7 @@ cannot identify an account. Reject an unknown component. Track each
 
 Use the [ADR 0045](0045-document-snapshot-contents-follow-the-run-with-an-absolute-cap.md)
 pattern of current Retention Rules and the immediate withdrawal of copies
-from [ADR 0046](0046-evidence-revocation-removes-stored-copies-but-not-the-context-journal.md).
+from [ADR 0046](deprecated/0046-evidence-revocation-removes-stored-copies-but-not-the-context-journal.md).
 [ADR 0138](0138-research-is-no-longer-a-category-and-page-reading-is-an-ordinary-tool.md)
 retired Research revocation and its snapshot tables. Add a finite maximum
 file age in seconds at Deployment and Tenant scope. An absent or zero limit
@@ -245,7 +245,7 @@ Commit those anchors, source versions, rendition digests, route, Run and
 Inference Attempt with the Accepted Response under the Run save fence.
 Discarded, incomplete, refused or rejected attempts earn no credit.
 Preserve reported usage independently. Withhold strict
-[ADR 0211](0211-evidence-for-a-work-queue-item.md) evidence if the route can
+[ADR 0211](deprecated/0211-evidence-for-a-work-queue-item.md) evidence if the route can
 silently drop media. Keep past deliveries through omission, cleanup and
 replay eviction, protect unfinished Item evidence and recheck reader access
 at judgment. Audio or video cannot satisfy a Page Image requirement.

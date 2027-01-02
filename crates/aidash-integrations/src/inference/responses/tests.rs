@@ -13,6 +13,8 @@ use axum::{
 };
 use std::sync::Mutex;
 
+mod plan_streams;
+
 #[derive(Default)]
 struct Recorder(Mutex<Vec<InferenceProgress>>);
 impl InferenceProgressSink for Recorder {
@@ -23,7 +25,7 @@ impl InferenceProgressSink for Recorder {
 
 fn config() -> ModelConfig {
 	serde_json::from_value(json!({
-		"provider":"chatgpt","model_id":"gpt-fixture","endpoint":"https://api.openai.com/v1",
+		"provider":"chatgpt","model_id":"gpt-6.3-astra","endpoint":"https://api.openai.com/v1",
 		"plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":16384,
 		"modalities":["text","image"],"cost":{},"reasoning_effort":"high"
 	}))
@@ -75,7 +77,7 @@ fn sse(events: &[Value]) -> String {
 }
 fn assemble(stream: &str) -> (Result<ModelResponse>, Vec<InferenceProgress>) {
 	let recorder = Recorder::default();
-	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES);
+	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES, ResponsesRoute::Plan);
 	// Deliver in small chunks to exercise line framing across chunk edges.
 	for chunk in stream.as_bytes().chunks(7) {
 		if assembler.done() {
@@ -100,7 +102,7 @@ fn plan_keeps_its_request_bytes_and_ignores_openrouter_only_events_and_usage() {
 	let body = request_body(&config(), &request(), Some("salt-line\n"), None).unwrap();
 	assert_eq!(
 		body.to_string(),
-		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"salt-line\nBe precise.","type":"input_text"}],"role":"developer"},{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"","max_output_tokens":4096,"model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"strict":false,"type":"function"}],"type":"namespace"}]}"#
+		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"salt-line\nBe precise.","type":"input_text"}],"role":"developer"},{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"","max_output_tokens":4096,"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"strict":false,"type":"function"}],"type":"namespace"}]}"#
 	);
 	let mut terminal = completed_event(
 		json!([{"type":"message","content":[{"type":"output_text","text":"complete"}]}]),
@@ -145,7 +147,7 @@ fn requests_carry_the_projected_context_without_server_state() {
 	request.response_format =
 		Some(aidash_domain::context::summary::SummaryContent::response_format());
 	let body = request_body(&config(), &request, Some("salt-line\n"), None).unwrap();
-	assert_eq!(body["model"], "gpt-fixture");
+	assert_eq!(body["model"], "gpt-6.3-astra");
 	// The salt line starts the first input item, not top-level `instructions`,
 	// which GPT-6.2+ would place after the conversation (#1188).
 	assert_eq!(body["instructions"], "");
@@ -197,7 +199,7 @@ fn requests_carry_the_projected_context_without_server_state() {
 		SamplingMessage { role: "user".into(), text: "Server follow-up".into() },
 		SamplingMessage { role: "assistant".into(), text: "Server supplied draft".into() },
 	] }),
-	json!([{"role":"assistant","content":[{"type":"input_text","text":"Earlier answer"}]},{"role":"user","content":[{"type":"input_text","text":"Server follow-up"}]},{"role":"assistant","content":[{"type":"input_text","text":"Server supplied draft"}]}])
+	json!([{"role":"assistant","content":"Earlier answer"},{"role":"user","content":[{"type":"input_text","text":"Server follow-up"}]},{"role":"assistant","content":"Server supplied draft"}])
 )]
 fn request_contexts_preserve_all_content_and_message_roles(
 	#[case] context: ModelContext,
@@ -308,7 +310,7 @@ fn native_requests_preserve_all_messages_calls_results_and_media_in_order() {
 	assert_eq!(data(0)["trust"], "data");
 	assert_eq!(
 		input[1],
-		json!({"role":"assistant","content":[{"type":"input_text","text":"Looking up both sources."}]})
+		json!({"role":"assistant","content":"Looking up both sources."})
 	);
 	for (index, call_id, arguments) in [
 		(2, "call-a", r#"{"q":"first"}"#),
@@ -331,7 +333,7 @@ fn native_requests_preserve_all_messages_calls_results_and_media_in_order() {
 	assert_eq!(data(6)["in_reply_to"]["source"], "human_request");
 	assert_eq!(
 		input[7],
-		json!({"role":"assistant","content":[{"type":"input_text","text":"Continuing after approval."}]})
+		json!({"role":"assistant","content":"Continuing after approval."})
 	);
 	assert_eq!(data(8)["source"], "model_media_observation");
 	assert_eq!(data(9)["content"], json!({"step":1}));
@@ -540,40 +542,6 @@ fn usage_limits_after_the_stream_opened_keep_the_plan_failure(#[case] event: Val
 	assert!(!error.to_string().contains("canary"));
 }
 
-/// The real built-in, after optional-property projection and ChatGPT
-/// namespacing, must allow strict dispatch without inventing a Node address.
-#[test]
-fn strict_work_handoff_distinguishes_dispatch_from_a_node_reply() {
-	use aidash_application::tools::{builtins, check_call_arguments};
-	let mut request = request();
-	request.tools = vec![builtins()["work_handoff"].specification()];
-	let body = request_body(&config(), &request, None, None).unwrap();
-	let tool = &body["tools"][0]["tools"][0];
-	assert_eq!(tool["name"], "work_handoff");
-	assert_eq!(tool["strict"], true);
-	let schema = &tool["parameters"];
-	assert_eq!(schema["required"], json!(["instruction", "question"]));
-	let dispatch = json!({"instruction":"Review the report.","question":null});
-	let reply = json!({"instruction":"Use yen.","question":{
-		"task":"864a53e1-48fa-4ed0-9220-34ca738ae677",
-		"grant":"e87669c1-648a-43dc-9253-7927a88c5751",
-		"request":"44d216be-a90c-4eae-9578-41ea5237e304"
-	}});
-	for arguments in [dispatch, reply] {
-		check_call_arguments("work_handoff", schema, &arguments).unwrap();
-		let stream = sse(&[completed_event(json!([{
-			"type":"function_call","call_id":"handoff","namespace":"aidash",
-			"name":"work_handoff","arguments":arguments.to_string()
-		}]))]);
-		let calls = assemble(&stream).0.unwrap().tool_calls;
-		assert_eq!(calls.len(), 1);
-		assert_eq!(calls[0].name, "work_handoff");
-		assert_eq!(calls[0].arguments, arguments);
-	}
-	let partial = json!({"instruction":"Review the report.","question":{"task":null}});
-	assert!(check_call_arguments("work_handoff", schema, &partial).is_err());
-}
-
 /// Calls into the Aidash namespace map back to the Aidash tool names.
 #[test]
 fn namespaced_tool_calls_keep_the_aidash_tool_name() {
@@ -617,7 +585,7 @@ fn openrouter_typed_responses_failures_need_no_provider_prose(
 	let failed = json!({"status":"failed","error":{"code":"server_error","message":"Provider returned error"},"error_type":kind});
 	let stream = sse(&[json!({"type":"response.failed","response":failed})]);
 	let recorder = Recorder::default();
-	let mut assembler = Assembler::openrouter(&recorder, MAX_RESPONSE_BYTES);
+	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES, ResponsesRoute::OpenRouter);
 	let streamed = assembler
 		.push(stream.as_bytes())
 		.and_then(|_| assembler.finish());
@@ -760,7 +728,7 @@ fn streams_without_a_terminal_event_are_incomplete() {
 #[test]
 fn oversized_streams_are_refused() {
 	let recorder = Recorder::default();
-	let mut assembler = Assembler::new(&recorder, 64);
+	let mut assembler = Assembler::new(&recorder, 64, ResponsesRoute::Plan);
 	let event = json!({"type":"response.output_text.delta","delta":"x".repeat(80)});
 	assert!(
 		assembler
@@ -774,7 +742,7 @@ fn oversized_streams_are_refused() {
 #[test]
 fn anonymous_function_calls_count_against_the_output_limit() {
 	let recorder = Recorder::default();
-	let mut assembler = Assembler::new(&recorder, 1024);
+	let mut assembler = Assembler::new(&recorder, 1024, ResponsesRoute::Plan);
 	let refused = (0..64).any(|index| {
 		let event = json!({"type":"response.output_item.added","output_index":index,
 			"item":{"type":"function_call"}});
@@ -790,12 +758,12 @@ fn anonymous_function_calls_count_against_the_output_limit() {
 #[test]
 fn partial_data_lines_are_liveness() {
 	let recorder = Recorder::default();
-	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES);
+	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES, ResponsesRoute::Plan);
 	assert!(assembler.push(b": keep-alive\n").unwrap());
 	assert!(!assembler.push(b"event: response.completed\n").unwrap());
 	assert!(assembler.push(b"data: {\"type\":\"response.").unwrap());
 	assert!(assembler.push(b"completed\"").unwrap());
-	let mut empty = Assembler::new(&recorder, MAX_RESPONSE_BYTES);
+	let mut empty = Assembler::new(&recorder, MAX_RESPONSE_BYTES, ResponsesRoute::Plan);
 	assert!(!empty.push(b"data:\n").unwrap());
 }
 
@@ -871,12 +839,9 @@ impl ProviderAccess for FakeAccess {
 		assert_eq!(endpoint, "https://api.openai.com/v1");
 		assert!(matches!(source, Source::Plan { provider } if provider == "chatgpt"));
 		let inference = context.inference.as_ref().unwrap();
-		assert_eq!(inference.model, "gpt-fixture");
-		Ok(Access {
-			endpoint: self.endpoint.clone(),
-			bearer: format!("access-{}", self.generation.lock().unwrap()).into(),
-			keyless: None,
-		})
+		assert_eq!(inference.model, "gpt-6.3-astra");
+		let token = format!("access-{}", self.generation.lock().unwrap());
+		Ok(Access::direct(self.endpoint.clone(), token.into()))
 	}
 	async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
 		unreachable!("inference never preflights a credential")
@@ -928,11 +893,10 @@ fn provider(url: &str, refresh_succeeds: bool) -> (ResponsesProvider, Arc<FakeAc
 			.unwrap(),
 			config: config(),
 			access: access.clone(),
-			context: Context {
-				tenant: "brave-otter-k3m9q2xa".into(),
-				run: Some(uuid::Uuid::now_v7()),
-				..Context::default()
-			},
+			context: crate::inference::tests::run_context(
+				uuid::Uuid::from_u128(1).into(),
+				"gpt-6.3-astra",
+			),
 			cache_salt: None,
 			media_opener: None,
 		},
@@ -943,12 +907,104 @@ fn stream_response(events: &[Value]) -> axum::response::Response {
 	([(header::CONTENT_TYPE, "text/event-stream")], sse(events)).into_response()
 }
 
+fn personal_scope(tenant_id: aidash_domain::TenantId) -> aidash_domain::plan_connections::Scope {
+	let owner = uuid::Uuid::new_v4().into();
+	let tenant = aidash_application::test_support::tenant(
+		tenant_id,
+		aidash_domain::TenantKind::Personal,
+		owner,
+		chrono::Utc::now(),
+	);
+	aidash_domain::plan_connections::Scope::of(&tenant, owner).unwrap()
+}
+
+#[tokio::test]
+async fn a_plan_requires_the_personal_owners_scope_and_this_runs_cache_authority() {
+	let (mut plan, access) = provider("http://127.0.0.1:9", true);
+	assert!(matches!(
+		crate::inference::provider(
+			plan.clients.clone(),
+			plan.config.clone(),
+			access.clone(),
+			plan.context.clone()
+		),
+		Err(Error::Plan(Failure::PersonalTenantOnly))
+	));
+	assert!(matches!(
+		crate::inference::plan_provider(
+			plan.clients.clone(),
+			plan.config.clone(),
+			access.clone(),
+			personal_scope(uuid::Uuid::new_v4().into()),
+			plan.context.clone(),
+			None,
+			None
+		),
+		Err(Error::Plan(Failure::PersonalTenantOnly))
+	));
+	let mut other_workspace = plan.context.clone();
+	other_workspace.workspace_id = Some(uuid::Uuid::new_v4().into());
+	assert!(matches!(
+		crate::inference::plan_provider(
+			plan.clients.clone(),
+			plan.config.clone(),
+			access.clone(),
+			personal_scope(other_workspace.tenant_id),
+			other_workspace,
+			None,
+			None
+		),
+		Err(Error::Plan(Failure::PersonalTenantOnly))
+	));
+	let recorder = Recorder::default();
+	let mut cross_run = request();
+	cross_run.routing_run = Some(uuid::Uuid::new_v4());
+	let mut cross_workspace = request();
+	plan.cache_salt = Some(
+		CacheSaltKeys::new(
+			&[crate::inference::CacheSaltKey {
+				version: 1,
+				secret: "fixture".into(),
+			}],
+			1,
+		)
+		.unwrap(),
+	);
+	cross_workspace.cache_scope = Some(aidash_domain::projection::CacheScope {
+		workspace_id: uuid::Uuid::new_v4().into(),
+		key_version: 1,
+	});
+	for invalid in [cross_run, cross_workspace] {
+		assert!(matches!(
+			OutsideTx::test_root(async |outside| plan.infer(outside, invalid, &recorder).await)
+				.await,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope
+			))
+		));
+	}
+	plan.context.data_protection.forbid_plan_connections = true;
+	assert!(matches!(
+		OutsideTx::test_root(async |outside| plan.infer(outside, request(), &recorder).await).await,
+		Err(Error::Domain(aidash_domain::Error::Invalid(_)))
+	));
+	plan.context.data_protection.forbid_plan_connections = false;
+	plan.context.provider_credential_id = Some(uuid::Uuid::new_v4());
+	assert!(matches!(
+		OutsideTx::test_root(async |outside| plan.infer(outside, request(), &recorder).await).await,
+		Err(Error::Plan(Failure::PersonalTenantOnly))
+	));
+	assert!(access.reports.lock().unwrap().is_empty());
+}
+
 #[rstest::rstest]
-#[case::typed(true)]
-#[case::untyped(false)]
+#[case::typed(true, false)]
+#[case::untyped(false, false)]
+#[case::configurator_in_no_workspace(true, true)]
 #[tokio::test]
 async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer(
 	#[case] with_content_type: bool,
+	#[case] configurator: bool,
 ) {
 	let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
 	let history = seen.clone();
@@ -970,8 +1026,22 @@ async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer(
 		}),
 	);
 	let (url, _server) = serve(app).await;
-	let (plan, access) = provider(&url, true);
+	let (mut plan, access) = provider(&url, true);
+	if configurator {
+		plan.context.run = None;
+		plan.context.workspace_id = None;
+	}
 	let recorder = Recorder::default();
+	let plan = crate::inference::plan_provider(
+		plan.clients,
+		plan.config,
+		plan.access,
+		personal_scope(plan.context.tenant_id),
+		plan.context,
+		None,
+		None,
+	)
+	.unwrap();
 	let result =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -982,6 +1052,7 @@ async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer(
 	assert_eq!(result.text, "done");
 	let seen = seen.lock().unwrap();
 	assert_eq!(seen[0].0, "Bearer access-0");
+	assert_eq!(seen[0].1["model"], "gpt-6.3-astra");
 	assert_eq!(seen[0].1["store"], false);
 	assert_eq!(seen[0].1["stream"], true);
 	assert!(access.reports.lock().unwrap().is_empty());
@@ -1025,8 +1096,11 @@ async fn plan_steps_of_a_run_name_it_in_the_session_id_header(#[case] run: Optio
 	)
 	.unwrap();
 	plan.cache_salt = Some(keys.clone());
+	if let Some(id) = run {
+		plan.context.run.as_mut().unwrap().run_id = id.into();
+	}
 	let scope = aidash_domain::projection::CacheScope {
-		tenant: "tenant-a".into(),
+		workspace_id: uuid::Uuid::from_u128(1).into(),
 		key_version: 1,
 	};
 	let mut request = request();
@@ -1047,7 +1121,10 @@ async fn plan_steps_of_a_run_name_it_in_the_session_id_header(#[case] run: Optio
 			let id = keys.session_id(&scope, run).unwrap();
 			assert_eq!(header.as_deref(), Some(id.as_str()));
 			assert_eq!(body["prompt_cache_key"], id);
-			assert!(!id.contains("tenant-a") && !id.contains(&run.simple().to_string()));
+			assert!(
+				!id.contains(&uuid::Uuid::from_u128(1).simple().to_string())
+					&& !id.contains(&run.simple().to_string())
+			);
 		}
 		None => {
 			assert_eq!(header, &None);
@@ -1061,6 +1138,106 @@ async fn plan_steps_of_a_run_name_it_in_the_session_id_header(#[case] run: Optio
 			.unwrap()
 			.starts_with("aidash-cache-scope:v1:")
 	);
+}
+
+/// Each call of a Run, or of a session of the Tenant Configurator, goes to the machine that has its
+/// cache, and starts with everything that the call before it sent.
+#[rstest::rstest]
+#[case::a_run(false)]
+#[case::a_configurator_session(true)]
+#[tokio::test]
+async fn every_plan_call_names_its_session_and_starts_with_the_last_one(#[case] in_session: bool) {
+	let seen = Arc::new(Mutex::new(Vec::<(Option<String>, Value)>::new()));
+	let history = seen.clone();
+	let app = Router::new().route(
+		"/responses",
+		post(move |headers: HeaderMap, Json(body): Json<Value>| {
+			let history = history.clone();
+			async move {
+				let session = headers
+					.get("session-id")
+					.map(|value| value.to_str().unwrap().to_owned());
+				history.lock().unwrap().push((session, body));
+				stream_response(&[completed_event(json!([
+					{"type":"message","content":[{"type":"output_text","text":"done"}]}
+				]))])
+			}
+		}),
+	);
+	let (url, _server) = serve(app).await;
+	let (mut plan, _access) = provider(&url, true);
+	// As a deployment has them that sets nothing but its secret key.
+	let keys = crate::inference::CacheSaltSettings::default()
+		.keys("fixture-deployment-secret")
+		.unwrap()
+		.unwrap();
+	plan.cache_salt = Some(keys.clone());
+	let session = uuid::Uuid::from_u128(7);
+	let home = if in_session {
+		plan.context.run = None;
+		plan.context.workspace_id = None;
+		plan.context.turn = Some(aidash_application::provider_access::ConfiguratorTurn {
+			session,
+			message: uuid::Uuid::from_u128(8),
+		});
+		plan.context.tenant_id.get().into()
+	} else {
+		plan.context.run.as_mut().unwrap().run_id = session.into();
+		plan.context.workspace_id.unwrap()
+	};
+	let scope = keys.scope(home, None).unwrap();
+
+	for turns in 0..3 {
+		let mut request = request();
+		request.cache_scope = Some(scope.clone());
+		request.routing_run = Some(session);
+		request.context = ModelContext::Native(NativeContext {
+			revision: Default::default(),
+			run_message_summary: None,
+			standalone: false,
+			attachments: vec![Envelope {
+				source: NativeSource::Task,
+				provenance: json!("aidash"),
+				revision: None,
+				trust: Trust::Data,
+				content: json!({"goal":"summarize"}),
+			}],
+			history: (0..turns)
+				.map(|turn| NativeMessage::Assistant {
+					text: Some(format!("step {turn}")),
+					tool_calls: vec![],
+					reasoning: None,
+				})
+				.collect(),
+			volatile: "{}".into(),
+			harness: None,
+		});
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| plan.infer(outside, request, &Recorder::default()).await,
+		))
+		.await
+		.unwrap();
+	}
+
+	let seen = seen.lock().unwrap();
+	let id = keys.session_id(&scope, session).unwrap();
+	let salt = keys.line(&scope).unwrap();
+	for (header, body) in seen.iter() {
+		assert_eq!(header.as_deref(), Some(id.as_str()));
+		assert_eq!(body["prompt_cache_key"], id);
+		let start = body["input"][0]["content"][0]["text"].as_str().unwrap();
+		assert!(start.starts_with(&salt));
+	}
+	let inputs: Vec<_> = seen
+		.iter()
+		.map(|(_, body)| body["input"].as_array().unwrap())
+		.collect();
+	assert_eq!(inputs.len(), 3);
+	for pair in inputs.windows(2) {
+		assert!(pair[1].len() > pair[0].len());
+		assert_eq!(pair[1][..pair[0].len()], pair[0][..]);
+	}
 }
 
 /// The provider's streamed calls survive a complete tool step and a persisted
@@ -1185,7 +1362,10 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 		second[1],
 		json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque-reasoning-replayed","summary":[{"type":"summary_text","text":"hidden-summary"}]})
 	);
-	assert_eq!(second[2]["role"], "assistant");
+	assert_eq!(
+		second[2],
+		json!({"role":"assistant","content":"Checking two sources."})
+	);
 	for (index, kind, id) in [
 		(3, "function_call", "step-1-a"),
 		(4, "function_call", "step-1-b"),
@@ -1379,7 +1559,7 @@ async fn usage_limits_fail_without_a_retry_and_ineligible_plans_are_reported() {
 	let app = Router::new().route(
 		"/responses",
 		post(|Json(body): Json<Value>| async move {
-			let code = if body["model"] == "gpt-fixture" {
+			let code = if body["model"] == "gpt-6.3-astra" {
 				"subscription_sharing_usage_limit_exceeded"
 			} else {
 				unreachable!()
@@ -1440,8 +1620,10 @@ mod openrouter {
 	use axum::routing::get;
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
-	/// The Tenant's Provider Credential is the only accepted source.
-	struct TenantAccess {
+	mod transport;
+
+	/// The Workspace's Provider Credential is the only accepted source.
+	struct WorkspaceAccess {
 		endpoint: String,
 		model: String,
 		calls: Arc<AtomicUsize>,
@@ -1449,7 +1631,7 @@ mod openrouter {
 		breakpoints: Arc<Mutex<Vec<bool>>>,
 	}
 	#[async_trait]
-	impl ProviderAccess for TenantAccess {
+	impl ProviderAccess for WorkspaceAccess {
 		async fn resolve(
 			&self,
 			_: &mut OutsideTx,
@@ -1468,11 +1650,10 @@ mod openrouter {
 					.push(inference.cache_breakpoints);
 			}
 			self.calls.fetch_add(1, Ordering::SeqCst);
-			Ok(Access {
-				endpoint: self.endpoint.clone(),
-				bearer: "tenant-openrouter-key".into(),
-				keyless: None,
-			})
+			Ok(Access::direct(
+				self.endpoint.clone(),
+				"workspace-openrouter-key".into(),
+			))
 		}
 		async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
 			unreachable!("inference never preflights a credential")
@@ -1512,7 +1693,15 @@ mod openrouter {
 		calls: Arc<AtomicUsize>,
 		level: Option<aidash_domain::data_protection::Level>,
 	) -> (Arc<dyn ModelProvider>, Server) {
-		openrouter_provider_recording(app, config, calls, level, Default::default()).await
+		openrouter_provider_recording(
+			app,
+			config,
+			calls,
+			level,
+			Default::default(),
+			uuid::Uuid::from_u128(7),
+		)
+		.await
 	}
 
 	async fn openrouter_provider_recording(
@@ -1521,11 +1710,11 @@ mod openrouter {
 		calls: Arc<AtomicUsize>,
 		level: Option<aidash_domain::data_protection::Level>,
 		breakpoints: Arc<Mutex<Vec<bool>>>,
+		run: uuid::Uuid,
 	) -> (Arc<dyn ModelProvider>, Server) {
 		let model = config.model_id.clone();
 		let listed = model.clone();
-		// A call held to Safety Retention, the default for a call made for no
-		// Tenant, reads OpenRouter's ZDR list before it is sent (#963).
+		// Workspace calls with retention constraints read the ZDR list before sending content.
 		let app = app.fallback(move |uri: axum::http::Uri| async move {
 			if uri.path() == "/v1/endpoints/zdr" {
 				Json(
@@ -1537,12 +1726,19 @@ mod openrouter {
 			}
 		});
 		let (url, server) = serve(app).await;
-		let access = Arc::new(TenantAccess {
+		let access = Arc::new(WorkspaceAccess {
 			endpoint: format!("{url}/v1"),
 			model,
 			calls,
 			breakpoints,
 		});
+		let mut context =
+			crate::inference::tests::run_context(uuid::Uuid::from_u128(1).into(), &config.model_id);
+		context.run.as_mut().unwrap().run_id = run.into();
+		context.provider_credential_id = Some(uuid::Uuid::new_v4());
+		if let Some(level) = level {
+			context.data_protection.level = level;
+		}
 		let provider = crate::inference::salted_provider(
 			crate::keyless::Clients::new(
 				reqwest::Client::new(),
@@ -1552,24 +1748,7 @@ mod openrouter {
 			.unwrap(),
 			config,
 			access,
-			Context {
-				// A test that sets its own level also gets its own Tenant, so
-				// no other test's cached ZDR list answers for it.
-				tenant: if level.is_some() {
-					format!("tenant-{}", uuid::Uuid::now_v7())
-				} else {
-					"brave-otter-k3m9q2xa".into()
-				},
-				run: Some(uuid::Uuid::now_v7()),
-				data_protection: level.map_or(
-					aidash_domain::data_protection::DataProtection::TENANTLESS,
-					|level| aidash_domain::data_protection::DataProtection {
-						level,
-						..Default::default()
-					},
-				),
-				..Context::default()
-			},
+			context,
 			Some(
 				CacheSaltKeys::new(
 					&[crate::inference::CacheSaltKey {
@@ -1594,7 +1773,7 @@ mod openrouter {
 	}
 
 	#[tokio::test]
-	async fn streams_from_the_responses_endpoint_with_tenant_access_and_cost() {
+	async fn streams_from_the_responses_endpoint_with_workspace_access_and_cost() {
 		let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
 		let history = seen.clone();
 		let app = Router::new().route(
@@ -1657,11 +1836,10 @@ mod openrouter {
 				upstream_nanocredits: Some(100_000)
 			})
 		);
-		// One access for the call, and one for the ZDR list unless another
-		// test of this Tenant already cached it for 30 s.
-		assert!((1..=2).contains(&calls.load(Ordering::SeqCst)));
+		// One access for the call and one for this credential's ZDR list.
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
 		let seen = seen.lock().unwrap();
-		assert_eq!(seen[0].0, "Bearer tenant-openrouter-key");
+		assert_eq!(seen[0].0, "Bearer workspace-openrouter-key");
 		let body = &seen[0].1;
 		assert_eq!(body["model"], "vendor/model");
 		assert_eq!(body["stream"], true);
@@ -1836,7 +2014,7 @@ mod openrouter {
 		let history = seen.clone();
 		let app = Router::new()
 			.route("/v1/models/vendor/model/endpoints", get(|| async { Json(json!({"data":{"architecture":{"input_modalities":["text","image"]},"endpoints":[{"tag":"vendor/route","context_length":100000}]}})) }))
-			.route("/v1/endpoints/zdr", get(|| async { Json(json!({"data":[{"model_id":"vendor/model","tag":"vendor/route"}]})) }))
+			.route("/v1/endpoints/zdr", get(|| async { Json(json!({"data":[{"model_id":"vendor/model","tag":"vendor/route","safety_retention":false}]})) }))
 			.route("/v1/responses", post(move |Json(body): Json<Value>| {
 				let history = history.clone();
 				async move {
@@ -1868,7 +2046,7 @@ mod openrouter {
 		request.input_format = aidash_domain::provider::InputFormat::Responses;
 		request.max_output_tokens = Some(512);
 		request.cache_scope = Some(aidash_domain::projection::CacheScope {
-			tenant: "tenant-a".into(),
+			workspace_id: uuid::Uuid::from_u128(1).into(),
 			key_version: 1,
 		});
 		request.content_parts = vec![ContentPart::Image {
@@ -1887,9 +2065,8 @@ mod openrouter {
 			.text,
 			"done"
 		);
-		// Media discovery and the call each resolve access, and so does the
-		// ZDR list unless another test of this Tenant already cached it.
-		assert!((2..=3).contains(&calls.load(Ordering::SeqCst)));
+		// Media discovery, ZDR discovery and the call each resolve access.
+		assert_eq!(calls.load(Ordering::SeqCst), 3);
 		{
 			let seen = seen.lock().unwrap();
 			assert_eq!(
@@ -1925,13 +2102,16 @@ mod openrouter {
 		));
 		assert_eq!(
 			calls.load(Ordering::SeqCst),
-			2,
+			3,
 			"missing salt key sends no discovery or inference"
 		);
 	}
 
 	/// Serves one whole Responses reply per call and returns every body it saw.
-	async fn recording_provider(seen: Arc<Mutex<Vec<Value>>>) -> (Arc<dyn ModelProvider>, Server) {
+	async fn recording_provider(
+		seen: Arc<Mutex<Vec<Value>>>,
+		run: uuid::Uuid,
+	) -> (Arc<dyn ModelProvider>, Server) {
 		let app = Router::new().route(
 			"/v1/responses",
 			post(move |Json(body): Json<Value>| {
@@ -1946,7 +2126,15 @@ mod openrouter {
 		);
 		let config = config("http://unused", false);
 
-		openrouter_provider(app, config, Arc::new(AtomicUsize::new(0))).await
+		openrouter_provider_recording(
+			app,
+			config,
+			Arc::new(AtomicUsize::new(0)),
+			None,
+			Default::default(),
+			run,
+		)
+		.await
 	}
 
 	fn run_request(run: Option<uuid::Uuid>) -> ModelRequest {
@@ -1954,7 +2142,7 @@ mod openrouter {
 		request.input_format = aidash_domain::provider::InputFormat::Responses;
 		request.max_output_tokens = Some(512);
 		request.cache_scope = Some(aidash_domain::projection::CacheScope {
-			tenant: "tenant-a".into(),
+			workspace_id: uuid::Uuid::from_u128(1).into(),
 			key_version: 1,
 		});
 		request.routing_run = run;
@@ -1962,7 +2150,7 @@ mod openrouter {
 	}
 
 	/// A provider for `model` that records its bodies and signed breakpoints.
-	/// It has a Tenant of its own, so no other test's ZDR list answers for it.
+	/// Its credential is unique so no other test's ZDR list answers for it.
 	async fn cached_provider(
 		model: &str,
 		cache_mode: Option<&str>,
@@ -1996,6 +2184,7 @@ mod openrouter {
 			Arc::new(AtomicUsize::new(0)),
 			Some(aidash_domain::data_protection::Level::SafetyRetention),
 			signed.clone(),
+			uuid::Uuid::from_u128(7),
 		)
 		.await;
 		(provider, server, seen, signed)
@@ -2077,7 +2266,7 @@ mod openrouter {
 			.unwrap()["output"];
 		if breakpoints {
 			let marker = json!({"mode":"explicit"});
-			// The Tenant Cache Salt still starts the marked head.
+			// The Workspace Cache Salt still starts the marked head.
 			let head = &input[0]["content"][0];
 			assert_eq!(head["prompt_cache_breakpoint"], marker);
 			assert!(
@@ -2119,54 +2308,6 @@ mod openrouter {
 		);
 		assert!(seen.lock().unwrap().is_empty());
 		assert!(signed.lock().unwrap().is_empty());
-	}
-
-	/// Closing Extraction resends a captured prefix with the markers it was
-	/// first sent with, although its own request asks for none. The issuer
-	/// must sign them, or the Cloud Broker refuses the replay.
-	#[tokio::test]
-	async fn a_replayed_marked_prefix_asks_the_issuer_for_breakpoints() {
-		use crate::inference::tests::RetainedRequest;
-
-		// Arrange
-		let (provider, _server, seen, signed) =
-			cached_provider("openai/gpt-6.1-terra", Some("explicit")).await;
-		let step = |breakpoints| {
-			let mut request = tool_step(breakpoints);
-			request.max_output_tokens = None;
-			request
-		};
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				provider
-					.infer(outside, step(true), &Recorder::default())
-					.await
-			},
-		))
-		.await
-		.unwrap();
-		let captured = seen.lock().unwrap()[0].clone();
-		// Act
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				provider
-					.infer(outside, step(false), &RetainedRequest(captured.clone()))
-					.await
-			},
-		))
-		.await
-		.unwrap();
-		// Assert
-		let seen = seen.lock().unwrap();
-		let items = captured["input"].as_array().unwrap();
-		assert_eq!(
-			seen[1]["input"].as_array().unwrap()[..items.len()],
-			items[..]
-		);
-		assert!(seen[1].to_string().contains("extract facts"));
-		assert_eq!(*signed.lock().unwrap(), [true, true]);
 	}
 
 	/// ADR 0251: a verified audio route takes the same nested part as Chat.
@@ -2258,7 +2399,6 @@ mod openrouter {
 	async fn every_step_of_a_run_sends_one_opaque_session_id() {
 		// Arrange
 		let seen = Arc::new(Mutex::new(Vec::new()));
-		let (provider, _server) = recording_provider(seen.clone()).await;
 		let run = uuid::Uuid::from_u128(7);
 		let keys = CacheSaltKeys::new(
 			&[crate::inference::CacheSaltKey {
@@ -2269,11 +2409,12 @@ mod openrouter {
 		)
 		.unwrap();
 		let scope = aidash_domain::projection::CacheScope {
-			tenant: "tenant-a".into(),
+			workspace_id: uuid::Uuid::from_u128(1).into(),
 			key_version: 1,
 		};
 		// Act
 		for run in [run, run, uuid::Uuid::from_u128(8)] {
+			let (provider, _server) = recording_provider(seen.clone(), run).await;
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 				|_| {},
 				async |outside| {
@@ -2295,7 +2436,10 @@ mod openrouter {
 		assert_eq!(ids[0], ids[1], "the same Run stays on one key");
 		assert_ne!(ids[0], ids[2], "another Run has its own key");
 		assert!(ids[0].starts_with(aidash_domain::projection::SESSION_ID_PREFIX));
-		assert!(!ids[0].contains("tenant-a") && !ids[0].contains(&run.simple().to_string()));
+		assert!(
+			!ids[0].contains(&uuid::Uuid::from_u128(1).simple().to_string())
+				&& !ids[0].contains(&run.simple().to_string())
+		);
 	}
 
 	#[rstest::rstest]
@@ -2308,7 +2452,8 @@ mod openrouter {
 	) {
 		// Arrange
 		let seen = Arc::new(Mutex::new(Vec::new()));
-		let (provider, _server) = recording_provider(seen.clone()).await;
+		let (provider, _server) =
+			recording_provider(seen.clone(), run.unwrap_or_else(uuid::Uuid::new_v4)).await;
 		let mut request = run_request(run);
 		if !scoped {
 			request.cache_scope = None;
@@ -2492,7 +2637,7 @@ mod openrouter {
 					async { Json(responses_body(json!([]))) }
 				}),
 			);
-		// A Tenant of its own, so no other test's cached list answers.
+		// A fresh credential prevents reuse of another test's cached list.
 		let (provider, _server) = openrouter_provider_at(
 			app,
 			config("http://unused", true),
@@ -2600,7 +2745,7 @@ mod openrouter {
 			)
 			.unwrap(),
 			config,
-			Arc::new(TenantAccess {
+			Arc::new(WorkspaceAccess {
 				endpoint: "http://127.0.0.1:9".into(),
 				model: "vendor/model".into(),
 				calls: Arc::new(AtomicUsize::new(0)),

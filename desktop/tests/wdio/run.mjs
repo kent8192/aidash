@@ -36,7 +36,7 @@ let env;
 let failed = false;
 const pids = [];
 const launchIds = [];
-function run(command, args, environment) {
+const run = (command, args, environment) => {
   return new Promise((resolveRun, reject) => {
     const child = spawn(command, args, {
       cwd: desktop,
@@ -53,8 +53,8 @@ function run(command, args, environment) {
           ),
     );
   });
-}
-async function stopNative() {
+};
+const stopNative = async () => {
   let pid;
   try {
     pid = Number(await readFile(resolve(state, "pid"), "utf8"));
@@ -76,12 +76,12 @@ async function stopNative() {
   process.kill(pid, "SIGTERM");
   for (let attempt = 0; attempt < 50 && alive(); attempt++) await delay(100);
   if (alive()) process.kill(pid, "SIGKILL");
-}
+};
 try {
   await rm(artifacts, { recursive: true, force: true });
   await mkdir(artifacts, { recursive: true });
-  fixtures.push(await startFixture());
-  fixtures.push(await startFixture());
+  fixtures.push(await startFixture("First lab"));
+  fixtures.push(await startFixture("Second lab"));
   const portProbe = createServer();
   await new Promise((done) => portProbe.listen(0, "127.0.0.1", done));
   const port = portProbe.address().port;

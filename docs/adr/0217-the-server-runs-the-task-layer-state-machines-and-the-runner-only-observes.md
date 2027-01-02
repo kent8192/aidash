@@ -1,6 +1,6 @@
 # The server runs the Task Layer state machines and the Runner only observes
 
-Decided on 2026-12-14 in #1731. This amends [ADR 0181](0181-each-running-task-gets-its-own-execution-pod.md) (Generations and leases, Checkpoints), [ADR 0009](0009-gcp-environments-share-one-gke-cluster-with-pinned-gvisor.md) (the Runner journal) and [ADR 0180](0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md) (network-disk profiles). It keeps [ADR 0194](0194-a-restarted-participant-continues-in-its-old-task-layer.md) and [ADR 0210](0210-task-layer-storage-grows-with-use.md).
+Decided on 2026-12-14 in #1731. This amends [ADR 0181](0181-each-running-task-gets-its-own-execution-pod.md) (Generations and leases, Checkpoints), [ADR 0009](0009-gcp-environments-share-one-gke-cluster-with-pinned-gvisor.md) (the Runner journal) and [ADR 0180](deprecated/0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md) (network-disk profiles). It keeps [ADR 0194](deprecated/0194-a-restarted-participant-continues-in-its-old-task-layer.md) and [ADR 0210](0210-task-layer-storage-grows-with-use.md).
 
 ## Context
 

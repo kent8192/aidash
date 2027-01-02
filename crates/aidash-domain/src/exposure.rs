@@ -17,7 +17,7 @@ use crate::{
 		},
 		rules,
 	},
-	tool::providers::ToolDescriptor,
+	tool::providers::{ToolDescriptor, ToolTier, core_provider},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -191,11 +191,7 @@ pub enum CapabilityIdentity {
 impl std::fmt::Display for CapabilityIdentity {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
-			Self::Registry(reference) => write!(
-				f,
-				"{}/{}@{}",
-				reference.registry_deployment, reference.id, reference.version
-			),
+			Self::Registry(reference) => write!(f, "{}@{}", reference.id, reference.version),
 			Self::DirectSkill { skill_id, origin } => write!(f, "{origin}#{skill_id}"),
 			Self::AgentPluginTool {
 				plugin,
@@ -252,7 +248,7 @@ pub struct Loaded {
 }
 
 /// Durable Exposure set changes of one Run, in load order.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExposureState {
 	pub loaded: Vec<Loaded>,
@@ -281,60 +277,6 @@ pub struct ExposureState {
 	/// for the rest of its life (ADR 0188).
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub fallback: bool,
-}
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ExposureStateCompat {
-	loaded: Vec<Loaded>,
-	/// Retired in ADR 0272; tolerated on decode of pre-0138 persisted Runs.
-	unloaded_eager: BTreeSet<String>,
-	pending: Vec<PendingUpdateCompat>,
-	delivery: Option<ExposureDelivery>,
-	head: Option<HeadSnapshot>,
-	appended: Vec<Appended>,
-	head_generation: u32,
-	fallback: bool,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum PendingUpdateCompat {
-	Load(Loaded),
-	/// Retired in ADR 0272; dropped when resuming a pre-0138 persisted Run.
-	Unload {
-		#[allow(dead_code)]
-		alias: String,
-	},
-}
-impl<'de> Deserialize<'de> for ExposureState {
-	fn deserialize<D: serde::Deserializer<'de>>(
-		deserializer: D,
-	) -> std::result::Result<Self, D::Error> {
-		let compat = ExposureStateCompat::deserialize(deserializer)?;
-		let had_unloaded_eager = !compat.unloaded_eager.is_empty();
-		let mut state = Self {
-			loaded: compat.loaded,
-			pending: compat
-				.pending
-				.into_iter()
-				.filter_map(|update| match update {
-					PendingUpdateCompat::Load(loaded) => Some(ExposureUpdate::Load(loaded)),
-					PendingUpdateCompat::Unload { .. } => None,
-				})
-				.collect(),
-			delivery: compat.delivery,
-			head: compat.head,
-			appended: compat.appended,
-			head_generation: compat.head_generation,
-			fallback: compat.fallback,
-		};
-		// When a pre-0138 Run had withdrawn an Eager binding, dropping
-		// `unloaded_eager` restores it; rewrite the head once on in-history
-		// routes so the model receives the restored binding cleanly.
-		if had_unloaded_eager && state.in_history() && state.head.is_some() {
-			state.rewrite_head();
-		}
-		Ok(state)
-	}
 }
 fn is_zero(value: &u32) -> bool {
 	*value == 0
@@ -395,16 +337,9 @@ impl ExposureState {
 		}
 		dropped
 	}
-	/// Apply a persisted `"exposure_update"` value from a saved session or
-	/// conversation, tolerating retired pre-0138 `{"unload":{"alias":...}}`
-	/// receipts (ADR 0272) while still rejecting unknown variants or malformed data.
-	pub fn apply_stored_update(&mut self, value: serde_json::Value) -> Result<()> {
-		match serde_json::from_value::<PendingUpdateCompat>(value)? {
-			PendingUpdateCompat::Load(loaded) => self.apply(&ExposureUpdate::Load(loaded)),
-			PendingUpdateCompat::Unload { alias } => {
-				self.loaded.retain(|item| item.alias != alias);
-			}
-		}
+	/// Apply the Load recorded in a saved session.
+	pub fn apply_stored_update(&mut self, value: Value) -> Result<()> {
+		self.apply(&serde_json::from_value(value)?);
 		Ok(())
 	}
 	/// Record a Load result of the current response for the next request.
@@ -526,18 +461,12 @@ pub fn catalog(
 					explicit.insert(&binding.target, exposure);
 				}
 			}
-			_ => {}
 		}
 	}
 	let tools = snapshot
 		.bindings
 		.iter()
-		.filter(|binding| {
-			binding.excluded_reason.is_none()
-				&& binding.definition.kind == "tool"
-				&& !crate::registry::bindings::is_retired_capability_unload(&binding.definition)
-				&& !config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
-		})
+		.filter(|binding| binding.excluded_reason.is_none() && binding.definition.kind == "tool")
 		.filter_map(|binding| {
 			let alias = binding.alias.as_ref()?;
 			specs.contains_key(alias).then_some((binding, alias))
@@ -557,21 +486,17 @@ pub fn catalog(
 		.chain(&[SKILL_ASSET_READ])
 		.copied()
 		.collect::<BTreeSet<_>>();
-	let eager_memory_lookup = crate::memory::l0::uses_builtin_memory_l0(snapshot);
 	let mut mandatory = BTreeSet::new();
 	let mut preinstalled = BTreeSet::new();
 	for (binding, alias) in &tools {
 		let descriptor: ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?;
-		if descriptor.is_preinstalled() {
+		if descriptor.tier == ToolTier::Preinstalled {
 			preinstalled.insert(*alias);
 		}
-		if mandatory_operations.contains(descriptor.operation.as_str()) {
-			mandatory.insert(*alias);
-		} else if eager_memory_lookup
-			&& crate::tool::preinstalled::MemoryGroup::operation(&descriptor.operation)
-				== Some(crate::tool::preinstalled::MemoryGroup::Lookup)
+		if mandatory_operations.contains(descriptor.operation.as_str())
+			&& descriptor.transport.is_none()
+			&& core_provider(&descriptor.operation) == Some(descriptor.provider.as_str())
 		{
-			// Under deferred@1, expose Memory Lookup as Mandatory whenever L0 is enabled (ADR 0241).
 			mandatory.insert(*alias);
 		}
 		if let Some(lifecycle) = descriptor.lifecycle {
@@ -726,20 +651,27 @@ pub fn catalog(
 	Ok(result)
 }
 
-/// Add trusted intrinsic specifications to a Run's catalog: Subnode and
-/// Topology coordination tools and Journal retrieval tools. Callers establish
-/// membership or offloading, and tool identity, before supplying these specs.
-pub fn include_subnode_intrinsics(
-	snapshot: &BindingSnapshot,
+/// Add the Run's own Journal retrieval tools once offloaded context is available.
+pub fn include_journal_intrinsics(
 	catalog: &mut Vec<Capability>,
 	intrinsic: &BTreeMap<String, ToolSpec>,
 ) -> Result<()> {
 	for (name, spec) in intrinsic {
-		if !is_intrinsic(name) {
+		if !is_intrinsic(name) || spec.name != *name {
 			return Err(Error::Invalid(format!(
-				"not an intrinsic coordination or Journal tool: {name}"
+				"invalid intrinsic Journal tool: {name}"
 			)));
 		}
+		if catalog.iter().any(|item| {
+			item.alias == *name
+				&& item.identity != CapabilityIdentity::Registry(QualifiedRef::builtin(name))
+		}) {
+			return Err(Error::Conflict(format!(
+				"duplicate capability alias: {name}"
+			)));
+		}
+	}
+	for (name, spec) in intrinsic {
 		let detail = serde_json::to_value(spec)?;
 		let digest = rules::digest(&detail);
 		let definition_bytes = tool_bytes(spec)?;
@@ -754,10 +686,7 @@ pub fn include_subnode_intrinsics(
 		catalog.push(Capability {
 			alias: name.clone(),
 			kind: CapabilityKind::Tool,
-			identity: CapabilityIdentity::Registry(QualifiedRef::builtin(
-				&snapshot.agent.registry_deployment,
-				name,
-			)),
+			identity: CapabilityIdentity::Registry(QualifiedRef::builtin(name)),
 			digest,
 			name: name.clone(),
 			description: spec.description.clone(),
@@ -776,10 +705,7 @@ pub fn include_subnode_intrinsics(
 
 /// Whether `name` is an intrinsic tool a Run may receive outside its Bindings.
 pub fn is_intrinsic(name: &str) -> bool {
-	crate::subnodes::COORDINATION_TOOLS.contains(&name)
-		|| crate::topology::team::TOOLS.contains(&name)
-		|| crate::subnodes::CONDUCTED_TOOLS.contains(&name)
-		|| crate::context::journal_query::TOOLS.contains(&name)
+	crate::context::journal_query::TOOLS.contains(&name)
 }
 
 /// The resident instruction block of a Skill whose body is in the request.
@@ -1003,11 +929,9 @@ fn format_index(hidden: &[&Capability], limit: usize) -> (String, usize) {
 /// `capability_search@1.0.0` / `capability_describe@1.0.0`/`1.1.0` (whose
 /// descriptions promise `digest`).
 pub fn snapshot_includes_digest(snapshot: &BindingSnapshot, operation: &str) -> bool {
-	let node = snapshot.agent.registry_deployment.as_str();
 	let pins = |id: &str, versions: &[&str]| {
 		snapshot.bindings.iter().any(|binding| {
-			binding.identity.registry_deployment == node
-				&& binding.identity.id == id
+			binding.identity.id == id
 				&& binding.excluded_reason.is_none()
 				&& versions.contains(&binding.identity.version.as_str())
 		})

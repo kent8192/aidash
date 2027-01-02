@@ -214,4 +214,4 @@ GCIP/cluster/payment evidence must be reported independently of local tests.
 - [ADR 0091: acquisition enforcement and local-copy limits](adr/0091-marketplace-enforces-acquisition-without-promising-local-copy-drm.md)
 - [ADR 0092: offline Recall semantics](adr/0092-recalls-preserve-known-stops-without-requiring-online-execution.md)
 
-Existing constraints: [ADR 0032: Community/Enterprise threads](adr/0032-enterprise-is-a-separate-cargo-thread.md), [ADR 0072: pinned Agent Plugin copies](adr/0072-an-agent-plugin-is-a-pinned-copy-inside-the-agent-version-and-adds-no-registry-definitions.md), [ADR 0082: production update backups](adr/0082-production-updates-take-a-pre-update-backup-that-excludes-the-home-recovery-ledger.md).
+Existing constraints: [ADR 0032: Community/Enterprise threads](adr/0032-enterprise-is-a-separate-cargo-workspace.md), [ADR 0072: pinned Agent Plugin copies](adr/0072-an-agent-plugin-is-a-pinned-copy-inside-the-agent-version-and-adds-no-registry-definitions.md), [ADR 0082: production update backups](adr/0082-production-updates-take-a-pre-update-backup-that-excludes-the-home-recovery-ledger.md).

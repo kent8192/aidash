@@ -129,6 +129,50 @@ Tenants, and a digest would correlate them. Cloud and Dedicated answer `409
 SUPPLIED_KEYS_UNAVAILABLE`. Environment-variable model keys stay removed on
 every Offering.
 
+## Keys of Anthropic, Google and OpenAI
+
+A Connection whose provider is `anthropic`, `google` or `openai` and whose
+operations include `inference` pays for model calls at that maker's own API.
+Its one destination is `api.anthropic.com`,
+`generativelanguage.googleapis.com` or `api.openai.com`. The Models of a Tenant
+that name such a Connection run in Tasks like any other Model, and the Tenant
+Configurator uses the key by itself.
+
+This works on every Offering. On Cloud and Dedicated the key is a secret of the
+Tenant that is sealed to the maker's host. The server and the Workers cannot read
+it back, and the Tenant Secret broker adds it to each call.
+
+These calls are held to the Data Protection Level No Training at most
+([ADR 0137](adr/0137-the-data-protection-level-is-what-aidash-asks-of-openrouter.md)).
+Use a key of a Google project with billing enabled: on the free tier, Google
+uses the content to improve its products.
+
+## A model for the Tenant Configurator
+
+An operator can lend the Tenant Configurator of one Tenant a model and pay for
+it, on any Offering:
+
+```sh
+printf %s "$KEY" | manage configurator-model set --tenant <tenant> \
+  --label "Claude Opus 5.6" --provider anthropic --model claude-opus-5-6
+manage configurator-model show --tenant <tenant>
+manage configurator-model clear --tenant <tenant>
+```
+
+`--provider` is `anthropic`, `google`, `openai` or `openrouter`. The key is read
+from standard input only, is stored encrypted and is never printed again. The
+setting is a row of the database, so it holds from the next prompt on, without a
+restart. `clear` also forgets the key.
+
+This model comes before every account of the Tenant
+([ADR 0292](adr/0292-tenant-configurator-for-the-tenant-registry.md)). If it
+fails, no account of the Tenant takes over until the person approves it. No
+Workspace, Task or Run can use it. The Deployment pays for these calls, and they
+add no cost to the Tenant's Configurator turn. Set a spending limit in the
+provider account.
+
+Without it, the accounts of the Tenant pay, on Cloud and Dedicated as well.
+
 ## Provider Authorization
 
 Tenant settings contain a **Provider connections** section with Connect and
@@ -316,9 +360,15 @@ settings; reconnecting alone cannot confirm revocation of a lost grant.
 GCP deployment passes this non-secret Store descriptor to the app chart's
 `providerCredentials.settings`, which renders it as a ConfigMap read as a
 read-only Reinhardt settings source for migrations and the server. The descriptor
-carries `fingerprint_key`, `store`, `broker` (the worker's Key Material broker)
-and `tenant_secret_broker` (the server's Tenant Secret broker; null when not
-configured). The Tenant Secret broker's `audience` is `<environment>-tsec` so it
+carries `fingerprint_key`, `store`, `broker` (the Key Material broker, with the
+worker's signing key) and `tenant_secret_broker` (the Tenant Secret broker, with
+the server's signing key; null when not configured). The server uses its key at
+the Key Material broker too, for the Tenant Configurator alone. Each broker also
+names the `service_account` it runs as. The server answers a broker's question
+whether a Run may still use a credential only for that account, which Google
+proves with an ID token for the server's public HTTPS address
+(`AIDASH_ENDPOINT`). A server with a broker does not start without such an
+address. The Tenant Secret broker's `audience` is `<environment>-tsec` so it
 can never match a provider token audience. BYOK-enabled runtime secrets must contain
 the stable `AIDASH_PROVIDER_FINGERPRINT_KEY` value; a missing or short value
 blocks startup. The key is never generated or changed during deployment. When

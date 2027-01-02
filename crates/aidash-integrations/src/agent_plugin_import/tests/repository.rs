@@ -259,9 +259,13 @@ async fn respond(State(shared): State<Arc<Shared>>, request: Request<Body>) -> R
 			"default_branch": "main",
 			"private": repository.private,
 		})),
-		["repos", "acme", "plugins", "commits", "main" | "v1"] => {
-			answer(StatusCode::OK, "text/plain", COMMIT)
-		}
+		[
+			"repos",
+			"acme",
+			"plugins",
+			"commits",
+			"main" | "v1" | COMMIT | "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		] => answer(StatusCode::OK, "text/plain", COMMIT),
 		["repos", "acme", "plugins", "git", "commits", COMMIT] => json_answer(json!({
 			"sha": COMMIT,
 			"tree": {"sha": "tree-root"},

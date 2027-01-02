@@ -5,8 +5,11 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { chromium } from "playwright";
 
-// Rust supplies a real production router and a seeded, valid browser session.
+// scripts/desktop_consent.py supplies a real server and a session that is signed in to it.
 const origin = process.argv[2];
+const session = process.env.AIDASH_E2E_SESSION;
+const csrf = process.env.AIDASH_E2E_CSRF;
+assert.ok(origin && session && csrf, "run scripts/test-desktop-browser.sh");
 const callbacks = [];
 const servers = [];
 let browser;
@@ -18,7 +21,11 @@ try {
         url: request.url,
         referer: request.headers.referer,
       });
-      response.end("Desktop callback received");
+      // A full Chromium would ask for a favicon, which is no callback.
+      response.setHeader("content-type", "text/html");
+      response.end(
+        '<!doctype html><link rel="icon" href="data:,">Desktop callback received',
+      );
     });
     servers.push(server);
     await new Promise((resolve, reject) => {
@@ -29,8 +36,8 @@ try {
   browser = await chromium.launch(chromiumOptions);
   const context = await browser.newContext();
   await context.addCookies([
-    { name: "aidash-session", value: "desktop-browser-fixture", url: origin },
-    { name: "aidash-csrf", value: "desktop-csrf", url: origin },
+    { name: "aidash-session", value: session, url: origin },
+    { name: "aidash-csrf", value: csrf, url: origin },
   ]);
   const page = await context.newPage();
   for (const [index, server] of servers.entries()) {

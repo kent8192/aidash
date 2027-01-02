@@ -1,21 +1,58 @@
-# Desktop validation — 2026-10-02
+# Desktop validation — 2026-12-30
 
-Implementation checkout: `feat/tauri-desktop`, based on
-`d1201622a4110a5d4fb908a15025752f9cae10d2` (`develop/0.1.0`, including PR #100).
-These are local results for the working tree, not hosted CI or release evidence.
+Implementation checkout: `feat/workspace-coordination-p2-web`, based on
+`a07b644c0a3b`. These are local results for the working tree, not hosted CI or
+release evidence.
 
-## Current desktop Kanban checks (#1272)
+The client now shows Tenants with several Workspaces, one Registry for each
+Tenant, and the Configurator. No server offered their API yet, so these runs used
+the server in memory of `web/tests/workspace-server.ts`.
 
-The Linux smoke and three-platform WebdriverIO suite share the Product Lab
-Thread in `desktop/tests/scene.mjs`. Both sign in as the `acme / alice` Mapping,
-open Kanban, and check the five ordered column names and the completed
-`T-1` Card in Ended. The WebdriverIO test also checks that the connection
-toolbar and dashboard fit the window.
+## Verified
 
-The Linux smoke writes `desktop/artifacts/linux-webkitgtk-kanban.png` and
-`desktop/artifacts/native-results.json`. WebdriverIO writes
-`desktop/artifacts/wdio/<platform>/kanban.png`. The Desktop CI jobs run
-the packaged checks. The results below were recorded before this change.
+| Check                                        | Result                                   |
+| -------------------------------------------- | ---------------------------------------- |
+| Shared production Web build                  | Passed                                   |
+| Web unit tests                               | 217 passed                               |
+| Web UI regression suite                      | 213 passed                               |
+| Desktop browser suite (transport and app)    | 18 passed                                |
+| Native Rust tests on macOS                   | 54 passed                                |
+| Native Clippy and Rust formatting            | Passed with warnings denied              |
+| ESLint and Prettier                          | Passed for `web` and `desktop`           |
+| macOS native suite (WebdriverIO)             | 6 passed across three distinct processes |
+| Linux native smoke, including its own report | Passed; details below                    |
+
+macOS: 27.2.1, arm64. Linux: Debian 12.14 container on arm64, Xvfb,
+WebKitGTK 2.50.6 and GNOME Keyring 42.1. Tauri Rust/API/CLI 2.12.1; native
+credential adapter keyring 3.6.3. The Rust lockfile is included with the sources.
+
+Both native suites run the actual Tauri binary with embedded production assets
+and open the shared Task of `desktop/tests/scene.mjs`. Together they confirmed
+the following.
+
+- System-browser opener → temporary loopback callback → signed-in dashboard. The
+  WebdriverIO build uses a separate broker client process in place of the
+  default-browser launcher; the Linux smoke goes through the opener.
+- The Board and its claims rendered in the window. No request carried a cookie.
+- On macOS only: an HTTP remote origin was rejected, and a message written in the
+  window reached the Conversation.
+- Switching connections asked the second server for its own login and sent
+  nothing more to the first one.
+- Loopback HTTP credentials stayed in memory: neither a refresh nor a revocation
+  was sent, and each restarted process asked for an interactive login again.
+- Logout of the current device remained in effect after a restart.
+- Remote WebView navigation was denied and generic opener IPC was rejected.
+- On macOS only: the window may set the count of waiting items, and calling the
+  notification plugin directly was rejected.
+
+The runs write their evidence to the ignored `desktop/artifacts/` directory:
+`native-results.json`, `linux-webkitgtk-board.png`, `driver.log` and
+`wdio/<platform>/`. The reproducible commands are in [README.md](README.md).
+
+The following screenshot is retained from the Linux native run with synthetic
+fixture data.
+
+![Board of a shared Task in the Linux Tauri client](docs/linux-webkitgtk-board.png)
 
 ## Browser policy review fixes — 2026-10-03
 
@@ -44,73 +81,18 @@ Local regression results on macOS arm64 with Chromium 153.0.8010.12:
 These checks do not establish live Google login, a new packaged application run,
 or hosted CI results for the review-fix commits.
 
-## Original client validation — 2026-10-02
-
-The cross-platform CI follow-up also passed the WebdriverIO suite locally on
-macOS arm64: six checks across three distinct native processes, including real
-Keychain persistence, connection switching, SSE cursor recovery, Graph rendering,
-permission denial and logout persistence. The dedicated test build uses a
-separate broker client process in place of the default-browser launcher; it does
-not establish live Google or OS browser-handler acceptance. Normal Cargo builds
-were checked to exclude both optional WDIO plugins. Windows and the new Linux
-WDIO suite are exercised by the PR's three-OS Desktop workflow; consult those
-checks for hosted results rather than treating this local record as CI evidence.
-
-## Verified
-
-| Check                                                  | Result                                                                   |
-| ------------------------------------------------------ | ------------------------------------------------------------------------ |
-| Shared production Web build                            | Passed (existing large-chunk warning remains)                            |
-| Web UI regression suite                                | 169 passed                                                               |
-| Graph and collaboration unit suites                    | 69 + 37 passed                                                           |
-| Desktop transport browser suite                        | 5 passed                                                                 |
-| Existing OIDC + desktop broker integration             | 4 + 2 passed against disposable PostgreSQL/NATS/Qdrant                   |
-| Authentication library tests                           | 9 passed                                                                 |
-| SSE delivery integration                               | 19 passed; the existing long-running benchmark was intentionally ignored |
-| Native Rust tests on macOS                             | 10 passed                                                                |
-| Backend and native Clippy                              | Passed with warnings denied                                              |
-| Targeted Trunk check                                   | 13 files, no issues                                                      |
-| ESLint, Prettier, Ruff, Rust formatting and whitespace | Passed for the changed sources                                           |
-| macOS debug `.app` packaging                           | Passed; shared production UI embedded                                    |
-| macOS native startup                                   | Connection screen rendered; HTTP remote origin was rejected              |
-| Linux native smoke                                     | Passed, including logout persistence; details below                      |
-
-macOS: 26.6.2, arm64. Linux: Debian Bookworm container on arm64, Xvfb,
-WebKitGTK 2.50.6 and GNOME Keyring 42.1. Tauri Rust/API/CLI 2.12.1; native
-credential adapter keyring 3.6.3. The Rust lockfile is included with the sources.
-
-The Linux smoke runs the actual Tauri binary with embedded production assets.
-The October run used the Product Lab fixture and confirmed the following.
-
-- System-browser opener → temporary loopback callback → native credential storage.
-- Persistent Secret Service login restored after exiting and restarting the app.
-- Two independent connection profiles with preserved login and reset authority.
-- SSE reconnect sent the last cursor; switching servers restarted at `-1`.
-- Graph View canvas, labels and fit control rendered under WebKitGTK.
-- Remote WebView navigation was denied and generic opener IPC was rejected.
-- Desktop requests sent no browser cookies.
-- Current-device logout revoked the fixture session and remained logged out after restart.
-
-The WebKitGTK run revealed unreadable native light select controls in the dark
-Graph View. Shared CSS now supplies their appearance, and the native screenshot
-was checked after the fix. The desktop frame also reserves height for its
-connection toolbar without extending the shared dashboard below the window.
-
-The October run generated evidence in the ignored `desktop/artifacts/` directory:
-`native-results.json`, `linux-webkitgtk-graph.png`, `driver.log`, and the local
-macOS `Aidash.app`. The reproducible commands are in [README.md](README.md).
-
-The following screenshot is retained from the Linux native run with synthetic
-fixture data. The fixture deliberately reconnects SSE streams to test cursor
-recovery, which can show the reconnecting indicator.
-
-![Shared Graph View in the Linux Tauri client](docs/linux-webkitgtk-graph.png)
-
 ## Not verified / release work
 
+- The screens against a real server. Its Tenant API was still being built.
+- A notification of the operating system on the screen. The native run set the
+  count only; the browser suite checks when a notification is sent and its text.
+- Signing in to Claude Code, Codex or Antigravity with a real account. The browser
+  suite covers the relay and pasting the address against a native side in memory.
 - Live Google login against the user's deployed OAuth configuration. The native
-  test uses an external-browser broker fixture; real broker PKCE, consent,
+  tests use an external-browser broker fixture; real broker PKCE, consent,
   single-use exchange, refresh replay/recovery and revocation use backend tests.
+- Persistent native credentials of an HTTPS connection. Both native suites use
+  loopback HTTP, whose credentials are never stored.
 - Local Windows runtime behavior, including Windows Credential Manager and
   WebView2; these require the hosted Windows job or a separate Windows run.
 - Physical Linux desktop environments, a locked/unavailable OS store during

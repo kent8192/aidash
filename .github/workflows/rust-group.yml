@@ -75,7 +75,7 @@ jobs:
           CARGO_BUILD_JOBS: "4"
         run: |
           cov_flag=(); [[ '${{ inputs.coverage }}' == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition identity --build-library
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition execution --build-library
       # Stream each selected partition: build -> bundle -> upload -> delete archive
       # and test executables while keeping aidash_server's compiled rlib cached.
       - uses: ./.github/actions/rust-partition-archive
@@ -92,37 +92,7 @@ jobs:
           jobs: "4"
       - uses: ./.github/actions/rust-partition-archive
         with:
-          partition: identity
-          selected: ${{ env.SELECTED }}
-          coverage: ${{ inputs.coverage }}
-          jobs: "1"
-      - uses: ./.github/actions/rust-partition-archive
-        with:
           partition: execution
-          selected: ${{ env.SELECTED }}
-          coverage: ${{ inputs.coverage }}
-          jobs: "1"
-      - uses: ./.github/actions/rust-partition-archive
-        with:
-          partition: persistence
-          selected: ${{ env.SELECTED }}
-          coverage: ${{ inputs.coverage }}
-          jobs: "1"
-      - uses: ./.github/actions/rust-partition-archive
-        with:
-          partition: collaboration
-          selected: ${{ env.SELECTED }}
-          coverage: ${{ inputs.coverage }}
-          jobs: "1"
-      - uses: ./.github/actions/rust-partition-archive
-        with:
-          partition: federation
-          selected: ${{ env.SELECTED }}
-          coverage: ${{ inputs.coverage }}
-          jobs: "1"
-      - uses: ./.github/actions/rust-partition-archive
-        with:
-          partition: knowledge-marketplace
           selected: ${{ env.SELECTED }}
           coverage: ${{ inputs.coverage }}
           jobs: "1"

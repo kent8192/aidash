@@ -14,7 +14,6 @@ name = "aidash-test-env"
 path = "src/bin/aidash-test-env.rs"
 
 [dependencies]
-aidash-domain.workspace = true
 async-nats = "0.46"
 ctor = "0.6"
 futures-util.workspace = true
@@ -43,3 +42,6 @@ tempfile = "3"
 tokio.workspace = true
 tokio-rustls = { version = "0.26", features = ["ring"] }
 uuid.workspace = true
+
+[dev-dependencies]
+aidash-domain.workspace = true

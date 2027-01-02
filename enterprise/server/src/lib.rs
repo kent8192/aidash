@@ -2,50 +2,82 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-//! The Enterprise build's server. It composes the Community server library
-//! and runs only the Cloud and Dedicated Offerings.
+//! Cloud and Dedicated distributions use the Workspace server's entry point.
+#![recursion_limit = "512"]
 
-// The views that hold a database owner across an await nest futures deeply.
-// The Community server library raises the limit for the same reason.
-#![recursion_limit = "256"]
-
-use aidash_application::federation::key::DeploymentKey;
+use aidash_application::{OutsideTx, sign_in::Verifier};
 use aidash_domain::offering::Offering;
-use aidash_gcp::capability::{MetadataTokenSource, deployment_key::KmsDeploymentKey};
-use aidash_server::authorization::sign_in::SignInProvider;
-use aidash_server::bootstrap::build::{Build, Extension, ProvidedStore};
-use aidash_server::database::classification::Table;
-use std::sync::Arc;
+use aidash_gcp::capability::{KmsTokenSigner, MetadataTokenSource, caller::RUN_ACTIVE};
+use aidash_server::{
+	Error, Result, Store,
+	bootstrap::{Build, Extension},
+	database::classification::Table,
+	http::{Actor, Reply, Request},
+};
+use std::{
+	env,
+	path::PathBuf,
+	sync::{Arc, OnceLock},
+};
 
 pub mod billing;
 pub mod classification;
 pub mod gcip;
 pub mod provider_credentials;
 
-pub const BUILD: Build = Build {
-	name: "Enterprise",
-	offerings: &[Offering::Cloud, Offering::Dedicated],
-	manifest_dir: env!("CARGO_MANIFEST_DIR"),
-	package: env!("CARGO_PKG_NAME"),
-	apps: &["gcip", "billing"],
+pub static BUILD: Build = Build {
 	migrations: &["../enterprise/server/migrations"],
 	extension: &Adapters,
 };
 
-/// The Google Cloud adapters of Cloud and Dedicated.
-#[derive(Debug)]
 pub struct Adapters;
+static OFFERING: OnceLock<Offering> = OnceLock::new();
+static GCIP: OnceLock<Option<Arc<gcip::Gcip>>> = OnceLock::new();
+
+fn provider() -> Result<Option<&'static Arc<gcip::Gcip>>> {
+	if let Some(provider) = GCIP.get() {
+		return Ok(provider.as_ref());
+	}
+	let loaded = gcip::Gcip::from_env()?.map(Arc::new);
+	Ok(GCIP.get_or_init(|| loaded).as_ref())
+}
+
+fn offering() -> Result<Offering> {
+	let settings = if let Some(path) = env::var_os("AIDASH_DEPLOYMENT_SETTINGS") {
+		serde_json::from_slice::<serde_json::Value>(&std::fs::read(path)?)?
+	} else if let Some(dir) = env::var_os("REINHARDT_SETTINGS_DIR") {
+		let path = PathBuf::from(dir).join("base.toml");
+		toml::from_str(&std::fs::read_to_string(path)?)
+			.map_err(|_| Error::Invalid("invalid deployment settings".into()))?
+	} else {
+		serde_json::Value::Null
+	};
+	match settings["deployment"]["offering"].as_str() {
+		Some("cloud") => Ok(Offering::Cloud),
+		Some("dedicated") => Ok(Offering::Dedicated),
+		_ => Err(Error::Invalid("the Enterprise build does not run the self-hosted Offering; set [deployment] offering to \"cloud\" or \"dedicated\"".into())),
+	}
+}
+
+pub fn main(server: bool) {
+	match provider().and_then(|_| offering()) {
+		Ok(offering) => OFFERING.get_or_init(|| offering),
+		Err(error) => {
+			eprintln!("{error}");
+			std::process::exit(1);
+		}
+	};
+	aidash_server::bootstrap::management::main(&BUILD, server);
+}
 
 #[async_trait::async_trait]
 impl Extension for Adapters {
-	async fn sign_workload_digest(
-		&self,
-		version: &str,
-		digest: &[u8; 32],
-	) -> aidash_server::Result<Vec<u8>> {
-		use aidash_gcp::capability::KmsTokenSigner;
-		let unavailable =
-			|_| aidash_server::Error::Unavailable("Workload root KMS signer unavailable".into());
+	fn tables(&self) -> &'static [Table] {
+		classification::TABLES
+	}
+
+	async fn sign_workload_digest(&self, version: &str, digest: &[u8; 32]) -> Result<Vec<u8>> {
+		let unavailable = |_| Error::Unavailable("Workload root KMS signer unavailable".into());
 		let tokens = MetadataTokenSource::new().map_err(unavailable)?;
 		KmsTokenSigner::new(version.to_owned(), Arc::new(tokens))
 			.map_err(unavailable)?
@@ -54,138 +86,133 @@ impl Extension for Adapters {
 			.map_err(unavailable)
 	}
 
-	fn settings(
-		&self,
-		builder: reinhardt::conf::settings::builder::SettingsBuilder,
-	) -> reinhardt::conf::settings::builder::SettingsBuilder {
-		builder
-			.add_source(gcip::ManagedGcipSource::from_env())
-			.add_source(
-				reinhardt::conf::settings::sources::DefaultSource::new()
-					.with_value("billing", billing::settings::sandbox_defaults()),
-			)
-	}
-
-	/// `[dashboard.gcip]`, which only this build reads, from the same sources
-	/// as every other setting, including the managed one above.
-	fn sign_in(&self) -> aidash_server::Result<Option<Arc<dyn SignInProvider>>> {
-		let invalid = |error: reinhardt::conf::settings::builder::BuildError| {
-			aidash_server::Error::Invalid(error.to_string())
-		};
-		let settings = aidash_server::config::settings::get_scoped_settings().map_err(invalid)?;
-		settings
-			.optional_path::<serde_json::Value>(&["dashboard", "gcip"])
-			.map_err(invalid)?
-			.map(
-				|value| Ok(Arc::new(gcip::Gcip::from_settings(&value)?) as Arc<dyn SignInProvider>),
-			)
-			.transpose()
+	fn sign_in(&self) -> Result<Option<Arc<dyn Verifier>>> {
+		Ok(provider()?.map(|gcip| gcip.clone() as Arc<dyn Verifier>))
 	}
 
 	fn owns_issuer(&self, issuer: &str) -> bool {
 		aidash_gcp::gcip::is_issuer(issuer)
 	}
 
-	/// `enterprise/server/routes.json` lists the routes per Offering: sign-in
-	/// and the usage report serve both, Billing Accounts only Cloud.
-	fn routes(&self, offering: Offering) -> Option<reinhardt::UnifiedRouter> {
-		let router = reinhardt::UnifiedRouter::new()
-			.mount_unified("/", gcip::routes())
-			.mount_unified("/", billing::views::usage_routes());
-		Some(match offering {
-			Offering::Cloud => router.mount_unified("/", billing::views::account_routes()),
-			Offering::Dedicated | Offering::SelfHosted => router,
-		})
+	fn offering(&self) -> Offering {
+		// `main` sets it. A caller that skips `main` still gets no right of a self-hosted server.
+		OFFERING.get().copied().unwrap_or(Offering::Cloud)
 	}
 
-	fn install(&self, store: &mut aidash_server::store::Store) -> aidash_server::Result<()> {
-		billing::install(store, aidash_server::bootstrap::build::offering())
+	fn install(&self, store: &mut Store) -> Result<()> {
+		store.limits = Some(Arc::new(billing::Limits));
+		provider_credentials::configure(store, &env::args().nth(1).unwrap_or_default())
 	}
 
-	fn tier_limits(
+	async fn authenticate(
 		&self,
-		store: &aidash_server::store::Store,
-	) -> aidash_server::Result<Arc<dyn aidash_application::ports::nodes::TierLimits>> {
-		billing::tier_limits(store, aidash_server::bootstrap::build::offering())
+		store: &Store,
+		outside: &mut OutsideTx,
+		req: &Request,
+	) -> Result<Option<Actor>> {
+		match provider()? {
+			Some(gcip) => gcip.authenticate(store, outside, req).await.map(Some),
+			None => Ok(None),
+		}
 	}
 
-	fn services(
+	fn public_origin(&self, _store: &Store) -> Result<Option<String>> {
+		Ok(provider()?.map(|gcip| gcip.public_origin().to_owned()))
+	}
+
+	async fn browser_session(
 		&self,
-		federation: &aidash_server::federation::Federation,
-		stopping: tokio::sync::watch::Receiver<bool>,
-	) -> Vec<(&'static str, aidash_server::bootstrap::build::Service)> {
-		let store = federation.store.clone();
-		let Ok(billing) = billing::billing(federation) else {
-			return Vec::new();
-		};
-		vec![(
-			"billing.meter",
-			Box::pin(aidash_server::database::run_service(
-				"billing.meter",
-				move |outside| {
-					let (store, billing, stopping) =
-						(store.clone(), billing.clone(), stopping.clone());
-					Box::pin(async move {
-						billing::meter::maintain(outside, store, billing, stopping).await
-					})
-				},
-			)),
-		)]
+		store: &Store,
+		outside: &mut OutsideTx,
+		req: &Request,
+		csrf_override: Option<&str>,
+	) -> Result<Option<aidash_server::bootstrap::build::VerifiedBrowserSession>> {
+		match provider()? {
+			Some(gcip) => gcip
+				.browser_session(store, outside, req, csrf_override)
+				.await
+				.map(Some),
+			None => Ok(None),
+		}
 	}
 
-	fn tables(&self) -> &'static [Table] {
-		classification::TABLES
-	}
-
-	fn provider_credential_store(
+	async fn begin_browser_login(
 		&self,
-		store: &serde_json::Map<String, serde_json::Value>,
-		broker: Option<&serde_json::Value>,
-	) -> aidash_server::Result<ProvidedStore> {
-		provider_credentials::store(store, broker)
+		_store: &Store,
+		_outside: &mut OutsideTx,
+		return_to: &str,
+	) -> Result<Option<Reply>> {
+		match provider()? {
+			Some(gcip) => gcip.begin_browser_login(return_to).map(Some),
+			None => Ok(None),
+		}
 	}
 
-	fn tenant_secret_calls(
+	async fn check_identity_status(
 		&self,
-		broker: Option<&serde_json::Value>,
-		tenant_secret_broker: Option<&serde_json::Value>,
-		worker: bool,
-	) -> aidash_server::Result<Option<Arc<dyn aidash_application::tenant_secrets::SecretCalls>>> {
-		provider_credentials::secret_calls(broker, tenant_secret_broker, worker)
+		store: &Store,
+		outside: &mut OutsideTx,
+		identity_id: aidash_domain::ids::IdentityId,
+	) -> Result<()> {
+		match provider()? {
+			Some(gcip) => {
+				gcip.check_identity_status(store, outside, identity_id)
+					.await
+			}
+			None => Ok(()),
+		}
 	}
 
-	fn connection_calls(
+	async fn route(
 		&self,
-		broker: Option<&serde_json::Value>,
-		tenant_secret_broker: Option<&serde_json::Value>,
-		worker: bool,
-	) -> aidash_server::Result<Option<Arc<dyn aidash_application::connection_calls::ConnectionCalls>>>
-	{
-		provider_credentials::connection_calls(broker, tenant_secret_broker, worker)
-	}
-
-	fn managed_webhook_secrets(
-		&self,
-		store: &serde_json::Map<String, serde_json::Value>,
-		tenant_secret_broker: Option<&serde_json::Value>,
-	) -> aidash_server::Result<Option<Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>>
-	{
-		provider_credentials::managed_webhook_secrets(store, tenant_secret_broker)
-	}
-
-	/// `[deployment.key] kms`: an Ed25519 key version in Cloud KMS, whose
-	/// public key is fetched once for each immutable version the sender selects.
-	async fn deployment_key(&self, kms: &str) -> aidash_server::Result<Arc<dyn DeploymentKey>> {
-		let unavailable = || {
-			aidash_server::Error::Invalid(
-				"the Deployment Key in Cloud KMS is unavailable; check its key version, that its algorithm is EC_SIGN_ED25519, and the server's service account"
-					.into(),
-			)
-		};
-		let tokens = Arc::new(MetadataTokenSource::new().map_err(|_| unavailable())?);
-		let key = KmsDeploymentKey::new(kms.to_owned(), tokens)
-			.await
-			.map_err(|_| unavailable())?;
-		Ok(Arc::new(key))
+		store: &Store,
+		outside: &mut OutsideTx,
+		req: &Request,
+	) -> Result<Option<Reply>> {
+		match (req.method.as_str(), req.path.as_str()) {
+			("POST", RUN_ACTIVE) => provider_credentials::run_active(store, outside, req)
+				.await
+				.map(Some),
+			("GET", "/auth/connections/callback") => {
+				let Some(gcip) = provider()? else {
+					return Ok(None);
+				};
+				let actor = gcip.authenticate(store, outside, req).await?;
+				store
+					.connection_broker
+					.as_ref()
+					.ok_or(Error::Unauthorized)?
+					.callback(outside, actor.person, req)
+					.await
+					.map(Some)
+			}
+			(
+				_,
+				"/auth/config"
+				| "/auth/login"
+				| "/auth/gcip/transaction"
+				| "/auth/gcip/exchange"
+				| "/api/session"
+				| "/auth/activity"
+				| "/auth/logout"
+				| "/auth/logout-all",
+			) => match provider()? {
+				Some(gcip) => gcip.handle(store, outside, req).await.map(Some),
+				None => Ok(None),
+			},
+			("GET" | "PATCH", path) => {
+				let Some(tenant) = path
+					.strip_prefix("/api/tenants/")
+					.and_then(|tail| tail.strip_suffix("/billing"))
+				else {
+					return Ok(None);
+				};
+				let actor = aidash_server::identity::authenticate(store, outside, req).await?;
+				billing::handle(store, outside, &actor, tenant.parse()?, req)
+					.await
+					.map(Some)
+			}
+			_ => Ok(None),
+		}
 	}
 }

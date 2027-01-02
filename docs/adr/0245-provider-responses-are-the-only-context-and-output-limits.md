@@ -4,7 +4,7 @@ status: accepted
 
 # Provider responses are the only model token limits; proactive compaction anchors on reported input tokens
 
-Decided on 2026-12-19 for [#1933](https://github.com/kent8192/aidash/issues/1933). This supersedes [ADR 0017](0017-request-estimates-pin-a-calibration-snapshot-per-step.md) (inference request estimation) and the Reply Room and `fit_output` rules of [ADR 0169](0169-reply-room-and-provider-output.md), and amends [ADR 0005](0005-capability-tokens-are-the-only-broker-authentication.md), [ADR 0018](0018-usage-records-keep-unknown-distinct-and-count-cache-once.md), [ADR 0125](0125-compaction-offloads-to-the-context-journal-and-no-model-decides-what-is-kept.md), [ADR 0146](0146-a-limit-names-what-it-protects-counts-at-its-scope-and-says-so-when-hit.md) and [ADR 0208](0208-images-the-model-was-shown-stay-in-the-runs-history.md).
+Decided on 2026-12-19 for [#1933](https://github.com/kent8192/aidash/issues/1933). This supersedes [ADR 0017](deprecated/0017-request-estimates-pin-a-calibration-snapshot-per-step.md) (inference request estimation) and the Reply Room and `fit_output` rules of [ADR 0169](0169-reply-room-and-provider-output.md), and amends [ADR 0005](0005-capability-tokens-are-the-only-broker-authentication.md), [ADR 0018](0018-usage-records-keep-unknown-distinct-and-count-cache-once.md), [ADR 0125](0125-compaction-offloads-to-the-context-journal-and-no-model-decides-what-is-kept.md), [ADR 0146](0146-a-limit-names-what-it-protects-counts-at-its-scope-and-says-so-when-hit.md) and [ADR 0208](0208-images-the-model-was-shown-stay-in-the-runs-history.md).
 
 ## Context
 

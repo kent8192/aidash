@@ -91,9 +91,8 @@ if [[ -n "$archive_mode" ]]; then
     export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
   fi
 fi
-# Server async state machines (conductor, core capabilities, settlement,
-# federation, and semantic worker turns) exceed 8-16 MiB of stack on Linux,
-# especially under llvm-cov. Foundation crates stay within 8 MiB.
+# Server futures exceed 8-16 MiB of stack on Linux, especially under llvm-cov.
+# Foundation crates stay within 8 MiB.
 if [[ "$partition" != foundation ]]; then
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
 else
@@ -131,7 +130,7 @@ if [[ "$archive_mode" == build-library ]]; then
   # Compile the server library that every server partition links, through the smallest
   # test target that needs it. Nothing else of the server's size compiles beside it, so
   # the caller may give this step every core (ADR 0280).
-  cargo test --locked --no-run -p aidash-server --test page_reading
+  cargo test --locked --no-run -p aidash-server --test workspace
   exit 0
 fi
 test_args=(--workspace --all-targets)

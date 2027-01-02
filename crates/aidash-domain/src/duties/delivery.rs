@@ -1,153 +1,168 @@
-//! One recorded event and one receiver. The Duty lock serializes delivery
-//! with starting the Task. Manual redelivery creates a separate pending row.
-use super::events::{EventOutcome as Outcome, WhileBusy};
-use crate::{Error, Result};
-use chrono::{DateTime, Duration, Utc};
-use uuid::Uuid;
+//! Decide under the Duty lock. Save a Task or a resumed Run together with
+//! the change to its event. Run any filter outside that transaction.
+use super::{
+	Duty, DutyEvent, DutyRefusal, EventOutcome,
+	scripts::{Filter, FilterResult},
+};
+use crate::Result;
+use crate::ids::{DutyEventId, DutyId, ExecutionGeneration, RunId, TaskId};
+use crate::task::{Goal, NewTask, RunKind, RunPhase, Task, TaskRun};
+use crate::workspace::Access;
+use chrono::{DateTime, Utc};
+use serde_json::json;
+use std::collections::BTreeMap;
 
-/// The caller holds the receiver Duty lock and checks the original
-/// (Duty, event) delivery, excluding manual redeliveries. A duplicate
-/// counts toward the receipt, but must never allocate a second row.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Intake {
-	Duplicate,
-	Record {
-		outcome: Outcome,
-		reason: Option<String>,
-	},
+/// A live subscription read by the host, never selected by event content.
+pub struct ExplicitWait<'a> {
+	pub duty_id: DutyId,
+	pub external_event_key: &'a str,
+	pub generation: ExecutionGeneration,
+	pub run: &'a mut TaskRun,
 }
-impl Intake {
-	pub fn observe(already_recorded: bool, depth: i32) -> Self {
-		if already_recorded {
-			return Self::Duplicate;
-		}
-		let (outcome, reason) = initial_outcome(depth);
-		Self::Record { outcome, reason }
-	}
-}
-pub fn initial_outcome(depth: i32) -> (Outcome, Option<String>) {
-	if depth > super::events::MAX_CHAIN_DEPTH {
-		(
-			Outcome::Skipped,
-			Some(super::skip::CHAIN_TOO_DEEP.to_owned()),
-		)
-	} else {
-		(Outcome::Pending, None)
+
+impl ExplicitWait<'_> {
+	fn matches(&self, event: &DutyEvent) -> bool {
+		self.duty_id == event.duty_id
+			&& self.external_event_key == event.external_event_key
+			&& self.run.workspace_id == event.workspace_id
+			&& self.run.role_kind == RunKind::Participant
+			&& self.run.execution_generation == self.generation
+			&& self.run.phase == RunPhase::WaitingForOperation
 	}
 }
 
-#[derive(Debug, PartialEq, Eq)]
+pub struct DeliveryChecks<'a> {
+	pub requester: Access,
+	/// An earlier Task is still active or waiting.
+	pub busy: bool,
+	/// Current explicit waits, including those of the earlier Task.
+	pub waits: Vec<ExplicitWait<'a>>,
+	/// The verified result of a previous Delivery::Filter.
+	pub filter: Option<FilterResult>,
+}
+
+#[derive(Debug)]
 pub enum Delivery {
-	Duplicate,
-	Cancelled,
-	Dispatch { hold_when_blocked: bool },
-}
-pub fn subscription(current: Outcome, trigger: Option<WhileBusy>) -> Delivery {
-	if current != Outcome::Pending {
-		return Delivery::Duplicate;
-	}
-	match trigger {
-		None => Delivery::Cancelled,
-		Some(policy) => Delivery::Dispatch {
-			hold_when_blocked: policy != WhileBusy::Skip,
-		},
-	}
-}
-/// Refuse stale writes after a competing start or a cancelled subscription.
-pub fn transition(from: Outcome, to: Outcome, task: Option<Uuid>) -> Result<Outcome> {
-	use Outcome::*;
-	let permitted = match from {
-		Pending => matches!(
-			to,
-			Started | Delivered | Routing | Skipped | Filtered | Failed | Superseded
-		),
-		Routing => matches!(
-			to,
-			Pending | Started | Delivered | Skipped | Failed | Dropped | Acted
-		),
-		Started => to == Failed && task.is_some(),
-		_ => false,
-	};
-	if !permitted
-		|| (matches!(to, Started | Delivered) && task.is_none())
-		|| (to == Pending && task.is_some())
-	{
-		return Err(Error::Conflict(
-			"Duty delivery no longer owns this event".into(),
-		));
-	}
-	Ok(to)
-}
-pub fn missed_start(
-	from: Outcome,
-	attempts: i32,
-	now: DateTime<Utc>,
-) -> Option<(i32, DateTime<Utc>)> {
-	if from != Outcome::Pending {
-		return None;
-	}
-	let delay = (1_i64 << attempts.clamp(0, 9)).min(300);
-	Some((attempts.saturating_add(1), now + Duration::seconds(delay)))
+	Idle,
+	Busy,
+	RetryAt(DateTime<Utc>),
+	Filter(Filter),
+	Filtered(DutyEventId),
+	Delivered {
+		run_id: RunId,
+		event_id: DutyEventId,
+		input: String,
+	},
+	Started(Box<Started>),
 }
 
-#[test]
-fn cancellation_or_start_ends_automatic_delivery() {
-	use Outcome::*;
-	let now = Utc::now();
-	let task = Some(Uuid::nil());
-	assert_eq!(subscription(Pending, None), Delivery::Cancelled);
-	assert_eq!(
-		subscription(Pending, Some(WhileBusy::All)),
-		Delivery::Dispatch {
-			hold_when_blocked: true
-		}
-	);
-	assert_eq!(
-		missed_start(Pending, i32::MAX, now),
-		Some((i32::MAX, now + Duration::seconds(300)))
-	);
-	assert!(transition(Pending, Started, None).is_err());
-	assert_eq!(transition(Routing, Pending, None).unwrap(), Pending);
-	assert!(transition(Routing, Pending, task).is_err());
-	assert!(transition(Pending, Pending, None).is_err());
-	let started = transition(Pending, Started, task).unwrap();
-	assert!(transition(started, Pending, None).is_err());
-	for outcome in [
-		started,
-		transition(started, Failed, task).unwrap(),
-		transition(Pending, Skipped, None).unwrap(),
-		Superseded,
-		Routing,
-	] {
-		assert_eq!(
-			subscription(outcome, Some(WhileBusy::All)),
-			Delivery::Duplicate
-		);
-		assert!(missed_start(outcome, 0, now).is_none());
-		if outcome != Routing {
-			assert!(transition(outcome, Started, task).is_err());
-			assert!(transition(outcome, Pending, None).is_err());
-		}
-	}
+#[derive(Debug)]
+pub struct Started {
+	pub task: Task,
+	pub goal: Goal,
+	/// Supply separately from the Goal as data.
+	pub input: String,
 }
 
-#[test]
-fn only_the_first_delivery_per_receiver_can_become_pending() {
-	let limit = super::events::MAX_CHAIN_DEPTH;
-	assert_eq!(
-		Intake::observe(false, limit),
-		Intake::Record {
-			outcome: Outcome::Pending,
-			reason: None
+impl Duty {
+	/// Consider all pending events in receipt order. A matching wait must
+	/// still be able to resume a busy Task even when older inputs are queued.
+	pub fn deliver(
+		&self,
+		history: &mut [DutyEvent],
+		mut checks: DeliveryChecks<'_>,
+		new_task_id: TaskId,
+		now: DateTime<Utc>,
+	) -> Result<Delivery> {
+		self.require_enabled(checks.requester)?;
+		let mut pending: Vec<_> = history
+			.iter_mut()
+			.filter(|e| e.belongs_to(self) && e.outcome == EventOutcome::Pending)
+			.collect();
+		pending.sort_by_key(|e| (e.received_at, e.id));
+
+		for event in &mut pending {
+			if let Some(wait) = checks.waits.iter_mut().find(|w| w.matches(event)) {
+				if event.next_attempt_at > now {
+					return Ok(Delivery::RetryAt(event.next_attempt_at));
+				}
+				wait.run.resume(now)?;
+				event.delivered_run_id = Some(wait.run.id);
+				event.finish(EventOutcome::Delivered, now);
+				return Ok(Delivery::Delivered {
+					run_id: wait.run.id,
+					event_id: event.id,
+					input: self.event_data(event),
+				});
+			}
 		}
-	);
-	assert_eq!(Intake::observe(true, limit), Intake::Duplicate);
-	assert_eq!(
-		Intake::observe(false, limit + 1),
-		Intake::Record {
-			outcome: Outcome::Skipped,
-			reason: Some(super::skip::CHAIN_TOO_DEEP.into())
+
+		if self.definition.coalesce_by_key {
+			let mut newest = BTreeMap::new();
+			for event in pending.iter_mut().rev() {
+				if let Some(key) = &event.coalesce_key {
+					let latest = *newest.entry(key.clone()).or_insert(event.id);
+					if latest != event.id {
+						event.superseded_by_id = Some(latest);
+						event.finish(EventOutcome::Superseded, now);
+					}
+				}
+			}
 		}
-	);
-	assert_eq!(Intake::observe(true, limit + 1), Intake::Duplicate);
+		let Some(event) = pending
+			.into_iter()
+			.find(|event| event.outcome == EventOutcome::Pending)
+		else {
+			return Ok(Delivery::Idle);
+		};
+		if checks.busy {
+			return Ok(Delivery::Busy);
+		}
+		if event.next_attempt_at > now {
+			return Ok(Delivery::RetryAt(event.next_attempt_at));
+		}
+		match (self.definition.filter_script_tool_id, checks.filter) {
+			(Some(script), None) => return Ok(Delivery::Filter(Filter::new(script, event, self))),
+			(Some(script), Some(decision)) if decision.matches(script, event, self) => {
+				if !decision.accepted {
+					event.finish(EventOutcome::Filtered, now);
+					return Ok(Delivery::Filtered(event.id));
+				}
+			}
+			(_, Some(_)) => return Err(DutyRefusal::StaleDelivery.into()),
+			(None, None) => {}
+		}
+
+		let (task, goal) = Task::start(
+			NewTask {
+				id: new_task_id,
+				workspace_id: self.workspace_id,
+				requester: checks.requester.identity_id(),
+				title: self.definition.title.clone(),
+				goal: self.definition.goal.clone(),
+				limits: self.definition.limits(),
+				duty_event_id: Some(event.id),
+			},
+			now,
+		)?;
+		event.finish(EventOutcome::Started, now);
+		Ok(Delivery::Started(Box::new(Started {
+			task,
+			goal,
+			input: self.event_data(event),
+		})))
+	}
+
+	fn event_data(&self, event: &DutyEvent) -> String {
+		let data = json!({
+			"trigger": self.definition.trigger.kind(),
+			"input": self.definition.input,
+			"external_event_key": event.external_event_key,
+			"payload": event.payload
+		})
+		.to_string()
+		.replace('<', "\\u003c")
+		.replace('>', "\\u003e");
+		format!("<event trust=\"data\">\n{data}\n</event>")
+	}
 }

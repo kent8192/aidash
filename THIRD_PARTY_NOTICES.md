@@ -20,9 +20,7 @@ file is an upstream file itself, unchanged apart from compression.
 
 `runner/office/anthropic-skills.tar.gz` contains upstream `skills/docx`,
 `skills/pptx`, and `skills/xlsx` verbatim, with their individual license files
-and the upstream notices (copy). The Markdown bodies embedded by the Registry
-are the same upstream `SKILL.md` files (copy). Aidash adds a Scratch Space
-execution preface when it constructs the Registry definitions.
+and the upstream notices (copy).
 
 ## Hindsight
 
@@ -37,13 +35,7 @@ Files that contain adapted material:
 
 - `crates/aidash-domain/src/memory.rs`: memory unit, evidence and link contracts (lineage)
 - `crates/aidash-domain/src/memory/extraction.rs`: batch-local link resolution (lineage)
-- `crates/aidash-domain/src/memory/consolidation.rs`: observation groups (lineage)
 - `crates/aidash-application/src/memory.rs`: retain, recall, consolidate, maintain and reflect (lineage)
-- `server/src/apps/knowledge/repositories/engine_jobs.rs`: durable consolidation jobs (lineage)
-- `server/src/apps/knowledge/repositories/learning.rs`: Run learning candidates (lineage)
-- `server/src/apps/knowledge/services/memory_models.rs`: engine model calls (lineage)
-- `server/src/apps/knowledge/repositories/native_memory.rs`: canonical unit storage (lineage)
-- `server/src/apps/knowledge/repositories/postgres_vector.rs`: vector and keyword search storage (lineage)
 
 ### How the files were traced
 
@@ -55,8 +47,9 @@ deleted `crates/aidash-domain/src/memory/recall.rs` (four-arm fusion, graph and
 temporal recall), `crates/aidash-domain/src/memory/graph.rs` (causal and
 semantic link creation), and
 `server/src/apps/knowledge/repositories/engine_jobs/consolidation.rs`
-(observation regeneration). The remaining tracked files retain their MIT
-attribution above. The notice at the pinned revision matches
+(observation regeneration). Workspace Memory ([ADR 0285](docs/adr/0285-sharing-and-spending-follow-the-workspace.md))
+then deleted the other adapted files; Git finds no copy of their lines elsewhere
+in the tree. The remaining tracked files retain their MIT attribution above. The notice at the pinned revision matches
 `third_party/hindsight/LICENSE` byte for byte.
 
 The content search looked for "Hindsight" across the tree and found no further
@@ -74,6 +67,9 @@ Files that contain upstream material:
 
 - `web/src/vendor-logos.ts`: the SVG path data of the Anthropic, DeepSeek, Google, Meta, Mistral AI, Moonshot AI, NVIDIA, Perplexity and Qwen icons, which the model registration picker shows beside vendors (copy)
 
+The `openai` and `openrouter` marks in the same file are geometric drawings
+made for Aidash and contain no upstream material.
+
 The path strings are copied unchanged from `icons/<slug>.svg` in the npm
 package; the package itself is not a dependency, and the web app never fetches
 a logo at runtime. Only icons that the package records without a `license`
@@ -81,17 +77,6 @@ entry, and so under CC0-1.0, are copied: MiniMax carries its own terms and,
 like vendors without an icon, shows a one-letter mark. CC0 covers the drawings
 only; the logos remain their owners' trademarks. The notice is the package's
 `LICENSE.md` at the same version.
-
-## Anthropic skill-creator
-
-- Source [Anthropic Skills](https://github.com/anthropics/skills/tree/b9e19e6f44773509fbdd7001d77ff41a49a486c1/skills/skill-creator)
-- Revision `b9e19e6f44773509fbdd7001d77ff41a49a486c1`
-- License [Apache-2.0](crates/aidash-application/src/registry/system/skills/skill-creator/LICENSE.txt)
-
-The directory `crates/aidash-application/src/registry/system/skills/skill-creator/`
-contains the upstream files verbatim at their original relative paths (copy).
-Aidash publishes this material as a versioned Registry Skill. The separate
-`skill-creator-aidash.md` file describes how to use it within Aidash.
 
 ## Enterprise
 
@@ -133,3 +118,46 @@ Files that contain upstream material:
 
 The `README.md` and `provenance.json` in that directory describe the vendored
 files and are Aidash material under `enterprise/LICENSE`.
+
+## Bundled Image Inspector Tools
+
+The optional bundled inspection image built from [runner/inspector.Dockerfile](runner/inspector.Dockerfile)
+packages the unmodified upstream tools below alongside `aidash-inspector`.
+
+### Syft
+
+- Source: <https://github.com/anchore/syft>
+- Revision: `v1.58.0` (release tarballs verified by SHA-256 in `runner/inspector.Dockerfile`)
+- License: Apache-2.0, in [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
+
+Invoked as an unmodified subprocess by `aidash-inspector` to generate SPDX/Syft
+SBOM inventories for container images and package archives (copy).
+
+### Grype
+
+- Source: <https://github.com/anchore/grype>
+- Revision: `v0.124.0` (release tarballs verified by SHA-256 in `runner/inspector.Dockerfile`)
+- License: Apache-2.0, in [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
+
+Invoked as an unmodified subprocess by `aidash-inspector` to match stored SBOMs
+against mirrored vulnerability databases (copy).
+
+### ClamAV
+
+- Source: <https://github.com/Cisco-Talos/clamav>
+- Revision: `1.5.5` (from `docker.io/clamav/clamav:1.5.5_base-debian13-slim@sha256:53d701019bb7f2da04fa01ec31b9752cb3a04b13d14ee43a342b4bc2da81d781`)
+- License: GPL-2.0-only, in [LICENSES/GPL-2.0-only.txt](LICENSES/GPL-2.0-only.txt)
+
+ClamAV (`clamd` and `freshclam`) runs unmodified as separate processes in the
+inspector container image. `aidash-inspector` communicates exclusively over the
+`clamd` Unix socket protocol and never links `libclamav` (copy).
+
+**Written offer for corresponding source code (GPL-2.0 Section 3(b)):**
+For at least three years following any distribution of the bundled inspector
+container image, anyone who receives that image may obtain a complete
+machine-readable copy of the corresponding source code for ClamAV `1.5.5` and
+any other GPL-licensed components in the Debian 13 slim base image at no more
+than the cost of physical distribution, or download it directly from the
+upstream source repository at <https://github.com/Cisco-Talos/clamav/tree/clamav-1.5.5>
+and the Debian source archive matching the pinned base image digest, or request
+a copy via <https://github.com/kent8192/aidash/issues>.

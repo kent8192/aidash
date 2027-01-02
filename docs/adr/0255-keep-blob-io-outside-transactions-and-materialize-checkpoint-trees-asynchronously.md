@@ -156,7 +156,7 @@ publication into two phases (requiring no Runner wire-format changes):
   whose digest is already catalogued confirms that the object exists. A lost
   object is stored again from the staged copy under a new generation before the
   checkpoint counts as saved
-  ([ADR 0180](0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md)).
+  ([ADR 0180](deprecated/0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md)).
   The other way round, a copy the store does not hold is `Missing` only for the
   generation the store was asked for. The transaction that records it reads the
   catalogue again under the digest lock; if the row names another generation

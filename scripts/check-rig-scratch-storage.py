@@ -72,9 +72,12 @@ class Rig:
         raise Refused(failure)
 
 
-def node_status(rig):
+def node_status(rig, node=None):
     """The boot unit's verdict, valid only for the current VM boot."""
-    exec_ = rig.docker + ['exec', rig.node]
+    target = node or rig.node
+    if not target:
+        raise Refused('the probe Pod did not report a scheduled node')
+    exec_ = rig.docker + ['exec', target]
     try:
         status = json.loads(rig.output(exec_ + ['cat', STATUS]))
     except ValueError:
@@ -91,15 +94,18 @@ def probe_storage(rig):
     claim = {'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim', 'metadata': {'name': name},
              'spec': {'accessModes': ['ReadWriteOnce'], 'storageClassName': rig.storage_class,
                       'resources': {'requests': {'storage': str(CLAIM_BYTES)}}}}
-    pod = {'apiVersion': 'v1', 'kind': 'Pod', 'metadata': {'name': name},
-           'spec': {'restartPolicy': 'Never', 'nodeSelector': {'kubernetes.io/hostname': rig.node},
-                    'containers': [{'name': 'check', 'image': rig.image, 'imagePullPolicy': 'Never',
-                                    'command': ['python3', '-I', '-c', WRITE_PROBE],
-                                    'volumeMounts': [{'name': 'check', 'mountPath': '/check'}]}],
-                    'volumes': [{'name': 'check', 'persistentVolumeClaim': {'claimName': name}}]}}
+    pod_spec = {'restartPolicy': 'Never',
+                'containers': [{'name': 'check', 'image': rig.image, 'imagePullPolicy': 'Never',
+                                'command': ['python3', '-I', '-c', WRITE_PROBE],
+                                'volumeMounts': [{'name': 'check', 'mountPath': '/check'}]}],
+                'volumes': [{'name': 'check', 'persistentVolumeClaim': {'claimName': name}}]}
+    if rig.node:
+        pod_spec['nodeSelector'] = {'kubernetes.io/hostname': rig.node}
+    pod = {'apiVersion': 'v1', 'kind': 'Pod', 'metadata': {'name': name}, 'spec': pod_spec}
     rig.kube('apply', '-f', '-', data=json.dumps({'apiVersion': 'v1', 'kind': 'Namespace',
                                                    'metadata': {'name': NAMESPACE}}))
     volume = None
+    scheduled_node = rig.node
     try:
         rig.kube('-n', NAMESPACE, 'create', '-f', '-', data=json.dumps({'apiVersion': 'v1', 'kind': 'List',
                                                                         'items': [claim, pod]}))
@@ -107,10 +113,13 @@ def probe_storage(rig):
                           'the storage driver did not provide a volume within {} s'.format(BIND_SECONDS))
 
         def finished():
-            phase = (rig.get('pod', name) or {}).get('status', {}).get('phase')
-            return phase if phase in ('Succeeded', 'Failed') else None
+            obj = rig.get('pod', name) or {}
+            phase = obj.get('status', {}).get('phase')
+            return obj if phase in ('Succeeded', 'Failed') else None
 
-        phase = rig.wait(BIND_SECONDS, finished, 'the write probe did not finish within {} s'.format(BIND_SECONDS))
+        done_pod = rig.wait(BIND_SECONDS, finished, 'the write probe did not finish within {} s'.format(BIND_SECONDS))
+        scheduled_node = done_pod.get('spec', {}).get('nodeName') or scheduled_node
+        phase = done_pod.get('status', {}).get('phase')
         log = rig.kube('-n', NAMESPACE, 'logs', name).strip()
         if phase != 'Succeeded' or log != 'verified':
             raise Refused('the {} MiB write probe failed: {}'.format(PROBE_BYTES >> 20, log[-300:] or phase))
@@ -119,6 +128,7 @@ def probe_storage(rig):
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     rig.wait(RELEASE_SECONDS, lambda: not rig.kube('get', 'pv', volume, '--ignore-not-found', '-o', 'name').strip(),
              'volume {} was not released within {} s'.format(volume, RELEASE_SECONDS))
+    return scheduled_node
 
 
 def runner_admitted(path, now=time.time):
@@ -133,8 +143,12 @@ def runner_admitted(path, now=time.time):
 def check(rig, health):
     # The reply's age counts from before the probes, which may take minutes.
     runner_admitted(health)
-    node_status(rig)
-    probe_storage(rig)
+    if rig.node:
+        node_status(rig)
+        probe_storage(rig)
+    else:
+        scheduled_node = probe_storage(rig)
+        node_status(rig, scheduled_node)
 
 
 def main(arguments=None):
@@ -143,12 +157,17 @@ def main(arguments=None):
     parser.add_argument('--kubectl', default='kubectl')
     parser.add_argument('--execution-pods', required=True, help="the Runner's execution-pods.json")
     parser.add_argument('--runner-health', required=True, help='a /v3/health reply fetched just before')
+    parser.add_argument('--node', default=None, help='optional specific node to probe; defaults to Pod spec.nodeName')
     args = parser.parse_args(arguments)
     execution = json.loads(Path(args.execution_pods).read_text())
     # cache_command is the docker command with its options, then `exec -i NODE ...`.
-    docker = execution['cache_command'][:execution['cache_command'].index('exec')]
+    docker = (
+        execution['cache_command'][:execution['cache_command'].index('exec')]
+        if 'cache_command' in execution and 'exec' in execution['cache_command']
+        else ['docker']
+    )
     rig = Rig([args.kubectl, '--kubeconfig', args.kubeconfig], docker,
-              execution['cache_node'], execution['storage_class'], execution['helper_image'])
+              args.node, execution['storage_class'], execution['helper_image'])
     try:
         check(rig, args.runner_health)
     except Refused as refusal:

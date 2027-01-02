@@ -6,7 +6,9 @@ use crate::{
 	task_pods::{Bound, Gate},
 };
 use aidash_runner_protocol::{
-	BackgroundProcesses, CommandRefusal, LogChunk, LogRequest,
+	BackgroundProcesses, CommandRefusal, ExecutionPodErrorCode, LogChunk, LogRequest,
+	job::JobResponse,
+	task::AcpStart,
 	task::{
 		Active, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, Cancelled, ChangeLog,
 		ChangeRequest, OperationRequest, RefuseCommand, RunRequest, SpaceRequest, StopRun,
@@ -27,7 +29,7 @@ impl Bound {
 		start: Start,
 	) -> Reply<CommandResult> {
 		request.scratch_space_id.clone_from(&self.allocation);
-		let _lock = self.scope.execution_lock.lock().await;
+		let _lock = self.scope.journal_lock.lock().await;
 		let record = self.scope.accept_command(&self.pod, request, start).await?;
 		self.reply(&record)
 	}
@@ -37,7 +39,7 @@ impl Bound {
 	/// Refuse later sessions of a Run, or all its commands.
 	async fn seal_run(&self, run: &str, all: bool) -> Reply<()> {
 		named(run)?;
-		let _lock = self.scope.execution_lock.lock().await;
+		let _lock = self.scope.journal_lock.lock().await;
 		let path = self.scope.run_fence(&self.allocation, run);
 		let sealed = path.try_exists().map_err(|_| unavailable())?
 			&& read(&path).map_err(|_| unavailable())?["all_commands"] == true;
@@ -46,6 +48,31 @@ impl Bound {
 			&json!({"scratch_space_id":self.allocation,"all_commands":all||sealed}),
 		)
 		.map_err(unwritten)
+	}
+	/// What to answer about an operation without a record. `command_not_found` says
+	/// that it never started, so that the server may start it. That takes a journal
+	/// which has been there since before the Pod could take a command.
+	fn unrecorded(&self, operation: &str) -> Reply<Failure> {
+		let expired = self
+			.scope
+			.command_file(canonical(operation)?)?
+			.with_extension("expired");
+		let started = if expired.try_exists().map_err(|_| unavailable())? {
+			read(&expired).map_err(|_| unavailable())?["status"] != "refused"
+		} else {
+			let path = self.scope.space_file(&self.pod);
+			!path.try_exists().map_err(|_| unavailable())?
+				|| read(&path).map_err(|_| unavailable())?["journal_complete"] != true
+		};
+		Ok(if started {
+			crate::refusal(
+				StatusCode::CONFLICT,
+				"command_conflict".into(),
+				"The journal cannot tell whether this command ran",
+			)
+		} else {
+			fail("command_not_found")
+		})
 	}
 	/// A record that belongs to the Run a request names.
 	fn record_of(&self, operation: &str, run: &str) -> Reply<Value> {
@@ -66,6 +93,26 @@ impl Bound {
 
 #[async_trait::async_trait]
 impl ExecutionPodControl for Controller {
+	async fn acp_start(&self, task: Uuid, call: TaskRequest<AcpStart>) -> Reply<JobResponse> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		at.start_acp(request).await
+	}
+	async fn acp_status(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<JobResponse> {
+		let (at, request) = self.bind(task, call, Gate::Journal).await?;
+		at.acp_operation(&request.operation_id, false).await
+	}
+	async fn acp_cancel(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<JobResponse> {
+		let (at, request) = self.bind(task, call, Gate::Supervision).await?;
+		at.acp_operation(&request.operation_id, true).await
+	}
 	async fn submit(&self, task: Uuid, call: TaskRequest<CommandRequest>) -> Reply<CommandResult> {
 		// A replay is answered also while admission is closed.
 		let (at, request) = self.bind(task, call, Gate::Placement).await?;
@@ -82,8 +129,14 @@ impl ExecutionPodControl for Controller {
 		task: Uuid,
 		call: TaskRequest<OperationRequest>,
 	) -> Reply<CommandResult> {
-		let (at, request) = self.bind(task, call, Gate::Supervision).await?;
-		let mut record = at.scope.settle(&request.operation_id, None).await?;
+		let (at, request) = self.bind(task, call, Gate::Journal).await?;
+		let operation = &request.operation_id;
+		let mut record = match at.scope.settle(operation, None).await {
+			Err(error) if *error.code() == ExecutionPodErrorCode::CommandNotFound => {
+				return Err(at.unrecorded(operation)?);
+			}
+			settled => settled?,
+		};
 		at.scope.show_output(&mut record).await?;
 		at.reply(&record)
 	}
@@ -123,7 +176,7 @@ impl ExecutionPodControl for Controller {
 			..
 		} = request;
 		let path = at.scope.command_file(canonical(&operation_id)?)?;
-		let _lock = at.scope.execution_lock.lock().await;
+		let _lock = at.scope.journal_lock.lock().await;
 		if !path.try_exists().map_err(|_| unavailable())? {
 			let expired = path.with_extension("expired");
 			if expired.try_exists().map_err(|_| unavailable())? {
@@ -261,10 +314,13 @@ impl ExecutionPodControl for Controller {
 		}
 		at.record_of(&request.operation_id, &request.run_id)?;
 		let mut record = at.scope.settle(&request.operation_id, None).await?;
+		let mut confirmed =
+			record["status"] != "interrupted" || record["pod_stop_confirmed"] == true;
 		if let Some(left) = record["left_running"].as_str() {
 			record = at.scope.settle(left, None).await?;
+			confirmed = confirmed
+				&& (record["status"] != "interrupted" || record["pod_stop_confirmed"] == true);
 		}
-		let confirmed = record["status"] != "interrupted" || record["pod_stop_confirmed"] == true;
 		let same_pod = request.pod_uid.is_none_or(|uid| record["pod_uid"] == uid);
 		Ok(BackgroundEnded {
 			ended: !active(&record) && confirmed && same_pod,
@@ -291,7 +347,7 @@ impl ExecutionPodControl for Controller {
 	) -> Reply<Active> {
 		let (at, request) = self.bind(task, call, Gate::Placement).await?;
 		named(&request.viewer_id)?;
-		let _lock = at.scope.execution_lock.lock().await;
+		let _lock = at.scope.journal_lock.lock().await;
 		let path = at.scope.space_file(&at.pod);
 		let mut state = read(&path).map_err(|_| unavailable())?;
 		let until = (now() + VIEWER_SECONDS).max(state["last_command_at"].as_f64().unwrap_or(0.));

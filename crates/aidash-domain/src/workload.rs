@@ -98,6 +98,7 @@ pub enum Workload {
 	Server,
 	Worker,
 	Runner,
+	Inspector,
 	EgressGateway,
 	PreviewGateway,
 	Migration,
@@ -113,6 +114,7 @@ impl Workload {
 			Self::Server => "server",
 			Self::Worker => "worker",
 			Self::Runner => "runner",
+			Self::Inspector => "inspector",
 			Self::EgressGateway => "egress-gateway",
 			Self::PreviewGateway => "preview-gateway",
 			Self::Migration => "migration",
@@ -128,7 +130,10 @@ impl Workload {
 	}
 
 	pub fn may_connect_nats(self) -> bool {
-		matches!(self, Self::Server | Self::Worker | Self::Migration)
+		matches!(
+			self,
+			Self::Server | Self::Worker | Self::EgressGateway | Self::Migration
+		)
 	}
 
 	pub fn may_use_root(self) -> bool {
@@ -298,5 +303,45 @@ mod tests {
 		);
 		assert!(resolve_aidash_database_role("custom-sa@project.iam", None).is_err());
 		assert!(resolve_aidash_database_role("aidash_server", Some("postgres")).is_err());
+	}
+
+	#[test]
+	fn nats_access_matches_broker_enrolment_roles() {
+		for allowed in [
+			Workload::Server,
+			Workload::Worker,
+			Workload::EgressGateway,
+			Workload::Migration,
+		] {
+			assert!(allowed.may_connect_nats(), "{allowed:?}");
+		}
+		for denied in [
+			Workload::Runner,
+			Workload::Inspector,
+			Workload::PreviewGateway,
+			Workload::MemoryRecovery,
+			Workload::Activity,
+			Workload::Postgres,
+			Workload::Nats,
+		] {
+			assert!(!denied.may_connect_nats(), "{denied:?}");
+		}
+	}
+
+	#[test]
+	fn inspector_workload_is_cell_scoped_and_names_its_dns_identity() {
+		let identity = WorkloadIdentity::new(Workload::Inspector, Some("cell-a".into())).unwrap();
+		assert_eq!(
+			identity.dns_name(),
+			"inspector.cell-a.workload.aidash.internal"
+		);
+		assert!(!Workload::Inspector.may_call_runner());
+		assert!(!Workload::Inspector.may_connect_nats());
+		assert!(!Workload::Inspector.may_use_root());
+		assert!(WorkloadIdentity::new(Workload::Inspector, None).is_err());
+		assert_eq!(
+			serde_json::to_value(Workload::Inspector).unwrap(),
+			serde_json::json!("inspector")
+		);
 	}
 }

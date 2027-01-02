@@ -1,37 +1,44 @@
-//! Database-boundary compatibility for the pinned Reinhardt revision.
+//! PostgreSQL access: Workspace scopes, pools, transactions and lock order.
+//!
+//! Every transaction opens in one [`scope::DatabaseScope`], which the row-level
+//! policies of `server/migrations` enforce (ADR 0284).
+//! [`verify_clean_or_compatible_database`] keeps this release off an older
+//! installation's database.
 pub mod admission;
-pub mod authority_change;
-pub(crate) mod cells;
 pub mod classification;
 pub(crate) mod contention;
 pub(crate) mod disposal;
 pub(crate) mod fair_share;
 #[cfg(debug_assertions)]
 pub mod fixture;
-pub(crate) mod gateway_locks;
 pub(crate) mod held;
 pub mod labels;
 pub(crate) mod leased_settlement;
 pub mod limits;
+pub mod lineage;
+pub use lineage::{
+	DatabaseLineage, IncompatibleLegacyDatabase, verify_clean_or_compatible_database,
+};
 pub mod lock_order;
 pub mod native;
 pub mod policy;
 pub(crate) mod provider_io;
 pub use provider_io::{dispatch as dispatch_provider, run_owner, run_root, run_service, test_root};
-pub mod purge;
-mod records;
+mod projections;
 pub(crate) mod retry;
+// Keep process pool wiring checked even when optional database facilities are unused.
+#[deny(dead_code)]
 pub mod runtime;
 pub mod scope;
 pub mod setup_roles;
 pub(crate) mod sweep;
 pub(crate) mod task_scope;
-pub mod visibility;
 pub mod workload;
-pub(crate) use records::TASK_COLUMNS;
-pub use records::{RUN_METADATA_COLUMNS, Record};
-mod projections;
-pub use projections::query_as;
+pub use projections::{Record, query_as};
+#[cfg(test)]
+pub(crate) mod tests;
+#[cfg(test)]
+pub(crate) use tests::test_database;
 use uuid::Uuid;
 
 /// Preserve the previous PostgreSQL driver's timestamp precision at an ORM boundary.

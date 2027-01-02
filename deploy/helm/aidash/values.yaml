@@ -6,9 +6,9 @@ image:
   pullPolicy: IfNotPresent
   pullSecrets: []
 deployment:
-  # The Deployment id, aidash://<name>.
+  # Stable aidash://<name>. Empty derives an ID from the release namespace and name.
   id: ""
-  # Stable federation URL; defaults to the internal backend Service.
+  # Public URL; defaults to the internal backend Service.
   endpoint: ""
   # Public startup descriptor: offering and optional initial key.kms version only.
   # null preserves the image/profile defaults. One identity keeps one Offering.
@@ -18,28 +18,16 @@ release:
   sourceSha: ""
 # Application Secret for the framework key, Secret Store keys and provider settings.
 # Database and broker URLs are generated from workloadCertificates.
-existingSecret: ""
+existingSecret: aidash-workspace
 # Native memory uses an independently retained Home revocation ledger stored in
 # Object Storage (GCS or S3), separate from PostgreSQL backups (ADR 0276).
 memoryRecovery:
   # Object Storage backend: "" (disabled), "gcs", or "s3".
   backend: ""
   bucket: ""
-  protection:
-    required: false
-    historyBucket: ""
-    archiveBucket: ""
-    backupSchedule: "0 */6 * * *"
-    pruneSchedule: "*/15 * * * *"
-    spoolMaxFiles: 128
-    spoolMaxBytes: 536870912
-    backupServiceAccount:
-      annotations: {}
-    pruneServiceAccount:
-      annotations: {}
 capabilities:
   storage:
-    # Object Storage backend for Tenant-owned blobs and upload staging (ADR 0276):
+    # Object Storage backend for Workspace-owned blobs and upload staging (ADR 0276):
     # type: "" (local default when Runner is disabled), "gcs", or "s3".
     # Required to be "gcs" or "s3" with a bucket when execution.runner.enabled is true.
     type: ""
@@ -47,7 +35,7 @@ capabilities:
 # Socket peers (IPs or CIDRs) allowed to supply X-Real-IP, e.g. the edge Pod CIDR.
 trustedProxy:
   cidrs: []
-# Private origins (scheme://host[:port]) that Tenants' Keyless model and
+# Private origins (scheme://host[:port]) that Workspaces' Keyless model and
 # embedding endpoints may reach; every other Keyless endpoint connects only to
 # public addresses. Omit default ports: http://ollama.lan, not http://ollama.lan:80.
 keylessEndpoints:
@@ -70,7 +58,7 @@ metadataServerEgress:
 # fingerprint_key: {env: AIDASH_PROVIDER_FINGERPRINT_KEY}, and null brokers.
 # A Secret Manager Store on Cloud/Dedicated also names the Tenant Secret broker
 # (endpoint, issuer, audience `<environment_id>-tsec`, kid of the server signing
-# key); it is required when a broker is configured or execution.egress.enabled
+# key, service_account that the broker runs as); it is required when a broker is configured or execution.egress.enabled
 # is set. The same tenant_secret_broker handles OAuth Connection exchange,
 # refresh and revoke at /v1/connections/* and pinned bearer forwarding at
 # /v1/forward; there is no additional service or setting.
@@ -118,7 +106,7 @@ worker:
   existingSecret: ""
   # Upper bound. Step Admission narrows concurrency to the Work pool (ADR 0153)
   # and the process-wide working-memory budget (ADR 0246).
-  slots: 64
+  slotsPerPod: 64
   # ADR 0246 in-flight media and Closing Extraction files, private to each Pod.
   # The chart always uses a disk-backed emptyDir, separate from /tmp.
   spool:
@@ -127,31 +115,19 @@ worker:
     sizeLimit: 2Gi
     # Optional lower process budget in bytes. null uses the volume sizeLimit.
     maxBytes: null
-  # Ignored when worker.autoscaling.enabled is true so Helm upgrades do not fight HPA.
+  # Fixed size only when KEDA is disabled.
   replicas: 1
-  # Opt-in autoscaling/v2 HorizontalPodAutoscaler scaling on aidash_work_queue_runnable_items
-  # (ADR 0193). Workers no longer serve /metrics (#1428): they push the gauge over OTLP to the
-  # OpenTelemetry Collector, whose Prometheus exporter (otelCollector.exporters.prometheus) is
-  # scraped by Prometheus; a Prometheus Adapter serves it to the HPA as a Pods metric. The chart
-  # does not install Prometheus or the adapter. The Deployment must configure:
-  #   1. Prometheus scraping the Collector Service port otelCollector.prometheusPort (the Pod also
-  #      carries prometheus.io/scrape and port annotations).
-  #   2. A Prometheus Adapter rule mapping the Collector's resource labels to Pods, for example
-  #        seriesQuery: 'aidash_work_queue_runnable_items{k8s_namespace_name!="",k8s_pod_name!=""}'
-  #        resources: { overrides: { k8s_namespace_name: {resource: namespace}, k8s_pod_name: {resource: pod} } }
-  #        name: { matches: "^(.*)$", as: "${1}" }
-  #        metricsQuery: 'sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'
-  # Rendering fails unless otelCollector.enabled with its prometheus exporter, or
-  # metricsPipelineManagedExternally acknowledges a pipeline the Deployment owns that exports the
-  # same series with k8s_namespace_name and k8s_pod_name labels. Autoscaled workers export metrics
-  # every 15 s (telemetry.metricExportIntervalMs overrides) and scale horizontally across Cluster
-  # Nodes because standing workloads mount no shared ReadWriteOnce claims (ADR 0276).
+  # Install KEDA before enabling. The server publishes demand even at zero Workers.
   autoscaling:
     enabled: false
-    minReplicas: 1
-    maxReplicas: 8
-    targetRunnableItemsPerPod: 4
-    metricsPipelineManagedExternally: false
+    grpcPort: 8082
+    minReplicaCount: 0
+    # 16 Pods of 64 Slots are the 1,024 Slots of ADR 0287.
+    maxReplicaCount: 16
+    pollingInterval: 15
+    cooldownPeriod: 300
+    operatorNamespace: keda
+    operatorName: keda-operator
   # Disk for Task Layer archives spooled while their Checkpoint Trees are built
   # (ADR 0255 section 4). A checkpoint larger than this has no tree.
   archiveSpool:
@@ -208,8 +184,6 @@ database:
     egress: ""
     preview: ""
     runner: ""
-    memoryRecovery: ""
-    memoryRecoveryPrune: ""
 
 # Per-Environment scheduling (e.g. cloud.google.com/gke-nodepool: develop).
 environment:
@@ -240,11 +214,28 @@ execution:
   podSecurityVersion: v1.34
   imagePullPolicy: IfNotPresent
   sandboxImage: ""
+  # Optional immutable Run images keyed by base, office, browser and data-science.
+  sandboxImages: {}
+  # Optional digest-pinned default Execution Pod image for External Agents (ADR 0295 IM14).
+  externalAgentImage: ""
+  # Tenant custom OCI image registration, import, and inspection settings (ADR 0295 IM1-IM38).
+  customImages: {}
+  # Execution Pod sandbox runtime interface (ADR 0295): gvisor or micro_vm.
+  runtime: gvisor
+  # Optional extended-resource accelerator requests (for example, [{resource: nvidia.com/gpu, count: 1}]).
+  accelerators: []
+  # Scratch checkpoint cadence, transient retry budget, and per-checkpoint uncompressed quota (ADR 0295).
+  checkpoints:
+    intervalSeconds: 60
+    retrySeconds: 300
+    quotaBytes: 1073741824
   runtimeClass:
     create: false
     name: ""
   pods:
     enabled: false
+    # Idle Execution Pod grace period in seconds (0..=86400; 0 releases immediately after lease end).
+    idleSeconds: 300
     # Digest-pinned image built with --target pod-base.
     helperImage: ""
     baseApplyImmediately: false
@@ -314,19 +305,13 @@ execution:
       # A dedicated HTTPS CONNECT proxy restricted to approved vendor hosts.
       proxyIP: ""
       proxyPort: 3128
-      # Optional internal gateway override; defaults to execution.egress when enabled.
+      # Internal gateway override; defaults to execution.egress when enabled.
+      # An Egress gateway is required whenever externalAgentJobs.enabled is true (ADR 0295).
       gatewayIP: ""
       gatewayPort: 0
       gatewayOrigin: ""
       # Optional internal ACP control endpoint override; defaults to the release backend Service.
       controlEndpoint: ""
-      # Harnesses with a recorded test that a refresh from an unpacked profile
-      # copy does not invalidate the encrypted master profile (ADR 0279).
-      snapshotHarnesses: []
-    # Apps run in App Pods of this image (runner/app_pod/Dockerfile). Without it
-    # they are listed but do not open. Needs pods.enabled and egress.enabled.
-    appPods:
-      image: ""
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
     existingSecret: ""
@@ -351,8 +336,49 @@ execution:
     sharedNodePool: false
     # Managed deployments set replicas to zero until database migration completes.
     suspended: false
+    # False limits a Workspace that allows all public hosts to the official
+    # package sources and the hosts it lists.
+    allowAllHosts: true
+    # Verified Tenant-shared package cache limits (ADR 0295). Set bytesPerTenant to 0 to disable.
+    packageCache:
+      bytesPerTenant: 10737418240
+      idleDays: 30
     limits:
       { sent_bytes: 1073741824, received_bytes: 1073741824, requests: 1000 }
+  # Image and package inspection service (ADR 0295).
+  inspection:
+    enabled: false
+    # "bundled" deploys {release}-inspector and {release}-inspection-feeds;
+    # "http" connects to an external provider implementing aidash-inspection/1.
+    provider: bundled
+    # Required HTTPS URL when provider is "http"; ignored when provider is "bundled".
+    endpoint: ""
+    # Optional Secret holding AIDASH_INSPECTOR_TOKEN / AIDASH_INSPECTION_TOKEN when provider is "http".
+    tokenSecret: ""
+    # Digest-pinned image built from runner/inspector.Dockerfile (required when enabled with provider=bundled).
+    image: ""
+    replicas: 1
+    slots: 3
+    reservedSlots: 1
+    workspaceSize: 64Gi
+    recheckHours: 20
+    dormantDays: 30
+    retirementGraceDays: 7
+    limits:
+      registrationsPerMonth: 20
+      bytesPerMonth: 214748364800
+      concurrent: 2
+    resources:
+      requests: { cpu: 500m, memory: 2Gi }
+      limits: { cpu: "4", memory: 6Gi }
+    feeds:
+      # Optional private ClamAV mirror URL for air-gapped deployments.
+      clamavMirror: ""
+      grypeUrl: "https://grype.anchore.io/databases/v6/latest.json"
+      storageSize: 8Gi
+      resources:
+        requests: { cpu: 100m, memory: 256Mi }
+        limits: { cpu: "1", memory: 1Gi }
   limits:
     cpu: 2
     memory_bytes: 2147483648
@@ -381,8 +407,7 @@ preview:
   # handover screens on (aidash_domain::browser::DEFAULT_HANDOVER_POD_PORT).
   # The same policy admits it from the gateway; it must differ from podPort.
   handoverPort: 6080
-  # The Deployment's ceilings on a Live preview (ADR 0070). A Tenant may only
-  # lower them through `/api/preview-limits/{tenant}`.
+  # Deployment ceilings for each live preview (ADR 0070).
   limits:
     idle_seconds: 900
     absolute_seconds: 7200
@@ -395,8 +420,7 @@ preview:
     requests: { cpu: 50m, memory: 128Mi }
     limits: { cpu: "1", memory: 512Mi }
 
-# Stable across Pod replacements. Provision once with `aidash activation-provision`
-# using NATS operator credentials and these same values; runtime does not create objects.
+# Stable across Pod replacements.
 # The stream has no byte or age limit: it holds at most one message per unsettled
 # activation (ADR 0167).
 # `replicas` is how many NATS servers keep a copy of each stream. Set it to 3 with three
@@ -414,7 +438,7 @@ telemetry:
   otlpEndpoint: ""
   # OTEL_TRACES_SAMPLER_ARG: ParentBased trace-id ratio between 0 and 1; "" keeps 1.0.
   traceSampleRatio: ""
-  # OTEL_METRIC_EXPORT_INTERVAL in milliseconds; "" keeps 60000 (15000 for autoscaled workers).
+  # OTEL_METRIC_EXPORT_INTERVAL in milliseconds. Empty keeps 60000.
   metricExportIntervalMs: ""
 # Optional in-chart OpenTelemetry Collector. Applications send it OTLP (grpc 4317, http 4318);
 # it fans out to the enabled exporters. Pipelines for traces, logs and metrics use every enabled
@@ -451,7 +475,7 @@ otelCollector:
       enabled: false
       # Empty detects the project from the environment.
       project: ""
-    # Metrics only, so the PrometheusRule alerts and the worker HPA read them through
+    # Metrics only, so the PrometheusRule alerts read them through
     # Prometheus. Resource attributes become labels: k8s_namespace_name, k8s_pod_name,
     # service_name (aidash-server, aidash-worker, aidash-egress), service_instance_id.
     prometheus:
@@ -481,6 +505,6 @@ workloadCertificates:
   rootKeySecret: workload-root-key
   kmsVersion: ""
   environmentRelease: ""
-  databaseName: aidash_a
+  databaseName: aidash_workspace
   postgresService: ""
   natsService: ""

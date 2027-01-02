@@ -29,7 +29,7 @@ import {
 } from "./gcip-second-factor.js";
 // Redirect sign-in resumes in a new page, so the app name must be stable.
 const APP_NAME = "aidash-gcip";
-function federatedProvider(id, loginHint) {
+const federatedProvider = (id, loginHint) => {
   const hint = loginHint ? { login_hint: loginHint } : {};
   if (id === "google.com") {
     const provider = new GoogleAuthProvider();
@@ -43,16 +43,16 @@ function federatedProvider(id, loginHint) {
   if (loginHint && typeof provider.setCustomParameters === "function")
     provider.setCustomParameters(hint);
   return provider;
-}
-function coded(code) {
+};
+const coded = (code) => {
   return Object.assign(new Error(code), { code });
-}
-function codeOf(error) {
+};
+const codeOf = (error) => {
   return typeof error === "object" && error !== null && "code" in error
     ? error.code
     : undefined;
-}
-export function createClient(config, options = {}) {
+};
+export const createClient = (config, options = {}) => {
   const app = initializeApp(
     {
       projectId: config.project_id,
@@ -62,14 +62,14 @@ export function createClient(config, options = {}) {
     APP_NAME,
   );
   const auth = initializeAuth(app, { persistence: inMemoryPersistence });
-  auth.tenantId = config.tenant_id;
+  auth.tenantId = config.pool_id;
   let closed = false;
   // The sign-in a second factor is still owed on; at most one is pending.
   let challenge;
   let enrolling;
   const complete = async (user) => {
     // GCIP challenges every user who holds a factor, so a user with none is
-    // here only when the tenant is mandatory or settings asked to enroll.
+    // here only when the pool requires MFA or settings asked to enroll.
     if (
       multiFactor(user).enrolledFactors.length === 0 &&
       (config.mfa_mandatory || options.enroll)
@@ -193,4 +193,4 @@ export function createClient(config, options = {}) {
       }
     },
   };
-}
+};

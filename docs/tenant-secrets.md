@@ -93,13 +93,16 @@ Configure the broker with `providerCredentials.settings.tenant_secret_broker`:
   "endpoint": "https://aidash-tenant-secret-broker-...run.app",
   "issuer": "aidash-server",
   "audience": "production-tsec",
-  "kid": "projects/.../cryptoKeys/tenant-secret/cryptoKeyVersions/1"
+  "kid": "projects/.../cryptoKeys/tenant-secret/cryptoKeyVersions/1",
+  "service_account": "aidash-production-tsec@....iam.gserviceaccount.com"
 }
 ```
 
 `endpoint` is the bare service URI; the server appends `/v1/forward`. The
 `audience` must be `<environment>-tsec`, distinct from the provider token
-audience. Without this setting, Tenant Secrets stay unavailable on Cloud and
+audience. `service_account` is the account that the broker runs as. The broker
+asks the server under that name whether a Run may still use the secret, so
+`deployment.endpoint` must be the server's public HTTPS address. Without this setting, Tenant Secrets stay unavailable on Cloud and
 Dedicated, and definitions that name one are refused at registration.
 
 ## External services
@@ -287,7 +290,10 @@ go through the proxy. The Pod's network policy must enforce the
 same boundary regardless of these environment variables. The scope credential
 is not a Tenant Secret, and Tenant Secret values never enter the Pod.
 
-A new Scratch Space may reach, by default, the official package sources of
+A Scratch Space reaches every public host by default, or what its Workspace's
+network policy allows
+([Operate the Egress gateway](operations/egress.md#choose-which-public-hosts-a-workspace-reaches)).
+Where the operator does not permit all hosts, the default is the official package sources of
 JavaScript (npm, yarn, JSR), Python (PyPI, uv's Python builds, conda-forge),
 Rust, Go, Java (Maven Central, Gradle), Ruby, PHP, .NET, Dart, Elixir and R,
 GitHub, Debian, Ubuntu (including arm64 ports), Alpine and the public container
@@ -298,7 +304,7 @@ built-in `fetch`, which corepack uses, ignores them otherwise.
 For CONNECT, the gateway tunnels TLS without inspecting it. For plain HTTP it
 forwards absolute-form requests. It checks the scope's host allowlist and rejects
 non-public resolved addresses even when all hosts are enabled. All-host access
-also requires the operator's Offering setting. New Scratch Spaces have no daily traffic allowance. Operators cap the
+also requires the operator's permission, which `AIDASH_EGRESS_ALLOW_ALL=false` withdraws. New Scratch Spaces have no daily traffic allowance. Operators cap the
 optional sent and received allowances through Deployment settings. Each
 configured allowance counts separately per Space and UTC day. Host connections
 reserve against the allowance in batches and return unused bytes. External
@@ -312,12 +318,11 @@ minute, the pattern of a scan, the gateway logs a warning, counts it in
 `aidash_egress_many_hosts_total` and records a `many_hosts` operator event, once
 a minute at most. No consumer delivers these events yet.
 
-The gateway prices actual sent and received bytes at the Deployment rates and
-posts the cost to the Budget of the Run named by the credential. A Hard Limit
-pauses that Run and records `execution.budget_exhausted` for a person to review.
-The existing Soft Limit service queues mail for its recipients. Per-Run hourly
-sent bytes and similar-size Host connections are available for two weeks of
-observation. These observations only emit metrics and logs. See
+The gateway prices actual sent and received bytes at the Deployment rates
+and records the cost for the Run named by the credential. No money limit
+pauses that Run. Per-Run hourly sent bytes and similar-size Host connections
+are available for two weeks of observation. These observations only emit
+metrics and logs. See
 [retained usage facts](operations/usage-facts.md#egress-gateway-traffic).
 
 During a file descriptor shortage, a new Host connection or External service
