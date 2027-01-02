@@ -17,7 +17,10 @@ use std::{
 };
 
 use super::scratch_ignore::ScratchIgnore;
-use aidash_acp::beneath::{DIRECTORY, open_file};
+use aidash_acp::{
+	beneath::{DIRECTORY, open_file},
+	process::Harness,
+};
 use aidash_runner_protocol::job::WORK_BYTES;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use rustix::{
@@ -38,11 +41,6 @@ pub(crate) struct Kept {
 	faithful: bool,
 }
 
-pub(crate) const PROFILE: Kept = Kept {
-	bytes: 128 << 20,
-	entries: 4096,
-	faithful: false,
-};
 pub(crate) const SESSION: Kept = Kept {
 	bytes: 256 << 20,
 	entries: 4096,
@@ -77,6 +75,7 @@ pub(crate) fn pack(
 	root: &Path,
 	kept: Kept,
 	skip: &[PathBuf],
+	sessions: Option<(&Path, Harness)>,
 	output: impl Write,
 ) -> io::Result<()> {
 	let root = rustix::fs::open(root, DIRECTORY, Mode::empty())?;
@@ -92,6 +91,23 @@ pub(crate) fn pack(
 		skip,
 	};
 	packer.add(&root, Path::new(""), 0)?;
+	// The guest controls HOME and may still have running descendants.
+	// Walk only the harness's session directories, never a link or a
+	// guest-selected path under the restored session/home tree.
+	if let Some((home, harness)) = sessions {
+		let home = rustix::fs::open(home, DIRECTORY, Mode::empty())?;
+		'session: for relative in harness.home_session_directories() {
+			let mut dir = home.try_clone()?;
+			for part in relative.split('/') {
+				dir = match openat(&dir, part, DIRECTORY, Mode::empty()) {
+					Ok(child) => child,
+					Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue 'session,
+					Err(e) => return Err(e.into()),
+				};
+			}
+			packer.add(&dir, &Path::new("home").join(relative), 0)?;
+		}
+	}
 	packer.tar.into_inner()?.finish()?.flush()
 }
 
@@ -312,7 +328,7 @@ mod tests {
 
 	fn packed(root: &Path, kept: Kept, skip: &[PathBuf]) -> Vec<u8> {
 		let mut archive = Vec::new();
-		pack(root, kept, skip, &mut archive).unwrap();
+		pack(root, kept, skip, None, &mut archive).unwrap();
 		archive
 	}
 
@@ -335,7 +351,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_profile_keeps_private_files_and_no_links() {
+	fn a_session_keeps_private_files_and_no_links() {
 		let from = tempfile::tempdir().unwrap();
 		fs::create_dir(from.path().join("nested")).unwrap();
 		fs::write(from.path().join(".archiveignore"), "*").unwrap();
@@ -345,8 +361,8 @@ mod tests {
 		symlink("/etc/hosts", from.path().join("escape")).unwrap();
 
 		let to = tempfile::tempdir().unwrap();
-		let archive = packed(from.path(), PROFILE, &[]);
-		unpack(to.path(), PROFILE, &*archive).unwrap();
+		let archive = packed(from.path(), SESSION, &[]);
+		unpack(to.path(), SESSION, &*archive).unwrap();
 		let token = to.path().join("nested/token.json");
 		assert_eq!(fs::read(&token).unwrap(), b"{}");
 		assert_eq!(mode(&token), 0o600);
@@ -439,7 +455,7 @@ mod tests {
 		.unwrap();
 		fs::write(from.path().join("next"), "whole").unwrap();
 		let mut output = Cutting(&log, Vec::new());
-		assert!(pack(from.path(), WORK, &[], &mut output).is_err());
+		assert!(pack(from.path(), WORK, &[], None, &mut output).is_err());
 		let retried = packed(from.path(), WORK, &[]);
 
 		let to = tempfile::tempdir().unwrap();
@@ -452,7 +468,7 @@ mod tests {
 	fn an_archive_that_leads_out_or_is_too_large_is_refused() {
 		let to = tempfile::tempdir().unwrap();
 		for (kept, archive) in [
-			(PROFILE, single(EntryType::Symlink, "link")),
+			(SESSION, single(EntryType::Symlink, "link")),
 			(WORK, single(EntryType::Fifo, "pipe")),
 			(WORK, single(EntryType::Regular, "../escape")),
 			(WORK, single(EntryType::Regular, "/etc/escape")),
@@ -466,18 +482,18 @@ mod tests {
 		let from = tempfile::tempdir().unwrap();
 		fs::write(from.path().join("big"), vec![1; 2048]).unwrap();
 		fs::write(from.path().join(".archiveignore"), "[bad").unwrap();
-		assert!(pack(from.path(), WORK, &[], io::sink()).is_err());
+		assert!(pack(from.path(), WORK, &[], None, io::sink()).is_err());
 		fs::remove_file(from.path().join(".archiveignore")).unwrap();
 		let small = Kept {
 			bytes: 1024,
 			..WORK
 		};
-		assert!(pack(from.path(), small, &[], io::sink()).is_err());
+		assert!(pack(from.path(), small, &[], None, io::sink()).is_err());
 		let archive = packed(from.path(), WORK, &[]);
 		assert!(unpack(to.path(), small, &*archive).is_err());
 		fs::write(from.path().join(".archiveignore"), "big").unwrap();
-		pack(from.path(), small, &[], io::sink()).unwrap();
+		pack(from.path(), small, &[], None, io::sink()).unwrap();
 		let one = Kept { entries: 0, ..WORK };
-		assert!(pack(from.path(), one, &[], io::sink()).is_err());
+		assert!(pack(from.path(), one, &[], None, io::sink()).is_err());
 	}
 }

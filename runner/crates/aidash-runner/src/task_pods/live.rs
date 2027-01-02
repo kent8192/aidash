@@ -32,19 +32,20 @@ pub(super) fn probe(meta: &ObjectMeta) -> bool {
 }
 
 /// The placement a Pod was created with, or was given when a Task claimed it.
-pub(super) fn placement(pod: &Pod) -> Option<V> {
+pub(crate) fn placement(pod: &Pod) -> Option<V> {
 	let raw = pod.metadata.annotations.as_ref()?.get(PLACEMENT)?;
 	serde_json::from_str(raw).ok()
 }
 
 /// A Pod whose sandbox can no longer run.
-pub(super) fn ended(pod: &Pod) -> bool {
+pub(crate) fn ended(pod: &Pod) -> bool {
 	let Some(status) = &pod.status else {
 		return false;
 	};
 	matches!(status.phase.as_deref(), Some("Failed" | "Succeeded"))
 		|| status.container_statuses.iter().flatten().any(|c| {
-			c.name == "execution" && c.state.as_ref().is_some_and(|s| s.terminated.is_some())
+			matches!(c.name.as_str(), "execution" | "acp-auth")
+				&& c.state.as_ref().is_some_and(|s| s.terminated.is_some())
 		})
 }
 
@@ -340,13 +341,51 @@ impl Controller {
 		Ok(())
 	}
 
-	/// A Warm Pod now serves a Task: its label and placement say so.
-	pub(super) async fn claim_warm_pod(&self, p: &V, pod: &Pod) -> Reply<()> {
+	/// Publish the binding of a Warm Pod or the next generation of a suspended Pod.
+	pub(crate) async fn publish_placement(&self, p: &V, pod: &Pod) -> Reply<()> {
 		let patch = json!({"metadata":{
-			"uid": pod.metadata.uid,
-			"resourceVersion": pod.metadata.resource_version,
+			"uid": pod.metadata.uid.as_ref().ok_or_else(stale)?,
+			"resourceVersion": pod.metadata.resource_version.as_ref().ok_or_else(stale)?,
 			"labels": {TASK_GENERATION: p["task_generation"].to_string()},
 			"annotations": {PLACEMENT: p.to_string()},
+		}});
+		self.kube
+			.patch(&name(p), patch)
+			.await
+			.map_err(|_| unavailable())?;
+		Ok(())
+	}
+
+	/// Claim a Warm Pod for a Task, stamping its tenant allocation origin and
+	/// finalizer alongside its Task placement.
+	pub(crate) async fn claim_warm_pod(
+		&self,
+		p: &V,
+		pod: &Pod,
+		settings_hash: &str,
+		tenant: &str,
+		digest: &str,
+	) -> Reply<()> {
+		let mut finalizers = pod.metadata.finalizers.clone().unwrap_or_default();
+		if !finalizers
+			.iter()
+			.any(|held| held == crate::allocation::RECEIPT_FINALIZER)
+		{
+			finalizers.push(crate::allocation::RECEIPT_FINALIZER.into());
+		}
+		let patch = json!({"metadata":{
+			"uid": pod.metadata.uid.as_ref().ok_or_else(stale)?,
+			"resourceVersion": pod.metadata.resource_version.as_ref().ok_or_else(stale)?,
+			"labels": {TASK_GENERATION: p["task_generation"].to_string()},
+			"annotations": {
+				PLACEMENT: p.to_string(),
+				"aidash.run/settings": settings_hash,
+				"aidash/area": id(&p["pod_id"])?,
+				"aidash/epoch": positive(&p["pod_generation"])?.to_string(),
+				"aidash/tenant": tenant,
+				"aidash/digest": digest,
+			},
+			"finalizers": finalizers,
 		}});
 		self.kube
 			.patch(&name(p), patch)
@@ -390,22 +429,83 @@ pub(super) fn claimable(pod: &Pod, p: &V) -> bool {
 	placement(pod).is_some_and(|held| same_incarnation(&held, p) && held["task_id"].is_null())
 }
 
+/// A new Task generation may retain this incarnation and grow its storage.
+/// No other placement field may change, including Task, base and patch.
+pub(crate) fn rebindable(pod: &Pod, p: &V) -> bool {
+	if ended(pod) || pod.metadata.deletion_timestamp.is_some() {
+		return false;
+	}
+	let Some(mut old) = placement(pod) else {
+		return false;
+	};
+	if !same_incarnation(&old, p)
+		|| old["task_id"].is_null()
+		|| old["task_generation"]
+			.as_u64()
+			.zip(p["task_generation"].as_u64())
+			.is_none_or(|(a, b)| b <= a)
+		|| old["capacity"]["storage_bytes"]
+			.as_u64()
+			.zip(p["capacity"]["storage_bytes"].as_u64())
+			.is_none_or(|(a, b)| b < a)
+	{
+		return false;
+	}
+	old["task_generation"] = p["task_generation"].clone();
+	old["capacity"]["storage_bytes"] = p["capacity"]["storage_bytes"].clone();
+	old == *p
+}
+
 /// The placement a live Pod runs with, when the request names the same one.
 ///
-/// `claim-task` wrote that placement into the Pod once and `fenced-exec`
+/// `claim-task` wrote that placement into the Pod and `fenced-exec`
 /// compares it exactly, so a request that differs only in its storage
 /// reservation runs with the recorded one.
-pub(super) fn effective(pod: &Pod, p: &V) -> Reply<V> {
+pub(crate) fn effective(pod: &Pod, p: &V) -> Reply<V> {
 	let recorded = placement(pod).ok_or_else(|| stale_placement(p, "missing_placement"))?;
 	if recorded == *p {
 		return Ok(recorded);
 	}
+	if aligned_storage(&recorded, p) {
+		Ok(recorded)
+	} else {
+		Err(stale_placement(p, "placement_mismatch"))
+	}
+}
+
+fn aligned_storage(recorded: &V, p: &V) -> bool {
 	if recorded["capacity"].is_object() && p["capacity"].is_object() {
 		let mut resized = recorded.clone();
 		resized["capacity"]["storage_bytes"] = p["capacity"]["storage_bytes"].clone();
-		if resized == *p {
-			return Ok(recorded);
-		}
+		return resized == *p;
 	}
-	Err(stale_placement(p, "placement_mismatch"))
+	false
+}
+
+/// The placement a live Pod runs with when `pods/suspend` names the same
+/// incarnation at the same or a newer execution generation (`held <= requested`).
+/// Lets a newer generation recovering from a mid-rebind crash suspend the Pod's
+/// actual older binding while still refusing stale generations (`held > requested`)
+/// or any task/manifest/capacity mismatch (H3-1).
+pub(crate) fn suspendable(pod: &Pod, p: &V) -> Reply<V> {
+	let recorded = placement(pod).ok_or_else(|| stale_placement(p, "missing_placement"))?;
+	if recorded == *p {
+		return Ok(recorded);
+	}
+	if !same_incarnation(&recorded, p)
+		|| recorded["task_id"].is_null()
+		|| recorded["task_generation"]
+			.as_u64()
+			.zip(p["task_generation"].as_u64())
+			.is_none_or(|(held, requested)| held > requested)
+	{
+		return Err(stale_placement(p, "placement_mismatch"));
+	}
+	let mut aligned = recorded.clone();
+	aligned["task_generation"] = p["task_generation"].clone();
+	if aligned == *p || aligned_storage(&aligned, p) {
+		Ok(recorded)
+	} else {
+		Err(stale_placement(p, "placement_mismatch"))
+	}
 }

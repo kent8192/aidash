@@ -520,6 +520,14 @@ async fn forward(State(broker): State<Arc<WorkspaceSecretBroker>>, request: Requ
 	}
 	let attached = match &claims.attach {
 		Attach::Bearer => format!("Bearer {}", secret.expose_secret()),
+		Attach::Basic { username } => {
+			use base64::Engine as _;
+			let raw = format!("{username}:{}", secret.expose_secret());
+			format!(
+				"Basic {}",
+				base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
+			)
+		}
 		Attach::Header { .. } => secret.expose_secret().to_owned(),
 	};
 	let mut value = match HeaderValue::from_str(&attached) {
@@ -528,7 +536,7 @@ async fn forward(State(broker): State<Arc<WorkspaceSecretBroker>>, request: Requ
 	};
 	value.set_sensitive(true);
 	call = match &claims.attach {
-		Attach::Bearer => call.header(header::AUTHORIZATION, value),
+		Attach::Bearer | Attach::Basic { .. } => call.header(header::AUTHORIZATION, value),
 		Attach::Header { name } => call.header(name, value),
 	};
 	let call = if has_body {

@@ -1,6 +1,7 @@
 [
   "message_read",
   "message_search",
+  "recovery_details",
   "file_search",
   "file_import",
   "file_read",

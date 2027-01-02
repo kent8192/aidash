@@ -130,7 +130,9 @@ impl ScriptControl for Controller {
 	}
 	async fn stop_script(&self, task: Uuid, call: TaskRequest<ScriptStop>) -> Reply<ScriptReceipt> {
 		let deadline = Instant::now() + STOP_LIMIT;
-		let (at, stop) = self.bind(task, call, Gate::Supervision).await?;
+		// Use Gate::Journal so already-settled script receipts remain readable
+		// from their original journal after Pod suspension or generation rebind (M2-4).
+		let (at, stop) = self.bind(task, call, Gate::Journal).await?;
 		self.end_script(at, stop, deadline).await
 	}
 	async fn test_script(&self, test: ScriptTest) -> Reply<ScriptReceipt> {
@@ -151,6 +153,14 @@ impl Controller {
 		pod.root = self
 			.global_root
 			.join(claim["scope"].as_str().ok_or_else(unavailable)?);
+		// The claim can point at a different Pod than the current request.
+		let id = pod
+			.root
+			.parent()
+			.and_then(Path::file_name)
+			.and_then(|id| id.to_str())
+			.ok_or_else(unavailable)?;
+		pod.journal_lock = self.pod_lock(canonical(id)?)?;
 		Ok(pod)
 	}
 
@@ -262,10 +272,53 @@ impl Controller {
 	/// folder is in memory and goes with the Pod at the latest.
 	pub(super) async fn unstage(&self, pod: &str, folder: &str) {
 		if let Ok(command) = self.guest_command(pod, UNSTAGE, folder)
+			&& let Ok(command) = self.fence_exec(command)
 			&& !self.in_guest(pod, command, vec![]).await
 		{
 			tracing::warn!(pod, "a script's files were not removed");
 		}
+	}
+
+	/// Return `503 pod_unavailable` immediately if either the script or its
+	/// `left_running` child is already `interrupted` without `pod_stop_confirmed`,
+	/// avoiding a 40s poll loop on a crashed suspend while still letting active
+	/// scripts or active children settle normally (H3-3, H4-1).
+	async fn reject_unconfirmed_interruption(&self, operation: Uuid) -> Reply<()> {
+		let _lock = self.journal_lock.lock().await;
+		let record = load(&self.command_file(&operation.to_string())?)?.ok_or_else(unavailable)?;
+		if record["status"] == "interrupted" && record["pod_stop_confirmed"] != true {
+			return Err(unavailable());
+		}
+		if let Some(left_id) = record["left_running"].as_str() {
+			let left = load(&self.command_file(left_id)?)?.ok_or_else(unavailable)?;
+			if left["status"] == "interrupted" && left["pod_stop_confirmed"] != true {
+				return Err(unavailable());
+			}
+		}
+		Ok(())
+	}
+
+	/// Verify under the Pod lock (`journal_lock`) that neither the script nor its
+	/// `left_running` child is still active or suspend-interrupted without actual
+	/// termination proof (`pod_stop_confirmed == true`, written only after
+	/// `terminate-all` or physical `stop_pod` confirms, H3-3, H4-1).
+	async fn confirm_script_termination(&self, operation: Uuid) -> Reply<Value> {
+		let _lock = self.journal_lock.lock().await;
+		let record = load(&self.command_file(&operation.to_string())?)?.ok_or_else(unavailable)?;
+		if active(&record)
+			|| (record["status"] == "interrupted" && record["pod_stop_confirmed"] != true)
+		{
+			return Err(unavailable());
+		}
+		if let Some(left_id) = record["left_running"].as_str() {
+			let left = load(&self.command_file(left_id)?)?.ok_or_else(unavailable)?;
+			if active(&left)
+				|| (left["status"] == "interrupted" && left["pod_stop_confirmed"] != true)
+			{
+				return Err(unavailable());
+			}
+		}
+		Ok(record)
 	}
 
 	/// The script's current receipt. Processes it left behind are stopped first,
@@ -289,12 +342,16 @@ impl Controller {
 				Err(error) => return unknown(error),
 			}
 		}
+		let record = match self.confirm_script_termination(operation).await {
+			Ok(record) => record,
+			Err(error) => return unknown(error),
+		};
 		receipt(operation, &record)
 	}
 
 	/// Records that this operation never starts, if nothing recorded it before.
 	async fn refuse_script(&self, at: &Bound, stop: &ScriptStop, claim: &Value) -> Reply<()> {
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.journal_lock.lock().await;
 		if load(&self.command_file(&stop.operation_id.to_string())?)?.is_some() {
 			return Ok(());
 		}
@@ -337,6 +394,9 @@ impl Controller {
 		}
 		if record["kind"] != KIND {
 			return Err(conflict());
+		}
+		if record["status"] == "interrupted" || record["left_running"].is_string() {
+			pod.reject_unconfirmed_interruption(operation).await?;
 		}
 		loop {
 			let look = pod.look_at_script(operation, Some("stopped"));
@@ -418,6 +478,7 @@ impl Bound {
 			background: false,
 			notify_on_exit: false,
 			proxy_credential: credential,
+			inspect_downloads: false,
 		};
 		let start = Start {
 			kind: KIND,

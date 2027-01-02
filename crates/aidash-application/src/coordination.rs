@@ -2,12 +2,14 @@
 //! authoritative rows and the database clock. I/O happens between changes.
 use crate::{Error, Result, registry::Registry};
 use aidash_domain::{
-	Artifact, ArtifactVersionRef, CompletionCandidate, Consent, ExternalOperation, ForbiddenReason,
-	JudgmentAttempt, Message, RunActivity, RunActivityContent, RunAuthority, RunId, RunInbox,
-	RunKind, Task, TaskId, TaskRun, TaskStatus, Tenant, TenantAccess, TenantMembership, WorkClaim,
-	Workspace, WorkspaceConnection, WorkspaceMembership,
+	Artifact, ArtifactVersionRef, CompletionCandidate, Consent, ExecutionGeneration,
+	ExternalOperation, ForbiddenReason, JudgmentAttempt, Message, PodLeave, RunActivity,
+	RunActivityContent, RunAuthority, RunId, RunInbox, RunKind, Task, TaskId, TaskRun, TaskStatus,
+	Tenant, TenantAccess, TenantMembership, WorkClaim, Workspace, WorkspaceConnection,
+	WorkspaceMembership,
 	budgets::Reservation,
 	egress::EgressGrant,
+	external_agent::IsolationFacts,
 	ids::{AttemptId, ConnectionId, IdentityId, OperationId},
 	offering::Offering,
 	task::{
@@ -33,7 +35,9 @@ mod demand;
 pub mod discovery;
 mod discussion;
 mod engine;
+mod environment;
 mod execution;
+pub mod images;
 pub mod improvements;
 mod judgment;
 mod participants;
@@ -46,7 +50,9 @@ pub use billing::{InferenceRoute, InferenceUsage, Spending};
 pub use contexts::{CONVERSATION, Contexts};
 pub use demand::worker_demand;
 pub use engine::RunDefinition;
-pub use scratch::{CommittedCopy, scratch_fallback};
+pub use environment::{
+	MAX_RECOVERY_DETAILS_PACKAGES, PodPackageBaseline, RecoveryDetails, SeededPod,
+};
 
 #[derive(Clone)]
 pub struct WorkspaceState {
@@ -57,6 +63,7 @@ pub struct WorkspaceState {
 	pub tenant_members: Arc<BTreeMap<IdentityId, TenantMembership>>,
 	pub registry: Arc<Registry>,
 	pub offering: Offering,
+	pub isolation: IsolationFacts,
 	pub members: BTreeMap<IdentityId, WorkspaceMembership>,
 	pub tasks: BTreeMap<TaskId, TaskState>,
 	pub files: crate::workspace_files::Files,
@@ -65,6 +72,10 @@ pub struct WorkspaceState {
 	pub discovery_policy: discovery::Policy,
 	pub reservations: BTreeMap<AttemptId, Reservation>,
 	pub inference_usage: BTreeMap<AttemptId, InferenceUsage>,
+	/// Per-Workspace digest approvals for custom images (`workspace_image_approvals`).
+	pub image_approvals: BTreeMap<Uuid, aidash_domain::ImageApproval>,
+	/// Tenant audit events recorded atomically during server-side Workspace actions (image approval/withdrawal).
+	pub audit: Vec<aidash_domain::AuditEvent>,
 }
 
 /// Who a [`Principal`](aidash_domain::identity::Principal) is now, as one transaction read them.
@@ -126,9 +137,13 @@ pub struct TaskState {
 	pub activities: Vec<RunActivity>,
 	/// What these steps took in and gave out, and news of earlier ones.
 	pub activity_contents: Vec<RunActivityContent>,
+	/// OS package changes observed in this transaction (persisted atomically to `run_package_events`).
+	pub package_events: Vec<(RunId, aidash_domain::OsPackageChange)>,
 	/// What came to an end in this transaction, for the metrics of the process.
 	pub counted_calls: Vec<CountedCall>,
 	pub counted_replies: Vec<CountedReply>,
+	/// Post-lease Execution Pod transitions to apply atomically when this transaction commits.
+	pub pod_leaves: BTreeMap<RunId, (ExecutionGeneration, PodLeave)>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -153,6 +168,7 @@ impl WorkspaceState {
 			tenant: Arc::new(tenant),
 			registry: Default::default(),
 			offering: Offering::default(),
+			isolation: IsolationFacts::default(),
 			members: BTreeMap::new(),
 			tasks: BTreeMap::new(),
 			duties: Default::default(),
@@ -161,6 +177,8 @@ impl WorkspaceState {
 			discovery_policy: Default::default(),
 			reservations: BTreeMap::new(),
 			inference_usage: BTreeMap::new(),
+			image_approvals: BTreeMap::new(),
+			audit: Vec::new(),
 		}
 	}
 	/// What a person may do in the Tenant around the Workspace, whether or not they are in it.
@@ -182,6 +200,13 @@ impl WorkspaceState {
 	/// A Connection of the Tenant as this Workspace may use it now.
 	pub fn connection(&self, id: ConnectionId) -> Result<WorkspaceConnection<'_>> {
 		let connection = self.registry.connection(id)?;
+		if connection
+			.scope
+			.operations
+			.contains(crate::registry::IMAGE_IMPORT)
+		{
+			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
+		}
 		let here = connection.scope.for_workspace(&self.workspace)?;
 		if !connection.is_active() {
 			return Err(missing("active Connection"));
@@ -284,8 +309,10 @@ impl WorkspaceState {
 			discovery: Default::default(),
 			activities: Vec::new(),
 			activity_contents: Vec::new(),
+			package_events: Vec::new(),
 			counted_calls: Vec::new(),
 			counted_replies: Vec::new(),
+			pod_leaves: BTreeMap::new(),
 		};
 		if state.task.duty_event_id.is_some() {
 			state.discovery.starting = first.clone();

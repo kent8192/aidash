@@ -111,7 +111,8 @@ export const repairOf = (
   const repair = (engine: AgentEngine): Repair | null => {
     switch (engineObstacle(engine, supply)) {
       case "sign_in":
-        return engine.kind === "external_acp"
+        return engine.kind === "external_acp" &&
+          (engine.harness === "claude_code" || engine.harness === "antigravity")
           ? { kind: "sign_in", harness: engine.harness }
           : null;
       case "connection_inactive": {

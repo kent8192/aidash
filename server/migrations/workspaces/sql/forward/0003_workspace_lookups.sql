@@ -13,6 +13,7 @@ RETURNS TABLE (
     kind text,
     owner_identity_id uuid,
     mcp_clients_enabled boolean,
+    separate_image_approver boolean,
     created_at timestamptz,
     updated_at timestamptz,
     role text,
@@ -28,7 +29,8 @@ BEGIN
     PERFORM set_config('aidash.scope_mode', 'system', true);
     RETURN QUERY
         SELECT t.id, t.slug, t.label, t.kind, t.owner_identity_id,
-               t.mcp_clients_enabled, t.created_at, t.updated_at, m.role, m.joined_at
+               t.mcp_clients_enabled, t.separate_image_approver,
+               t.created_at, t.updated_at, m.role, m.joined_at
         FROM public.tenant_members m
         JOIN public.tenants t ON t.id = m.tenant_id
         WHERE m.identity_id = person

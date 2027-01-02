@@ -237,10 +237,12 @@ fn a_role_settles_what_somebody_may_do_in_the_tenant(
 	let renamed = TenantSettings {
 		label: Some("Ours".into()),
 		mcp_clients_enabled: None,
+		separate_image_approver: None,
 	};
 	let toggle_mcp = TenantSettings {
 		label: None,
 		mcp_clients_enabled: Some(false),
+		separate_image_approver: None,
 	};
 	let everyday = [
 		state.clone().change_settings(person, renamed, NOW).is_ok(),
@@ -265,6 +267,7 @@ fn a_role_settles_what_somebody_may_do_in_the_tenant(
 			TenantSettings {
 				label: None,
 				mcp_clients_enabled: Some(false),
+				separate_image_approver: None,
 			},
 			NOW,
 		),

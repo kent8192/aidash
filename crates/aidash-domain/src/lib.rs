@@ -6,6 +6,7 @@ pub mod agent_engine;
 pub mod agent_plugin;
 pub mod agent_result;
 pub mod artifact;
+pub mod audit;
 pub mod browser;
 pub mod budgets;
 pub mod candidate;
@@ -15,12 +16,14 @@ pub mod collections;
 pub mod configuration;
 pub mod consent;
 pub mod context;
+pub mod custom_image;
 pub mod data_protection;
 pub mod dependency_policy;
 pub mod deployment;
 pub mod digest;
 pub mod duties;
 pub mod egress;
+pub mod execution_pod;
 pub mod exposure;
 pub mod external_agent;
 pub mod external_operations;
@@ -41,6 +44,7 @@ pub mod notice;
 pub mod oauth_connections;
 pub mod offering;
 pub mod outages;
+pub mod package_download;
 pub mod peer_wait;
 pub mod plan_connections;
 pub mod preview;
@@ -54,6 +58,7 @@ pub mod retry;
 pub mod rotation;
 pub mod run_activity;
 pub mod run_alert;
+pub mod run_environment;
 pub mod run_input;
 pub mod scaling;
 pub mod scratch;
@@ -117,12 +122,21 @@ impl From<serde_json::Error> for Error {
 }
 pub use agent_engine::AgentEngine;
 pub use artifact::{Artifact, ArtifactVersionRef};
+pub use audit::{AuditAction, AuditActor, AuditEvent};
 pub use candidate::{CandidateStatus, CompletionCandidate};
 pub use consent::{
 	AdvanceConsent, ConnectionScope, ConnectionWorkspaceScope, Consent, ExactCall,
 	WorkspaceConnection,
 };
+pub use custom_image::{
+	Architecture, HoldReason, ImageApproval, ImageChoice, ImageDecisionSummary, ImageDigest,
+	ImageName, ImagePlatform, ImageSource, ImageStanding, ImageStatus, ImageUse, PinnedImage,
+	ReplacedImage, TenantImage, Withdrawal, WithdrawalKind,
+};
 pub use duties::Duty;
+pub use execution_pod::{
+	AcceleratorRequest, Attach, PodLeave, PodNeeds, PodReason, RunPod, RunPodState, RuntimeKind,
+};
 pub use external_operations::ExternalOperation;
 pub use identity::mcp_clients::{McpAnswerSource, McpClientProvenance};
 pub use ids::{ArtifactId, CandidateId, ExecutionGeneration, RunId, TaskId, TenantId, WorkspaceId};
@@ -137,7 +151,14 @@ pub use peer_wait::{
 };
 pub use run_activity::{HarnessKind, RunActivity, RunActivityContent, RunActivityKind};
 pub use run_alert::{RunAlert, RunAlertKind, RunAlertTracker, RunCondition, RunWaitDetail};
-pub use scratch::{ScratchCheckpoint, ScratchSpace};
+pub use run_environment::{
+	EnvironmentEvent, EnvironmentPodState, ImageIdentity, OsPackageChange, OsPackageManager,
+	PackageChangeKind, RunEnvironment,
+};
+pub use scratch::{
+	CheckpointLedger, CheckpointPolicy, CheckpointPurpose, CheckpointRecord, RecoveryReport,
+	SaveFailure, SaveFailureKind, ScratchSettling, ScratchSpace, SettlingReason, StoredArchive,
+};
 pub use task::{RunAuthority, RunKind, RunPhase, Task, TaskRun, TaskStatus, WaitReason};
 pub use tenant::{
 	Tenant, TenantAccess, TenantInvitation, TenantKind, TenantMembership, TenantRole, TenantSlug,

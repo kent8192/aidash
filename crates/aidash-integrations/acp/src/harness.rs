@@ -20,7 +20,7 @@ pub enum Harness {
 }
 
 impl Harness {
-	pub(crate) fn as_str(self) -> &'static str {
+	pub fn as_str(self) -> &'static str {
 		match self {
 			Self::ClaudeCode => "claude_code",
 			Self::Codex => "codex",
@@ -28,19 +28,23 @@ impl Harness {
 		}
 	}
 
-	pub(crate) fn account_method(self) -> &'static str {
-		match self {
-			Self::ClaudeCode => "claude-ai-login",
-			Self::Codex => "chat-gpt",
-			Self::Antigravity => "oauth-personal",
-		}
+	pub(crate) fn command(self, gateway: bool) -> (&'static str, &'static [&'static str]) {
+		self.command_for(gateway, false)
 	}
 
-	pub(crate) fn command(self, gateway: bool) -> (&'static str, &'static [&'static str]) {
+	pub(crate) fn command_for(
+		self,
+		gateway: bool,
+		delegated_sandbox: bool,
+	) -> (&'static str, &'static [&'static str]) {
 		match self {
 			Self::ClaudeCode if gateway => ("claude-agent-acp", &["--hide-claude-auth"]),
 			Self::ClaudeCode => ("claude-agent-acp", &[]),
 			Self::Codex => ("codex-acp", &[]),
+			Self::Antigravity if delegated_sandbox => (
+				"agy",
+				&["acp", "--disable-telemetry", "--add-dir", "/context"],
+			),
 			Self::Antigravity => ("agy", &["acp"]),
 		}
 	}

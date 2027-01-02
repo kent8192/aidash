@@ -18,8 +18,10 @@ use uuid::Uuid;
 use crate::beneath::Entry;
 
 mod staging;
+pub(crate) use staging::IN_DIRECTORY;
 pub use staging::{
-	BridgeCommand, PackageFile, Plugin, SOCKET_VARIABLE, Skill, Staged, StagingError,
+	BridgeCommand, PackageFile, Plugin, SOCKET_VARIABLE, STAGED_MARKER, Skill, Staged, StagedSkill,
+	StagingError, cleanup_staged, cleanup_staged_checked, cleanup_staged_with_manifest,
 };
 
 /// Files on their way into `/context`.
@@ -63,6 +65,14 @@ pub struct SharedContext {
 	context: PathBuf,
 	work: PathBuf,
 	temp: PathBuf,
+	/// Optional private staging directory (`0o700`, guest-inaccessible) on the same mount as
+	/// `stage_work` (defaulting to `work`), used to construct Skills atomically before publishing
+	/// into `work` via `renameat2(NOREPLACE)` (ADR 0295 H-R5-02).
+	stage_root: Option<PathBuf>,
+	stage_work: Option<PathBuf>,
+	/// Optional forwarder executable path (`aidash-acp`) used in `delegated_sandbox` turns
+	/// to rewrite Plugin `hooks.json` command hooks via `forward-exec` (ADR 0298).
+	hook_forwarder: Option<PathBuf>,
 	/// Held while a read-only directory is open for a change.
 	changing: Mutex<()>,
 }
@@ -86,8 +96,27 @@ impl SharedContext {
 			context,
 			work,
 			temp,
+			stage_root: None,
+			stage_work: None,
+			hook_forwarder: None,
 			changing: Mutex::default(),
 		})
+	}
+
+	/// Configure a guest-inaccessible same-filesystem staging directory and optional same-mount
+	/// work root so Skills are built outside guest reach before atomic `NOREPLACE` publish
+	/// (ADR 0295 H-R5-02).
+	pub fn with_stage_root(mut self, stage_root: PathBuf, stage_work: Option<PathBuf>) -> Self {
+		self.stage_root = Some(stage_root);
+		self.stage_work = stage_work;
+		self
+	}
+
+	/// Configure the `aidash-acp` forwarder binary used in `delegated_sandbox` turns to wrap
+	/// command hooks inside staged Plugins via `forward-exec` (ADR 0298).
+	pub fn with_hook_forwarder(mut self, forwarder: PathBuf) -> Self {
+		self.hook_forwarder = Some(forwarder);
+		self
 	}
 
 	/// Replace a document. Others wrote its content, so it carries the marks of a

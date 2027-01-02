@@ -1419,6 +1419,7 @@ impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
 fn scope_settings() -> aidash_application::egress::ScopeSettings {
 	use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget, ScopeId};
 	aidash_application::egress::ScopeSettings {
+		tenant_id: uuid::Uuid::nil().into(),
 		execution_generation: participant().1.generation,
 		services: None,
 		id: ScopeId {
@@ -1432,6 +1433,9 @@ fn scope_settings() -> aidash_application::egress::ScopeSettings {
 		},
 		operator_allows_all: false,
 		tunnel_limits: Default::default(),
+		inspect_downloads: false,
+		vendor_hosts: Vec::new(),
+		denied_hosts: Default::default(),
 	}
 }
 

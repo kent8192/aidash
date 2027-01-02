@@ -41,15 +41,15 @@ if [[ "$mode" == full ]]; then
   # Reject stale acceptance identifiers before provisioning the isolated cluster.
   # Listing tests compiles the same targets but does not execute their fixtures.
   {
-    RUSTC_WRAPPER='' cargo test --locked -p aidash-server --features capability-runtime-tests --lib -- --list
-    RUSTC_WRAPPER='' cargo test --locked -p aidash-server --features capability-runtime-tests --test workspace -- --list
+    RUSTC_WRAPPER='' cargo test --locked -p aidash-server --lib -- --list
+    RUSTC_WRAPPER='' cargo test --locked -p aidash-server --test workspace -- --list
     RUSTC_WRAPPER='' cargo test --locked -p aidash-integrations -p aidash-application -p aidash-harness --lib -- --list
   } > "$evidence/tests.list" 2>&1
   python3 scripts/core-capability-evidence.py inventory "$evidence"
   python3 scripts/test-capability-controller.py > "$evidence/controller-tests.log" 2>&1
 elif [[ "$mode" == --core-capabilities ]]; then
   # Compile the capability test targets before kind and its containers take runner memory.
-  RUSTC_WRAPPER='' cargo test --locked --no-run -p aidash-server --features capability-runtime-tests --lib
+  RUSTC_WRAPPER='' cargo test --locked --no-run -p aidash-server --lib
 fi
 python3 - "$tools_dir" <<'PY'
 import hashlib, io, pathlib, platform, sys, tarfile, urllib.request

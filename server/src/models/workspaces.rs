@@ -23,6 +23,8 @@ pub struct Tenants {
 	#[field]
 	pub mcp_clients_enabled: bool,
 	#[field]
+	pub separate_image_approver: bool,
+	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
 	pub updated_at: DateTime<Utc>,

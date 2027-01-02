@@ -727,7 +727,56 @@ class ChartsTest(unittest.TestCase):
             'endpoint': 'https://runner.default.workload.aidash.internal:8949',
             'image': runner_profile['runner']['image'],
             'runtime_class': select(objects, 'RuntimeClass', '')['metadata']['name'],
-            'namespace': select(objects, 'Namespace', '-sandbox')['metadata']['name']})
+            'namespace': select(objects, 'Namespace', '-sandbox')['metadata']['name'],
+            'runtime': 'gvisor',
+            'accelerators': []})
+        self.assertEqual(runner_profile['runner']['default_runtime'], 'gvisor')
+        for role in ('server', 'worker'):
+            env = self.container_env(objects, '-aidash-' + role)
+            self.assertEqual(env['AIDASH_EXECUTION_POD_IDLE_SECONDS'], '300')
+            self.assertEqual(env['AIDASH_CHECKPOINT_INTERVAL_SECONDS'], '60')
+            self.assertEqual(env['AIDASH_CHECKPOINT_RETRY_SECONDS'], '300')
+            self.assertEqual(env['AIDASH_CHECKPOINT_QUOTA_BYTES'], '1073741824')
+            self.assertEqual(env['AIDASH_PACKAGE_CACHE_BYTES_PER_TENANT'], '10737418240')
+            self.assertEqual(env['AIDASH_PACKAGE_CACHE_IDLE_DAYS'], '30')
+        # Zero idle grace, micro_vm runtime, accelerators, checkpoint, and package cache settings pass through cleanly.
+        tuned_execution = dict(
+            execution,
+            runtime='micro_vm',
+            accelerators=[{'resource': 'nvidia.com/gpu', 'count': 1}],
+            pods={'idleSeconds': 0},
+            checkpoints={'intervalSeconds': 120, 'retrySeconds': 600, 'quotaBytes': 2147483648},
+            egress={'packageCache': {'bytesPerTenant': 0, 'idleDays': 14}},
+        )
+        tuned = render(self.aidash, dict(values, execution=tuned_execution))
+        tuned_profile = json.loads(self.mounted(tuned, 'server', 'AIDASH_CAPABILITY_PROFILE'))
+        self.assertEqual(tuned_profile['runner']['runtime'], 'micro_vm')
+        self.assertEqual(tuned_profile['runner']['accelerators'], [{'resource': 'nvidia.com/gpu', 'count': 1}])
+        tuned_runner_profile = json.loads(select(tuned, 'ConfigMap', '-execution-profile')['data']['profile.json'])
+        self.assertEqual(tuned_runner_profile['runner']['default_runtime'], 'micro_vm')
+        for role in ('server', 'worker'):
+            env = self.container_env(tuned, '-aidash-' + role)
+            self.assertEqual(env['AIDASH_EXECUTION_POD_IDLE_SECONDS'], '0')
+            self.assertEqual(env['AIDASH_CHECKPOINT_INTERVAL_SECONDS'], '120')
+            self.assertEqual(env['AIDASH_CHECKPOINT_RETRY_SECONDS'], '600')
+            self.assertEqual(env['AIDASH_CHECKPOINT_QUOTA_BYTES'], '2147483648')
+            self.assertEqual(env['AIDASH_PACKAGE_CACHE_BYTES_PER_TENANT'], '0')
+            self.assertEqual(env['AIDASH_PACKAGE_CACHE_IDLE_DAYS'], '14')
+        for invalid_execution in (
+            dict(execution, pods={'idleSeconds': -1}),
+            dict(execution, pods={'idleSeconds': 86401}),
+            dict(execution, checkpoints={'intervalSeconds': 9}),
+            dict(execution, checkpoints={'intervalSeconds': 3601}),
+            dict(execution, checkpoints={'retrySeconds': 1801}),
+            dict(execution, checkpoints={'quotaBytes': 1024}),
+            dict(execution, egress={'packageCache': {'bytesPerTenant': -1}}),
+            dict(execution, egress={'packageCache': {'idleDays': 0}}),
+            dict(execution, egress={'packageCache': {'idleDays': 3651}}),
+            dict(execution, runtime='kata'),
+            dict(execution, accelerators=[{'resource': 'gpu', 'count': 1}]),
+        ):
+            with self.subTest(invalid_execution=invalid_execution), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(values, execution=invalid_execution))
         # The operation limit never exceeds the maximum time limit.
         short = render(self.aidash, dict(values, execution=dict(execution, limits={'maximum_seconds': 30})))
         profile = json.loads(self.mounted(short, 'server', 'AIDASH_CAPABILITY_PROFILE'))
@@ -825,7 +874,9 @@ class ChartsTest(unittest.TestCase):
     def test_external_agent_jobs_wires_gateway_and_control_endpoint_without_pvcs(self):
         acp = {'enabled': True, 'image': 'acp' + DIGEST,
                'proxyIP': '192.0.2.20', 'proxyPort': 3128}
+        pods = {'enabled': True, 'helperImage': 'helper' + DIGEST}
         execution = {'sandboxImage': 'sandbox' + DIGEST,
+                     'pods': pods,
                      'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST,
                                 'externalAgentJobs': acp},
                      'guard': {'enabled': True, 'image': 'control' + DIGEST},
@@ -857,14 +908,22 @@ class ChartsTest(unittest.TestCase):
             'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'app-sandbox'}},
             'podSelector': {'matchLabels': {'aidash-external-agent': 'true'}},
         }, egress_policy['ingress'][0]['from'])
-        # Trusted ACP Pods may reach the release backend Service for direct HTTP control (ADR 0279).
+        # Trusted ACP auth Pods and shared Execution Pods running ACP turns may reach the
+        # release backend Service for direct HTTP control (ADR 0279, ADR 0295).
         backend_policy = select(objects, 'NetworkPolicy', '-backend')['spec']
         self.assertIn({
             'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'app-sandbox'}},
             'podSelector': {'matchLabels': {'aidash-external-agent': 'true'}},
         }, backend_policy['ingress'][0]['from'])
+        self.assertIn({
+            'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'app-sandbox'}},
+            'podSelector': {'matchLabels': {'aidash-sandbox': 'true'}},
+        }, backend_policy['ingress'][0]['from'])
 
         explicit = dict(execution, egress={'enabled': False},
+                        pods={**pods, 'proxy': {'endpoint': 'http://10.96.0.95:9000',
+                                                'namespace': 'tenant-app',
+                                                'podSelector': {'app': 'egress'}}},
                         runner={**execution['runner'], 'externalAgentJobs': {
                             **acp, 'gatewayIP': '10.96.0.95', 'gatewayPort': 9000,
                             'gatewayOrigin': 'http://10.96.0.95:9000',
@@ -874,20 +933,45 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(explicit_profile['runner']['external_agent_jobs']['gateway_ip'], '10.96.0.95')
         self.assertEqual(explicit_profile['runner']['external_agent_jobs']['gateway_port'], 9000)
         self.assertEqual(explicit_profile['runner']['external_agent_jobs']['gateway_origin'], 'http://10.96.0.95:9000')
+        # Server/worker capability profile also receives the resolved external gateway endpoint (M2).
+        for role in ('server', 'worker'):
+            cap_profile = json.loads(self.mounted(explicit_objects, role, 'AIDASH_CAPABILITY_PROFILE'))
+            self.assertEqual(cap_profile['egress']['endpoint'], 'http://10.96.0.95:9000')
 
+        # External Agents require an Egress gateway for credential isolation (ADR 0295 OA6).
         plain = dict(execution, egress={'enabled': False})
-        plain_objects = render(self.aidash, dict(self.with_runner_storage, execution=plain), 'app', namespace='tenant-app')
-        plain_profile = json.loads(select(plain_objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
-        self.assertNotIn('gateway_ip', plain_profile['runner']['external_agent_jobs'])
+        with self.assertRaises(subprocess.CalledProcessError):
+            render(self.aidash, dict(self.with_runner_storage, execution=plain), 'app', namespace='tenant-app')
 
-    def test_external_agent_jobs_reject_retired_csi_volume_clone_fields_and_accept_snapshot_harnesses(self):
+        # External Agents require Execution Pods (ADR 0295 M3).
+        no_pods = dict(execution, pods={'enabled': False})
+        with self.assertRaises(subprocess.CalledProcessError):
+            render(self.aidash, dict(self.with_runner_storage, execution=no_pods), 'app', namespace='tenant-app')
+
+        # Built-in egress + conflicting explicit externalAgentJobs.gateway* overrides must fail
+        # so Server and Runner never disagree on the gateway endpoint (ADR 0295 M-R2-05).
+        for override in (
+            {'gatewayOrigin': 'http://10.96.0.95:9000'},
+            {'gatewayIP': '10.96.0.95'},
+            {'gatewayPort': 9000},
+        ):
+            conflicting = dict(execution, runner={
+                **execution['runner'],
+                'externalAgentJobs': {**acp, **override},
+            })
+            with self.subTest(override=override), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.with_runner_storage, execution=conflicting), 'app', namespace='tenant-app')
+
+    def test_external_agent_jobs_reject_retired_fields_and_snapshot_harnesses(self):
         acp = {'enabled': True, 'image': 'acp' + DIGEST, 'proxyIP': '192.0.2.20', 'proxyPort': 3128}
 
         def objects(settings):
             execution = {'sandboxImage': 'sandbox' + DIGEST,
+                         'pods': {'enabled': True, 'helperImage': 'helper' + DIGEST},
                          'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST,
                                     'externalAgentJobs': settings},
-                         'guard': {'enabled': True, 'image': 'control' + DIGEST}}
+                         'guard': {'enabled': True, 'image': 'control' + DIGEST},
+                         'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950}}
             return render(self.aidash, dict(self.with_runner_storage, execution=execution), 'app', namespace='tenant-app')
 
         def profile(rendered):
@@ -895,14 +979,13 @@ class ChartsTest(unittest.TestCase):
 
         plain = objects(acp)
         self.assertNotIn('storage_class', profile(plain)['runner']['external_agent_jobs'])
+        self.assertNotIn('snapshot_harnesses', profile(plain)['runner']['external_agent_jobs'])
         self.assertFalse([value for value in plain if value['kind'] == 'ClusterRole'
                           and value['metadata']['name'].endswith('-external-agent-storage')])
 
-        with_harnesses = objects({**acp, 'snapshotHarnesses': ['claude_code', 'codex']})
-        self.assertEqual(profile(with_harnesses)['runner']['external_agent_jobs']['snapshot_harnesses'],
-                         ['claude_code', 'codex'])
         for invalid in ({'storageClassName': 'csi-rwop'}, {'snapshotStrategy': 'csi_clone'},
-                        {'snapshotHarnesses': ['gemini']}, {'snapshotWaitSeconds': 60}):
+                        {'snapshotHarnesses': ['claude_code']}, {'snapshotHarnesses': ['gemini']},
+                        {'snapshotWaitSeconds': 60}):
             with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
                 objects({**acp, **invalid})
 
@@ -965,6 +1048,12 @@ class ChartsTest(unittest.TestCase):
             env = {e['name']: e for e in spec['containers'][0]['env']}
             for name in ('AIDASH_PROVIDER_STORE_MASTER_KEY', 'AIDASH_PROVIDER_CREDENTIAL_SETTINGS'):
                 self.assertNotIn(name, env)
+            # Standalone Egress receives only the fingerprint key (never the master key or envFrom)
+            # so it can prove service requests and open ephemeral OAuth transit envelopes (H1).
+            self.assertEqual(env['AIDASH_PROVIDER_FINGERPRINT_KEY'], {
+                'name': 'AIDASH_PROVIDER_FINGERPRINT_KEY',
+                'valueFrom': {'secretKeyRef': {'name': 'fixture', 'key': 'AIDASH_PROVIDER_FINGERPRINT_KEY'}},
+            })
             self.assertTrue(env['AIDASH_SECRET_ATTACHER_HOST']['value'].endswith('-backend'))
             service = select(objects, 'Service', '-backend')['spec']
             self.assertEqual(service['selector']['app.kubernetes.io/component'], 'server')
@@ -1022,11 +1111,20 @@ class ChartsTest(unittest.TestCase):
             return select(rendered, 'Deployment', '-aidash-server')['spec']['template']['metadata']['annotations']['checksum/settings']
 
         self.assertNotEqual(checksum(objects), checksum(rotated))
-        # The all-null descriptor is rendered as an explicit "no managed Store".
+        # The all-null descriptor is rendered as an explicit "no managed Store", and Egress
+        # MUST NOT inject a mandatory AIDASH_PROVIDER_FINGERPRINT_KEY secretKeyRef (M-R2-09).
         disabled = {'fingerprint_key': None, 'store': None, 'broker': None, 'tenant_secret_broker': None}
         rendered = render(self.aidash, dict(self.base, providerCredentials={'settings': disabled}))
         self.assertEqual(json.loads(self.mounted(rendered, 'server', 'AIDASH_PROVIDER_CREDENTIAL_SETTINGS')),
                          {'provider_credentials': disabled})
+        egress_exec = {'sandboxImage': 'sandbox' + DIGEST,
+                       'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST},
+                       'guard': {'enabled': True, 'image': 'control' + DIGEST},
+                       'egress': {'enabled': True, 'clusterIP': '10.96.0.90'}}
+        disabled_egress = render(self.aidash, dict(self.with_runner_storage, execution=egress_exec,
+                                                   providerCredentials={'settings': disabled}))
+        egress_env = {e['name'] for e in select(disabled_egress, 'Deployment', '-egress')['spec']['template']['spec']['containers'][0]['env']}
+        self.assertNotIn('AIDASH_PROVIDER_FINGERPRINT_KEY', egress_env)
         # A Secret Manager Store may stay store-only when no broker and no egress.
         store_only = dict(descriptor, broker=None, tenant_secret_broker=None)
         render(self.aidash, dict(self.base, providerCredentials={'settings': store_only}))
@@ -1580,6 +1678,149 @@ class ChartsTest(unittest.TestCase):
                       and value['metadata']['name'] == 'fixture-preview-sandbox')
         self.assertEqual(policy['spec']['ingress'][0]['from'][0]['podSelector']['matchLabels']
                          ['app.kubernetes.io/component'], 'server')
+
+    def test_bundled_inspection_isolates_inspector_egress_and_enrols_workload(self):
+        values = dict(self.with_runner_storage, execution={
+            'sandboxImage': 'sandbox' + DIGEST,
+            'runner': {'enabled': True, 'existingSecret': 'runner', 'image': 'control' + DIGEST},
+            'guard': {'enabled': True, 'image': 'control' + DIGEST},
+            'inspection': {
+                'enabled': True,
+                'provider': 'bundled',
+                'image': 'inspector' + DIGEST,
+                'slots': 3,
+                'reservedSlots': 1,
+                'workspaceSize': '64Gi',
+                'feeds': {'clamavMirror': 'http://mirror.internal/clamav'},
+            },
+        })
+        objects = render(self.aidash, values)
+
+        # 2 Deployments, 2 Services, 3 inspection NetworkPolicies, enrolment ServiceAccounts.
+        inspector = select(objects, 'Deployment', '-inspector')
+        feeds = select(objects, 'Deployment', '-inspection-feeds')
+        inspector_svc = select(objects, 'Service', '-inspector')
+        feeds_svc = select(objects, 'Service', '-inspection-feeds')
+        self.assertEqual(inspector_svc['spec']['ports'][0]['port'], 8951)
+        self.assertEqual(feeds_svc['spec']['ports'][0]['port'], 8952)
+
+        # Inspector Pod carries aidash.run/metadata-server so the additive namespace
+        # metadata-egress policy does NOT select it and widen its egress.
+        insp_template = inspector['spec']['template']
+        insp_labels = insp_template['metadata']['labels']
+        self.assertIn('aidash.run/metadata-server', insp_labels)
+        metadata_policy = select(objects, 'NetworkPolicy', '-metadata-egress')['spec']
+        self.assertFalse(MetadataServerEgressTest.selects(metadata_policy['podSelector'], insp_labels))
+
+        # Inspector runs under the Aidash gVisor RuntimeClass, non-root, read-only rootfs,
+        # no service account token, 64Gi /work emptyDir, and enrols as workload `inspector`.
+        insp_spec = insp_template['spec']
+        self.assertEqual(insp_spec['runtimeClassName'], 'fixture-runsc')
+        self.assertIs(insp_spec['hostNetwork'], False)
+        self.assertIs(insp_spec['automountServiceAccountToken'], False)
+        self.assertEqual(insp_spec['serviceAccountName'], 'fixture-inspector')
+        insp_container = insp_spec['containers'][0]
+        self.assertTrue(insp_container['securityContext']['readOnlyRootFilesystem'])
+        self.assertFalse(insp_container['securityContext']['allowPrivilegeEscalation'])
+        self.assertEqual(insp_container['args'], ['/opt/aidash/aidash-inspector', 'serve'])
+        self.assertIn('--workload', insp_container['command'])
+        self.assertIn('inspector', insp_container['command'])
+        insp_env = {item['name']: item.get('value') for item in insp_container['env']}
+        self.assertEqual(insp_env['AIDASH_FEEDS_URL'], 'http://fixture-inspection-feeds:8952')
+        self.assertEqual(insp_env['GRYPE_DB_AUTO_UPDATE'], 'false')
+        work_vol = next(v for v in insp_spec['volumes'] if v['name'] == 'work')
+        self.assertEqual(work_vol['emptyDir']['sizeLimit'], '64Gi')
+
+        # Inspector NetworkPolicies: ingress only from server on 8951; egress only to
+        # feeds:8952, workload-issuer:8443, and DNS 53 (no ipBlock / metadata / internet).
+        insp_in = select(objects, 'NetworkPolicy', '-inspector-ingress')['spec']
+        self.assertEqual(insp_in['policyTypes'], ['Ingress'])
+        self.assertEqual(insp_in['ingress'], [{
+            'from': [{'podSelector': {'matchLabels': {
+                'app.kubernetes.io/instance': 'fixture',
+                'app.kubernetes.io/component': 'server',
+            }}}],
+            'ports': [{'protocol': 'TCP', 'port': 8951}],
+        }])
+        insp_out = select(objects, 'NetworkPolicy', '-inspector-egress')['spec']
+        self.assertEqual(insp_out['policyTypes'], ['Egress'])
+        for rule in insp_out['egress']:
+            for peer in rule['to']:
+                self.assertNotIn('ipBlock', peer)
+        egress_ports = {p['port'] for r in insp_out['egress'] for p in r['ports']}
+        self.assertEqual(egress_ports, {53, 8443, 8952})
+
+        # Feeds Pod is covered by metadata-egress (blocks 169.254.169.254/252) and accepts
+        # ingress on 8952 only from inspector Pods.
+        feeds_labels = feeds['spec']['template']['metadata']['labels']
+        self.assertNotIn('aidash.run/metadata-server', feeds_labels)
+        self.assertTrue(MetadataServerEgressTest.selects(metadata_policy['podSelector'], feeds_labels))
+        feeds_in = select(objects, 'NetworkPolicy', '-inspection-feeds-ingress')['spec']
+        self.assertEqual(feeds_in['ingress'], [{
+            'from': [{'podSelector': {'matchLabels': {'aidash.run/inspector': 'fixture'}}}],
+            'ports': [{'protocol': 'TCP', 'port': 8952}],
+        }])
+        feeds_env = {item['name']: item.get('value')
+                     for item in feeds['spec']['template']['spec']['containers'][0]['env']}
+        self.assertEqual(feeds_env['AIDASH_CLAMAV_MIRROR'], 'http://mirror.internal/clamav')
+
+        # Workload issuer enrols the inspector ServiceAccount as workload `inspector`.
+        issuer = json.loads(select(objects, 'ConfigMap', '-workload-issuer')['data']['issuer.json'])
+        self.assertEqual(
+            issuer['authentication']['accounts']['system:serviceaccount:environment:fixture-inspector'],
+            {'workload': 'inspector', 'cell': 'default'},
+        )
+
+        # Capability profile exposes inspection settings and server receives connect host.
+        profile = json.loads(self.mounted(objects, 'server', 'AIDASH_CAPABILITY_PROFILE'))
+        self.assertEqual(profile['inspection'], {
+            'provider': 'bundled',
+            'endpoint': 'https://inspector.default.workload.aidash.internal:8951',
+            'reserved_slots': 1,
+            'recheck_hours': 20,
+            'dormant_days': 30,
+            'retirement_grace_days': 7,
+            'limits': {
+                'registrations_per_month': 20,
+                'bytes_per_month': 214748364800,
+                'concurrent': 2,
+            },
+        })
+        server_env = self.container_env(objects, '-aidash-server')
+        self.assertEqual(server_env['AIDASH_INSPECTOR_CONNECT_HOST'], 'fixture-inspector')
+
+    def test_http_inspection_provider_and_validation_guards(self):
+        http_values = dict(self.with_runner_storage, execution={
+            'inspection': {
+                'enabled': True,
+                'provider': 'http',
+                'endpoint': 'https://scanner.example.com',
+                'tokenSecret': 'scanner-token',
+                'slots': 4,
+                'reservedSlots': 1,
+            },
+        })
+        objects = render(self.aidash, http_values)
+        self.assertFalse(any(o['kind'] == 'Deployment' and o['metadata']['name'].endswith('-inspector') for o in objects))
+        self.assertFalse(any(o['kind'] == 'Deployment' and o['metadata']['name'].endswith('-inspection-feeds') for o in objects))
+        profile = json.loads(self.mounted(objects, 'server', 'AIDASH_CAPABILITY_PROFILE'))
+        self.assertEqual(profile['inspection']['provider'], 'http')
+        self.assertEqual(profile['inspection']['endpoint'], 'https://scanner.example.com')
+        server_env_list = select(objects, 'Deployment', '-aidash-server')['spec']['template']['spec']['containers'][0]['env']
+        token_env = next(e for e in server_env_list if e['name'] == 'AIDASH_INSPECTION_TOKEN')
+        self.assertEqual(token_env['valueFrom']['secretKeyRef'], {
+            'name': 'scanner-token',
+            'key': 'AIDASH_INSPECTION_TOKEN',
+        })
+
+        # Unpinned bundled image, reservedSlots >= slots, and non-https HTTP endpoint are refused.
+        for bad in (
+            {'enabled': True, 'provider': 'bundled', 'image': 'aidash-inspector:latest'},
+            {'enabled': True, 'provider': 'bundled', 'image': 'inspector' + DIGEST, 'slots': 2, 'reservedSlots': 2},
+            {'enabled': True, 'provider': 'http', 'endpoint': 'http://insecure.example.com'},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.with_runner_storage, execution={'inspection': bad}))
 
 class MetadataServerEgressTest(unittest.TestCase):
     """The GKE metadata server (169.254.169.254) is reachable only from server and worker."""

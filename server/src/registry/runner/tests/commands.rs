@@ -4,10 +4,7 @@ use crate::{
 	registry::tests::{participant, without_a_runner},
 	testing::tenant_of,
 };
-use aidash_domain::{
-	ids::{ExecutionGeneration, RunId, TaskId},
-	registry::bindings::QualifiedRef,
-};
+use aidash_domain::{ids::TaskId, registry::bindings::QualifiedRef};
 use app::script_tools::{ScriptAdmission, ScriptCall, ScriptOutcome, ScriptRepository};
 
 /// A Runner that does what it is asked, or refuses each Pod with a code.
@@ -38,7 +35,12 @@ impl Front {
 						MockResponse::json(refusal).with_status(409)
 					}
 					None => MockResponse::json(json!({
-						"protocol": "aidash-runner/3", "pod": "new", "claim": "scratch",
+						"protocol": "aidash-runner/3",
+						"pod": "new",
+						"claim": "scratch",
+						"pod_uid": "uid-1",
+						"node": "node-1",
+						"reused": false,
 					})),
 				},
 				"scripts/run" | "scripts/stop" => MockResponse::json(json!({
@@ -289,15 +291,37 @@ async fn a_refused_pod_is_not_asked_for_again(
 	#[case] code: &'static str,
 	#[case] generation: Option<i64>,
 ) {
-	let (_db, store, ws, _) = workspace().await;
+	let (_db, store, ws, person) = workspace().await;
 	let front = Front::start(Some(code)).await;
 	let scope = match generation {
-		Some(generation) => SessionScope::Run(RunAuthority {
-			workspace_id: ws,
-			task_id: TaskId::from(Uuid::from_u128(2)),
-			run_id: RunId::from(Uuid::from_u128(3)),
-			generation: ExecutionGeneration::try_from(generation).unwrap(),
-		}),
+		Some(generation) => {
+			let auth = test_root(async |outside| {
+				let agent = hire(&store, outside, ws, "writer", "Tidy the files.").await;
+				store
+					.transact(outside, ws, |state, now| {
+						let new = NewTask {
+							id: Uuid::new_v4().into(),
+							workspace_id: ws,
+							requester: person,
+							title: "Tidy".into(),
+							goal: GoalText::parse("Tidy the files.")?,
+							limits: TaskLimits::default(),
+							duty_event_id: None,
+						};
+						let task = state.start_task(new, &[agent], now)?;
+						let run = *state.task(task)?.runs.keys().next().unwrap();
+						if generation > 1 {
+							let row = state.task_mut(task)?.runs.get_mut(&run).unwrap();
+							row.execution_generation = (generation - 1).try_into()?;
+						}
+						state.acquire(task, run, "worker", chrono::Duration::minutes(5), now)
+					})
+					.await
+					.unwrap()
+			})
+			.await;
+			SessionScope::Run(auth)
+		}
 		None => SessionScope::Trial {
 			place: TrialPlace::Workspace(ws),
 			id: Uuid::from_u128(4),
@@ -305,11 +329,8 @@ async fn a_refused_pod_is_not_asked_for_again(
 	};
 	let lease = lease(scope);
 	let refused = test_root(async |outside| {
-		let ensured = front
-			.runner
-			.ensure_image(&store, outside, &lease, 1, &front.runner.image)
-			.await;
-		ensured.unwrap_err()
+		let ensured = front.runner.ensure_pod(&store, outside, &lease, 1).await;
+		ensured.err().unwrap()
 	})
 	.await;
 	let refusal = RunnerRefusal::of(&refused).unwrap();
@@ -357,4 +378,55 @@ async fn a_run_that_never_had_a_pod_gives_none_back(#[case] is_known: bool) {
 	})
 	.await;
 	assert!(front.calls().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn script_observe_and_stop_stay_pinned_to_starting_pod_generation_after_replacement() {
+	let (_db, store, ws, person) = workspace().await;
+	let front = Front::start(None).await;
+	test_root(async |outside| {
+		let auth = participant(&store, outside, ws, person, "alpha", Default::default()).await;
+		let (call, version, operation_id) =
+			begun(&store, outside, (ws, person), ScriptCaller::Run(auth), &[]).await;
+		let commands = Commands {
+			store: store.clone(),
+			runner: front.runner.clone(),
+		};
+		let request = ScriptRun {
+			operation_id,
+			call: &call,
+			version: &version,
+			seconds: SECONDS,
+			resumed: false,
+		};
+		// Start pins pod_generation = 1 in script_calls.logs.
+		let (start_lease, _) = commands
+			.admit(outside, &request, ScriptAction::Start)
+			.await
+			.unwrap();
+		assert_eq!(start_lease.pod_generation.get(), 1);
+
+		// Replace the Run's execution_pod row so live pod_generation advances to 2.
+		store
+			.replace_pod(outside, auth, NonZeroU64::MIN, PodReason::PodLost)
+			.await
+			.unwrap();
+		assert_eq!(
+			store
+				.get_execution_pod(outside, ws, auth.run_id)
+				.await
+				.unwrap()
+				.unwrap()
+				.pod_generation
+				.get(),
+			2
+		);
+
+		// M5: Observe and Stop must still target pod_generation = 1, not the replacement 2.
+		for action in [ScriptAction::Observe, ScriptAction::Stop] {
+			let (lease, _) = commands.admit(outside, &request, action).await.unwrap();
+			assert_eq!(lease.pod_generation.get(), 1, "{action:?}");
+		}
+	})
+	.await;
 }

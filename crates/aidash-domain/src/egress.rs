@@ -31,7 +31,7 @@ pub struct EgressGrant {
 impl EgressGrant {
 	pub fn issue(run: &TaskRun, authority: &RunAuthority, now: DateTime<Utc>) -> Result<Self> {
 		run.admits(authority, now)?;
-		if authority.generation == ExecutionGeneration::FIRST {
+		if run.paused_at.is_some() || authority.generation == ExecutionGeneration::FIRST {
 			return Err(Error::Conflict(OPERATION_INACTIVE.into()));
 		}
 		Ok(Self {
@@ -51,7 +51,8 @@ impl EgressGrant {
 		now: DateTime<Utc>,
 	) -> Result<ScopeId> {
 		run.admits(authority, now)?;
-		if self.revoked_at.is_some()
+		if run.paused_at.is_some()
+			|| self.revoked_at.is_some()
 			|| self.workspace_id != authority.workspace_id
 			|| self.run_id != authority.run_id
 			|| self.execution_generation == ExecutionGeneration::FIRST
@@ -313,6 +314,18 @@ pub const SERVICE_NOT_AVAILABLE: &str = "external_service_not_available";
 pub const SERVICE_NOT_DECLARED: &str = "external_service_not_declared";
 /// The service does not allow the request's method.
 pub const SERVICE_METHOD_FORBIDDEN: &str = "external_service_method_forbidden";
+/// Opaque tunnels are refused when the Tenant requires download inspection before install.
+pub const INSPECTION_REQUIRED: &str = "egress_inspection_required";
+/// A package download was blocked by dependency policy.
+pub const PACKAGE_REFUSED: &str = "package_refused";
+/// Download inspection did not finish within the request wait budget; clients may retry.
+pub const INSPECTION_PENDING: &str = "package_inspection_pending";
+/// Download inspection is required but no inspector is available (fails closed).
+pub const INSPECTION_UNAVAILABLE: &str = "package_inspection_unavailable";
+/// Download exceeds the maximum size permitted for inspection.
+pub const PACKAGE_TOO_LARGE: &str = "package_too_large";
+/// A host is outside the dependency policy's allowed package sources.
+pub const SOURCE_FORBIDDEN: &str = "egress_source_forbidden";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]

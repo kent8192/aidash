@@ -310,7 +310,8 @@ async fn external_agent(
 /// Its harness pays for its calls itself, so Aidash must not make one in its name.
 #[tokio::test]
 async fn an_external_agent_gets_no_model_from_aidash() {
-	let (_database, store, ws, person) = workspace().await;
+	let (_database, mut store, ws, person) = workspace().await;
+	store.runner = Some(crate::registry::Runner::with_gateway_only());
 	test_root(async |outside| {
 		let auth = external_agent(&store, outside, ws, person).await;
 		let refused = bound(&store, outside, auth).await.map(drop);

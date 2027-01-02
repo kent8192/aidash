@@ -51,10 +51,14 @@ fn command(root: &Path, operation: &str) -> std::path::PathBuf {
 fn command_record(root: &Path, operation: &str) -> Value {
 	serde_json::from_slice(&fs::read(command(root, operation)).unwrap()).unwrap()
 }
-fn probes(cluster: &Cluster) -> usize {
+fn probes(cluster: &Cluster) -> Vec<String> {
 	let commands = cluster.commands.lock().unwrap();
 	let probe = |c: &&Vec<String>| c.get(1).is_some_and(|s| s == "probe");
-	commands.iter().filter(probe).count()
+	commands
+		.iter()
+		.filter(probe)
+		.map(|cmd| cmd.last().unwrap().clone())
+		.collect()
 }
 
 #[tokio::test]
@@ -62,7 +66,7 @@ async fn the_next_guest_must_keep_its_limit_after_the_fork_probe() {
 	let rig = Rig::new().await;
 	rig.cluster.leak_fork_limit.store(true, Ordering::SeqCst);
 	refused(&rig.server, &request("pod_ensure"), "admission_failed").await;
-	assert_eq!(probes(&rig.cluster), 3);
+	assert_eq!(probes(&rig.cluster), ["user", "user-fork", "user"]);
 }
 
 /// The outbox and every worker repeat an ensure. Taking the admission back while
@@ -76,7 +80,10 @@ async fn a_repeated_ensure_keeps_the_admission_of_its_pod() {
 		accepted(&rig.server, &ensure)
 	);
 	assert_eq!(first["pod_uid"], second["pod_uid"]);
-	assert_eq!(probes(&rig.cluster), 3);
+	assert_eq!(
+		probes(&rig.cluster),
+		["user", "user-fork", "user", "packages"]
+	);
 	let pod = first["pod"].as_str().unwrap();
 
 	// A guest that cannot take a command yields no receipt and stays admitted.
@@ -87,7 +94,10 @@ async fn a_repeated_ensure_keeps_the_admission_of_its_pod() {
 
 	ensure["body"]["command_slots"] = json!(7);
 	accepted(&rig.server, &ensure).await;
-	assert_eq!(probes(&rig.cluster), 3);
+	assert_eq!(
+		probes(&rig.cluster),
+		["user", "user-fork", "user", "packages"]
+	);
 	assert_eq!(space_record(rig.root.path(), pod)["command_slots"], 7);
 	accepted(&rig.server, &request("file_manifest")).await;
 }
@@ -131,7 +141,7 @@ async fn a_stop_waits_for_the_ensure_and_ends_the_generation() {
 	let record = space_record(rig.root.path(), &pod);
 	assert_eq!(record["admitted"], false);
 	assert_eq!(record["guard_terminated"], true);
-	refused(&rig.server, &ensure, "stale_generation").await;
+	refused(&rig.server, &ensure, "pod_discarded").await;
 	assert!(rig.cluster.pod(&pod).is_none());
 }
 
@@ -211,16 +221,14 @@ async fn a_call_whose_lease_ended_while_it_waited_changes_nothing() {
 		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
 		late["body"]["lease_expires_at"] = json!(now.as_secs() + 2);
 
-		// The Pod of another Task holds the lock that both calls need.
+		// The other Pod holds the same layer while checking its image.
 		let mut other = request("pod_ensure");
 		let task = Uuid::new_v4().to_string();
 		let old = other["body"]["placement"]["task_id"].clone();
 		let path = other["path"].as_str().unwrap();
 		other["path"] = json!(path.replace(old.as_str().unwrap(), &task));
 		other["body"]["placement"]["task_id"] = json!(task);
-		for key in ["pod_id", "layer_id"] {
-			other["body"]["placement"][key] = json!(Uuid::new_v4());
-		}
+		other["body"]["placement"]["pod_id"] = json!(Uuid::new_v4());
 		accepted(&rig.server, &other).await;
 		let (hold, busy) = held(&rig, &rig.cluster.image_status, &other).await;
 		let path = late["path"].as_str().unwrap();
@@ -666,7 +674,7 @@ async fn expired_python_session_recovers_and_concurrent_expiry_never_fails_fresh
 	assert_ne!(new_session, old_session);
 
 	// 2. Concurrent shell + Python submissions observing an aged terminal
-	// record serialize cleanup under `execution_lock`, leaving one durable
+	// record serialize cleanup under the Pod lock, leaving one durable
 	// tombstone without failing either fresh submission.
 	let (mut rig2, aged_id) = commanded().await;
 	rig2.cluster.finish(&aged_id);
@@ -936,7 +944,7 @@ async fn a_lost_fork_probe_reply_requires_fresh_evidence_before_admission() {
 		call["body"]["placement"]["capacity"]["memory_bytes"] = json!(1 << 30);
 	}
 	assert_eq!(send(&rig.server, &ensure).await.0, 503);
-	assert_eq!(probes(&rig.cluster), 2);
+	assert_eq!(probes(&rig.cluster), ["user", "user-fork"]);
 	assert!(
 		rig.cluster
 			.guard_requests
@@ -948,11 +956,64 @@ async fn a_lost_fork_probe_reply_requires_fresh_evidence_before_admission() {
 	refused(&rig.server, &command, "admission_unverified").await;
 
 	let receipt = accepted(&rig.server, &ensure).await;
-	assert_eq!(probes(&rig.cluster), 5);
+	assert_eq!(
+		probes(&rig.cluster),
+		["user", "user-fork", "user", "user-fork", "user", "packages"]
+	);
 	let state = space_record(rig.root.path(), receipt["pod"].as_str().unwrap());
 	assert_eq!(
 		state["guard"]["user_evidence"]["process_limit"],
 		json!([2440, 2440])
 	);
 	accepted(&rig.server, &command).await;
+}
+
+#[tokio::test]
+async fn a_blocked_ensure_does_not_delay_other_pods_leases_or_stops() {
+	let rig = Rig::new().await;
+	let server = &rig.server;
+	let call = |mut case: Value, id: Uuid| {
+		for key in ["pod_id", "layer_id", "scratch_space_id"] {
+			case["body"]["placement"][key] = json!(id);
+		}
+		case["body"]["scratch_space_id"] = json!(id);
+		case
+	};
+	let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let ensure = |id| call(request("pod_ensure"), id);
+	accepted(server, &ensure(b)).await;
+	let expired = accepted(server, &ensure(c)).await;
+	let pod = expired["pod"].as_str().unwrap();
+	let (hold, busy) = held(&rig, &rig.cluster.image_status, &ensure(a)).await;
+	let lease = |id: Uuid| {
+		rig.root
+			.path()
+			.join("task-pods")
+			.join(id.to_string())
+			.join("lease-1.json")
+	};
+	fs::write(lease(c), "1").unwrap();
+	let mut renew = call(request("pod_stop"), b);
+	renew["path"] = json!(renew["path"].as_str().unwrap().replace("/stop", "/renew"));
+	timeout(Duration::from_secs(2), async {
+		assert_eq!(
+			accepted(server, &renew).await["lease_expires_at"],
+			renew["body"]["lease_expires_at"]
+		);
+		server.monitor();
+		while rig.cluster.pod(pod).unwrap().metadata.annotations.unwrap()["aidash.run/command-admission"]
+			!= "0"
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		assert_eq!(
+			accepted(server, &call(request("pod_stop"), c)).await["stopped"],
+			true
+		);
+		assert!(rig.cluster.pod(pod).is_none());
+	})
+	.await
+	.expect("an unrelated Pod waited for ensure");
+	hold.release();
+	assert_eq!(answer(busy).await.0, 200);
 }

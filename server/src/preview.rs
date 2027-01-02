@@ -130,7 +130,7 @@ impl Pin {
 	) -> Result<()> {
 		let mut files = state.preview_files(person)?;
 		if let Self::Live(id) = self {
-			let (_, preview) = live::by_id(state, id, now)?.ok_or_else(denied)?;
+			let (_, preview, _) = live::by_id(state, id, now)?.ok_or_else(denied)?;
 			if !preview.admits(now) {
 				return Err(expired());
 			}

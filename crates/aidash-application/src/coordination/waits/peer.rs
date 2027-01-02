@@ -7,7 +7,10 @@ use aidash_domain::{
 };
 
 impl WorkspaceState {
-	pub fn peer_wait(
+	/// Validate a `peer_wait` request and resolve it immediately when a condition already holds,
+	/// without releasing the Run's lease yet. External ACP calls use this during the turn so the
+	/// Worker can suspend and checkpoint the Execution Pod before calling [`Self::commit_peer_wait`].
+	pub fn prepare_peer_wait(
 		&mut self,
 		auth: RunAuthority,
 		mut request: PeerWait,
@@ -45,6 +48,32 @@ impl WorkspaceState {
 		if !state.can_escape(id, &wait) {
 			return Err(aidash_domain::Error::from(PeerWaitRefusal::CircularWait).into());
 		}
+		Ok(PeerWaitOutcome::Waiting(wait))
+	}
+
+	/// Commit a previously prepared [`PeerWaitRegistration`], re-evaluating whether a condition
+	/// matched meanwhile before releasing the Run's lease and claims.
+	pub fn commit_peer_wait(
+		&mut self,
+		auth: RunAuthority,
+		mut wait: PeerWaitRegistration,
+		now: DateTime<Utc>,
+	) -> Result<PeerWaitOutcome> {
+		self.participant(auth, now)?;
+		let id = auth.run_id;
+		let state = self.task_mut(auth.task_id)?;
+		if let Some(reason) = state.evaluate_wait(id, &mut wait, now) {
+			state
+				.runs
+				.get_mut(&id)
+				.expect("admitted Run")
+				.peer_wait_history
+				.record(&wait, &reason);
+			return Ok(PeerWaitOutcome::Resolved(reason));
+		}
+		if !state.can_escape(id, &wait) {
+			return Err(aidash_domain::Error::from(PeerWaitRefusal::CircularWait).into());
+		}
 
 		let run = state.runs.get_mut(&id).expect("admitted Run");
 		run.peer_wait = Some(wait.clone());
@@ -66,6 +95,18 @@ impl WorkspaceState {
 		}
 		state.resolve_peer_waits(now)?;
 		Ok(PeerWaitOutcome::Waiting(wait))
+	}
+
+	pub fn peer_wait(
+		&mut self,
+		auth: RunAuthority,
+		request: PeerWait,
+		now: DateTime<Utc>,
+	) -> Result<PeerWaitOutcome> {
+		match self.prepare_peer_wait(auth, request, now)? {
+			resolved @ PeerWaitOutcome::Resolved(_) => Ok(resolved),
+			PeerWaitOutcome::Waiting(wait) => self.commit_peer_wait(auth, wait, now),
+		}
 	}
 }
 

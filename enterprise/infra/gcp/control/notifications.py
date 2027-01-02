@@ -54,6 +54,7 @@ IMAGE_KINDS = {
     "control",
     "edge",
     "caddy",
+    "inspector",
 }
 LEASE_SECONDS = 600
 MAX_ATTEMPTS = 8

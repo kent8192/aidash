@@ -213,6 +213,26 @@ spec:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" (printf "aidash_%s" $role)) | quote }} }
             {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" (printf "aidash_%s" $role)) | nindent 12 }}
             - { name: AIDASH_SHARED_TASK_PODS_ALLOWED, value: {{ $.Values.execution.pods.allowSharedTaskPods | quote }} }
+            {{- $idleSeconds := 300 }}
+            {{- if and (hasKey $.Values.execution.pods "idleSeconds") (not (kindIs "invalid" $.Values.execution.pods.idleSeconds)) }}{{- $idleSeconds = int64 $.Values.execution.pods.idleSeconds }}{{- end }}
+            - { name: AIDASH_EXECUTION_POD_IDLE_SECONDS, value: {{ $idleSeconds | toString | quote }} }
+            {{- $checkpoints := $.Values.execution.checkpoints | default dict }}
+            {{- $checkpointInterval := 60 }}
+            {{- if and (hasKey $checkpoints "intervalSeconds") (not (kindIs "invalid" $checkpoints.intervalSeconds)) }}{{- $checkpointInterval = int64 $checkpoints.intervalSeconds }}{{- end }}
+            {{- $checkpointRetry := 300 }}
+            {{- if and (hasKey $checkpoints "retrySeconds") (not (kindIs "invalid" $checkpoints.retrySeconds)) }}{{- $checkpointRetry = int64 $checkpoints.retrySeconds }}{{- end }}
+            {{- $checkpointQuota := 1073741824 }}
+            {{- if and (hasKey $checkpoints "quotaBytes") (not (kindIs "invalid" $checkpoints.quotaBytes)) }}{{- $checkpointQuota = int64 $checkpoints.quotaBytes }}{{- end }}
+            - { name: AIDASH_CHECKPOINT_INTERVAL_SECONDS, value: {{ $checkpointInterval | toString | quote }} }
+            - { name: AIDASH_CHECKPOINT_RETRY_SECONDS, value: {{ $checkpointRetry | toString | quote }} }
+            - { name: AIDASH_CHECKPOINT_QUOTA_BYTES, value: {{ $checkpointQuota | toString | quote }} }
+            {{- $packageCache := ($.Values.execution.egress | default dict).packageCache | default dict }}
+            {{- $packageCacheBytes := 10737418240 }}
+            {{- if and (hasKey $packageCache "bytesPerTenant") (not (kindIs "invalid" $packageCache.bytesPerTenant)) }}{{- $packageCacheBytes = int64 $packageCache.bytesPerTenant }}{{- end }}
+            {{- $packageCacheIdleDays := 30 }}
+            {{- if and (hasKey $packageCache "idleDays") (not (kindIs "invalid" $packageCache.idleDays)) }}{{- $packageCacheIdleDays = int64 $packageCache.idleDays }}{{- end }}
+            - { name: AIDASH_PACKAGE_CACHE_BYTES_PER_TENANT, value: {{ $packageCacheBytes | toString | quote }} }
+            - { name: AIDASH_PACKAGE_CACHE_IDLE_DAYS, value: {{ $packageCacheIdleDays | toString | quote }} }
             {{- with (include "aidash.memoryRecoveryEnv" $) }}
             {{- . | nindent 12 }}
             {{- end }}
@@ -255,6 +275,17 @@ spec:
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
             {{- if $runner.enabled }}
             - { name: AIDASH_RUNNER_CONNECT_HOST, value: {{ $.Release.Name }}-execution-runner }
+            {{- end }}
+            {{- if and (eq $role "server") $.Values.execution.inspection.enabled }}
+            {{- if eq $.Values.execution.inspection.provider "bundled" }}
+            - { name: AIDASH_INSPECTOR_CONNECT_HOST, value: {{ printf "%s-inspector" $.Release.Name | quote }} }
+            {{- else if $.Values.execution.inspection.tokenSecret }}
+            - name: AIDASH_INSPECTION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.execution.inspection.tokenSecret | quote }}
+                  key: AIDASH_INSPECTION_TOKEN
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- if $providerCredentials }}
@@ -408,6 +439,11 @@ spec:
               kubernetes.io/metadata.name: {{ include "aidash.sandboxNamespace" $ | quote }}
           podSelector:
             matchLabels: { aidash-external-agent: "true" }
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "aidash.sandboxNamespace" $ | quote }}
+          podSelector:
+            matchLabels: { aidash-sandbox: "true" }
         {{- end }}
         {{- if $.Values.execution.egress.enabled }}
         - podSelector: { matchLabels: {{ include "aidash.egressSelector" $ }} }

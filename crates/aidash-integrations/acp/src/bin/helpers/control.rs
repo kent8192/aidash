@@ -1,7 +1,7 @@
 //! `aidash-acp control`: one job of an External Agent, driven by Aidash's internal
 //! control API and not by the Runner (ADR 0279).
 //!
-//! 1. Fetch the job and bring back the sign-in, the session and `/work`.
+//! 1. Fetch the manifest and restore the session. The Runner owns live Scratch.
 //! 2. Give a prompt's agent the Shared Task Context (ADR 0291).
 //! 3. Run the turn. Meanwhile its records stream to Aidash and its tool calls are
 //!    answered.
@@ -24,10 +24,21 @@ use std::{
 use aidash_acp::{
 	CancellationToken, ExternalAgentRecord, GatewayConfig, Recorder, SandboxMounts,
 	SandboxPermissionBroker,
+	antigravity_auth::{
+		parse_antigravity_bundle, read_antigravity_token, sha256_bytes, write_antigravity_token,
+		zeroize_and_unlink_antigravity_token,
+	},
 	beneath::remove,
 	coordination::{Interrupt, Role},
+	delegated::{install_agy_pre_tool_hook, rewrite_stdio_mcp_servers},
 	process::{self, Harness, Host, Job, JobRequest, Mounts},
-	shared_context::{BridgeCommand, Plugin, SharedContext, Skill, Staged},
+	shared_context::{
+		BridgeCommand, Plugin, SharedContext, Skill, Staged, StagedSkill,
+		cleanup_staged_with_manifest,
+	},
+};
+use aidash_runner_protocol::job::{
+	HARNESS_NOT_ISOLATED_CODE, HARNESS_NOT_ISOLATED_REASON, LocalAuthBundleGrant, OAuthRefreshGrant,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -90,10 +101,16 @@ struct Manifest {
 	request: JobRequest,
 	#[serde(default)]
 	gateway: Option<GatewayConfig>,
-	/// The way to the hosts that the Workspace allows, with this Run's credential in it. Without
-	/// one the Pod uses the way to the vendors that its operator set up.
+	/// Optional credentialed Workspace proxy.
 	#[serde(default)]
 	proxy: Option<String>,
+	/// Run `Harness::Antigravity` in 2-container delegated sandbox mode using
+	/// personal-subscription OAuth without a model gateway (ADR 0298).
+	#[serde(default)]
+	delegated_sandbox: bool,
+	/// Whether `search_web` is allowed during a delegated sandbox turn (ADR 0298).
+	#[serde(default)]
+	allow_search_web: bool,
 	#[serde(flatten)]
 	task: TaskContext,
 	#[serde(flatten)]
@@ -110,17 +127,80 @@ struct TaskContext {
 	context_index: ContextIndex,
 }
 
-impl Manifest {
-	async fn fetch(control: &ControlClient, deadline: Instant) -> Result<Self, Box<dyn Error>> {
-		let patience = Patience::until(deadline, REQUEST_LIMIT);
-		let manifest: Option<Self> = control.get("manifest", patience).await?;
-		let manifest = manifest.ok_or("Aidash has no manifest for this job")?;
-		let signs_in = matches!(manifest.request, JobRequest::Authenticate);
-		match (&manifest.gateway, &manifest.archives.profile_archive_url) {
-			(Some(_), Some(_)) => Err("a job has a gateway or a sign-in, not both".into()),
-			(_, None) if signs_in => Err("Aidash named no place for the sign-in".into()),
-			_ => Ok(manifest),
+// Read the installed adapter, not a requested version or a value from the guest.
+fn adapter_version(bin: &Path, harness: Harness) -> Option<String> {
+	let modules = bin.parent()?;
+	let package = match harness {
+		Harness::ClaudeCode => "claude-agent-acp",
+		Harness::Codex => "codex-acp",
+		Harness::Antigravity => {
+			return std::fs::read_to_string(modules.parent()?.join("agy.version"))
+				.ok()
+				.map(|v| v.trim().to_owned());
 		}
+	};
+	let path = modules
+		.join("@agentclientprotocol")
+		.join(package)
+		.join("package.json");
+	let metadata: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+	metadata["version"].as_str().map(str::to_owned)
+}
+
+impl Manifest {
+	async fn fetch(
+		control: &mut ControlClient,
+		adapters: &Path,
+		deadline: Instant,
+	) -> Result<Option<Self>, Box<dyn Error>> {
+		let harness: Harness = serde_json::from_value(env::var("AIDASH_ACP_HARNESS")?.into())?;
+		let version = adapter_version(adapters, harness).filter(|v| !v.is_empty());
+		control.adapter = version
+			.as_ref()
+			.map(|v| format!("{}@{v}", harness.as_str()));
+		let patience = Patience::until(deadline, REQUEST_LIMIT);
+		let manifest: Self = match control.get("manifest", patience).await {
+			Err(Failure::Refused {
+				status: reqwest::StatusCode::CONFLICT,
+				code: Some(code),
+				..
+			}) if code == HARNESS_NOT_ISOLATED_CODE => {
+				let report = process::Report::failed(HARNESS_NOT_ISOLATED_REASON);
+				let complete = json!({"reply":report,"write_back_failed":[]});
+				control
+					.post(
+						"complete",
+						complete.to_string(),
+						Patience::once(REQUEST_LIMIT),
+					)
+					.await?;
+				return Ok(None);
+			}
+			result => result?.ok_or("Aidash has no manifest for this job")?,
+		};
+		if version.is_none() || manifest.harness != harness {
+			return Err("unverified ACP adapter".into());
+		}
+		let turn = matches!(
+			manifest.request,
+			JobRequest::Prompt { .. } | JobRequest::RecoverHistory { .. }
+		);
+		let delegated_sandbox = manifest.delegated_sandbox
+			|| env::var_os("AIDASH_ACP_DELEGATED_SANDBOX").is_some_and(|v| v == "1");
+		let local_auth_turn = turn && harness == Harness::Antigravity && delegated_sandbox;
+		if (turn && manifest.gateway.is_none() && !local_auth_turn)
+			|| (!turn && manifest.gateway.is_some())
+			|| (delegated_sandbox && turn && harness != Harness::Antigravity)
+			|| (!turn && env::var_os("AIDASH_ACP_GUEST_EXEC").is_some())
+			|| (turn && env::var_os("AIDASH_ACP_AUTH_JOB").is_some())
+			|| (matches!(
+				manifest.request,
+				JobRequest::Authenticate | JobRequest::Renew
+			) && !matches!(harness, Harness::ClaudeCode | Harness::Antigravity))
+		{
+			return Err("invalid ACP isolation mode".into());
+		}
+		Ok(Some(manifest))
 	}
 }
 
@@ -132,26 +212,112 @@ struct Participation {
 	staged: Staged,
 }
 
+/// Removes staged Skills from `/work` on every exit path (including mid-staging errors,
+/// cancellation, or drop), keeping the exclusion manifest until removal actually succeeds
+/// (ADR 0295 H7, M-R2-03).
+struct StagedCleanup {
+	work: PathBuf,
+	owner: String,
+	skills: Vec<StagedSkill>,
+	created_dirs: Vec<PathBuf>,
+	manifest: Option<PathBuf>,
+	cleaned: bool,
+}
+
+impl StagedCleanup {
+	/// Arm cleanup BEFORE staging touches `/work` so any partial staging failure or SIGKILL
+	/// is already tracked by `AIDASH_ACP_STAGED_MANIFEST` (ADR 0295 M-R2-03).
+	fn arm(work: PathBuf) -> Self {
+		let manifest = env::var_os("AIDASH_ACP_STAGED_MANIFEST")
+			.filter(|value| !value.is_empty())
+			.map(PathBuf::from);
+		Self {
+			work,
+			owner: String::new(),
+			skills: Vec::new(),
+			created_dirs: Vec::new(),
+			manifest,
+			cleaned: false,
+		}
+	}
+
+	fn manifest(&self) -> Option<&Path> {
+		self.manifest.as_deref()
+	}
+
+	fn record_fallback(&mut self, staged: &Staged) {
+		self.owner = staged.owner.clone();
+		self.skills = staged.skill_entries.clone();
+		self.created_dirs = staged.created_dirs.clone();
+	}
+
+	fn finish(&mut self) {
+		if self.cleaned {
+			return;
+		}
+		self.cleaned = true;
+		cleanup_staged_with_manifest(
+			&self.work,
+			self.manifest.as_deref(),
+			&self.owner,
+			&self.skills,
+			&self.created_dirs,
+		);
+	}
+}
+
+impl Drop for StagedCleanup {
+	fn drop(&mut self) {
+		self.finish();
+	}
+}
+
+/// Ensures the Antigravity OAuth token file in `HOME` is always zero-overwritten and
+/// unlinked on every exit path, including early errors or cancellation (ADR 0298).
+struct TokenCleanupGuard(PathBuf);
+
+impl Drop for TokenCleanupGuard {
+	fn drop(&mut self) {
+		let _ = zeroize_and_unlink_antigravity_token(&self.0);
+	}
+}
+
 impl Participation {
 	fn begin(
 		task: &TaskContext,
 		directories: &Directories,
 		program: &Path,
+		manifest: Option<&Path>,
+		delegated_sandbox: bool,
 	) -> Result<Self, Box<dyn Error>> {
 		let Directories {
 			context,
 			work,
 			temp,
+			stage_root,
+			stage_work,
 			..
 		} = directories;
-		let shared = SharedContext::create(context.clone(), work.clone(), temp.clone())?;
+		let mut shared = SharedContext::create(context.clone(), work.clone(), temp.clone())?;
+		if let Some(root) = stage_root {
+			shared = shared.with_stage_root(root.clone(), stage_work.clone());
+		}
+		if delegated_sandbox {
+			shared = shared.with_hook_forwarder(program.to_path_buf());
+		}
 		task.context_index.write(&shared)?;
 		let socket = Socket::open(temp)?;
 		let bridge = BridgeCommand {
 			program,
 			socket: socket.path(),
 		};
-		let staged = shared.stage(task.role_kind, &task.skills, &task.plugins, bridge)?;
+		let staged = shared.stage_with_manifest(
+			task.role_kind,
+			&task.skills,
+			&task.plugins,
+			bridge,
+			manifest,
+		)?;
 		Ok(Self {
 			role: task.role_kind,
 			shared,
@@ -163,16 +329,39 @@ impl Participation {
 
 pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	let started = Instant::now();
-	// A process that conceals its memory may not find its own program.
 	let program = env::current_exe()?;
-	let control = ControlClient::from_env()?;
 	pod::conceal_memory()?;
+	let mut control = ControlClient::from_env()?;
 	let mut stopped = pin!(pod::termination()?);
 	let directories = Directories::from_env()?;
-	let vendors = pod::proxy()?;
-
+	let manifest = tokio::select! {
+		result = Manifest::fetch(&mut control, &directories.adapters, started + MANIFEST_FETCH_BUDGET) => result?,
+		() = &mut stopped => return Err("stopped during manifest fetch".into()),
+	};
+	let Some(manifest) = manifest else {
+		return Ok(());
+	};
+	let delegated_sandbox = manifest.delegated_sandbox
+		|| env::var_os("AIDASH_ACP_DELEGATED_SANDBOX").is_some_and(|v| v == "1");
+	let delegated_antigravity = delegated_sandbox
+		&& manifest.harness == Harness::Antigravity
+		&& matches!(
+			manifest.request,
+			JobRequest::Prompt { .. } | JobRequest::RecoverHistory { .. }
+		);
+	let proxy = if manifest.gateway.is_some() {
+		env::var("AIDASH_ACP_RUN_PROXY").ok().or(manifest.proxy)
+	} else {
+		pod::proxy()?
+	};
+	let mut staged_cleanup = StagedCleanup::arm(
+		directories
+			.stage_work
+			.clone()
+			.unwrap_or_else(|| directories.work.clone()),
+	);
+	let manifest_path = staged_cleanup.manifest().map(Path::to_path_buf);
 	let preparation = async {
-		let manifest = Manifest::fetch(&control, started + MANIFEST_FETCH_BUDGET).await?;
 		let storage = Storage {
 			control: &control,
 			directories: &directories,
@@ -183,7 +372,15 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		let patience = Patience::until(started + budget, budget);
 		storage.restore(&manifest.request, patience).await?;
 		let participation = matches!(manifest.request, JobRequest::Prompt { .. })
-			.then(|| Participation::begin(&manifest.task, &directories, &program))
+			.then(|| {
+				Participation::begin(
+					&manifest.task,
+					&directories,
+					&program,
+					manifest_path.as_deref(),
+					delegated_antigravity,
+				)
+			})
 			.transpose()?;
 		let job = Job {
 			harness: manifest.harness,
@@ -191,13 +388,53 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 			request: manifest.request,
 			gateway: manifest.gateway,
 			permission_wait_seconds: None,
+			delegated_sandbox,
+			allow_search_web: manifest.allow_search_web,
 		};
-		Ok::<_, Box<dyn Error>>((storage, job, participation, manifest.proxy))
+		let refresh =
+			if job.harness == Harness::ClaudeCode && matches!(job.request, JobRequest::Renew) {
+				Some(
+					control
+						.get::<OAuthRefreshGrant>("auth/refresh", Patience::once(REQUEST_LIMIT))
+						.await?
+						.ok_or("no refresh grant")?,
+				)
+			} else {
+				None
+			};
+		// Stage Antigravity personal-subscription OAuth token from `GET auth/bundle` for
+		// out-of-band renewal (`Renew`) and delegated sandbox turns (ADR 0298).
+		let auth_bundle_state = if job.harness == Harness::Antigravity
+			&& (matches!(job.request, JobRequest::Renew) || delegated_antigravity)
+		{
+			let bundle_patience = if matches!(job.request, JobRequest::Renew) {
+				Patience::once(REQUEST_LIMIT)
+			} else {
+				Patience::until(started + budget, REQUEST_LIMIT)
+			};
+			let grant: LocalAuthBundleGrant = control
+				.get("auth/bundle", bundle_patience)
+				.await?
+				.ok_or("no Antigravity auth bundle grant")?;
+			let raw = write_antigravity_token(&directories.profile, &grant.bundle_b64)?;
+			Some((sha256_bytes(&raw), grant.credential_generation))
+		} else {
+			None
+		};
+		if delegated_antigravity {
+			install_agy_pre_tool_hook(&directories.profile, &program)?;
+		}
+		Ok::<_, Box<dyn Error>>((storage, job, participation, refresh, auth_bundle_state))
 	};
-	let (storage, job, mut participation, proxy) = tokio::select! {
+	let (storage, job, mut participation, refresh, auth_bundle_state) = tokio::select! {
 		prepared = preparation => prepared?,
 		() = &mut stopped => return Err("the Pod was stopped before the turn began".into()),
 	};
+	let _token_cleanup = (job.harness == Harness::Antigravity)
+		.then(|| TokenCleanupGuard(directories.profile.clone()));
+	if let Some(participation) = &participation {
+		staged_cleanup.record_fallback(&participation.staged);
+	}
 
 	let timeout_seconds = job.timeout_seconds;
 	let request = job.request.clone();
@@ -212,13 +449,20 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		work: &directories.work,
 		session: Some(&directories.session),
 		authentication_challenge_file: challenge_file.as_deref(),
-		proxy: proxy.as_deref().or(vendors.as_deref()),
+		proxy: proxy.as_deref(),
 	};
 
 	let cancel = CancellationToken::new();
 	let (outbox, inbox) = mpsc::unbounded_channel();
 	let records = Recorder::default();
 	let mut host = Host {
+		refresh,
+		auth_bundle_generation: auth_bundle_state.map(|(_, generation)| generation),
+		context_dir: Some(directories.context.clone()),
+		operation_id: env::var("AIDASH_ACP_OPERATION_ID")
+			.ok()
+			.filter(|v| !v.trim().is_empty())
+			.or_else(|| control.operation_id()),
 		records: records.clone(),
 		..Host::default()
 	};
@@ -232,7 +476,12 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		};
 		let broker = SandboxPermissionBroker::new(mounts, cancel.clone());
 		host.permissions = Some(Arc::new(broker));
-		host.mcp_servers = std::mem::take(&mut staged.mcp_servers);
+		let mcp_servers = std::mem::take(&mut staged.mcp_servers);
+		host.mcp_servers = if delegated_antigravity {
+			rewrite_stdio_mcp_servers(mcp_servers, &program, &directories.work)
+		} else {
+			mcp_servers
+		};
 		host.skipped_servers = std::mem::take(&mut staged.skipped_servers);
 	}
 
@@ -301,15 +550,48 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	let now = Instant::now();
 	let finish = compute_finish_deadline(now, started, timeout_seconds);
 	let uploads = upload_deadline_for_finish(finish, now);
+
+	// Monotonic CAS writeback of refreshed Antigravity OAuth tokens after a delegated
+	// sandbox turn, followed by unconditional zeroize-and-unlink of the token file (ADR 0298).
+	if delegated_antigravity && let Some((initial_sha256, base_generation)) = auth_bundle_state {
+		if let Ok(current_raw) = read_antigravity_token(&directories.profile)
+			&& sha256_bytes(&current_raw) != initial_sha256
+			&& let Ok(upload) = parse_antigravity_bundle(&current_raw, Some(base_generation))
+		{
+			let cas_patience = Patience::until(uploads, REQUEST_LIMIT);
+			match control.upload_auth_bundle(&upload, cas_patience).await {
+				Ok(()) => {}
+				Err(Failure::Refused {
+					status: reqwest::StatusCode::CONFLICT,
+					..
+				}) => {
+					// Another concurrent Run already advanced the credential generation;
+					// losing a monotonic CAS race is expected and must not fail the turn.
+				}
+				Err(failure) => {
+					eprintln!("could not write back refreshed auth bundle: {failure}");
+				}
+			}
+		}
+		let _ = zeroize_and_unlink_antigravity_token(&directories.profile);
+	}
+
 	let skills = participation.map_or_else(Vec::new, |participation| participation.staged.skills);
 	let lost = storage
 		.save(
 			&request,
 			&report.outcome,
 			&skills,
+			auth_bundle_state.map(|(_, generation)| generation),
 			Patience::until(uploads, FINISH_UPLOAD_GRACE),
 		)
 		.await?;
+	if storage.harness == Harness::Antigravity {
+		let _ = zeroize_and_unlink_antigravity_token(&directories.profile);
+	}
+	// Remove staged Skills from `/work` before reporting `/complete` so post-turn
+	// Execution Pod sync and Step checkpoints never inherit Aidash-staged Skills.
+	staged_cleanup.finish();
 	let complete = json!({"reply": report, "write_back_failed": lost}).to_string();
 	let patience = Patience::until(finish, REQUEST_LIMIT);
 	control.post("complete", complete, patience).await?;

@@ -1410,17 +1410,33 @@ async fn monitoring_counts_each_recipient_once_and_only_times_presentations() {
 		let (blocked, waiter, other) = (peers[0], peers[1], peers[2]);
 		let task = blocked.task_id;
 		let empty = api.json(outside, None, "monitoring", None).await;
-		assert_eq!(empty["scratch"], json!([]));
+		assert_eq!(empty["environments"], json!([]));
 		store
 			.transact_task(outside, ws, task, |state, now| {
-				state.scratch_save_failed(blocked, now)
+				state.checkpoint_failed(
+					blocked,
+					aidash_domain::SaveFailureKind::Storage,
+					aidash_domain::CheckpointPurpose::Release,
+					true,
+					now,
+				)
 			})
 			.await
 			.unwrap();
 		let failed = api.json(outside, None, "monitoring", None).await;
-		assert_eq!(failed["scratch"][0]["run"]["run_id"], json!(blocked.run_id));
-		assert!(failed["scratch"][0]["failed_at"].is_string());
-		assert!(failed["scratch"][0]["saved_at"].is_null());
+		assert_eq!(
+			failed["environments"][0]["run"]["run_id"],
+			json!(blocked.run_id)
+		);
+		assert_eq!(failed["environments"][0]["save"]["state"], "unsaved");
+		assert_eq!(failed["environments"][0]["save"]["reason"], "storage");
+		assert!(failed["environments"][0]["save"]["since"].is_string());
+		assert!(failed["environments"][0]["checkpoint"].is_null());
+		assert!(failed["alerts"].as_array().unwrap().iter().any(|alert| {
+			alert["kind"] == "scratch_unsaved"
+				&& alert["run_id"] == json!(blocked.run_id)
+				&& alert["subject"] == "storage"
+		}));
 		assert_eq!(
 			empty["notice_delivery"],
 			json!({
@@ -1512,6 +1528,169 @@ async fn monitoring_counts_each_recipient_once_and_only_times_presentations() {
 		assert!(data["alerts"].as_array().unwrap().iter().any(|a| a["kind"]
 			== "notice_delivery_blocked"
 			&& a["run_id"] == json!(blocked.run_id)));
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn monitoring_surfaces_run_environments_and_package_history_persists_in_db() {
+	use aidash_application::ports::WorkspaceRepository as _;
+	use aidash_domain::{
+		CheckpointPurpose, CheckpointRecord, OsPackageChange, OsPackageManager, PackageChangeKind,
+		RuntimeKind, StoredArchive,
+	};
+	let (_fixture, store, ws, person) = workspace().await;
+	let api = Api {
+		store: &store,
+		ws,
+		person,
+	};
+	test_root(async |outside| {
+		let peers = api.start(outside).await;
+		let auth = peers[0];
+		let (pod, _) = store
+			.attach_pod(
+				outside,
+				auth,
+				"ghcr.io/aidash/base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				RuntimeKind::Gvisor,
+			)
+			.await
+			.unwrap();
+		store
+			.pod_attached(
+				outside,
+				auth,
+				pod.pod_generation,
+				Some("uid-1".into()),
+				Some("node-a".into()),
+				false,
+			)
+			.await
+			.unwrap();
+		store
+			.transact_task(outside, ws, auth.task_id, move |state, now| {
+				state.pin_image(
+					auth,
+					"ghcr.io/aidash/base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					now,
+				)?;
+				state.record_disk_usage(auth, 65536, 16384, 1 << 30, now)?;
+				state.commit_checkpoint_with_quota(
+					auth,
+					CheckpointRecord {
+						id: Uuid::new_v4(),
+						purpose: CheckpointPurpose::Periodic,
+						through_step: 2,
+						generation: auth.generation,
+						sha256: "b".repeat(64),
+						bytes: 12000,
+						archive: StoredArchive {
+							sha256: "c".repeat(64),
+							size: 4096,
+							generation: 3,
+						},
+						saved_at: now,
+						excluded: vec!["node_modules/".into()],
+						excluded_more: 0,
+						image_digest: None,
+					},
+					1 << 30,
+					now,
+				)?;
+				state.record_packages(
+					auth,
+					vec![
+						OsPackageChange {
+							change: PackageChangeKind::Installed,
+							manager: OsPackageManager::Dpkg,
+							name: "ripgrep".into(),
+							previous: None,
+							version: Some("14.1.0".into()),
+							source: Some("deb.debian.org/debian bookworm/main".into()),
+							at: now,
+						},
+						OsPackageChange {
+							change: PackageChangeKind::Upgraded,
+							manager: OsPackageManager::Apk,
+							name: "ca-certificates".into(),
+							previous: Some("20240226".into()),
+							version: Some("20250101".into()),
+							source: Some("https://dl-cdn.alpinelinux.org/alpine/v3.20/main".into()),
+							at: now,
+						},
+					],
+					now,
+				)?;
+				Ok(())
+			})
+			.await
+			.unwrap();
+
+		let data = api.json(outside, None, "monitoring", None).await;
+		crate::api_schema::conformance::conforms("WorkspaceMonitoring", &data);
+		let env = data["environments"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|e| e["run"]["run_id"] == json!(auth.run_id))
+			.expect("Run environment must appear in monitoring");
+		assert_eq!(env["base_image"]["name"], "ghcr.io/aidash/base");
+		assert_eq!(env["pod"]["state"], "running");
+		assert_eq!(env["pod"]["node"], "node-a");
+		assert_eq!(env["temporary_disk"]["used_bytes"], 65536);
+		assert_eq!(env["temporary_disk"]["root_bytes"], 16384);
+		assert_eq!(env["storage"]["used_bytes"], 4096);
+		assert_eq!(env["checkpoint"]["purpose"], "periodic");
+		assert_eq!(env["os_packages"]["installed"], 1);
+		assert_eq!(env["os_packages"]["upgraded"], 1);
+
+		let (history, omitted) = store.package_history(outside, auth, 1000).await.unwrap();
+		assert_eq!(omitted, 0);
+		assert_eq!(history.len(), 2);
+		assert_eq!(history[0].name, "ripgrep");
+		assert_eq!(history[1].name, "ca-certificates");
+
+		// L2: Bounded DB query returns latest `limit` rows in chronological order + omitted count.
+		let (bounded, omitted) = store.package_history(outside, auth, 1).await.unwrap();
+		assert_eq!(omitted, 1);
+		assert_eq!(bounded.len(), 1);
+		assert_eq!(bounded[0].name, "ca-certificates");
+
+		// M5: WorkspaceRepository::execution_pod shares the live execution_pods row with recovery_details.
+		let live_pod = store.execution_pod(outside, auth).await.unwrap().unwrap();
+		assert_eq!(live_pod.node.as_deref(), Some("node-a"));
+
+		// M6: ACP WorkCheckpoints on another peer reports latest + fallback storage and Previous status.
+		let acp_auth = peers[1];
+		let op1: aidash_domain::ids::OperationId = Uuid::new_v4().into();
+		store
+			.transact_task(outside, ws, acp_auth.task_id, move |state, now| {
+				state.task_mut(acp_auth.task_id)?.keep(
+					acp_auth.run_id,
+					"acp_work_checkpoints",
+					&json!({
+						"latest": { "operation": op1, "size": 3000, "saved_at": now, "digest": "1".repeat(64) },
+						"fallback": { "operation": Uuid::new_v4(), "size": 2000, "saved_at": now, "digest": "2".repeat(64) },
+						"failed_at": null,
+						"recovery_gap": true
+					}),
+				)
+			})
+			.await
+			.unwrap();
+		let data2 = api.json(outside, None, "monitoring", None).await;
+		crate::api_schema::conformance::conforms("WorkspaceMonitoring", &data2);
+		let acp_env = data2["environments"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|e| e["run"]["run_id"] == json!(acp_auth.run_id))
+			.expect("ACP Run environment must appear in monitoring");
+		assert_eq!(acp_env["storage"]["used_bytes"], 5000);
+		assert_eq!(acp_env["checkpoint"]["archive_bytes"], 3000);
+		assert_eq!(acp_env["recovery"]["status"], "previous");
+		assert_eq!(acp_env["recovery"]["gap"], true);
 	})
 	.await;
 }

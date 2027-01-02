@@ -161,6 +161,15 @@ fn seen(call: &Answered<'_>) -> (Summary, NewContent) {
 		}
 	}
 	summary.line("path", argument("path"));
+	if call.name == "file_read" {
+		summary.copy("as", &arguments["as"]);
+		if arguments["as"] == "image" {
+			summary.copy("media_type", &data["media_type"]);
+			summary.copy("width", &data["width"]);
+			summary.copy("height", &data["height"]);
+			summary.copy("bytes", &data["bytes"]);
+		}
+	}
 	if call.name == "shell" {
 		summary.line("description", argument("description"));
 	}

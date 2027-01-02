@@ -79,6 +79,7 @@ export const session = (given: Partial<Session> = {}): Session => ({
   default_tenant_id: personalTenant,
   default_workspace_id: personalId,
   harnesses: ["claude_code", "codex", "antigravity"],
+  subscription_harnesses: ["claude_code", "codex"],
   ...given,
 });
 export const tenant = (given: Partial<TenantRow> = {}): TenantRow => ({
@@ -250,6 +251,7 @@ export const run = (given: Partial<TaskRun> = {}): TaskRun => ({
   lease_expires_at: minutes(1),
   last_progress_at: minutes(-1),
   stall_warned_at: null,
+  paused_at: null,
   scratch_checkpoint_id: null,
   scratch_gap_detected: false,
   ...given,

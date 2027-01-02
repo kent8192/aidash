@@ -125,11 +125,28 @@ impl Turn {
 		&self,
 		connection: Option<WorkspaceConnection<'_>>,
 	) -> Result<ExternalAgentAuthMode> {
+		self.admit_with_facts(
+			connection,
+			Offering::SelfHosted,
+			IsolationFacts {
+				has_gateway: true,
+				has_delegated_sandbox: true,
+			},
+		)
+	}
+
+	fn admit_with_facts(
+		&self,
+		connection: Option<WorkspaceConnection<'_>>,
+		offering: Offering,
+		isolation: IsolationFacts,
+	) -> Result<ExternalAgentAuthMode> {
 		self.agent.admit_turn(
 			TurnChecks {
 				tenant: &self.tenant,
 				workspace: &self.workspace,
-				offering: Offering::Cloud,
+				offering,
+				isolation,
 				gateway: connection.map(|connection| GatewayCall {
 					connection,
 					destination: "api.openai.com",
@@ -146,6 +163,87 @@ impl Turn {
 	fn admit(&self) -> Result<ExternalAgentAuthMode> {
 		self.admit_with(self.connection.for_workspace(&self.workspace).ok())
 	}
+}
+
+#[rstest]
+fn isolation_matrix_covers_harness_connection_tenant_offering_and_gateway(
+	#[values(Harness::ClaudeCode, Harness::Codex, Harness::Antigravity)] harness: Harness,
+	#[values(None, Some(CONNECTION))] connection: Option<ConnectionId>,
+	#[values(TenantKind::Personal, TenantKind::Shared)] kind: TenantKind,
+	#[values(Offering::SelfHosted, Offering::Cloud, Offering::Dedicated)] offering: Offering,
+	#[values(false, true)] has_gateway: bool,
+	#[values(false, true)] has_delegated_sandbox: bool,
+) {
+	let t = tenant(1, kind, person(1));
+	let actual = ExternalAgentAuthMode::select(
+		harness,
+		connection,
+		&t,
+		offering,
+		IsolationFacts {
+			has_gateway,
+			has_delegated_sandbox,
+		},
+	);
+	let expected = if connection.is_some() {
+		if has_gateway {
+			Ok(ExternalAgentAuthMode::ApiKeyGateway)
+		} else {
+			Err(Error::ForbiddenBecause(
+				ForbiddenReason::CredentialsNotIsolated,
+			))
+		}
+	} else {
+		let isolated = match harness {
+			Harness::ClaudeCode | Harness::Codex => has_gateway,
+			Harness::Antigravity => has_delegated_sandbox,
+		};
+		if !isolated {
+			Err(Error::ForbiddenBecause(
+				ForbiddenReason::CredentialsNotIsolated,
+			))
+		} else if kind == TenantKind::Shared {
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		} else if offering == Offering::SelfHosted {
+			Ok(ExternalAgentAuthMode::SubscriptionOAuth)
+		} else {
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		}
+	};
+	assert_eq!(
+		actual, expected,
+		"harness={harness} conn={connection:?} kind={kind:?} offering={offering:?} gw={has_gateway} delegated={has_delegated_sandbox}"
+	);
+}
+
+#[test]
+fn isolation_facts_default_is_closed_and_adapter_table_is_complete() {
+	assert!(!IsolationFacts::default().has_gateway);
+	assert!(!IsolationFacts::default().has_delegated_sandbox);
+	assert_eq!(
+		Harness::ClaudeCode.oauth_isolation(),
+		OauthIsolation::Broker
+	);
+	assert_eq!(Harness::Codex.oauth_isolation(), OauthIsolation::Broker);
+	assert_eq!(
+		Harness::Antigravity.oauth_isolation(),
+		OauthIsolation::DelegatedSandbox
+	);
+	assert_eq!(Harness::ClaudeCode.verified_adapter(), "0.120.1");
+	assert_eq!(Harness::Codex.verified_adapter(), "2.18.0");
+	assert_eq!(
+		Harness::Antigravity.verified_adapter(),
+		"1.6.7-6098544143237120"
+	);
+	let turn = Turn::new(TenantKind::Personal, Some(CONNECTION));
+	assert_eq!(
+		because(turn.admit_with_facts(
+			turn.connection.for_workspace(&turn.workspace).ok(),
+			Offering::SelfHosted,
+			IsolationFacts::default(),
+		)),
+		Some(ForbiddenReason::CredentialsNotIsolated)
+	);
 }
 
 #[rstest]

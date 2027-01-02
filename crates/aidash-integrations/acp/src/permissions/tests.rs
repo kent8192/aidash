@@ -356,3 +356,27 @@ async fn a_stopped_job_is_allowed_nothing() {
 	cancel.cancel();
 	assert_eq!(broker.decide(query).await, PermissionDecision::RejectOnce);
 }
+
+#[test]
+fn read_only_context_takes_precedence_even_when_mounted_under_temp() {
+	let mounts = SandboxMounts {
+		work: "/work".into(),
+		temp: "/tmp/aidash-acp".into(),
+		context: "/tmp/aidash-acp/context".into(),
+		profile: "/var/lib/aidash-acp/home".into(),
+		session: "/var/lib/aidash-acp/session".into(),
+	};
+	let broker = SandboxPermissionBroker::new(mounts, CancellationToken::new());
+	let call = |kind: &str, path: &str| json!({"toolCallId": "c1", "kind": kind, "title": "File", "locations": [{"path": path}]});
+	assert!(allows_after(
+		&broker,
+		&[],
+		&call("read", "/tmp/aidash-acp/context/goal.json")
+	));
+	assert!(!allows_after(
+		&broker,
+		&[],
+		&call("edit", "/tmp/aidash-acp/context/goal.json")
+	));
+	assert!(!broker.allows_command("echo x > /tmp/aidash-acp/context/goal.json", None));
+}

@@ -1,12 +1,18 @@
 //! Exercise the public listener and the production controller with only Kubernetes replaced.
+#[path = "control/acp.rs"]
+mod acp;
 #[path = "control/kube.rs"]
 mod cluster;
 #[path = "control/external.rs"]
 mod external;
 #[path = "control/races.rs"]
 mod races;
+#[path = "control/scratch.rs"]
+mod scratch;
 #[path = "control/scripts.rs"]
 mod scripts;
+#[path = "control/suspend.rs"]
+mod suspend;
 #[path = "control/task_layers.rs"]
 mod task_layers;
 #[path = "control/task_pods.rs"]
@@ -390,7 +396,16 @@ async fn server_requests_through_tcp() {
 			continue;
 		}
 		let mut want = wire(&reference);
-		let mut actual = server.call(path, Some(&case["body"])).await;
+		let mut body = case["body"].clone();
+		if scenario == "external_agent_job" && body["job"]["request"]["operation"] == "prompt" {
+			// Pre-S4 clients must fail closed. The same envelope remains
+			// valid for authentication, with the recorded acknowledgement.
+			let (status, reply) = server.exchange(path, Some(&body)).await;
+			assert_eq!(status, 400);
+			assert_eq!(reply["code"], "invalid_request");
+			body["job"]["request"] = json!({"operation":"inspect_authentication"});
+		}
+		let mut actual = server.call(path, Some(&body)).await;
 		if path.ends_with("/python/start") {
 			Uuid::parse_str(actual["operation_id"].as_str().unwrap()).unwrap();
 			assert!(
@@ -425,6 +440,16 @@ async fn server_requests_through_tcp() {
 			want["status"] = json!("completed");
 			want["writer_frozen"] = json!(true);
 			want["termination_confirmed"] = json!(true);
+		}
+		if scenario == "pod_renew" {
+			assert_eq!(actual["lease_expires_at"], case["body"]["lease_expires_at"]);
+			want["lease_expires_at"] = actual["lease_expires_at"].clone();
+		}
+		if scenario == "pod_ensure_next_generation" {
+			let uid = actual["pod_uid"].as_str().unwrap();
+			Uuid::parse_str(uid).unwrap();
+			assert_ne!(uid, wire(&response("pod_ensure"))["pod_uid"]);
+			want["pod_uid"] = actual["pod_uid"].clone();
 		}
 		if scenario == "script_run" {
 			// The corpus shows a script that has ended. This one runs until it is stopped.
@@ -722,7 +747,8 @@ async fn isolated_profiles_and_external_jobs() {
 	assert_eq!(rendered_stdout["state"], "unsupported");
 	let jobs = "/v3/external-agent-jobs";
 	assert_eq!(server.call(jobs, None).await["verified"], true);
-	let submission = &request("external_agent_job")["body"];
+	let submission = &mut request("external_agent_job")["body"];
+	submission["job"]["request"] = json!({"operation":"inspect_authentication"});
 	let accepted = server.call(jobs, Some(submission)).await;
 	assert_eq!(accepted["status"], "accepted");
 	let id = accepted["operation_id"].as_str().unwrap();
@@ -2731,9 +2757,21 @@ async fn task_pod_observations_reports_snapshot_generations_and_pod_gone() {
 		)
 	};
 
+	let lease = root
+		.path()
+		.join("task-pods")
+		.join(placement["pod_id"].as_str().unwrap())
+		.join(format!("lease-{}.json", placement["pod_generation"]));
+	assert!(lease.is_file());
+	fs::write(&lease, "1").unwrap();
 	let first = server
 		.call(&since(&json!(Uuid::nil()), &json!(0)), None)
 		.await;
+	assert_eq!(
+		fs::read_to_string(&lease).unwrap(),
+		"1",
+		"observation renewed a dead lease"
+	);
 	assert_eq!(first["complete"], true);
 	assert!(first["observed_at"].is_i64() && first["settled_at"].is_i64());
 	assert_eq!(first["observations"], json!([]));

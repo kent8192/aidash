@@ -5,7 +5,7 @@ import {
   type UseQueryResult,
 } from "@tanstack/react-query";
 import { useEngineSupply } from "../agents/use-engine-supply";
-import { useHarnesses } from "../agents/use-harnesses";
+import { useSubscriptionHarnesses } from "../agents/use-harnesses";
 import { queries, registry, type RegistryKind } from "../api/queries";
 import { usePlanOffer } from "../connections/use-plan-offer";
 import { useTenant } from "../tenants/context";
@@ -41,6 +41,14 @@ export const entriesOf = (kind: RegistryKind, tenant: string) => {
         select: (all) =>
           all.map((item): RegistryEntry => ({ kind, id: item.id, item })),
       });
+    case "images":
+      return queryOptions({
+        ...registry.images(tenant),
+        select: (view) =>
+          view.images.map(
+            (item): RegistryEntry => ({ kind, id: item.id, item }),
+          ),
+      });
     case "connections":
       return queryOptions({
         ...registry.connections(tenant),
@@ -62,7 +70,7 @@ export const useRegistry = () => {
   const { tenant } = useTenant();
   const personal = usesPersonalSignIn(tenant.kind);
   const offersPlan = usePlanOffer();
-  const harnesses = useHarnesses();
+  const subscriptionHarnesses = useSubscriptionHarnesses();
   const lists = useQueries({
     queries: registryKinds.map((kind) => entriesOf(kind, tenant.id)),
   });
@@ -73,6 +81,7 @@ export const useRegistry = () => {
   const plan = useQuery({ ...queries.plan(tenant.id), enabled: offersPlan });
   const models = useQuery(registry.models(tenant.id)).data;
   const connections = useQuery(registry.connections(tenant.id)).data;
+  const imagesView = useQuery(registry.images(tenant.id)).data;
   const usable = models && usableModels(tenant.kind, models);
   const entries = lists
     .flatMap(({ data }) => data ?? [])
@@ -83,12 +92,13 @@ export const useRegistry = () => {
     entries.push(
       ...personalEntries(
         profiles.data,
-        harnesses,
+        subscriptionHarnesses,
         offersPlan ? (plan.data ?? null) : undefined,
       ),
     );
   return {
     entries,
+    imagesView,
     /** What Agents can run on; `undefined` until all of it is read. */
     supply: useEngineSupply(models, connections),
     /** Each read behind it, so that one that failed can be named. */

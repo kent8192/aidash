@@ -51,6 +51,12 @@ export const destinationOf = ({
       params: { ws },
       search: { duty: id },
     });
+  if (kind === "image_approval" || kind === "image_attention")
+    return linkOptions({
+      to: "/t/$tenant/registry",
+      params: { tenant },
+      search: { kind: "images", item: id },
+    });
   return linkOptions({
     to: "/t/$tenant/registry",
     params: { tenant },

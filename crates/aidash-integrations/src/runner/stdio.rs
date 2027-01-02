@@ -3,6 +3,7 @@ use super::{PodLease, RunnerHttp, RunnerRefusal};
 use aidash_application::{
 	Error, OutsideTx, Result,
 	ports::tools::{PluginServer, SessionScope, StdioInvocation, StdioPluginHost, StdioStart},
+	task_group::{IsolatedHandle, spawn_isolated_root},
 	upstream::Service,
 };
 use aidash_domain::{
@@ -13,7 +14,7 @@ use aidash_runner_protocol::{EgressCredential, FileWriteRequest, McpCallRequest,
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
+use std::{collections::HashMap, num::NonZeroU64, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -128,6 +129,43 @@ impl StdioHost {
 		Ok((lease, credential))
 	}
 
+	/// Keep a disposable Trial Pod's 30 s execution lease alive during long stdio calls.
+	fn spawn_trial_renewer(
+		&self,
+		outside: &mut OutsideTx,
+		server: &PluginServer,
+	) -> Option<IsolatedHandle<()>> {
+		if !matches!(self.scope, SessionScope::Trial { .. }) {
+			return None;
+		}
+		let scope = self.scope;
+		let server = server.clone();
+		let runner = self.runner.clone();
+		let access = self.access.clone();
+		Some(spawn_isolated_root(outside, move |child| {
+			Box::pin(async move {
+				let mut tick = tokio::time::interval_at(
+					tokio::time::Instant::now() + Duration::from_secs(10),
+					Duration::from_secs(10),
+				);
+				tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+				loop {
+					tick.tick().await;
+					let Ok((fresh, _)) = access
+						.admit(child, scope, &server, PluginAction::Check)
+						.await
+					else {
+						break;
+					};
+					if let Err(error) = runner.pod(&fresh).renew(child).await {
+						tracing::warn!(pod_id = %fresh.pod_id, %error, "trial Pod lease renewal failed");
+						break;
+					}
+				}
+			})
+		}))
+	}
+
 	async fn upload(&self, outside: &mut OutsideTx, start: &StdioStart) -> Result<()> {
 		let run = self.scope.id().to_string();
 		for file in &self.files {
@@ -235,7 +273,12 @@ impl StdioPluginHost for StdioHost {
 			plugin_data: stdio_session::in_pod(&start.launch.plugin_data),
 			proxy_credential,
 		};
-		let reply = self.runner.pod(&lease).mcp_start(outside, &request).await?;
+		let renewer = self.spawn_trial_renewer(outside, &start.server);
+		let reply = self.runner.pod(&lease).mcp_start(outside, &request).await;
+		if let Some(handle) = renewer {
+			handle.abort_and_join().await;
+		}
+		let reply = reply?;
 		if reply.operation_id != request.operation_id {
 			return Err(denied());
 		}
@@ -278,13 +321,19 @@ impl StdioPluginHost for StdioHost {
 			message,
 			timeout_seconds,
 		};
+		let renewer = (timeout_seconds > 15)
+			.then(|| self.spawn_trial_renewer(outside, &server))
+			.flatten();
 		let reply = self
 			.runner
 			.pod(&lease)
 			.mcp_call(outside, &request)
 			.await
-			.map_err(exchange_failure)?;
-		Ok(reply.message)
+			.map_err(exchange_failure);
+		if let Some(handle) = renewer {
+			handle.abort_and_join().await;
+		}
+		Ok(reply?.message)
 	}
 
 	async fn stop(

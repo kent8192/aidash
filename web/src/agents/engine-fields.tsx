@@ -8,13 +8,14 @@ import { Loaded } from "../components/form";
 import { Group, Hint, Notice, pairClass } from "../components/patterns";
 import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
+import { usePlanOffer } from "../connections/use-plan-offer";
 import { useTenant } from "../tenants/context";
 import { usableModels, usesPersonalSignIn } from "../tenants/model";
 import { Field, useCopy } from "../ui";
 import { agentCopy } from "./copy";
 import { engineKinds, harnessNames, payingConnections } from "./engine";
 import { EngineMark, useEngineName } from "./engine-mark";
-import { useHarnesses } from "./use-harnesses";
+import { useHarnesses, useSubscriptionHarnesses } from "./use-harnesses";
 
 /** What the fields hold, whichever engine it belongs to. */
 type EngineDraft = {
@@ -161,15 +162,36 @@ const ExternalFields = ({
   const copy = useCopy(agentCopy);
   const { tenant } = useTenant();
   const personal = usesPersonalSignIn(tenant.kind);
+  const offersPlan = usePlanOffer();
+  const subscriptionHarnesses = useSubscriptionHarnesses();
   const connections = useQuery(registry.connections(tenant.id));
   const profiles = useQuery({
     ...queries.profiles(tenant.id),
-    enabled: personal,
+    enabled:
+      personal && (harness === "claude_code" || harness === "antigravity"),
+  });
+  const plan = useQuery({
+    ...queries.plan(tenant.id),
+    enabled: offersPlan && harness === "codex",
   });
   const name = harnessNames[harness];
-  const signedIn = profiles.data?.some(
-    (profile) => profile.harness === harness && profile.state === "active",
-  );
+  const planUnavailable = harness === "codex" && plan.data?.enabled === false;
+  const subscriptionAllowed =
+    personal && subscriptionHarnesses.includes(harness) && !planUnavailable;
+  const signedIn =
+    harness === "codex"
+      ? plan.data
+        ? plan.data.connection?.state === "active"
+        : undefined
+      : profiles.data?.some(
+          (profile) =>
+            profile.harness === harness && profile.state === "active",
+        );
+  const blankOption = !subscriptionAllowed
+    ? copy.choose
+    : harness === "codex"
+      ? copy.ownPlan
+      : copy.ownSignIn;
   return (
     <Loaded query={connections}>
       {(all) => {
@@ -182,7 +204,7 @@ const ExternalFields = ({
           ));
         return (
           <>
-            {!personal && fitting.length + others.length === 0 && (
+            {!subscriptionAllowed && fitting.length + others.length === 0 && (
               <Notice tone="warning">
                 {copy.noConnection(name)} <ToConnections />
               </Notice>
@@ -190,10 +212,10 @@ const ExternalFields = ({
             <div className={pairClass}>
               <Field
                 label={copy.paidThrough}
-                hint={personal ? copy.personalPays : copy.sharedPays}
+                hint={subscriptionAllowed ? copy.personalPays : copy.sharedPays}
               >
                 <NativeSelect
-                  required={!personal}
+                  required={!subscriptionAllowed}
                   value={draft.connection_id}
                   onChange={(event) =>
                     setDraft((known) => ({
@@ -202,9 +224,7 @@ const ExternalFields = ({
                     }))
                   }
                 >
-                  <option value="">
-                    {personal ? copy.ownSignIn : copy.choose}
-                  </option>
+                  <option value="">{blankOption}</option>
                   {fitting.length > 0 && (
                     <optgroup label={copy.fitting(name)}>
                       {options(fitting)}
@@ -231,11 +251,24 @@ const ExternalFields = ({
                 />
               </Field>
             </div>
-            {personal && draft.connection_id === "" && signedIn === false && (
-              <Notice tone="warning">
-                {copy.signInNeeded(name)} <ToConnections />
-              </Notice>
-            )}
+            {personal &&
+              draft.connection_id === "" &&
+              (planUnavailable ? (
+                <Notice tone="warning">
+                  {copy.planUnavailable} <ToConnections />
+                </Notice>
+              ) : !subscriptionHarnesses.includes(harness) ? (
+                <Notice tone="warning">
+                  {copy.notIsolated(name)} <ToConnections />
+                </Notice>
+              ) : signedIn === false ? (
+                <Notice tone="warning">
+                  {harness === "codex"
+                    ? copy.planNeeded
+                    : copy.signInNeeded(name)}{" "}
+                  <ToConnections />
+                </Notice>
+              ) : null)}
           </>
         );
       }}

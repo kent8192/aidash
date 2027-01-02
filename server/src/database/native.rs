@@ -1189,6 +1189,17 @@ macro_rules! native_record {
 
 #[async_trait]
 impl TransactionExecutor for Transaction {
+	fn execution_context_id(&self) -> Option<reinhardt::db::backends::types::ExecutionContextId> {
+		self.active().execution_context_id()
+	}
+	fn event_hooks(
+		&self,
+	) -> Option<std::sync::Arc<dyn reinhardt::db::backends::ConnectionEventHooks>> {
+		self.active().event_hooks()
+	}
+	fn __cancellation_poison(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+		self.active().__cancellation_poison()
+	}
 	async fn execute(
 		&mut self,
 		sql: &str,

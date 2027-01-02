@@ -72,7 +72,11 @@ export const taskWords = localized<TaskWords>(
       model_reply: "Awaiting model reply",
       retry_backoff: "Waiting to retry",
       model_unbound: "Awaiting model setup",
+      account_sign_in: "Account sign-in required",
       worker_slot: "Awaiting a free Worker",
+      image_revoked: "Paused: base image withdrawn",
+      image_malware: "Stopped: malware detected in base image",
+      image_check: "Waiting for image inspection",
     },
     board: {
       announcement: "Announcement",
@@ -142,7 +146,11 @@ export const taskWords = localized<TaskWords>(
       model_reply: "モデルの返答待ち",
       retry_backoff: "再試行の待機中",
       model_unbound: "モデル設定待ち",
+      account_sign_in: "アカウントの再サインイン待ち",
       worker_slot: "空き Worker 待ち",
+      image_revoked: "一時停止: ベースイメージ失効",
+      image_malware: "停止: ベースイメージでマルウェア検出",
+      image_check: "ベースイメージの検査待ち",
     },
     board: {
       announcement: "宣言",

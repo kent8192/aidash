@@ -10,7 +10,10 @@ import {
 } from "react";
 import { harnessNames } from "../agents/engine";
 import { EngineMark } from "../agents/engine-mark";
-import { useHarnesses } from "../agents/use-harnesses";
+import {
+  useHarnesses,
+  useSubscriptionHarnesses,
+} from "../agents/use-harnesses";
 import { api } from "../api/client";
 import { queries, refreshRegistry, registry } from "../api/queries";
 import type {
@@ -112,11 +115,16 @@ export const EngineSetup = ({
   const { tenant } = useTenant();
   const id = useId();
   const personal = usesPersonalSignIn(tenant.kind);
-  const harnesses = useHarnesses();
+  const subscriptionHarnesses = useSubscriptionHarnesses();
+  // Claude Code and Antigravity have personal OAuth profile sign-in (ADR 0295 OA5, ADR 0298);
+  // Codex uses ChatGPT Plan.
+  const signInHarnesses = subscriptionHarnesses.filter(
+    (harness) => harness === "claude_code" || harness === "antigravity",
+  );
   const broken = repair?.kind === "credential" ? repair.connection : null;
   const ways: Way[] = [
     ...(broken ? (["renew"] as const) : []),
-    ...(personal ? harnesses : []),
+    ...(personal ? signInHarnesses : []),
     "key",
   ];
   const [way, setWay] = useState(

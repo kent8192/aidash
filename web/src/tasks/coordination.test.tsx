@@ -465,7 +465,7 @@ test.each([
     await mount(<MonitoringPage />, {
       locale,
       monitoring: {
-        scratch: [
+        environments: [
           {
             run: {
               task_id: taskId,
@@ -473,10 +473,97 @@ test.each([
               run_id: firstRun,
               agent_id: agentId,
             },
-            saved_at: minutes(-8),
-            failed_at: minutes(-3),
-            archive_bytes: 8192,
-            recovery_gap: true,
+            base_image: {
+              name: "ghcr.io/aidash/base",
+              digest:
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            },
+            pod: {
+              state: "running",
+              pod_generation: 2,
+              replacements: 1,
+            },
+            os_packages: {
+              installed: 1,
+              upgraded: 0,
+              removed: 0,
+              last_changed_at: minutes(-5),
+              recent: [
+                {
+                  change: "installed",
+                  manager: "dpkg",
+                  name: "curl",
+                  version: "8.5.0",
+                  at: minutes(-5),
+                },
+              ],
+            },
+            temporary_disk: {
+              used_bytes: 16384,
+              root_bytes: 4096,
+              limit_bytes: 1048576,
+              measured_at: minutes(-4),
+            },
+            storage: {
+              used_bytes: 8192,
+              quota_bytes: 1073741824,
+            },
+            checkpoint: {
+              saved_at: minutes(-8),
+              bytes: 16384,
+              archive_bytes: 8192,
+              purpose: "periodic",
+            },
+            save: {
+              state: "unsaved",
+              since: minutes(-3),
+              reason: "storage",
+              unsaved_since: minutes(-3),
+            },
+            recovery: {
+              status: "previous",
+              at: minutes(-10),
+              gap: true,
+              rebuild_needed: true,
+            },
+          },
+          {
+            run: {
+              task_id: taskId,
+              task_title: "Deferred periodic example",
+              run_id: secondRun,
+              agent_id: agentId,
+            },
+            pod: {
+              state: "running",
+              pod_generation: 1,
+              replacements: 0,
+            },
+            os_packages: {
+              installed: 0,
+              upgraded: 0,
+              removed: 0,
+              recent: [],
+            },
+            storage: {
+              used_bytes: 4096,
+              quota_bytes: 1073741824,
+            },
+            checkpoint: {
+              saved_at: minutes(-12),
+              bytes: 8192,
+              archive_bytes: 4096,
+              purpose: "periodic",
+            },
+            save: {
+              state: "saved",
+              unsaved_since: minutes(-2),
+            },
+            recovery: {
+              status: "none",
+              gap: false,
+              rebuild_needed: false,
+            },
           },
         ],
         generated_at: minutes(0),
@@ -510,12 +597,26 @@ test.each([
       await screen.findByRole("link", { name: new RegExp(title) }),
     ).toBeTruthy();
     const checkpoint = screen.getByRole("link", { name: /Checkpoint example/ });
+    expect(checkpoint.textContent).toContain("ghcr.io/aidash/base");
     expect(checkpoint.textContent).toContain(
-      locale === "ja-JP" ? "保存失敗" : "Save failed",
+      locale === "ja-JP" ? "一つ前から復旧" : "Restored previous",
     );
     expect(checkpoint.textContent).toContain(
-      locale === "ja-JP" ? "復元時" : "during recovery",
+      locale === "ja-JP" ? "未保存の変更が欠落" : "Unsaved changes lost",
     );
+    expect(
+      screen.getByText(
+        locale === "ja-JP" ? /未保存の変更があります/ : /Unsaved changes:/,
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        locale === "ja-JP"
+          ? /時間内にストレージへ保存/
+          : /could not be saved to storage/,
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText(/\+1 \/ ~0 \/ -0/)).toBeTruthy();
     expect(screen.getByText(new RegExp(explanation))).toBeTruthy();
     expect(screen.getAllByRole("article")[1].textContent).toContain(peer);
     for (const [label, value] of [

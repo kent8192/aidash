@@ -8,7 +8,7 @@ use crate::{Error, Result, tenants::TenantState};
 use aidash_domain::{
 	AgentEngine, ConnectionScope, ConnectionWorkspaceScope, ForbiddenReason, Tenant, TenantId,
 	Workspace,
-	external_agent::Harness,
+	external_agent::{Harness, IsolationFacts},
 	ids::{ConnectionId, IdentityId, PluginId, RunId},
 	model::ModelConfig,
 	offering::Offering,
@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 /// The name that the use of a model has among the operations of a Connection.
 pub const INFERENCE: &str = "inference";
+/// The operation reserved strictly for private OCI image imports (`IM19`, `IM20`).
+pub const IMAGE_IMPORT: &str = "image_import";
 
 /// The roles that Aidash plays in a Task itself.
 pub(crate) const GOAL_JUDGE: &str = "goal-judge";
@@ -255,6 +257,47 @@ pub struct OperatorModels {
 	pub tenant: Option<Uuid>,
 }
 
+/// Deployment-level custom image and official variant settings loaded into [`Registry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageSettings {
+	pub enabled: std::result::Result<(), String>,
+	pub default_official: Option<String>,
+	pub official: BTreeMap<aidash_domain::task::specialist::BaseImage, String>,
+	pub external_agent_image: Option<String>,
+	pub grace: chrono::Duration,
+	pub dormant_days: i64,
+	pub max_image_bytes: u64,
+	pub storage_quota_bytes: u64,
+}
+
+impl Default for ImageSettings {
+	fn default() -> Self {
+		Self {
+			enabled: Err("no custom image registry is configured".into()),
+			default_official: None,
+			official: BTreeMap::new(),
+			external_agent_image: None,
+			grace: chrono::Duration::days(7),
+			dormant_days: 30,
+			max_image_bytes: 20 * 1024 * 1024 * 1024,
+			storage_quota_bytes: 0,
+		}
+	}
+}
+
+impl ImageSettings {
+	pub fn official_reference(
+		&self,
+		variant: aidash_domain::task::specialist::BaseImage,
+	) -> Option<&str> {
+		self.official.get(&variant).map(String::as_str).or_else(|| {
+			(variant == aidash_domain::task::specialist::BaseImage::Base)
+				.then_some(self.default_official.as_deref())
+				.flatten()
+		})
+	}
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Registry {
 	pub connections: BTreeMap<ConnectionId, TenantConnection>,
@@ -267,6 +310,11 @@ pub struct Registry {
 	/// Always empty in a Shared Tenant.
 	pub subscriptions: BTreeSet<Subscription>,
 	pub operator: OperatorModels,
+	pub dependencies: aidash_domain::dependency_policy::DependencyPolicy,
+	pub images: BTreeMap<Uuid, aidash_domain::custom_image::TenantImage>,
+	/// Global Deployment-revoked/retired image digests.
+	pub withdrawn_digests: BTreeMap<String, aidash_domain::custom_image::Withdrawal>,
+	pub image_settings: ImageSettings,
 }
 
 impl Registry {
@@ -324,6 +372,11 @@ impl Registry {
 		match engine {
 			AgentEngine::InternalModel { model_id } => self.model_payer(self.model(*model_id)?),
 			AgentEngine::ExternalAcp {
+				harness: Harness::Codex,
+				connection_id: None,
+				..
+			} => Ok(Payer::Subscription(Subscription::ChatgptPlan)),
+			AgentEngine::ExternalAcp {
 				harness,
 				connection_id: None,
 				..
@@ -359,9 +412,10 @@ impl Registry {
 		&self,
 		tenant: &Tenant,
 		offering: Offering,
+		isolation: IsolationFacts,
 		engine: &AgentEngine,
 	) -> Result<()> {
-		engine.auth_mode(tenant, offering)?;
+		engine.auth_mode(tenant, offering, isolation)?;
 		match self.payer(engine)? {
 			Payer::Connection {
 				connection,
@@ -381,10 +435,11 @@ impl Registry {
 		&self,
 		tenant: &Tenant,
 		offering: Offering,
+		isolation: IsolationFacts,
 		workspace: Option<&Workspace>,
 		engine: &AgentEngine,
 	) -> Result<Payer<'_>> {
-		self.check_engine(tenant, offering, engine)?;
+		self.check_engine(tenant, offering, isolation, engine)?;
 		let payer = self.payer(engine)?;
 		match &payer {
 			Payer::Connection { connection, .. } => {
@@ -490,7 +545,7 @@ pub struct SkillDraft {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentDraft {
-	pub base_image: Option<aidash_domain::task::specialist::BaseImage>,
+	pub base_image: Option<aidash_domain::custom_image::ImageChoice>,
 	/// An existing Agent of this name gets a new version.
 	pub name: String,
 	#[serde(default)]
@@ -647,6 +702,11 @@ impl TenantState {
 		{
 			return Err(Error::Invalid(
 				"A Connection needs the hosts it goes to and the operations it is for".into(),
+			));
+		}
+		if operations.contains(IMAGE_IMPORT) && operations.len() > 1 {
+			return Err(Error::Invalid(
+				"A Connection for `image_import` cannot be shared with other operations".into(),
 			));
 		}
 		if let ConnectionWorkspaceScope::SelectedWorkspaces(selected) = workspaces
@@ -848,7 +908,7 @@ impl TenantState {
 		if let Some(model_id) = model {
 			let engine = AgentEngine::InternalModel { model_id };
 			self.registry
-				.check_engine(&self.tenant, self.offering, &engine)?;
+				.check_engine(&self.tenant, self.offering, self.isolation, &engine)?;
 		}
 		self.registry.operator.tenant = model;
 		Ok(())
@@ -947,8 +1007,12 @@ impl TenantState {
 		if self.registry.agents.contains_key(pin) {
 			return Err(Error::Conflict("Agent version already exists".into()));
 		}
-		self.registry
-			.check_engine(&self.tenant, self.offering, &definition.engine)?;
+		self.registry.check_engine(
+			&self.tenant,
+			self.offering,
+			self.isolation,
+			&definition.engine,
+		)?;
 		let WorkingSet {
 			skills,
 			plugins,
@@ -969,8 +1033,14 @@ impl TenantState {
 			}
 		}
 		for id in connections {
-			if self.registry.connection(*id)?.scope.revoked_at.is_some() {
+			let conn = self.registry.connection(*id)?;
+			if conn.scope.revoked_at.is_some() {
 				return Err(Error::Conflict("the Connection was revoked".into()));
+			}
+			if conn.scope.operations.contains(IMAGE_IMPORT) {
+				return Err(Error::Invalid(
+					"An Agent cannot bind a Connection reserved for `image_import`".into(),
+				));
 			}
 		}
 		Ok(())

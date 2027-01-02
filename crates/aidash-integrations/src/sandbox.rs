@@ -19,6 +19,7 @@ use uuid::Uuid;
 pub enum ScriptAction {
 	Start,
 	Observe,
+	Renew,
 	Stop,
 }
 
@@ -121,15 +122,30 @@ impl ScriptSandbox {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		match result.status.as_str() {
-			"running" | "waiting" | "queued" | "stopping" | "starting" => Ok(ScriptReceipt {
-				operation_id,
-				status: ScriptStatus::Running,
-				ok: false,
-				output: None,
-				error: None,
-				image_digest: None,
-				termination_confirmed: false,
-			}),
+			"running" | "waiting" | "queued" | "stopping" | "starting" => {
+				if matches!(lease.scope, SessionScope::Trial { .. })
+					&& let Ok((renew_lease, _)) =
+						self.admit(outside, request, ScriptAction::Renew).await
+					&& let Err(error) = self.runner.pod(&renew_lease).renew(outside).await
+					&& !RunnerRefusal::of(&error).is_some_and(|r| {
+						matches!(
+							r.code,
+							aidash_runner_protocol::ExecutionPodErrorCode::PodSuspended
+								| aidash_runner_protocol::ExecutionPodErrorCode::PodDiscarded
+						)
+					}) {
+					return Err(error);
+				}
+				Ok(ScriptReceipt {
+					operation_id,
+					status: ScriptStatus::Running,
+					ok: false,
+					output: None,
+					error: None,
+					image_digest: None,
+					termination_confirmed: false,
+				})
+			}
 			"completed" | "failed" | "stopped" | "timed_out" | "cancelled" | "refused"
 			| "interrupted" => self.stop(outside, request).await,
 			_ => Err(Error::Conflict(

@@ -5,9 +5,11 @@ import {
   CalendarClock,
   ChevronRight,
   CircleHelp,
+  Container,
   Gauge,
   Inbox,
   KeyRound,
+  ShieldAlert,
   ShieldQuestion,
   type LucideIcon,
 } from "lucide-react";
@@ -43,6 +45,8 @@ const icons: Record<InboxItemKind, LucideIcon> = {
   duty_attention: CalendarClock,
   connection_reconnect: KeyRound,
   run_alert: AlertTriangle,
+  image_approval: Container,
+  image_attention: ShieldAlert,
 };
 
 /** Everything that waits for this person, whichever Workspace it is in. */

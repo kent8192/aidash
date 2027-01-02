@@ -1,6 +1,14 @@
-import type { RunAlert, RunAlertKind } from "../api/types";
+import type {
+  CheckpointPurpose,
+  EnvironmentPodState,
+  OsPackageChangeKind,
+  RecoveryStatus,
+  RunAlert,
+  RunAlertKind,
+} from "../api/types";
+import { formatDateTime } from "../format";
 import { taskWords } from "../tasks/copy";
-import { localized, useCopy } from "../ui";
+import { localized, useCopy, useI18n } from "../ui";
 import type { Window } from "./model";
 
 /** What a Run Alert says is wrong; the Inbox uses the same words. */
@@ -12,6 +20,8 @@ export const alertKinds = localized<Record<RunAlertKind, string>>(
     run_stalled: "No recent progress",
     repeated_call: "Same call repeated",
     consecutive_tool_failures: "Tool keeps failing",
+    scratch_unsaved: "Files not saved",
+    image_revoked: "Base image withdrawn",
   },
   {
     model_reply_overdue: "モデルの返答が遅延",
@@ -20,8 +30,44 @@ export const alertKinds = localized<Record<RunAlertKind, string>>(
     run_stalled: "進捗が停滞",
     repeated_call: "同じ呼び出しの繰り返し",
     consecutive_tool_failures: "ツールの連続失敗",
+    scratch_unsaved: "ファイルが未保存",
+    image_revoked: "ベースイメージが失効",
   },
 );
+
+/** Why changed files are in no checkpoint. */
+export const unsavedReasons = {
+  en: {
+    invalid_rules:
+      "Changed files are not saved because /.archiveignore is invalid.",
+    quota_exceeded:
+      "Changed files are not saved because they exceed the checkpoint size limit.",
+    too_many_files:
+      "Changed files are not saved because there are too many of them for a checkpoint.",
+    unsupported_file:
+      "Changed files are not saved because one of them cannot be saved.",
+    unstable:
+      "Changed files are not saved because files kept changing during the save.",
+    storage:
+      "Changed files could not be saved to storage in time. They may be lost.",
+  },
+  ja: {
+    invalid_rules:
+      "/.archiveignore に誤りがあるため、変更したファイルを保存できません。",
+    quota_exceeded:
+      "チェックポイントの容量上限を超えたため、変更したファイルを保存できません。",
+    too_many_files:
+      "チェックポイントに保存できるファイル数を超えたため、変更を保存できません。",
+    unsupported_file:
+      "保存できないファイルが含まれるため、変更を保存できません。",
+    unstable:
+      "保存中にファイルが変更され続けたため、最新の変更を保存できませんでした。",
+    storage:
+      "時間内にストレージへ保存できませんでした。最新の変更が失われる可能性があります。",
+  },
+} satisfies Record<string, Partial<Record<string, string>>>;
+const reasonOf = (reasons: Partial<Record<string, string>>, reason: string) =>
+  reasons[reason];
 
 /** What happened, where the server has only an English sentence. */
 const alertSentences = localized<
@@ -38,6 +84,13 @@ const alertSentences = localized<
       `${tool || "A tool"} got the same call ${count} times in a row, with the same result.`,
     consecutive_tool_failures: (tool, count) =>
       `${count} tool calls in a row failed.${tool && ` The last one was ${tool}.`}`,
+    scratch_unsaved: (reason) =>
+      reasonOf(unsavedReasons.en, reason) ??
+      "Changed files could not be saved in time. They may be lost.",
+    image_revoked: (reason) =>
+      reason
+        ? `Base image withdrawn (${reason}).`
+        : "The pinned base image was withdrawn.",
   },
   {
     notice_delivery_blocked: () =>
@@ -50,18 +103,53 @@ const alertSentences = localized<
       `${tool || "ツール"} を同じ内容で ${count} 回続けて呼び出し、毎回同じ結果でした。`,
     consecutive_tool_failures: (tool, count) =>
       `ツールの呼び出しが ${count} 回続けて失敗しました。${tool && `最後は ${tool} です。`}`,
+    scratch_unsaved: (reason) =>
+      reasonOf(unsavedReasons.ja, reason) ??
+      "変更したファイルを時間内に保存できませんでした。失われる可能性があります。",
+    image_revoked: (reason) =>
+      reason
+        ? `ベースイメージが失効しました（${reason}）。`
+        : "固定されたベースイメージが失効しました。",
   },
 );
+const lastSavedCopy = localized<{
+  savedAt: (time: string) => string;
+  neverSaved: string;
+}>(
+  {
+    savedAt: (time) => ` Last saved: ${time}.`,
+    neverSaved: " No checkpoint has been saved yet.",
+  },
+  {
+    savedAt: (time) => ` 最終保存: ${time}。`,
+    neverSaved: " まだチェックポイントは保存されていません。",
+  },
+);
+
+const LAST_SAVED_AT = /Last saved at (\S+?)\.\s*$/;
+
 export const useAlertSentence = (): ((alert: RunAlert) => string) => {
+  const { locale } = useI18n();
   const sentences = useCopy(alertSentences);
+  const savedCopy = useCopy(lastSavedCopy);
   const waits: Partial<Record<string, string>> = useCopy(taskWords).wait;
-  return ({ kind, subject, streak_count }) =>
-    sentences[kind](
+  return ({ kind, subject, streak_count, summary }) => {
+    const base = sentences[kind](
       kind === "waiting_overdue"
         ? (waits[subject ?? ""] ?? "")
         : (subject ?? ""),
       streak_count ?? 0,
     );
+    if (kind !== "scratch_unsaved") return base;
+    const match = LAST_SAVED_AT.exec(summary);
+    if (match?.[1]) {
+      return `${base}${savedCopy.savedAt(formatDateTime(match[1], locale))}`;
+    }
+    if (summary.includes("No checkpoint has been saved yet.")) {
+      return `${base}${savedCopy.neverSaved}`;
+    }
+    return base;
+  };
 };
 
 export const monitoringCopy = localized<{
@@ -74,6 +162,31 @@ export const monitoringCopy = localized<{
   table: string;
   period: string;
   run: string;
+  // Environments & checkpoints
+  environments: string;
+  environmentsBody: string;
+  baseImage: string;
+  imageReplaced: string;
+  imageStandings: Record<"retired" | "emergency" | "malware", string>;
+  imageGraceUntil: (time: string) => string;
+  imageMalwareScratchNote: string;
+  podStates: Record<EnvironmentPodState, string>;
+  replacements: (count: number) => string;
+  idleUntil: (time: string) => string;
+  diskUse: string;
+  diskRootNote: (root: string) => string;
+  storageUse: string;
+  checkpoint: string;
+  purposes: Record<CheckpointPurpose, string>;
+  recoveryStatuses: Record<RecoveryStatus, string>;
+  recoveryGap: string;
+  rebuildNeeded: string;
+  osPackages: (installed: number, upgraded: number, removed: number) => string;
+  packageChanges: Record<OsPackageChangeKind, string>;
+  unsavedPending: string;
+  unsavedRecoverable: (savedAt: string, unsavedSince: string) => string;
+  unsavedSinceOnly: (unsavedSince: string) => string;
+  saveRetrying: (since: string) => string;
   // Alerts
   scratch: string;
   saved: string;
@@ -131,6 +244,60 @@ export const monitoringCopy = localized<{
     table: "Show as a table",
     period: "Period",
     run: "Run",
+    environments: "Run environments",
+    environmentsBody:
+      "Base image, Execution Pod state, temporary disk, persistent checkpoints, recovery status, and OS package changes for active Runs.",
+    baseImage: "Base image",
+    imageReplaced: "Replaced",
+    imageStandings: {
+      retired: "Retiring",
+      emergency: "Revoked",
+      malware: "Malware detected",
+    },
+    imageGraceUntil: (time) => `Grace ends ${time}`,
+    imageMalwareScratchNote:
+      "Execution stopped immediately; automatic resume is disabled because the Scratch Space may also be affected.",
+    podStates: {
+      none: "No Pod",
+      starting: "Starting",
+      running: "Running",
+      idle: "Idle",
+      releasing: "Releasing",
+      gone: "Released",
+    },
+    replacements: (count) =>
+      count === 1 ? "1 replacement" : `${count} replacements`,
+    idleUntil: (time) => `Idle until ${time}`,
+    diskUse: "Pod disk",
+    diskRootNote: (root) => `Includes ${root} writable rootfs`,
+    storageUse: "Checkpoints",
+    checkpoint: "Latest checkpoint",
+    purposes: {
+      step: "Step",
+      periodic: "Periodic",
+      release: "Release",
+    },
+    recoveryStatuses: {
+      none: "Not recovered",
+      latest: "Restored latest",
+      previous: "Restored previous",
+      lost: "Recovery incomplete",
+    },
+    recoveryGap: "Unsaved changes lost",
+    rebuildNeeded: "Dependencies may need rebuilding",
+    osPackages: (installed, upgraded, removed) =>
+      `OS packages (+${installed} / ~${upgraded} / -${removed})`,
+    packageChanges: {
+      installed: "Installed",
+      upgraded: "Upgraded",
+      removed: "Removed",
+    },
+    unsavedPending: "Unsaved changes",
+    unsavedRecoverable: (savedAt, unsavedSince) =>
+      `Work up to ${savedAt} can be recovered; changes since ${unsavedSince} are not saved.`,
+    unsavedSinceOnly: (unsavedSince) =>
+      `No checkpoint is saved yet; changes since ${unsavedSince} cannot be recovered.`,
+    saveRetrying: (since) => `Retrying checkpoint save since ${since}.`,
     scratch: "Scratch checkpoints",
     saved: "Last saved",
     failedSave: "Save failed",
@@ -193,6 +360,60 @@ export const monitoringCopy = localized<{
     table: "表で見る",
     period: "期間",
     run: "Run",
+    environments: "Run の実行環境",
+    environmentsBody:
+      "稼働中の Run のベースイメージ、実行 Pod の状態、一時ディスク、永続チェックポイント、復旧状況、OS パッケージ変更を表示します。",
+    baseImage: "ベースイメージ",
+    imageReplaced: "置換済み",
+    imageStandings: {
+      retired: "廃止予定",
+      emergency: "緊急失効",
+      malware: "マルウェア検出",
+    },
+    imageGraceUntil: (time) => `猶予期限 ${time}`,
+    imageMalwareScratchNote:
+      "マルウェア検出により即座に停止しました。Scratch Space も影響を受けている可能性があるため自動再開は無効です。",
+    podStates: {
+      none: "Pod なし",
+      starting: "起動中",
+      running: "実行中",
+      idle: "待機中",
+      releasing: "解放中",
+      gone: "解放済み",
+    },
+    replacements: (count) => `置換 ${count} 回`,
+    idleUntil: (time) => `${time} まで待機`,
+    diskUse: "Pod ディスク",
+    diskRootNote: (root) => `書き込み可能なルート FS ${root} を含む`,
+    storageUse: "チェックポイント容量",
+    checkpoint: "最新チェックポイント",
+    purposes: {
+      step: "ステップ",
+      periodic: "定期",
+      release: "解放時",
+    },
+    recoveryStatuses: {
+      none: "復旧なし",
+      latest: "最新から復旧",
+      previous: "一つ前から復旧",
+      lost: "一部未復旧",
+    },
+    recoveryGap: "未保存の変更が欠落",
+    rebuildNeeded: "依存関係の再構築が必要",
+    osPackages: (installed, upgraded, removed) =>
+      `OS パッケージ (+${installed} / ~${upgraded} / -${removed})`,
+    packageChanges: {
+      installed: "追加",
+      upgraded: "更新",
+      removed: "削除",
+    },
+    unsavedPending: "未保存の変更があります",
+    unsavedRecoverable: (savedAt, unsavedSince) =>
+      `${savedAt} までの作業は復旧できます。${unsavedSince} 以降の変更は未保存です。`,
+    unsavedSinceOnly: (unsavedSince) =>
+      `チェックポイントがまだありません。${unsavedSince} 以降の変更は復旧できません。`,
+    saveRetrying: (since) =>
+      `${since} からチェックポイント保存を再試行しています。`,
     scratch: "Scratch のチェックポイント",
     saved: "最終保存",
     failedSave: "保存失敗",

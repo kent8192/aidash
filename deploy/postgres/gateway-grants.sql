@@ -11,7 +11,11 @@ DECLARE
     'identities', 'oidc_exchanges', 'credential_store_keys',
     'mcp_client_sessions', 'mcp_protocol_sessions',
     'tenants', 'tenant_members', 'tenant_invitations', 'workspaces', 'workspace_members',
-    'configurator_sessions', 'configurator_messages', 'configurator_models'
+    'configurator_sessions', 'configurator_messages', 'configurator_models',
+    'deployment_dependency_policy', 'image_withdrawals', 'public_image_inspections',
+    'tenant_dependency_policies', 'tenant_dependency_exceptions', 'tenant_images',
+    'workspace_image_approvals', 'dependency_evidence', 'tenant_image_inspections',
+    'tenant_image_decisions', 'tenant_inspection_usage', 'tenant_audit_events'
   ];
 BEGIN
   FOR g IN SELECT rel FROM unnest(private) AS t(rel)
@@ -27,6 +31,18 @@ BEGIN
   IF to_regclass('public.credential_store_keys') IS NOT NULL THEN
     GRANT SELECT ON TABLE public.credential_store_keys TO aidash_worker, aidash_egress;
   END IF;
+  -- Worker reads dependency policy, image catalog/approvals/evidence and withdrawals,
+  -- never writes them and never reads tenant_audit_events or tenant_inspection_usage.
+  FOR g IN SELECT rel FROM unnest(ARRAY[
+    'deployment_dependency_policy', 'image_withdrawals', 'public_image_inspections',
+    'tenant_dependency_policies', 'tenant_dependency_exceptions', 'tenant_images',
+    'workspace_image_approvals', 'dependency_evidence', 'tenant_image_inspections',
+    'tenant_image_decisions'
+  ]) AS t(rel)
+    WHERE to_regclass(format('public.%I', rel)) IS NOT NULL
+  LOOP
+    EXECUTE format('GRANT SELECT ON TABLE public.%I TO aidash_worker', g.rel);
+  END LOOP;
 
   -- A Worker locks the Tenant's row before it changes a Workspace. That takes the right
   -- to update one column, so a Worker can't change anything else of the Tenant.
@@ -70,7 +86,8 @@ BEGIN
     ('aidash_identity_tenants(uuid)', 'aidash_server'),
     ('aidash_tenant_workspaces(uuid)', 'aidash_server'),
     ('aidash_invitation_tenant(bytea)', 'aidash_server'),
-    ('aidash_tenant_month_spend(timestamptz, timestamptz)', 'aidash_server')
+    ('aidash_tenant_month_spend(timestamptz, timestamptz)', 'aidash_server'),
+    ('aidash_idle_package_tenants(timestamptz, integer)', 'aidash_server, aidash_worker')
   ) AS lookup(signature, roles) WHERE to_regprocedure('public.' || signature) IS NOT NULL
   LOOP
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.%s TO %s', g.signature, g.roles);
@@ -98,9 +115,13 @@ BEGIN
   -- ADR 0289).
   FOR g IN SELECT * FROM (VALUES
     ('aidash_egress', 'SELECT', ARRAY[
-      'reinhardt_migrations', 'egress_grants', 'tenant_connections',
+      'reinhardt_migrations', 'tenants', 'tenant_models', 'tenant_skills', 'tenant_agents',
+      'egress_grants', 'tenant_connections',
       'credential_store_resources', 'credential_store_versions', 'plan_connections',
-      'tasks', 'task_runs', 'external_operations', 'tool_consents', 'tenant_plugins'
+      'tasks', 'task_runs', 'external_operations', 'tool_consents', 'tenant_plugins',
+      'deployment_dependency_policy', 'image_withdrawals',
+      'tenant_dependency_policies', 'tenant_dependency_exceptions',
+      'tenant_images', 'workspace_image_approvals'
     ]),
     ('aidash_egress', 'SELECT, UPDATE', ARRAY['tenant_connections', 'egress_grants']),
     ('aidash_preview', 'SELECT', ARRAY[

@@ -14,6 +14,7 @@ fn decode(row: scope::IdentityTenant, person: IdentityId) -> Result<(Tenant, Ten
 			kind: row.kind.parse()?,
 			owner_identity_id: row.owner_identity_id.into(),
 			mcp_clients_enabled: row.mcp_clients_enabled,
+			separate_image_approver: row.separate_image_approver,
 			created_at: row.created_at,
 			updated_at: row.updated_at,
 		},
@@ -315,6 +316,13 @@ impl TenantDirectory for Store {
 		let registry = registry::files_of(id);
 		outside
 			.exclusive(async || self.blobs.delete_workspace(registry).await)
-			.await
+			.await?;
+		// Tenant-shared package cache objects live under `package-cache/{sha256(tenant)}/`.
+		if let Some(objects) = &self.package_objects {
+			outside
+				.exclusive(async || objects.delete_tenant(id).await)
+				.await?;
+		}
+		Ok(())
 	}
 }

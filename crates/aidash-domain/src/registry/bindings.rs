@@ -28,6 +28,7 @@ pub const REQUIRED_TOOLS: &[&str] = &[
 	BuiltinTool::HumanRequest.name(),
 	BuiltinTool::Retire.name(),
 	BuiltinTool::CandidateSubmit.name(),
+	BuiltinTool::RecoveryDetails.name(),
 ];
 pub const DEFAULT_TOOLS: &[&str] = &[
 	BuiltinTool::MessageSearch.name(),

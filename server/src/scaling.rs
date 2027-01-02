@@ -87,16 +87,37 @@ pub async fn serve(
 					_ = service.request.notified() => {},
 					event = crate::bootstrap::next_wake(&mut events) => {
 						match event {
-							Some(wake) => store.notify_wake(&wake),
 							None => *events = None,
+							Some(wake) => {
+								store.notify_wake(&wake);
+								if matches!(
+									wake,
+									WakeEvent::DemandChanged(_) | WakeEvent::RecheckPostgres
+								) {
+									store.pod_wakeup.notify_one();
+								}
+							}
 						}
 					}
 				}
 				if let Some(rx) = events.as_mut() {
+					let mut wake_pods = false;
 					for _ in 0..4096 {
-						if rx.try_recv().is_err() {
-							break;
+						match rx.try_recv() {
+							Ok(wake) => {
+								store.notify_wake(&wake);
+								if matches!(
+									wake,
+									WakeEvent::DemandChanged(_) | WakeEvent::RecheckPostgres
+								) {
+									wake_pods = true;
+								}
+							}
+							Err(_) => break,
 						}
+					}
+					if wake_pods {
+						store.pod_wakeup.notify_one();
 					}
 				}
 			}

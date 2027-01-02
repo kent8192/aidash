@@ -90,4 +90,21 @@ test("a row leads to the exact thing that waits", () => {
       search: { kind: "connections", item: uuid(40) },
     },
   );
+  for (const kind of ["image_approval", "image_attention"]) {
+    assert.deepEqual(
+      destinationOf(
+        item({
+          ...loose,
+          workspace_id: null,
+          kind,
+          id: uuid(41),
+        }),
+      ),
+      {
+        to: "/t/$tenant/registry",
+        params: { tenant: sharedTenant },
+        search: { kind: "images", item: uuid(41) },
+      },
+    );
+  }
 });

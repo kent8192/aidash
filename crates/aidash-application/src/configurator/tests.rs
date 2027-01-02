@@ -112,12 +112,18 @@ fn no_tool_has_a_place_for_a_secret_and_none_deletes_anything() {
 			"workspace_create",
 			"tenant_invite_prepare",
 			"request_human_gate",
+			"dependency_policy_set",
+			"dependency_policy_import",
+			"dependency_exception_grant",
+			"dependency_exception_revoke",
+			"image_register",
 			"registry_list",
 			"script_upsert",
 			"plugin_files_write",
 			"plugin_register_and_test",
 			"plugin_set_enabled",
 			"workspace_update",
+			"image_approve",
 		]
 	);
 	for tool in &tools {
@@ -1355,6 +1361,8 @@ async fn without_an_engine_a_person_is_asked_to_connect_one() {
 #[case("/script", "There are no scripts yet.")]
 #[case("/connection", "There are no connections yet.")]
 #[case(" /Workspace ", "- **Books** · books")]
+#[case("/policy", "- **Dependency policy** · revision 0, 0 live exceptions")]
+#[case("/image", "There are no images yet.")]
 #[case("/budget", "There is no command `/budget`. The commands are `/model`,")]
 #[case(
 	"/nothing",
@@ -1407,7 +1415,11 @@ async fn a_command_with_words_guides_the_engine(#[case] prompt: &str, #[case] to
 
 #[tokio::test]
 async fn an_agent_can_run_on_a_model_or_on_an_external_agent() {
-	let state = paid(bare(TenantKind::Shared));
+	let mut state = paid(bare(TenantKind::Shared));
+	state.isolation = aidash_domain::external_agent::IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let registry = &state.registry;
 	let model = *registry.models.keys().next().unwrap();
 	let connection = *registry.connections.keys().next().unwrap();
@@ -1810,6 +1822,198 @@ async fn people_are_listed_by_what_their_sign_in_told() {
 		let ada = members.iter().find(|m| m["display_name"] == "Ada").unwrap();
 		assert_eq!(ada["identity_id"], json!(person));
 		assert_eq!(ada["role"], "member");
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn dependency_policy_exceptions_images_and_agent_base_image_work_through_configurator() {
+	use aidash_domain::custom_image::{Architecture, ImagePlatform};
+	use aidash_domain::dependency_policy::{Decision, DeploymentPolicy, Evaluation, Policy, Rule};
+	use chrono::{Duration, Utc};
+	use std::collections::BTreeSet;
+
+	let now = Utc::now();
+	let mut state = paid(bare(TenantKind::Shared));
+	state.registry.image_settings.enabled = Ok(());
+	let mandatory_rule = Rule::License {
+		id: "GPL-3.0-only".into(),
+	};
+	state.registry.dependencies.deployment = DeploymentPolicy {
+		rules: Policy {
+			banned_licenses: BTreeSet::from(["GPL-3.0-only".into()]),
+			..Policy::default()
+		},
+		mandatory: BTreeSet::from([mandatory_rule]),
+		custom_images: true,
+	};
+	let model = *state.registry.models.keys().next().unwrap();
+	let ws = state
+		.create_workspace(
+			state.tenant.owner_identity_id,
+			crate::tenants::NewWorkspace {
+				label: "Ops".into(),
+				slug: None,
+				access_mode: WorkspaceAccessMode::Open,
+				dreaming_enabled: None,
+				network: None,
+				member_ids: BTreeSet::new(),
+				history_disclosure_accepted: true,
+			},
+			now,
+		)
+		.unwrap();
+	let world = World::of(state);
+
+	OutsideTx::test_root(async |outside| {
+		// Policy update and TOML import bump revision and write Configurator audit events.
+		let set = json!({
+			"expected_revision": 0,
+			"policy": {
+				"inspect_before_install": true,
+				"require_known_licenses": true,
+				"banned_licenses": ["AGPL-3.0-only"],
+				"banned_packages": [],
+				"blocked_advisories": [],
+			}
+		});
+		let answer = world.tool(outside, "dependency_policy_set", set).await;
+		assert_eq!(succeeded(&answer)["revision"], 1);
+		assert_eq!(answer.diffs[0].target_kind, TargetKind::DependencyPolicy);
+
+		// Mandatory rule exception is refused.
+		let mandatory_ex = json!({
+			"rule": {"kind": "license", "id": "GPL-3.0-only"},
+			"scope": {
+				"subject": "custom_image",
+				"target": {"kind": "digest", "sha256": format!("sha256:{}", "a".repeat(64))}
+			},
+			"reason": "want it",
+			"expires_at": (now + Duration::days(7)).to_rfc3339(),
+		});
+		assert!(
+			!failed(
+				&world
+					.tool(outside, "dependency_exception_grant", mandatory_ex)
+					.await
+			)
+			.is_empty()
+		);
+
+		// Non-mandatory exception can be granted and revoked.
+		let ok_ex = json!({
+			"rule": {"kind": "severity", "severity": "high"},
+			"scope": {
+				"subject": "custom_image",
+				"target": {"kind": "digest", "sha256": format!("sha256:{}", "b".repeat(64))}
+			},
+			"reason": "reviewed",
+			"expires_at": (now + Duration::days(10)).to_rfc3339(),
+		});
+		let granted = world
+			.tool(outside, "dependency_exception_grant", ok_ex)
+			.await;
+		let ex_id = succeeded(&granted)["id"].as_str().unwrap().to_owned();
+		assert_eq!(
+			granted.diffs[0].target_kind,
+			TargetKind::DependencyException
+		);
+		let revoked = world
+			.tool(
+				outside,
+				"dependency_exception_revoke",
+				json!({"exception_id": ex_id}),
+			)
+			.await;
+		succeeded(&revoked);
+
+		// Register image, finish import & inspection, then approve via image_approve.
+		let reg = world
+			.tool(
+				outside,
+				"image_register",
+				json!({"name": "data-py", "reference": "ghcr.io/org/data-py:1"}),
+			)
+			.await;
+		let img_id: Uuid = succeeded(&reg)["id"].as_str().unwrap().parse().unwrap();
+		assert_eq!(reg.diffs[0].target_kind, TargetKind::Image);
+
+		let digest = format!("sha256:{}", "c".repeat(64));
+		world
+			.repository
+			.transact_tenant(outside, world.tenant, |state, ts| {
+				state.finish_image_import(
+					img_id,
+					digest.clone(),
+					format!("registry.internal/t/{img_id}@{digest}"),
+					vec![ImagePlatform {
+						os: "linux".into(),
+						architecture: Architecture::Amd64,
+						digest: format!("sha256:{}", "d".repeat(64)),
+						layer_digests: Vec::new(),
+						size_bytes: 1024,
+						has_python: true,
+					}],
+					1024,
+					true,
+					ts,
+				)?;
+				state.record_image_evaluation(
+					img_id,
+					&Evaluation {
+						decision: Decision::Allow,
+						inspect_before_install: false,
+						findings: Vec::new(),
+						high_ids: BTreeSet::new(),
+						valid_until: ts + Duration::hours(24),
+					},
+					ts,
+				)?;
+				Ok(())
+			})
+			.await
+			.unwrap();
+
+		let approved = world
+			.tool(
+				outside,
+				"image_approve",
+				json!({
+					"workspace_id": ws.id,
+					"image_id": img_id,
+					"digest": digest,
+				}),
+			)
+			.await;
+		succeeded(&approved);
+
+		// Agent base_image is saved and returned by registry_list.
+		let agent = world
+			.tool(
+				outside,
+				"agent_upsert",
+				json!({
+					"name": "Analyst",
+					"instructions": "Analyze data.",
+					"engine": {"kind": "internal_model", "model_id": model},
+					"base_image": "custom/data-py",
+				}),
+			)
+			.await;
+		succeeded(&agent);
+		let listed = world
+			.tool(
+				outside,
+				"registry_list",
+				json!({"kind": "agents", "name": "Analyst"}),
+			)
+			.await;
+		assert_eq!(succeeded(&listed)["item"]["base_image"], "custom/data-py");
+		// Audit trail recorded Configurator actions.
+		assert!(world.tenant().audit.iter().any(|e| matches!(
+			e.actor,
+			aidash_domain::audit::AuditActor::Configurator { .. }
+		)));
 	})
 	.await;
 }

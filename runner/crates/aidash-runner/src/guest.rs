@@ -184,7 +184,7 @@ struct Session<'a> {
 
 impl Bound {
 	/// The running Pod, once `pods/ensure` proved its sandbox.
-	async fn target(&self) -> Reply<Target<'_>> {
+	pub(crate) async fn target(&self) -> Reply<Target<'_>> {
 		let p = self
 			.scope
 			.kube
@@ -244,6 +244,7 @@ impl Bound {
 			background: true,
 			notify_on_exit: false,
 			proxy_credential: credential,
+			inspect_downloads: false,
 		};
 		let start = Start {
 			kind,
@@ -304,10 +305,17 @@ impl Bound {
 	) -> Reply<T> {
 		let target = self.target().await?;
 		{
-			let _lock = self.scope.execution_lock.lock().await;
+			let _lock = self.scope.journal_lock.lock().await;
 			self.scope.touch(&target.pod, &target.uid)?;
 		}
 		self.files(operation, request).await
+	}
+	/// A late session start must not recreate a link removed by suspension.
+	async fn save_session(&self, path: &Path, value: &V) -> Reply<()> {
+		let _lock = self.scope.journal_lock.lock().await;
+		self.scope
+			.require_running(self.scope.placement.as_ref().ok_or_else(bad)?)?;
+		store(path, value)
 	}
 	/// The Python session of a Run, started when it has none.
 	async fn python_session(
@@ -372,7 +380,7 @@ impl Bound {
 			run_id: run.into(),
 			socket_path: socket,
 		};
-		store(&path, &json!(session))?;
+		self.save_session(&path, &json!(session)).await?;
 		Ok(session)
 	}
 	/// A Run may start Python until its sessions are stopped for good.
@@ -392,7 +400,7 @@ impl Bound {
 		request.scratch_space_id.clone_from(&self.allocation);
 		let digest = request_identity(&json!(request));
 		{
-			let _lock = self.scope.execution_lock.lock().await;
+			let _lock = self.scope.journal_lock.lock().await;
 			self.scope.expire_commands()?;
 			if let Some(old) = load(&self.scope.command_file(&id)?)? {
 				if old["status"] == "refused" {
@@ -560,12 +568,21 @@ impl Bound {
 	/// Stop a preview, or refuse one that has not started: its start may still
 	/// be on the way.
 	async fn stop_preview(&self, id: &str) -> Reply<CommandResult> {
+		// Read both space state and command record atomically under `journal_lock`
+		// (the Pod lock) so `stop_preview` can never combine a stale `suspend_pending=false`
+		// with an unconfirmed `interrupted` record written mid-suspend (M2-2, M3-2).
 		let path = self.scope.command_file(operation(id)?)?;
 		let record = {
-			let _lock = self.scope.execution_lock.lock().await;
-			match load(&path)? {
+			let _lock = self.scope.journal_lock.lock().await;
+			let space = load(&self.scope.space_file(&self.pod))?;
+			let record = match load(&path)? {
 				Some(record) => record,
 				None => {
+					if space.as_ref().is_some_and(|space| {
+						space["suspend_pending"] == true || space["unconfirmed_stop"] == true
+					}) {
+						return Err(unavailable());
+					}
 					if load(&path.with_extension("expired"))?.is_some() {
 						return Err(failure(Code::CommandNotFound));
 					}
@@ -579,7 +596,22 @@ impl Bound {
 					store(&path, &refused)?;
 					refused
 				}
+			};
+			if record["kind"] == "preview" && record["status"] == "interrupted" {
+				if record["pod_stop_confirmed"] == true {
+					return self.reply(&json!({
+						"operation_id": id,
+						"status": "stopped",
+					}));
+				}
+				return Err(unavailable());
 			}
+			if space.as_ref().is_some_and(|space| {
+				space["suspend_pending"] == true || space["unconfirmed_stop"] == true
+			}) {
+				return Err(unavailable());
+			}
+			record
 		};
 		if record["kind"] == "preview" && record["status"] == "refused" {
 			return self.reply(&json!({
@@ -644,7 +676,9 @@ impl Browser<'_> {
 				credential: Some(EgressCredential(request.proxy_credential.clone())),
 			})
 			.await?;
-		store(&self.link, &json!({"operation_id":id}))?;
+		self.at
+			.save_session(&self.link, &json!({"operation_id":id}))
+			.await?;
 		let settings =
 			json!({"token":token,"handover_port":port,"storage_state":request.storage_state});
 		let prepared = target.browser(self.run, "prepare", None, settings).await;
@@ -678,7 +712,7 @@ impl Browser<'_> {
 			Ok(Ok(started)) => {
 				let mut link = json!(started);
 				link["operation_id"] = json!(id);
-				store(&self.link, &link)?;
+				self.at.save_session(&self.link, &link).await?;
 				Ok(started)
 			}
 			Ok(Err(failed)) => {
@@ -775,7 +809,7 @@ impl GuestControl for Controller {
 		at.agent_files("write", &request).await
 	}
 	async fn read_file(&self, task: Uuid, call: TaskRequest<FileReadRequest>) -> Reply<FileChunk> {
-		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		let (at, request) = self.bind(task, call, Gate::Read).await?;
 		at.agent_files("read", &request).await
 	}
 	async fn patch_files(
@@ -802,7 +836,7 @@ impl GuestControl for Controller {
 		// helper under its receipt lock, so no lock of the Runner spans the call, and the
 		// call goes to the Pod that was checked (#2199).
 		{
-			let _lock = at.scope.execution_lock.lock().await;
+			let _lock = at.scope.journal_lock.lock().await;
 			at.scope.touch(&target.pod, &target.uid)?;
 		}
 		at.files_in(&target, "patch", &request).await
@@ -820,7 +854,7 @@ impl GuestControl for Controller {
 		task: Uuid,
 		call: TaskRequest<FileManifestRequest>,
 	) -> Reply<FileManifestResult> {
-		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		let (at, request) = self.bind(task, call, Gate::Read).await?;
 		at.files("manifest", &request).await
 	}
 	async fn layer_usage(&self, task: Uuid, call: TaskRequest<SpaceRequest>) -> Reply<Usage> {
@@ -972,7 +1006,10 @@ impl GuestControl for Controller {
 		task: Uuid,
 		call: TaskRequest<OperationRequest>,
 	) -> Reply<CommandResult> {
-		let (at, request) = self.bind(task, call, Gate::Placement).await?;
+		// Use Gate::Journal so a preview stopped by completed suspension or a
+		// replaced generation returns its settled journal proof without letting
+		// expired leases or in-flight suspend_pending confirm termination (M2-2).
+		let (at, request) = self.bind(task, call, Gate::Journal).await?;
 		let lock = self.session_lock(at.allocation.clone())?;
 		let _serial = lock.lock().await;
 		at.stop_preview(&request.operation_id).await

@@ -6,8 +6,7 @@ use crate::{
 	coordination::{TaskState, WorkspaceState},
 };
 use aidash_domain::{
-	ExactCall, ExternalOperation, ForbiddenReason, RunAuthority, TaskId,
-	agent_engine::AgentEngine,
+	AgentEngine, ExactCall, ExternalOperation, ForbiddenReason, RunAuthority, TaskId,
 	duties::EventOutcome,
 	egress::AllowedHosts,
 	external_operations::{CoveredBy, Dispatch, DispatchPermit, InitiatingEvent, OperationState},
@@ -50,26 +49,48 @@ impl WorkspaceState {
 	}
 
 	/// The public hosts that the Run of `auth` can connect to, as its Workspace says now.
+	/// External Agent model requests go through the Egress gateway rather than the public-host proxy.
 	pub fn allowed_hosts(&self, auth: RunAuthority, now: DateTime<Utc>) -> Result<AllowedHosts> {
+		self.participant(auth, now)?;
+		Ok(self.workspace.network.clone())
+	}
+
+	/// Vendor hosts permitted only on the ACP harness credential (`aidash-harness-v1`),
+	/// separated from Workspace `allowed_hosts` so sandbox commands cannot reach them (EG27).
+	pub fn vendor_hosts(&self, auth: RunAuthority, now: DateTime<Utc>) -> Result<Vec<String>> {
 		let run = self.participant(auth, now)?;
-		let mut network = self.workspace.network.clone();
 		if let Ok(definition) = self.definition(run)
-			&& let AgentEngine::ExternalAcp {
-				harness,
-				connection_id: None,
-				..
-			} = definition.agent.engine
+			&& let AgentEngine::ExternalAcp { harness, .. } = definition.agent.engine
 		{
-			// The person's subscription answers from its vendor. Without that there is no Agent.
-			let vendor = harness.vendor_hosts().iter();
-			network.hosts.extend(vendor.map(|host| (*host).to_owned()));
+			return Ok(harness
+				.vendor_hosts()
+				.iter()
+				.map(|host| (*host).to_owned())
+				.collect());
 		}
-		Ok(network)
+		Ok(Vec::new())
+	}
+
+	/// Dependency-policy egress restrictions for this Workspace: package hosts forbidden by
+	/// effective `allowed_sources` and whether `inspect_before_install` is enabled (`PO7`, `PO9`).
+	pub fn egress_dependency_policy(&self) -> (std::collections::BTreeSet<String>, bool) {
+		let denied = aidash_domain::dependency_policy::PACKAGE_HOSTS
+			.iter()
+			.filter(|host| self.registry.dependencies.package_host_denied(host))
+			.map(|host| (*host).to_owned())
+			.collect();
+		let inspect = self
+			.registry
+			.dependencies
+			.effective()
+			.inspect_before_install;
+		(denied, inspect)
 	}
 }
 
 /// The non-secret identity of an ongoing response. This has no arguments
 /// or credentials and cannot start another request.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Transfer {
 	authority: RunAuthority,
 	operation_id: OperationId,

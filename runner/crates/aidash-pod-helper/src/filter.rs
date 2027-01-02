@@ -47,15 +47,17 @@ pub fn program(arch: u32, investigation: bool) -> Vec<(u16, u8, u8, u32)> {
 pub fn clamp(ceiling: u64, hard: u64) -> u64 {
 	ceiling.min(hard)
 }
-pub fn blocked(docker: bool) -> u32 {
-	(1 << 6)
-		| (1 << 7)
-		| (1 << 24)
-		| if docker {
-			0
+pub fn blocked(docker: bool, investigation: bool) -> u32 {
+	(1 << 24)
+		| if investigation {
+			(1 << 6) | (1 << 7)
 		} else {
-			(1 << 12) | (1 << 13) | (1 << 18) | (1 << 21)
-		}
+			0
+		} | if docker {
+		0
+	} else {
+		(1 << 12) | (1 << 13) | (1 << 18) | (1 << 21)
+	}
 }
 #[test]
 fn profiles() {
@@ -63,10 +65,14 @@ fn profiles() {
 	assert_eq!(clamp(800, u64::MAX), 800);
 	for cap in 0..32 {
 		for docker in [true, false] {
-			assert_eq!(
-				blocked(docker) & (1 << cap) != 0,
-				[6, 7, 24].contains(&cap) || !docker && [12, 13, 18, 21].contains(&cap)
-			)
+			for investigation in [true, false] {
+				assert_eq!(
+					blocked(docker, investigation) & (1 << cap) != 0,
+					cap == 24
+						|| investigation && [6, 7].contains(&cap)
+						|| !docker && [12, 13, 18, 21].contains(&cap)
+				)
+			}
 		}
 	}
 }

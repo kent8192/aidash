@@ -54,6 +54,7 @@ impl TaskNoticeItem {
 			NoticeKind::Broadcast { .. } => "broadcast",
 			NoticeKind::StallWarning { .. } => "stall_warning",
 			NoticeKind::GoalRevised { .. } => "goal_revised",
+			NoticeKind::ImageReplaced { .. } => "image_replaced",
 		};
 		Self {
 			id: notice.id,

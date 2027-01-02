@@ -26,6 +26,7 @@ use url::Url;
 mod agents;
 pub mod attachment;
 mod dispatch;
+pub(crate) mod packages;
 mod revocations;
 use agents::KeyHolder;
 pub use agents::{ExternalAgentAuthority, ExternalAgentGatewayAdmission, ModelApi, ModelCall};
@@ -995,10 +996,15 @@ pub struct GatewaySettings {
 	pub attacher: attachment::ServerAddress,
 	pub services: Option<Arc<dyn ServiceDispatch>>,
 	pub agents: Option<Arc<dyn ExternalAgentAuthority>>,
+	pub packages: Option<Arc<dyn aidash_application::packages::PackageAuthority>>,
+	pub package_objects: Option<Arc<dyn aidash_application::packages::PackageObjects>>,
 	pub memory_limit_bytes: Option<u64>,
-	/// The default group is named `shared`; absent Workspaces belong to it.
+	/// The default group is named `shared`; absent Workspaces/Tenants belong to it.
 	pub group: Option<String>,
 	pub workspace_groups: std::collections::HashMap<aidash_domain::WorkspaceId, String>,
+	/// Tenant-level IP group assignments from `egress.tenant_groups` in the capability profile
+	/// (ADR 0295 M-R2-10).
+	pub tenant_groups: std::collections::HashMap<aidash_domain::TenantId, String>,
 }
 
 impl GatewaySettings {
@@ -1006,6 +1012,19 @@ impl GatewaySettings {
 		let group = self.group.as_deref().unwrap_or("shared");
 		self.workspace_groups
 			.get(workspace)
+			.map_or("shared", String::as_str)
+			== group
+	}
+
+	pub(crate) fn accepts_tenant(
+		&self,
+		tenant: &aidash_domain::TenantId,
+		workspace: &aidash_domain::WorkspaceId,
+	) -> bool {
+		let group = self.group.as_deref().unwrap_or("shared");
+		self.workspace_groups
+			.get(workspace)
+			.or_else(|| self.tenant_groups.get(tenant))
 			.map_or("shared", String::as_str)
 			== group
 	}
@@ -1041,7 +1060,8 @@ pub async fn serve_with_test_client(
 	};
 	let upstreams = Upstreams {
 		services: clients.clone(),
-		models: clients,
+		models: clients.clone(),
+		packages: clients,
 	};
 	serve_with_upstreams(listener, scopes, settings, stopping, upstreams).await
 }
@@ -1052,6 +1072,8 @@ struct Upstreams {
 	services: Clients,
 	/// For the model requests of External Agents.
 	models: Clients,
+	/// For package fetches and inspections (600 s timeout).
+	packages: Clients,
 }
 
 impl Upstreams {
@@ -1061,6 +1083,7 @@ impl Upstreams {
 		Ok(Self {
 			services: Clients::new(IDLE, &configure)?,
 			models: Clients::new(agents::SILENCE, &configure)?,
+			packages: Clients::new(packages::PACKAGE_SILENCE, &configure)?,
 		})
 	}
 }
@@ -1071,6 +1094,13 @@ struct Clients {
 	permitted: reqwest::Client,
 	/// Reaches only public addresses.
 	public: reqwest::Client,
+}
+
+#[cfg(test)]
+impl Default for Clients {
+	fn default() -> Self {
+		Self::new(IDLE, |client| client).unwrap()
+	}
 }
 
 impl Clients {
@@ -1186,6 +1216,7 @@ async fn serve_with_manager(
 	tunnels.revocations = settings.revocations.clone();
 	let mut connections = tokio::task::JoinSet::new();
 	let tunnels = Arc::new(tunnels);
+	let deb_indexes = packages::DebIndexCache::default();
 	let memory_limit = resources::memory_limit(settings.memory_limit_bytes);
 	let settings = Arc::new(settings);
 	if let Some((_, hard)) = open_file_limits()
@@ -1232,7 +1263,7 @@ async fn serve_with_manager(
 			Some(_) = connections.join_next(), if !connections.is_empty() => {},
 			accepted = listener.accept() => {
 				let Some((socket, _)) = failures.settle(accepted, &mut stopping).await else { continue; };
-				let upstreams = upstreams.clone(); let scopes = scopes.clone(); let tunnels = tunnels.clone(); let settings = settings.clone();
+				let upstreams = upstreams.clone(); let scopes = scopes.clone(); let tunnels = tunnels.clone(); let settings = settings.clone(); let deb_indexes = deb_indexes.clone();
 				connections.spawn(async move {
 					let connection_lease = Arc::new(std::sync::Mutex::new(None));
 					let unread = UnreadBody::default();
@@ -1240,7 +1271,7 @@ async fn serve_with_manager(
 					let lingering_tunnel = connection_lease.clone();
 					let service = service_fn(move |request| {
 						noting.note(&request);
-						let Upstreams { services, models } = upstreams.clone(); let scopes=scopes.clone(); let settings=settings.clone(); let tunnels=tunnels.clone(); let connection_lease=connection_lease.clone();
+						let Upstreams { services, models, packages } = upstreams.clone(); let scopes=scopes.clone(); let settings=settings.clone(); let tunnels=tunnels.clone(); let deb_indexes=deb_indexes.clone(); let connection_lease=connection_lease.clone();
 						async move {
 							let response = if request.method() == hyper::Method::CONNECT || request.uri().scheme().is_some() {
 								let connect = request.method() == hyper::Method::CONNECT;
@@ -1248,7 +1279,11 @@ async fn serve_with_manager(
 								// is not counted, allowlisted or resolved as one (#738).
 								let mut response = if is_services_host(&request) {
 									if connect { refuse(StatusCode::BAD_REQUEST, "external_service_requires_http") } else { forward_service(request, services, scopes, tunnels, settings, connection_lease).await }
-								} else { proxy::forward(request, scopes, tunnels, &settings, connection_lease, proxy::public_addresses).await };
+								} else if !connect && packages::is_package_route(&request) {
+									packages::forward(request, packages, scopes, tunnels, settings, deb_indexes, connection_lease).await
+								} else {
+									proxy::forward(request, scopes, tunnels, settings, packages, deb_indexes, connection_lease, proxy::public_addresses).await
+								};
 								if !connect || response.status() != StatusCode::OK { response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close")); }
 								response
 							} else if request.uri().path().starts_with(aidash_domain::external_agent::GATEWAY_PATH_PREFIX) {
@@ -2082,6 +2117,18 @@ async fn forward_external_agent_gateway(
 	let status = response.status();
 	completion.status = status.as_u16();
 	usage.answered(status, &headers);
+	// M-R3-04: Persist the rejected subscription generation synchronously BEFORE sending HTTP 401
+	// to the harness so `/complete` cannot race ahead of generation tracking. If persistence fails
+	// after retries, return 503 instead of an unrecorded 401.
+	if status == StatusCode::UNAUTHORIZED
+		&& let Err(error) = usage.record_auth_rejected().await
+	{
+		tracing::warn!(
+			%error,
+			"Could not persist rejected subscription generation before forwarding 401"
+		);
+		return failure(StatusCode::SERVICE_UNAVAILABLE, "broker_unavailable");
+	}
 	if matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
 		let mut result = Response::new(
 			Full::new(Bytes::new())

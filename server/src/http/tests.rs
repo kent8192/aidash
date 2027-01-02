@@ -26,7 +26,7 @@ mod lock_free;
 
 /// One person's browser.
 #[derive(Clone)]
-pub(super) struct Browser {
+pub(crate) struct Browser {
 	pub store: Store,
 	pub person: IdentityId,
 	headers: HeaderMap,
@@ -111,6 +111,10 @@ impl Browser {
 		self.json(outside, "POST", path, body).await
 	}
 
+	pub async fn put(&self, outside: &mut OutsideTx, path: &str, body: Value) -> Value {
+		self.json(outside, "PUT", path, body).await
+	}
+
 	/// The status of a request that is refused.
 	pub async fn refused(
 		&self,
@@ -191,7 +195,7 @@ async fn what_a_tenant_owns_is_listed_where_its_workspaces_may_use_it() {
 	let (_db, mut store, _, _) = workspace().await;
 	let people = People::start().await;
 	test_root(async |outside| {
-		let [owner] = Browser::some(&mut store, &people, outside, ["owner"]).await;
+		let [mut owner] = Browser::some(&mut store, &people, outside, ["owner"]).await;
 		let session = owner.get(outside, "/api/session").await;
 		let personal = session["default_tenant_id"].as_str().unwrap();
 		assert_eq!(owner.get(outside, "/api/tenants").await[0]["id"], personal);
@@ -245,6 +249,15 @@ async fn what_a_tenant_owns_is_listed_where_its_workspaces_may_use_it() {
 			"kind": "external_acp", "harness": "claude_code", "model": null,
 			"connection_id": connection,
 		});
+		// Without a Runner/Egress gateway that isolates credentials, External Agent registration
+		// is refused at registration time (ADR 0295 OA6).
+		assert_eq!(
+			owner
+				.refused(outside, "POST", &at("agents"), visitor.clone())
+				.await,
+			403
+		);
+		owner.store.runner = Some(Runner::with_gateway_only());
 		owner.post(outside, &at("agents"), visitor.clone()).await;
 		// Nobody's own account pays for a Shared Tenant.
 		visitor["engine"]["connection_id"] = Value::Null;
@@ -356,6 +369,10 @@ async fn a_file_and_the_whole_story_of_a_task_come_back_as_the_client_reads_them
 	let people = People::start().await;
 	let (owner, ws, task, message, content) = test_root(async |outside| {
 		let [owner] = Browser::some(&mut store, &people, outside, ["owner"]).await;
+		let session = owner.get(outside, "/api/session").await;
+		let personal = session["default_tenant_id"].as_str().unwrap();
+		assert_eq!(owner.get(outside, "/api/tenants").await[0]["id"], personal);
+		assert_eq!(session["harnesses"], json!([]), "no Runner has them here");
 		let (tenant, ws) = owner.tenant(outside).await;
 		let at = |tail: &str| format!("{ws}/{tail}");
 		let id = workspace_of(&ws);
@@ -460,6 +477,7 @@ async fn a_file_and_the_whole_story_of_a_task_come_back_as_the_client_reads_them
 		);
 		let of_tenant = owner.get(outside, &tenant).await;
 		spent["month"] = usage["month"].clone();
+		spent["stored_bytes"] = json!(0);
 		assert_eq!(of_tenant["usage_summary"], spent);
 		let stopped = owner.post(outside, &at_task("/stop"), json!({})).await;
 		assert_eq!(stopped["status"], "stopped");

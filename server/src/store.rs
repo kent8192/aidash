@@ -2,6 +2,8 @@ mod configurator;
 pub(crate) use configurator::lent_key_name;
 pub(crate) mod demand;
 mod directory;
+pub(crate) mod execution_pods;
+mod package_events;
 pub(crate) mod registry;
 mod retention;
 pub(crate) mod tenants;
@@ -61,6 +63,10 @@ pub struct Store {
 	pub(crate) cimd_clients: Option<aidash_integrations::keyless::Clients>,
 	/// Deployment images available when issuing a Run lease.
 	pub(crate) runner: Option<crate::registry::Runner>,
+	/// Optional out-of-process inspection client (`aidash-inspection/1`).
+	pub(crate) inspector: Option<Arc<dyn app::ports::inspection::ImageInspector>>,
+	/// Optional OCI custom image importer & stored registry client.
+	pub(crate) image_registry: Option<Arc<dyn app::ports::inspection::ImageRegistry>>,
 	/// How often the volume of a Run was checked, each time against its authority.
 	#[cfg(test)]
 	pub(crate) volume_checks: Arc<std::sync::atomic::AtomicUsize>,
@@ -82,15 +88,27 @@ pub struct Store {
 	pub sign_in: Option<Arc<dyn aidash_application::sign_in::Verifier>>,
 	pub(crate) revocations: aidash_integrations::egress::Revocations,
 	pub blobs: Arc<dyn BlobStore>,
+	/// Tenant-keyed object store for verified package cache entries (`package-cache/{sha256(tenant)}/{id}`).
+	pub package_objects: Option<Arc<dyn app::packages::PackageObjects>>,
+	/// Package content inspector; when `None` and `inspect_downloads` is true, inspection fails closed.
+	pub package_inspector: Option<Arc<dyn app::packages::PackageInspector>>,
+	/// Effective dependency policy provider per Tenant; defaults to `Policy::default()`.
+	pub package_policy:
+		Option<Arc<dyn Fn(TenantId) -> aidash_domain::dependency_policy::Policy + Send + Sync>>,
 	pub(crate) identity: identity::Config,
 	pub(crate) receipt_keys: crate::tasks::ReceiptKeys,
 	/// A Workspace never moves to another Tenant, so an answer stays true.
 	tenants: Arc<Mutex<HashMap<WorkspaceId, TenantId>>>,
+	/// Wakes the server's Execution Pod release loop when a Pod enters `releasing` or pressure hits.
+	pub(crate) pod_wakeup: Arc<tokio::sync::Notify>,
+	/// Set when `ensure` sees `unschedulable` or `volume_unprovisionable`, prompting early idle release.
+	pub(crate) pod_pressure: Arc<std::sync::atomic::AtomicBool>,
 }
 /// How this deployment is offered decides who may sign in to an External Agent.
 pub(crate) fn offering() -> Offering {
 	crate::bootstrap::build::current().extension.offering()
 }
+
 /// Enough for all Workspaces that one process works for at a time.
 const KNOWN_TENANTS: usize = 10_000;
 impl Store {
@@ -158,6 +176,8 @@ impl Store {
 			#[cfg(test)]
 			cimd_clients: None,
 			runner: None,
+			inspector: None,
+			image_registry: None,
 			#[cfg(test)]
 			volume_checks: Default::default(),
 			webhook_secrets: None,
@@ -171,10 +191,36 @@ impl Store {
 			revocations: Default::default(),
 			pool,
 			blobs,
+			package_objects: None,
+			package_inspector: None,
+			package_policy: None,
 			identity: Default::default(),
 			receipt_keys: Default::default(),
 			tenants: Default::default(),
+			pod_wakeup: Arc::new(tokio::sync::Notify::new()),
+			pod_pressure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		}
+	}
+
+	pub(crate) fn effective_dependency_policy(
+		&self,
+		tenant: TenantId,
+	) -> aidash_domain::dependency_policy::Policy {
+		match &self.package_policy {
+			Some(provider) => provider(tenant),
+			None => aidash_domain::dependency_policy::Policy::default(),
+		}
+	}
+
+	pub(crate) fn note_pod_pressure(&self) {
+		self.pod_pressure
+			.store(true, std::sync::atomic::Ordering::Release);
+		self.pod_wakeup.notify_one();
+	}
+
+	pub(crate) fn take_pod_pressure(&self) -> bool {
+		self.pod_pressure
+			.swap(false, std::sync::atomic::Ordering::AcqRel)
 	}
 	/// The scope of a Workspace, for a caller that was given only its id. It says nothing about who
 	/// may enter.
@@ -265,6 +311,30 @@ impl Store {
 			.await
 	}
 
+	pub(crate) fn image_settings(&self) -> aidash_application::registry::ImageSettings {
+		let has_inspector = self.inspector.is_some();
+		self.runner
+			.as_ref()
+			.map(|r| r.image_settings_with_inspector(has_inspector))
+			.unwrap_or_default()
+	}
+
+	pub(crate) fn isolation_for(
+		&self,
+		tenant: TenantId,
+		workspace: Option<WorkspaceId>,
+	) -> aidash_domain::external_agent::IsolationFacts {
+		crate::registry::Runner::isolation_for(self, tenant, workspace)
+	}
+
+	pub(crate) fn isolation_for_tenant_workspaces(
+		&self,
+		tenant: TenantId,
+		workspaces: impl IntoIterator<Item = WorkspaceId>,
+	) -> aidash_domain::external_agent::IsolationFacts {
+		crate::registry::Runner::isolation_for_tenant_workspaces(self, tenant, workspaces)
+	}
+
 	async fn read_scope<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,
@@ -272,10 +342,13 @@ impl Store {
 		task: Option<TaskId>,
 		read: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
+		let store = self.clone();
 		let (state, now) = self
 			.look(outside, workspace, async |tx, _| {
 				let left_out = tasks_db::Conversations::LeftOut;
-				let (state, _) = Box::pin(load_scope(tx, workspace, task, left_out)).await?;
+				let (mut state, _) = Box::pin(load_scope(tx, workspace, task, left_out)).await?;
+				Arc::make_mut(&mut state.registry).image_settings = store.image_settings();
+				state.isolation = store.isolation_for(state.tenant.id, Some(workspace));
 				// Whoever held a lease until the Workspace was read may have lost it since.
 				Ok((state, clock(tx).await?))
 			})
@@ -320,6 +393,7 @@ async fn access_state(
 	let tenant = tenants::read_tenant(tx, workspace.tenant_id).await?;
 	let mut state = WorkspaceState::new(tenant, workspace);
 	state.offering = offering();
+	state.isolation = crate::registry::Runner::configured_isolation_for(state.tenant.id, Some(ws));
 	let members = if let Some(person) = requester {
 		if let Some(row) = TenantMembers::objects()
 			.filter(TenantMembers::field_tenant_id().eq(state.tenant.id.get()))
@@ -373,6 +447,19 @@ async fn load_scope(
 ) -> Result<(WorkspaceState, Metadata)> {
 	let mut state = access_state(tx, ws, None).await?;
 	state.registry = Arc::new(registry::load(tx, &state.tenant).await?);
+	for row in WorkspaceImageApprovals::rows(tx, ws.get()).await? {
+		let approval = aidash_domain::custom_image::ImageApproval {
+			workspace_id: row.workspace_id.into(),
+			tenant_id: row.tenant_id.into(),
+			image_id: row.image_id,
+			digest: row.digest,
+			approved_by: row.approved_by.into(),
+			acknowledged: serde_json::from_value(row.acknowledged)?,
+			approved_at: row.approved_at,
+			withdrawn_at: row.withdrawn_at,
+		};
+		state.image_approvals.insert(approval.image_id, approval);
+	}
 	let tasks = Box::pin(tasks_db::load(tx, &mut state, task, conversations)).await?;
 	let mut resources = resources::Metadata::default();
 	if task.is_none() {
@@ -411,6 +498,23 @@ pub(crate) async fn save(
 				.await?;
 		}
 	}
+	for (image_id, approval) in &state.image_approvals {
+		let row = WorkspaceImageApprovals {
+			workspace_id: approval.workspace_id.get(),
+			tenant_id: approval.tenant_id.get(),
+			image_id: approval.image_id,
+			digest: approval.digest.clone(),
+			approved_by: approval.approved_by.get(),
+			acknowledged: serde_json::to_value(&approval.acknowledged)?,
+			approved_at: approval.approved_at,
+			withdrawn_at: approval.withdrawn_at,
+		};
+		match before.image_approvals.get(image_id) {
+			None => row.add(tx).await?,
+			Some(old) if old != approval => row.put(tx).await?,
+			_ => {}
+		}
+	}
 	Box::pin(resources::save(tx, before, state, &metadata.resources, now)).await?;
 	metadata.tasks.concurrency = resources::started_limits(before, state, &metadata.resources);
 	Box::pin(tasks_db::save(tx, before, state, metadata.tasks, now)).await?;
@@ -421,6 +525,9 @@ pub(crate) async fn save(
 				.remove(tx)
 				.await?;
 		}
+	}
+	if state.audit.len() > before.audit.len() {
+		registry::write_audit_events(tx, tenant, &state.audit[before.audit.len()..]).await?;
 	}
 	tasks_db::stream::publish(tx, before, state, now).await
 }
@@ -571,13 +678,16 @@ impl Store {
 			.tenant()
 			.map(TenantId::from)
 			.ok_or_else(|| Error::Internal("A Workspace scope without a Tenant".into()))?;
+		let isolation = self.isolation_for(tenant, Some(workspace));
 		let result = self
 			.pool
 			.atomic_with(outside, &scope, async move |tx| {
 				protect_write(tx, tenant, workspace, write, self.limits.is_some()).await?;
 				let loaded = tasks_db::Conversations::Loaded;
-				let (mut state, metadata) =
+				let (mut state, mut metadata) =
 					Box::pin(load_scope(tx, workspace, write.task(), loaded)).await?;
+				Arc::make_mut(&mut state.registry).image_settings = self.image_settings();
+				state.isolation = isolation;
 				let now = clock(tx).await?;
 				let mut before = state.clone();
 				let output = change(&mut state, now)?;
@@ -585,9 +695,18 @@ impl Store {
 					check_scope(&before, &state, id)?;
 				}
 				if let Some(runner) = &self.runner {
-					runner.pin_images(&before, &mut state)?;
+					runner.pin_images(&before, &mut state, now)?;
+				} else {
+					state.pin_images(&before, now)?;
 				}
 				state.note_phase_changes(&before, now);
+				let pod_leave = crate::store::execution_pods::prepare_pod_leaves(
+					tx,
+					&mut state,
+					&mut metadata.tasks,
+					now,
+				)
+				.await?;
 				if let Some(limits) = &self.limits {
 					if let Some(id) = write.task() {
 						let acquired = state.task(id)?.runs.values().any(|r| {
@@ -612,12 +731,15 @@ impl Store {
 				} else {
 					Box::pin(save(tx, &before, &state, metadata, now)).await?;
 				}
-				Ok(Some((output, Box::new((before, state)), now)))
+				Ok(Some((output, Box::new((before, state)), now, pod_leave)))
 			})
 			.await?;
-		let Some((output, committed, now)) = result else {
+		let Some((output, committed, now, pod_leave)) = result else {
 			return Ok(None);
 		};
+		for (run_id, exec_gen, pod_gen) in pod_leave.released_merged_runs {
+			crate::worker::scratch::clear_released_merged_pod(run_id, exec_gen, pod_gen);
+		}
 		let (before, state) = &*committed;
 		let counted = telemetry::should_sample_metrics()
 			.then(|| Counted::between(before, state, now))
@@ -627,7 +749,19 @@ impl Store {
 				None
 			});
 		let changes = tasks_db::signals::Changes::between(before, state, now);
+		let wake_pods = pod_leave.wake_pods
+			|| state.tasks.iter().any(|(task_id, task)| {
+				let old_task = before.tasks.get(task_id);
+				task.runs.iter().any(|(run_id, run)| {
+					let old_run = old_task.and_then(|t| t.runs.get(run_id));
+					(run.phase.has_ended() && old_run.is_some_and(|p| !p.phase.has_ended()))
+						|| old_run.is_some_and(|p| p.paused_at != run.paused_at)
+				})
+			});
 		drop(committed);
+		if wake_pods {
+			self.pod_wakeup.notify_one();
+		}
 		if let Some(counted) = counted {
 			counted.record();
 		}
@@ -771,10 +905,27 @@ impl Store {
 				let run = tasks_db::run_from_row(&row)?;
 				state.task_mut(auth.task_id)?.runs.insert(run.id, run);
 				let now = clock(tx).await?;
-				if state.admit(auth, now)?.stall(now) != Stall::None {
-					return Ok(false);
+				let admitted = match state.admit(auth, now) {
+					Ok(run) => run,
+					Err(_)
+						if state.task(auth.task_id)?.run(auth.run_id)?.phase
+							== aidash_domain::RunPhase::Stopped
+							&& state
+								.task(auth.task_id)?
+								.run(auth.run_id)?
+								.execution_generation == auth.generation =>
+					{
+						// Explicit stop may hold bounded `scratch_settling` inside deferred
+						// `context_state`; fall through to the full task transaction.
+						return Ok(None);
+					}
+					Err(error) => return Err(error.into()),
+				};
+				let paused = admitted.paused_at.is_some();
+				if !paused && admitted.stall(now) != Stall::None {
+					return Ok(None);
 				}
-				state.heartbeat(auth, lease, now)?;
+				let outcome = state.heartbeat(auth, lease, now)?;
 				let end = state.task(auth.task_id)?.run(auth.run_id)?.lease_expires_at;
 				let changed = TaskRuns::objects()
 					.filter(TaskRuns::field_workspace_id().eq(ws.get()))
@@ -786,11 +937,11 @@ impl Store {
 				if changed != 1 {
 					return Err(Error::Conflict("Run lease changed".into()));
 				}
-				Ok(true)
+				Ok(Some(outcome))
 			})
 			.await?;
-		if renewed {
-			return Ok(Stall::None);
+		if let Some(outcome) = renewed {
+			return Ok(outcome);
 		}
 		control
 			.transact_task(outside, ws, auth.task_id, move |state, now| {
@@ -862,5 +1013,24 @@ impl WorkspaceRepository for Store {
 		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
 		Store::read_workspace(self, outside, workspace, inspect).await
+	}
+
+	async fn package_history(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		limit: usize,
+	) -> app::Result<(Vec<aidash_domain::OsPackageChange>, u32)> {
+		self.list_package_events(outside, auth, limit).await
+	}
+
+	async fn execution_pod(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+	) -> app::Result<Option<aidash_domain::RunPod>> {
+		self.get_execution_pod(outside, auth.workspace_id, auth.run_id)
+			.await
+			.map_err(Into::into)
 	}
 }

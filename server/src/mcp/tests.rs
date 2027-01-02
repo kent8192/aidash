@@ -786,6 +786,7 @@ async fn workspace_authorization_default_resolution_disambiguation_tenant_switch
 				TenantSettings {
 					label: None,
 					mcp_clients_enabled: Some(false),
+					separate_image_approver: None,
 				},
 				now,
 			)
@@ -821,6 +822,7 @@ async fn workspace_authorization_default_resolution_disambiguation_tenant_switch
 				TenantSettings {
 					label: None,
 					mcp_clients_enabled: Some(true),
+					separate_image_approver: None,
 				},
 				now,
 			)

@@ -11,6 +11,10 @@
       "harnesses": {
         "type": "array",
         "items": { "$ref": "#/components/schemas/AgentHarness" }
+      },
+      "subscription_harnesses": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentHarness" }
       }
     },
     "required": [
@@ -19,7 +23,8 @@
       "email",
       "default_tenant_id",
       "default_workspace_id",
-      "harnesses"
+      "harnesses",
+      "subscription_harnesses"
     ]
   },
   "McpAnswerSource": {
@@ -79,8 +84,17 @@
       "role": { "$ref": "#/components/schemas/TenantRole" },
       "owner_identity_id": { "type": "string" },
       "mcp_clients_enabled": { "type": "boolean" },
+      "separate_image_approver": { "type": "boolean" },
       "created_at": { "type": "string" },
-      "updated_at": { "type": "string" }
+      "updated_at": { "type": "string" },
+      "harnesses": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentHarness" }
+      },
+      "subscription_harnesses": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentHarness" }
+      }
     },
     "required": [
       "id",
@@ -115,7 +129,10 @@
       { "$ref": "#/components/schemas/Spending" },
       {
         "type": "object",
-        "properties": { "month": { "type": "string" } },
+        "properties": {
+          "month": { "type": "string" },
+          "stored_bytes": { "type": "number" }
+        },
         "required": ["month"]
       }
     ]
@@ -152,7 +169,8 @@
     "type": "object",
     "properties": {
       "label": { "type": "string" },
-      "mcp_clients_enabled": { "type": "boolean" }
+      "mcp_clients_enabled": { "type": "boolean" },
+      "separate_image_approver": { "type": "boolean" }
     }
   },
   "TenantMember": {
@@ -244,7 +262,15 @@
       "dreaming_enabled": { "type": "boolean" },
       "network": { "$ref": "#/components/schemas/AllowedHosts" },
       "created_at": { "type": "string" },
-      "updated_at": { "type": "string" }
+      "updated_at": { "type": "string" },
+      "harnesses": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentHarness" }
+      },
+      "subscription_harnesses": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentHarness" }
+      }
     },
     "required": [
       "id",
@@ -310,7 +336,9 @@
       { "const": "task_proposal" },
       { "const": "duty_attention" },
       { "const": "connection_reconnect" },
-      { "const": "run_alert" }
+      { "const": "run_alert" },
+      { "const": "image_approval" },
+      { "const": "image_attention" }
     ]
   },
   "InboxItem": {
@@ -611,7 +639,7 @@
     "properties": { "callback_url": { "type": "string" } },
     "required": ["callback_url"]
   },
-  "BaseImage": {
+  "OfficialBaseImage": {
     "anyOf": [
       { "const": "base" },
       { "const": "office" },
@@ -619,10 +647,16 @@
       { "const": "data-science" }
     ]
   },
+  "BaseImage": { "type": "string" },
   "Agent": {
     "type": "object",
     "properties": {
-      "base_image": { "$ref": "#/components/schemas/BaseImage" },
+      "base_image": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/BaseImage" },
+          { "const": null }
+        ]
+      },
       "id": { "type": "string" },
       "version": { "type": "string" },
       "name": { "type": "string" },
@@ -656,7 +690,12 @@
     "type": "object",
     "properties": {
       "name": { "type": "string" },
-      "base_image": { "$ref": "#/components/schemas/BaseImage" },
+      "base_image": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/BaseImage" },
+          { "const": null }
+        ]
+      },
       "description": { "type": "string" },
       "instructions": { "type": "string" },
       "engine": { "$ref": "#/components/schemas/AgentEngine" },
@@ -681,7 +720,12 @@
     "type": "object",
     "properties": {
       "name": { "type": "string" },
-      "base_image": { "$ref": "#/components/schemas/BaseImage" },
+      "base_image": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/BaseImage" },
+          { "const": null }
+        ]
+      },
       "description": { "type": "string" },
       "instructions": { "type": "string" },
       "engine": { "$ref": "#/components/schemas/AgentEngine" },
@@ -1213,8 +1257,12 @@
       { "const": "model_reply" },
       { "const": "retry_backoff" },
       { "const": "model_unbound" },
+      { "const": "account_sign_in" },
       { "const": "worker_slot" },
-      { "const": "peer_wait" }
+      { "const": "peer_wait" },
+      { "const": "image_revoked" },
+      { "const": "image_malware" },
+      { "const": "image_check" }
     ]
   },
   "PeerWaitCondition": {
@@ -1353,6 +1401,7 @@
       },
       "last_progress_at": { "type": "string" },
       "stall_warned_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "paused_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
       "scratch_checkpoint_id": {
         "anyOf": [{ "type": "string" }, { "const": null }]
       },
@@ -1375,6 +1424,7 @@
       "lease_expires_at",
       "last_progress_at",
       "stall_warned_at",
+      "paused_at",
       "scratch_checkpoint_id",
       "scratch_gap_detected"
     ]
@@ -1866,7 +1916,9 @@
       { "const": "plan_update" },
       { "const": "coordination_call" },
       { "const": "notice_delivered" },
-      { "const": "source_read" }
+      { "const": "source_read" },
+      { "const": "execution_pod" },
+      { "const": "environment" }
     ]
   },
   "RunActivityItem": {
@@ -1998,7 +2050,9 @@
       { "const": "waiting_overdue" },
       { "const": "run_stalled" },
       { "const": "repeated_call" },
-      { "const": "consecutive_tool_failures" }
+      { "const": "consecutive_tool_failures" },
+      { "const": "scratch_unsaved" },
+      { "const": "image_revoked" }
     ]
   },
   "RunAlert": {
@@ -2179,31 +2233,195 @@
       "top_run"
     ]
   },
+  "OsPackageChangeKind": {
+    "anyOf": [
+      { "const": "installed" },
+      { "const": "upgraded" },
+      { "const": "removed" }
+    ]
+  },
+  "OsPackageManager": {
+    "anyOf": [{ "const": "dpkg" }, { "const": "apk" }, { "const": "rpm" }]
+  },
+  "OsPackageChange": {
+    "type": "object",
+    "properties": {
+      "change": { "$ref": "#/components/schemas/OsPackageChangeKind" },
+      "manager": { "$ref": "#/components/schemas/OsPackageManager" },
+      "name": { "type": "string" },
+      "previous": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "version": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "source": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "at": { "type": "string" }
+    },
+    "required": ["change", "manager", "name", "at"]
+  },
+  "EnvironmentPodState": {
+    "anyOf": [
+      { "const": "none" },
+      { "const": "starting" },
+      { "const": "running" },
+      { "const": "idle" },
+      { "const": "releasing" },
+      { "const": "gone" }
+    ]
+  },
+  "CheckpointPurpose": {
+    "anyOf": [
+      { "const": "step" },
+      { "const": "periodic" },
+      { "const": "release" }
+    ]
+  },
+  "SaveState": {
+    "anyOf": [
+      { "const": "saved" },
+      { "const": "failed" },
+      { "const": "unsaved" }
+    ]
+  },
+  "RecoveryStatus": {
+    "anyOf": [
+      { "const": "none" },
+      { "const": "latest" },
+      { "const": "previous" },
+      { "const": "lost" }
+    ]
+  },
+  "RunEnvironmentStatus": {
+    "type": "object",
+    "properties": {
+      "run": { "$ref": "#/components/schemas/MonitoringRunLink" },
+      "base_image": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "name": { "type": "string" },
+              "digest": { "anyOf": [{ "type": "string" }, { "const": null }] },
+              "standing": {
+                "anyOf": [{ "type": "string" }, { "const": null }]
+              },
+              "grace_until": {
+                "anyOf": [{ "type": "string" }, { "const": null }]
+              },
+              "replaced_reason": {
+                "anyOf": [{ "type": "string" }, { "const": null }]
+              }
+            },
+            "required": ["name"]
+          },
+          { "const": null }
+        ]
+      },
+      "image_replaced_at": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "pod": {
+        "type": "object",
+        "properties": {
+          "state": { "$ref": "#/components/schemas/EnvironmentPodState" },
+          "pod_generation": {
+            "anyOf": [{ "type": "number" }, { "const": null }]
+          },
+          "node": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "since": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "idle_until": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "replacements": { "type": "number" },
+          "reason": { "anyOf": [{ "type": "string" }, { "const": null }] }
+        },
+        "required": ["state", "replacements"]
+      },
+      "os_packages": {
+        "type": "object",
+        "properties": {
+          "installed": { "type": "number" },
+          "upgraded": { "type": "number" },
+          "removed": { "type": "number" },
+          "last_changed_at": {
+            "anyOf": [{ "type": "string" }, { "const": null }]
+          },
+          "recent": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OsPackageChange" }
+          }
+        },
+        "required": ["installed", "upgraded", "removed", "recent"]
+      },
+      "temporary_disk": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "used_bytes": { "type": "number" },
+              "root_bytes": { "type": "number" },
+              "limit_bytes": { "type": "number" },
+              "measured_at": { "type": "string" }
+            },
+            "required": [
+              "used_bytes",
+              "root_bytes",
+              "limit_bytes",
+              "measured_at"
+            ]
+          },
+          { "const": null }
+        ]
+      },
+      "storage": {
+        "type": "object",
+        "properties": {
+          "used_bytes": { "type": "number" },
+          "quota_bytes": { "type": "number" }
+        },
+        "required": ["used_bytes", "quota_bytes"]
+      },
+      "checkpoint": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "saved_at": { "type": "string" },
+              "bytes": { "type": "number" },
+              "archive_bytes": { "type": "number" },
+              "purpose": { "$ref": "#/components/schemas/CheckpointPurpose" }
+            },
+            "required": ["saved_at", "bytes", "archive_bytes", "purpose"]
+          },
+          { "const": null }
+        ]
+      },
+      "save": {
+        "type": "object",
+        "properties": {
+          "state": { "$ref": "#/components/schemas/SaveState" },
+          "since": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "reason": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "unsaved_since": {
+            "anyOf": [{ "type": "string" }, { "const": null }]
+          }
+        },
+        "required": ["state"]
+      },
+      "recovery": {
+        "type": "object",
+        "properties": {
+          "status": { "$ref": "#/components/schemas/RecoveryStatus" },
+          "at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "gap": { "type": "boolean" },
+          "rebuild_needed": { "type": "boolean" }
+        },
+        "required": ["status", "gap", "rebuild_needed"]
+      }
+    },
+    "required": ["run", "pod", "os_packages", "storage", "save", "recovery"]
+  },
   "WorkspaceMonitoring": {
     "type": "object",
     "properties": {
-      "scratch": {
+      "environments": {
         "type": "array",
-        "items": {
-          "type": "object",
-          "properties": {
-            "image": { "anyOf": [{ "type": "string" }, { "const": null }] },
-            "run": { "$ref": "#/components/schemas/MonitoringRunLink" },
-            "saved_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
-            "archive_bytes": {
-              "anyOf": [{ "type": "number" }, { "const": null }]
-            },
-            "failed_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
-            "recovery_gap": { "type": "boolean" }
-          },
-          "required": [
-            "run",
-            "saved_at",
-            "archive_bytes",
-            "failed_at",
-            "recovery_gap"
-          ]
-        }
+        "items": { "$ref": "#/components/schemas/RunEnvironmentStatus" }
       },
       "notice_delivery": {
         "type": "object",
@@ -2932,10 +3150,10 @@
           "type": "object",
           "properties": {
             "agent": { "$ref": "#/components/schemas/AgentRef" },
-            "count": { "type": "integer", "minimum": 0 },
+            "count": { "type": "number" },
             "auto_update": { "type": "boolean" }
           },
-          "required": ["agent", "count"]
+          "required": ["agent", "count", "auto_update"]
         }
       },
       "initial_participants": { "type": "number" },
@@ -3305,7 +3523,10 @@
           { "const": "script" },
           { "const": "connection" },
           { "const": "workspace" },
-          { "const": "invitation" }
+          { "const": "invitation" },
+          { "const": "image" },
+          { "const": "dependency_policy" },
+          { "const": "dependency_exception" }
         ]
       },
       "target_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
@@ -3502,6 +3723,875 @@
       "preview_domain": { "anyOf": [{ "type": "string" }, { "const": null }] }
     },
     "required": ["available", "preview_domain"]
+  },
+  "DependencySubject": {
+    "anyOf": [
+      { "const": "official_image" },
+      { "const": "custom_image" },
+      { "const": "agent_plugin" },
+      { "const": "runtime_package" },
+      { "const": "marketplace" }
+    ]
+  },
+  "DependencySeverity": {
+    "anyOf": [
+      { "const": "negligible" },
+      { "const": "low" },
+      { "const": "medium" },
+      { "const": "high" },
+      { "const": "critical" },
+      { "const": "unknown" }
+    ]
+  },
+  "DependencyDecision": {
+    "anyOf": [
+      { "const": "allow" },
+      { "const": "approval_required" },
+      { "const": "block" },
+      { "const": "reject_malware" }
+    ]
+  },
+  "DependencyOrigin": {
+    "anyOf": [
+      { "const": "deployment" },
+      { "const": "tenant" },
+      { "const": "builtin" }
+    ]
+  },
+  "PackageBan": {
+    "type": "object",
+    "properties": {
+      "ecosystem": { "type": "string" },
+      "name": { "type": "string" },
+      "version": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "semver": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": ["ecosystem", "name"]
+  },
+  "DependencyPolicy": {
+    "type": "object",
+    "properties": {
+      "inspect_before_install": { "type": "boolean" },
+      "require_known_licenses": { "type": "boolean" },
+      "allowed_sources": {
+        "anyOf": [
+          { "type": "array", "items": { "type": "string" } },
+          { "const": null }
+        ]
+      },
+      "banned_licenses": { "type": "array", "items": { "type": "string" } },
+      "banned_packages": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/PackageBan" }
+      },
+      "blocked_advisories": { "type": "array", "items": { "type": "string" } }
+    },
+    "required": [
+      "inspect_before_install",
+      "require_known_licenses",
+      "banned_licenses",
+      "banned_packages",
+      "blocked_advisories"
+    ]
+  },
+  "PolicyRule": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": { "kind": { "const": "inspect_before_install" } },
+        "required": ["kind"]
+      },
+      {
+        "type": "object",
+        "properties": { "kind": { "const": "require_known_licenses" } },
+        "required": ["kind"]
+      },
+      {
+        "type": "object",
+        "properties": { "kind": { "const": "sources" } },
+        "required": ["kind"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "license" },
+          "id": { "type": "string" }
+        },
+        "required": ["kind", "id"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "package" },
+          "ecosystem": { "type": "string" },
+          "name": { "type": "string" },
+          "version": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "semver": { "anyOf": [{ "type": "string" }, { "const": null }] }
+        },
+        "required": ["kind", "ecosystem", "name"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "advisory" },
+          "id": { "type": "string" }
+        },
+        "required": ["kind", "id"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "severity" },
+          "severity": { "$ref": "#/components/schemas/DependencySeverity" }
+        },
+        "required": ["kind", "severity"]
+      }
+    ]
+  },
+  "DeploymentDependencyPolicy": {
+    "allOf": [
+      { "$ref": "#/components/schemas/DependencyPolicy" },
+      {
+        "type": "object",
+        "properties": {
+          "mandatory": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PolicyRule" }
+          },
+          "custom_images": { "type": "boolean" }
+        },
+        "required": ["mandatory", "custom_images"]
+      }
+    ]
+  },
+  "ExceptionApprover": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "person" },
+          "identity_id": { "type": "string" }
+        },
+        "required": ["kind", "identity_id"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "deployment" },
+          "name": { "type": "string" }
+        },
+        "required": ["kind", "name"]
+      }
+    ]
+  },
+  "ExceptionTarget": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "digest" },
+          "sha256": { "type": "string" }
+        },
+        "required": ["kind", "sha256"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "package" },
+          "ecosystem": { "type": "string" },
+          "name": { "type": "string" },
+          "version": { "anyOf": [{ "type": "string" }, { "const": null }] }
+        },
+        "required": ["kind", "ecosystem", "name"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "source" },
+          "url": { "type": "string" }
+        },
+        "required": ["kind", "url"]
+      }
+    ]
+  },
+  "ExceptionScope": {
+    "type": "object",
+    "properties": {
+      "workspaces": {
+        "anyOf": [
+          { "type": "array", "items": { "type": "string" } },
+          { "const": null }
+        ]
+      },
+      "subject": { "$ref": "#/components/schemas/DependencySubject" },
+      "target": { "$ref": "#/components/schemas/ExceptionTarget" }
+    },
+    "required": ["subject", "target"]
+  },
+  "NewPolicyException": {
+    "type": "object",
+    "properties": {
+      "rule": { "$ref": "#/components/schemas/PolicyRule" },
+      "scope": { "$ref": "#/components/schemas/ExceptionScope" },
+      "reason": { "type": "string" },
+      "expires_at": { "type": "string" }
+    },
+    "required": ["rule", "scope", "reason", "expires_at"]
+  },
+  "PolicyException": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "rule": { "$ref": "#/components/schemas/PolicyRule" },
+      "scope": { "$ref": "#/components/schemas/ExceptionScope" },
+      "reason": { "type": "string" },
+      "approved_by": { "$ref": "#/components/schemas/ExceptionApprover" },
+      "approved_at": { "type": "string" },
+      "expires_at": { "type": "string" },
+      "revoked_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "revoked_by": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/ExceptionApprover" },
+          { "const": null }
+        ]
+      }
+    },
+    "required": [
+      "id",
+      "rule",
+      "scope",
+      "reason",
+      "approved_by",
+      "approved_at",
+      "expires_at"
+    ]
+  },
+  "DependencyPolicyView": {
+    "type": "object",
+    "properties": {
+      "revision": { "type": "number" },
+      "deployment": {
+        "$ref": "#/components/schemas/DeploymentDependencyPolicy"
+      },
+      "tenant": { "$ref": "#/components/schemas/DependencyPolicy" },
+      "effective": { "$ref": "#/components/schemas/DependencyPolicy" },
+      "mandatory": { "type": "array", "items": { "type": "string" } },
+      "exceptions": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/PolicyException" }
+      }
+    },
+    "required": [
+      "revision",
+      "deployment",
+      "tenant",
+      "effective",
+      "mandatory",
+      "exceptions"
+    ]
+  },
+  "UpdateDependencyPolicy": {
+    "type": "object",
+    "properties": {
+      "expected_revision": { "type": "number" },
+      "policy": { "$ref": "#/components/schemas/DependencyPolicy" }
+    },
+    "required": ["expected_revision", "policy"]
+  },
+  "DependencyPolicyToml": {
+    "type": "object",
+    "properties": {
+      "toml": { "type": "string" },
+      "revision": { "type": "number" }
+    },
+    "required": ["toml", "revision"]
+  },
+  "ImportDependencyPolicyToml": {
+    "type": "object",
+    "properties": {
+      "expected_revision": { "type": "number" },
+      "toml": { "type": "string" }
+    },
+    "required": ["expected_revision", "toml"]
+  },
+  "DependencyFindingReason": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "malware" },
+          "signatures": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["kind", "signatures"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "recalled" },
+          "reason": { "type": "string" }
+        },
+        "required": ["kind", "reason"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "incomplete_evidence" },
+          "detail": { "type": "string" }
+        },
+        "required": ["kind", "detail"]
+      },
+      {
+        "type": "object",
+        "properties": { "kind": { "const": "evidence_stale" } },
+        "required": ["kind"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "incomplete_inventory" },
+          "detail": { "type": "string" }
+        },
+        "required": ["kind", "detail"]
+      },
+      {
+        "type": "object",
+        "properties": { "kind": { "const": "unknown_license" } },
+        "required": ["kind"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "source_not_allowed" },
+          "source": { "type": "string" }
+        },
+        "required": ["kind", "source"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "prohibited_license" },
+          "license": { "type": "string" }
+        },
+        "required": ["kind", "license"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "prohibited_package" },
+          "ecosystem": { "type": "string" },
+          "name": { "type": "string" },
+          "version": { "type": "string" }
+        },
+        "required": ["kind", "ecosystem", "name", "version"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "unparseable_version" },
+          "ecosystem": { "type": "string" },
+          "name": { "type": "string" },
+          "version": { "type": "string" },
+          "semver": { "type": "string" }
+        },
+        "required": ["kind", "ecosystem", "name", "version", "semver"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "blocked_advisory" },
+          "id": { "type": "string" },
+          "severity": { "$ref": "#/components/schemas/DependencySeverity" }
+        },
+        "required": ["kind", "id", "severity"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "advisory_severity" },
+          "id": { "type": "string" },
+          "severity": { "$ref": "#/components/schemas/DependencySeverity" }
+        },
+        "required": ["kind", "id", "severity"]
+      }
+    ]
+  },
+  "DependencyFinding": {
+    "type": "object",
+    "properties": {
+      "package_index": { "anyOf": [{ "type": "number" }, { "const": null }] },
+      "component": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "version": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "severity": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/DependencySeverity" },
+          { "const": null }
+        ]
+      },
+      "rule": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/PolicyRule" },
+          { "const": null }
+        ]
+      },
+      "origin": { "$ref": "#/components/schemas/DependencyOrigin" },
+      "decision": { "$ref": "#/components/schemas/DependencyDecision" },
+      "reason": { "$ref": "#/components/schemas/DependencyFindingReason" },
+      "waived_by": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": ["origin", "decision", "reason"]
+  },
+  "AuditActor": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "person" },
+          "identity_id": { "type": "string" },
+          "name": { "anyOf": [{ "type": "string" }, { "const": null }] }
+        },
+        "required": ["kind", "identity_id"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "configurator" },
+          "identity_id": { "type": "string" },
+          "session_id": { "type": "string" },
+          "name": { "anyOf": [{ "type": "string" }, { "const": null }] }
+        },
+        "required": ["kind", "identity_id", "session_id"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "operator" },
+          "name": { "anyOf": [{ "type": "string" }, { "const": null }] }
+        },
+        "required": ["kind"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "system" },
+          "name": { "anyOf": [{ "type": "string" }, { "const": null }] }
+        },
+        "required": ["kind"]
+      }
+    ]
+  },
+  "AuditEvent": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "tenant_id": { "type": "string" },
+      "about_workspace_id": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "actor": { "$ref": "#/components/schemas/AuditActor" },
+      "action": { "type": "string" },
+      "target": { "$ref": "#/components/schemas/JsonObject" },
+      "details": { "$ref": "#/components/schemas/JsonObject" },
+      "recorded_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "tenant_id",
+      "actor",
+      "action",
+      "target",
+      "details",
+      "recorded_at"
+    ]
+  },
+  "AuditPage": {
+    "type": "object",
+    "properties": {
+      "events": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AuditEvent" }
+      },
+      "next": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": ["events", "next"]
+  },
+  "ImageArchitecture": {
+    "anyOf": [{ "const": "amd64" }, { "const": "arm64" }]
+  },
+  "ImagePlatform": {
+    "type": "object",
+    "properties": {
+      "os": { "type": "string" },
+      "architecture": { "$ref": "#/components/schemas/ImageArchitecture" },
+      "digest": { "type": "string" },
+      "layer_digests": { "type": "array", "items": { "type": "string" } },
+      "size_bytes": { "type": "number" },
+      "has_python": { "type": "boolean" }
+    },
+    "required": [
+      "os",
+      "architecture",
+      "digest",
+      "layer_digests",
+      "size_bytes",
+      "has_python"
+    ]
+  },
+  "ImageWithdrawal": {
+    "type": "object",
+    "properties": {
+      "kind": {
+        "anyOf": [
+          { "const": "retired" },
+          { "const": "emergency" },
+          { "const": "malware" }
+        ]
+      },
+      "reason": { "type": "string" },
+      "at": { "type": "string" },
+      "grace_until": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "successor_digest": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": ["kind", "reason", "at"]
+  },
+  "ImageApproval": {
+    "type": "object",
+    "properties": {
+      "workspace_id": { "type": "string" },
+      "image_id": { "type": "string" },
+      "digest": { "type": "string" },
+      "approved_by": { "type": "string" },
+      "acknowledged": { "type": "array", "items": { "type": "string" } },
+      "approved_at": { "type": "string" }
+    },
+    "required": [
+      "workspace_id",
+      "image_id",
+      "digest",
+      "approved_by",
+      "acknowledged",
+      "approved_at"
+    ]
+  },
+  "TenantImage": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "name": { "type": "string" },
+      "reference": { "type": "string" },
+      "connection_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "username": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "digest": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "stored_reference": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "platforms": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ImagePlatform" }
+      },
+      "size_bytes": { "type": "number" },
+      "is_public": { "type": "boolean" },
+      "status": { "type": "string" },
+      "status_reason": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "decision": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/DependencyDecision" },
+          { "const": null }
+        ]
+      },
+      "high_ids": { "type": "array", "items": { "type": "string" } },
+      "findings": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/DependencyFinding" }
+      },
+      "evaluated_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "valid_until": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "withdrawal": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/ImageWithdrawal" },
+          { "const": null }
+        ]
+      },
+      "approvals": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ImageApproval" }
+      },
+      "registered_by": { "type": "string" },
+      "created_at": { "type": "string" },
+      "last_used_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "removed_at": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": [
+      "id",
+      "name",
+      "reference",
+      "connection_id",
+      "username",
+      "digest",
+      "stored_reference",
+      "platforms",
+      "size_bytes",
+      "is_public",
+      "status",
+      "status_reason",
+      "decision",
+      "high_ids",
+      "findings",
+      "evaluated_at",
+      "valid_until",
+      "withdrawal",
+      "approvals",
+      "registered_by",
+      "created_at",
+      "last_used_at",
+      "removed_at"
+    ]
+  },
+  "OfficialImageSummary": {
+    "type": "object",
+    "properties": {
+      "variant": { "$ref": "#/components/schemas/OfficialBaseImage" },
+      "reference": { "type": "string" },
+      "digest": { "type": "string" }
+    },
+    "required": ["variant", "reference", "digest"]
+  },
+  "InspectionLimits": {
+    "type": "object",
+    "properties": {
+      "registrations_per_month": { "type": "number" },
+      "bytes_per_month": { "type": "number" },
+      "concurrent": { "type": "number" }
+    },
+    "required": ["registrations_per_month", "bytes_per_month", "concurrent"]
+  },
+  "MonthlyInspectionUsage": {
+    "type": "object",
+    "properties": {
+      "registrations": { "type": "number" },
+      "bytes": { "type": "number" },
+      "concurrent": { "type": "number" }
+    },
+    "required": ["registrations", "bytes", "concurrent"]
+  },
+  "TenantImagesView": {
+    "type": "object",
+    "properties": {
+      "enabled": { "type": "boolean" },
+      "disabled_reason": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "storage_used_bytes": { "type": "number" },
+      "storage_quota_bytes": { "type": "number" },
+      "limits": { "$ref": "#/components/schemas/InspectionLimits" },
+      "monthly_usage": {
+        "$ref": "#/components/schemas/MonthlyInspectionUsage"
+      },
+      "official": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/OfficialImageSummary" }
+      },
+      "images": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/TenantImage" }
+      }
+    },
+    "required": [
+      "enabled",
+      "disabled_reason",
+      "storage_used_bytes",
+      "storage_quota_bytes",
+      "limits",
+      "monthly_usage",
+      "official",
+      "images"
+    ]
+  },
+  "NewImage": {
+    "type": "object",
+    "properties": {
+      "name": { "type": "string" },
+      "reference": { "type": "string" },
+      "connection_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "username": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "approve_for": { "type": "array", "items": { "type": "string" } }
+    },
+    "required": ["name", "reference"]
+  },
+  "FeedInfo": {
+    "type": "object",
+    "properties": {
+      "version": { "type": "string" },
+      "built_at": { "type": "string" },
+      "checked_at": { "type": "string" }
+    },
+    "required": ["version", "built_at", "checked_at"]
+  },
+  "FileVerdict": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": { "status": { "const": "not_scanned" } },
+        "required": ["status"]
+      },
+      {
+        "type": "object",
+        "properties": { "status": { "const": "clean" } },
+        "required": ["status"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "status": { "const": "malware" },
+          "signatures": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["status", "signatures"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "status": { "const": "incomplete" },
+          "reason": { "type": "string" }
+        },
+        "required": ["status", "reason"]
+      }
+    ]
+  },
+  "FileScan": {
+    "type": "object",
+    "properties": {
+      "verdict": { "$ref": "#/components/schemas/FileVerdict" },
+      "rules_version": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "scanned_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "files": { "type": "number" },
+      "bytes": { "type": "number" }
+    },
+    "required": ["verdict", "files", "bytes"]
+  },
+  "PlatformInspection": {
+    "type": "object",
+    "properties": {
+      "os": { "type": "string" },
+      "arch": { "type": "string" },
+      "sbom_sha256": { "type": "string" },
+      "sbom_bytes": { "type": "number" },
+      "component_count": { "type": "number" },
+      "match_count": { "type": "number" },
+      "scan": { "$ref": "#/components/schemas/FileScan" }
+    },
+    "required": [
+      "os",
+      "arch",
+      "sbom_sha256",
+      "sbom_bytes",
+      "component_count",
+      "match_count",
+      "scan"
+    ]
+  },
+  "ImageInspection": {
+    "type": "object",
+    "properties": {
+      "image_id": { "type": "string" },
+      "digest": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "is_public": { "type": "boolean" },
+      "advisories_version": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "rules_version": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "scan_verdict": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "matched_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "scanned_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "advisories": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/FeedInfo" },
+          { "const": null }
+        ]
+      },
+      "rules": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/FeedInfo" },
+          { "const": null }
+        ]
+      },
+      "platforms": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/PlatformInspection" }
+      },
+      "decision": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/DependencyDecision" },
+          { "const": null }
+        ]
+      },
+      "findings": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/DependencyFinding" }
+      },
+      "high_ids": { "type": "array", "items": { "type": "string" } },
+      "evaluated_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "valid_until": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": [
+      "image_id",
+      "digest",
+      "is_public",
+      "advisories_version",
+      "rules_version",
+      "scan_verdict",
+      "matched_at",
+      "scanned_at",
+      "advisories",
+      "rules",
+      "platforms",
+      "decision",
+      "findings",
+      "high_ids",
+      "evaluated_at",
+      "valid_until"
+    ]
+  },
+  "SelectableImage": {
+    "type": "object",
+    "properties": {
+      "kind": { "type": "string" },
+      "choice": { "$ref": "#/components/schemas/BaseImage" },
+      "id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "name": { "type": "string" },
+      "digest": { "type": "string" },
+      "architectures": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ImageArchitecture" }
+      },
+      "has_python": { "type": "boolean" },
+      "finding_count": { "type": "number" }
+    },
+    "required": [
+      "kind",
+      "choice",
+      "id",
+      "name",
+      "digest",
+      "architectures",
+      "has_python",
+      "finding_count"
+    ]
+  },
+  "SelectableImagesResponse": {
+    "type": "object",
+    "properties": {
+      "images": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/SelectableImage" }
+      }
+    },
+    "required": ["images"]
+  },
+  "ApproveImage": {
+    "type": "object",
+    "properties": {
+      "digest": { "type": "string" },
+      "acknowledge": { "type": "array", "items": { "type": "string" } }
+    },
+    "required": ["digest"]
   },
   "PlanConnection": {
     "type": "object",

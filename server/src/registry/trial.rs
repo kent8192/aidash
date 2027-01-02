@@ -306,17 +306,13 @@ impl PluginAccess for Trial {
 		}
 		let mut pod = self.pod.lock().await;
 		if pod.is_none() {
-			*pod = Some(
-				runner
-					.http
-					.pod(&runner::lease(scope))
-					.ensure(outside, &runner.image, 1, None)
-					.await?,
-			);
+			let lease = runner::lease_at(scope, self.expires);
+			let (_, receipt) = runner.ensure_pod(&self.store, outside, &lease, 1).await?;
+			*pod = Some(receipt);
 			self.check(outside, scope, server).await?;
 		}
 		// No proxy credentials or Workspace Secrets enter a local trial.
-		Ok((runner::lease(scope), None))
+		Ok((runner::lease_at(scope, self.expires), None))
 	}
 }
 

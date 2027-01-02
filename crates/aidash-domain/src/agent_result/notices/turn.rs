@@ -28,6 +28,15 @@ impl Notify for NoticeKind {
 					Interrupt::AccessLost => statement!(
 						"This Run lost its access to the Workspace. It takes no further step."
 					),
+					Interrupt::Paused => statement!(
+						"A person paused this Run. It saves its work and yields until resumed."
+					),
+					Interrupt::ImageRevoked => statement!(
+						"The Run's base image was revoked. Execution and network access stopped immediately."
+					),
+					Interrupt::ImageMalware => statement!(
+						"Malware was detected in the Run's base image. Execution stopped and automatic recovery is disabled."
+					),
 				},
 			),
 			Self::Mention {
@@ -80,6 +89,23 @@ impl Notify for NoticeKind {
 			)
 			.quoting(named(json!({"goal_revision":goal_revision})))
 			.quoting(Quote::new(QuoteAuthor::Records, excerpt)),
+			Self::ImageReplaced {
+				from_digest,
+				to_digest,
+				image,
+				reason,
+			} => AgentNotice::new(
+				agent_code!("image_replaced"),
+				statement!(
+					"The Run's base image was replaced with an approved successor after revocation. Check installed tools and rebuild dependencies if needed."
+				),
+			)
+			.quoting(named(json!({
+				"image": image,
+				"from_digest": from_digest,
+				"to_digest": to_digest,
+				"reason": reason,
+			}))),
 		}
 	}
 }

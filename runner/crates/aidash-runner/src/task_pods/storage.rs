@@ -571,7 +571,7 @@ impl Controller {
 		let pod_name = name(&incarnation);
 		let claim_name = live::claim_name(&pod_name);
 		self.refuse_retired(&incarnation)?;
-		let _lock = self.task_lock.lock().await;
+		let _lock = self.pod_lock(&pod_id)?.lock_owned().await;
 		// The Pod and claim below prove the rest. A lease file would fail here for
 		// good once the Runner has lost its journal (ADR 0217).
 		if self.stop_recorded(&incarnation)? {

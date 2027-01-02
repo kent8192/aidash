@@ -1,121 +1,43 @@
-//! The account that the person of a Personal Tenant has with one harness.
+//! Interactive sign-in for a Personal Tenant's Claude Code subscription (ADR 0295 OA4, OA6).
 //!
-//! A sign-in is a job of its own. The vendor's page sends the browser to an address on the Pod's
-//! loopback, which the person's browser cannot reach, so the person pastes that address and Aidash
-//! hands it to the Pod. The files that the harness then has are its login. They are kept
-//! encrypted, and each turn that uses them gives them back, because a harness renews its tokens.
-use super::*;
+//! A sign-in runs in a short-lived auth Pod (`Call::Authenticate`) with no Workspace data, no
+//! packages and no prompt. The Pod uploads only the four OAuth fields via
+//! `PUT /internal/acp/v1/auth-jobs/{op}/auth/credential`; whole-HOME profile archives and
+//! turn-time credential lending are gone.
+use super::{
+	accounts::{
+		self, Hold, MAX_CREDENTIAL_BYTES, RENEWAL_TIMEOUT_SECONDS, SignIn, find, hold, put,
+	},
+	*,
+};
 use crate::{
 	http::{Reply, Request},
 	identity::crypto,
-	models::{CredentialStoreVersions, ExternalAgentProfiles},
-	store::registry::files_of,
+	models::ExternalAgentProfiles,
 };
-use aidash_application::ports::blob_store::{FencedBlobs, StorageGeneration};
 use aidash_domain::{
 	Tenant,
-	capabilities::Digest,
 	external_agent::{
 		AcpProfileKey, SIGN_IN_SECONDS,
 		sign_in::{Challenge, validate_callback_url, validate_challenge},
 	},
 	ids::IdentityId,
 };
-use aidash_runner_protocol::job::{AcpControl, Call, Job, JobRequest};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use aidash_runner_protocol::job::{
+	AcpControl, Call, Job, JobRequest, LocalAuthBundleUpload, MAX_AUTH_BUNDLE_BYTES,
+	OAuthCredentialUpload,
+};
 use reinhardt::db::orm::AtomicTransaction as Tx;
 use secrecy::{ExposeSecret, SecretString};
-use sha2::{Digest as _, Sha256};
-use zeroize::Zeroizing;
 
-/// The files of a login, as the Pod sends them.
-const MOST_BYTES: u64 = 128 << 20;
-/// How much of them one encrypted part has.
-const PART: usize = 4 << 20;
 /// How long the vendor's page may take to come up, a cold Pod included.
 const CHALLENGE_TIME: Duration = Duration::from_secs(90);
 /// How long the vendor may take to confirm what the person brought back.
 const CONFIRM_TIME: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(500);
-/// Where a Run's context says which login its turn has.
-const LENT: &str = "acp_profile";
-
-/// The encrypted files of a login in the blob store.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Bundle {
-	id: Uuid,
-	#[serde(with = "super::digest_text")]
-	digest: Digest,
-	generation: i64,
-	size: u64,
-}
-
-impl Bundle {
-	fn key(&self) -> String {
-		format!("{}/g{}", self.digest, self.generation)
-	}
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct SignIn {
-	operation_id: OperationId,
-	/// The login that it replaces.
-	credential_generation: i64,
-	expires_at: DateTime<Utc>,
-	challenge: Option<Challenge>,
-	/// The address that the person brought back, encrypted until the Pod has it.
-	callback: Option<CredentialStoreVersions>,
-	/// Whether the person has brought one.
-	is_answered: bool,
-	bundle: Option<Bundle>,
-}
-
-/// What `hold_state` keeps beside the columns.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct Hold {
-	bundle: Option<Bundle>,
-	sign_in: Option<SignIn>,
-}
-
-/// Which login a turn was given.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-struct Lent {
-	operation: OperationId,
-	generation: i64,
-}
 
 fn absent() -> crate::Error {
 	crate::Error::NotFound("External Agent account".into())
-}
-
-fn stale() -> crate::Error {
-	crate::Error::Conflict("PROFILE_GENERATION_STALE".into())
-}
-
-fn hold(row: &ExternalAgentProfiles) -> crate::Result<Hold> {
-	Ok(serde_json::from_value(row.hold_state.clone())?)
-}
-
-async fn find(
-	tx: &mut Tx,
-	tenant: TenantId,
-	harness: Harness,
-) -> crate::Result<Option<ExternalAgentProfiles>> {
-	let harness = harness.to_string();
-	Ok(ExternalAgentProfiles::rows(tx, tenant.get())
-		.await?
-		.into_iter()
-		.find(|row| row.harness == harness))
-}
-
-/// Store `row` with `hold`, whose bundle the columns repeat.
-async fn put(tx: &mut Tx, mut row: ExternalAgentProfiles, hold: &Hold) -> crate::Result<()> {
-	row.bundle_blob_key = hold.bundle.as_ref().map(Bundle::key);
-	row.bundle_sha256 = hold.bundle.as_ref().map(|bundle| bundle.digest.to_string());
-	row.hold_state = serde_json::to_value(hold)?;
-	row.updated_at = crate::store::clock(tx).await?;
-	row.put(tx).await
 }
 
 fn view(row: &ExternalAgentProfiles) -> Value {
@@ -136,6 +58,15 @@ async fn own(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> crate::Result
 	Ok(tenant)
 }
 
+/// Claude Code and Antigravity use `/api/tenants/{tenant}/external-agent-profiles/{harness}/…`
+/// (Codex uses ChatGPT Plan Connections, ADR 0295 OA5 / ADR 0298).
+fn profile_harness(name: &str) -> crate::Result<Harness> {
+	match name.parse::<Harness>() {
+		Ok(harness @ (Harness::ClaudeCode | Harness::Antigravity)) => Ok(harness),
+		_ => Err(absent()),
+	}
+}
+
 /// `/api/tenants/{tenant}/external-agent-profiles/…`
 pub(crate) async fn handle(
 	store: &Store,
@@ -145,7 +76,6 @@ pub(crate) async fn handle(
 	tail: &[&str],
 	req: &Request,
 ) -> crate::Result<Reply> {
-	let harness = |name: &str| name.parse::<Harness>().map_err(|_| absent());
 	match (req.method.as_str(), tail) {
 		("GET", []) => {
 			let rows = store
@@ -154,10 +84,18 @@ pub(crate) async fn handle(
 					ExternalAgentProfiles::rows(tx, tenant.get()).await
 				})
 				.await?;
-			Reply::json(rows.iter().map(view).collect::<Vec<_>>())
+			Reply::json(
+				rows.iter()
+					.filter(|row| {
+						row.harness == Harness::ClaudeCode.as_str()
+							|| row.harness == Harness::Antigravity.as_str()
+					})
+					.map(view)
+					.collect::<Vec<_>>(),
+			)
 		}
 		("POST", [name, "sign-in"]) => {
-			sign_in(store, outside, person, tenant, harness(name)?).await
+			sign_in(store, outside, person, tenant, profile_harness(name)?).await
 		}
 		("POST", [name, "callback"]) => {
 			#[derive(Deserialize)]
@@ -166,10 +104,18 @@ pub(crate) async fn handle(
 				callback_url: SecretString,
 			}
 			let Callback { callback_url } = serde_json::from_slice(&req.body)?;
-			callback(store, outside, person, tenant, harness(name)?, callback_url).await
+			callback(
+				store,
+				outside,
+				person,
+				tenant,
+				profile_harness(name)?,
+				callback_url,
+			)
+			.await
 		}
 		("DELETE", [name]) => {
-			remove(store, outside, person, tenant, harness(name)?).await?;
+			remove(store, outside, person, tenant, profile_harness(name)?).await?;
 			Ok(Reply::empty(StatusCode::NO_CONTENT))
 		}
 		_ => Err(absent()),
@@ -199,16 +145,26 @@ async fn sign_in(
 	tenant: TenantId,
 	harness: Harness,
 ) -> crate::Result<Reply> {
-	let open = store
+	let (owner, open, workspace_ids) = store
 		.tenant_tx(outside, tenant, async |tx| {
 			let owner = own(tx, tenant, person).await?;
-			ExternalAgentAuthMode::select(harness, None, &owner, crate::store::offering())?;
 			let row = find(tx, tenant, harness).await?;
-			row.as_ref().map(hold).transpose()
+			let workspace_ids: Vec<WorkspaceId> =
+				crate::store::tenants::read_workspaces(tx, owner.owner_identity_id)
+					.await?
+					.into_iter()
+					.map(|(ws, _)| ws.id)
+					.collect();
+			Ok((
+				owner,
+				row.as_ref().map(hold).transpose()?.and_then(|h| h.sign_in),
+				workspace_ids,
+			))
 		})
-		.await?
-		.and_then(|hold| hold.sign_in);
+		.await?;
 	let runner = runner(store).await?;
+	let isolation = store.isolation_for_tenant_workspaces(tenant, workspace_ids);
+	ExternalAgentAuthMode::select(harness, None, &owner, crate::store::offering(), isolation)?;
 	// Refuse before anybody signs in for nothing.
 	crypto::seal(store, tenant, "probe", 1, &SecretString::from("probe"))?;
 	let mut dead = None;
@@ -241,7 +197,9 @@ async fn sign_in(
 				challenge: None,
 				callback: None,
 				is_answered: false,
-				bundle: None,
+				login: None,
+				access_expires_at: None,
+				account_label: None,
 			};
 			kept.sign_in = Some(attempt.clone());
 			match row {
@@ -254,8 +212,7 @@ async fn sign_in(
 						harness: harness.to_string(),
 						state: "pending".into(),
 						credential_generation: attempt.credential_generation,
-						bundle_blob_key: None,
-						bundle_sha256: None,
+						access_expires_at: None,
 						account_label: None,
 						hold_state: serde_json::to_value(&kept)?,
 						created_at: now,
@@ -348,8 +305,6 @@ async fn job_of(
 			gateway: None,
 		},
 		files: None,
-		profile_mode: None,
-		credential_generation: None,
 		instance: None,
 		control: Some(AcpControl {
 			url: format!(
@@ -415,11 +370,13 @@ async fn end_attempt(
 	harness: Harness,
 	operation: OperationId,
 ) -> app::Result<()> {
-	let unused = change(store, outside, tenant, harness, operation, |_, kept, _| {
-		Ok(kept.sign_in.take().and_then(|open| open.bundle))
+	change(store, outside, tenant, harness, operation, |_, kept, _| {
+		kept.sign_in = None;
+		kept.last_sign_in_operation = Some(operation);
+		kept.last_sign_in_succeeded = false;
+		Ok(())
 	})
 	.await?;
-	discard(store, outside, tenant, unused.flatten()).await;
 	Ok(())
 }
 
@@ -471,12 +428,16 @@ async fn callback(
 				find(tx, tenant, harness).await?.ok_or_else(absent)
 			})
 			.await?;
-		if hold(&row)?
+		let kept = hold(&row)?;
+		if kept
 			.sign_in
 			.is_none_or(|now| now.operation_id != open.operation_id)
 		{
+			// Require exact operation match on `last_sign_in_operation` so a concurrent
+			// renewal bumping `credential_generation` cannot disguise a failed re-login (M4).
 			return if row.state == "active"
-				&& row.credential_generation > open.credential_generation
+				&& kept.last_sign_in_operation == Some(open.operation_id)
+				&& kept.last_sign_in_succeeded
 			{
 				Reply::json(view(&row))
 			} else {
@@ -507,355 +468,30 @@ async fn remove(
 			let old = hold(&row)?;
 			row.state = "revoked".into();
 			row.account_label = None;
+			row.access_expires_at = None;
 			row.credential_generation += 1;
 			put(tx, row, &Hold::default()).await?;
 			Ok(old)
 		})
 		.await?;
-	if let Some(open) = old.sign_in {
-		if let Some(runner) = Runner::for_agents(store).await? {
-			let job = jobs::Remote::new(runner, open.operation_id);
+	if let Some(runner) = Runner::for_agents(store).await? {
+		for op in old
+			.sign_in
+			.map(|open| open.operation_id)
+			.into_iter()
+			.chain(old.renewal.map(|r| r.operation_id))
+		{
+			let job = jobs::Remote::new(runner.clone(), op);
 			if let Err(error) = job.cancel(outside).await {
-				tracing::warn!(%error, "Could not cancel a sign-in");
+				tracing::warn!(%error, operation = %op, "Could not cancel an auth job");
 			}
 		}
-		discard(store, outside, tenant, open.bundle).await;
 	}
-	discard(store, outside, tenant, old.bundle).await;
 	store.settle_tenant(outside, tenant).await?;
 	Ok(())
 }
 
-/// The vendor refused the login that the turn of `auth` had. The person has to sign in again,
-/// unless they have done so meanwhile.
-pub(super) async fn signed_out(
-	store: &Store,
-	outside: &mut OutsideTx,
-	tenant: TenantId,
-	auth: RunAuthority,
-	harness: Harness,
-) -> app::Result<()> {
-	let lent = lent(store, outside, auth).await?;
-	let is_out = store
-		.in_tenant(outside, tenant, async |tx| {
-			let Some(mut row) = find(tx, tenant, harness).await? else {
-				return Ok(false);
-			};
-			let is_same = lent.is_none_or(|lent| lent.generation == row.credential_generation);
-			if row.state != "active" || !is_same {
-				return Ok(false);
-			}
-			row.state = "needs_reconnection".into();
-			let kept = hold(&row)?;
-			put(tx, row, &kept).await?;
-			Ok(true)
-		})
-		.await?;
-	if is_out {
-		store.settle_tenant(outside, tenant).await?;
-	}
-	Ok(())
-}
-
-/// Read the archive that a Pod sends.
-pub(super) async fn receive(
-	store: &Store,
-	tenant: TenantId,
-	body: impl Upload,
-) -> app::Result<(Zeroizing<Vec<u8>>, HttpMemoryPermit)> {
-	// Plaintext, its base64 ciphertext and a working part coexist during sealing.
-	let expected = body
-		.size_hint()
-		.upper()
-		.unwrap_or(MOST_BYTES)
-		.min(MOST_BYTES);
-	let permit = reserve_memory(
-		store,
-		tenant,
-		3 * expected + expected.min(PART as u64) * 2,
-		"acp_large_body",
-	)
-	.await?;
-	let mut bytes = Zeroizing::new(Vec::new());
-	tokio::time::timeout(
-		UPLOAD_TIME,
-		BodyReader::new(body, MOST_BYTES).read_to_end(&mut bytes),
-	)
-	.await
-	.map_err(|_| app::Error::Unavailable("The archive took too long".into()))?
-	.map_err(unreadable)?;
-	Ok((bytes, permit))
-}
-
-fn resource(id: Uuid) -> String {
-	format!("external-agent-profiles/{id}")
-}
-
-/// Encrypt part after part. Its number is bound to each of them, and the digest of the whole is in
-/// the row, so none can be moved or left out.
-fn seal(store: &Store, tenant: TenantId, id: Uuid, bytes: &[u8]) -> crate::Result<Vec<u8>> {
-	let mut sealed = Vec::with_capacity(bytes.len() / 3 * 4 + 1024);
-	for (index, part) in bytes.chunks(PART).enumerate() {
-		let text = SecretString::from(STANDARD.encode(part));
-		let part = crypto::seal(store, tenant, &resource(id), index as i64 + 1, &text)?;
-		for field in [part.key_id.as_bytes(), &part.nonce, &part.ciphertext] {
-			let length = u32::try_from(field.len())
-				.map_err(|_| crate::Error::Internal("oversized part of a login".into()))?;
-			sealed.extend(length.to_be_bytes());
-			sealed.extend(field);
-		}
-	}
-	Ok(sealed)
-}
-
-fn open(
-	store: &Store,
-	tenant: TenantId,
-	id: Uuid,
-	mut sealed: &[u8],
-) -> crate::Result<Zeroizing<Vec<u8>>> {
-	fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
-		let (length, tail) = rest.split_first_chunk::<4>()?;
-		let (field, tail) = tail.split_at_checked(u32::from_be_bytes(*length) as usize)?;
-		*rest = tail;
-		Some(field)
-	}
-	let broken = || crate::Error::Internal("invalid stored login".into());
-	let mut bytes = Zeroizing::new(Vec::with_capacity(sealed.len() / 4 * 3));
-	let mut version = 0;
-	while !sealed.is_empty() {
-		version += 1;
-		let part = (|| {
-			Some((
-				field(&mut sealed)?,
-				field(&mut sealed)?,
-				field(&mut sealed)?,
-			))
-		})();
-		let (key_id, nonce, ciphertext) = part.ok_or_else(broken)?;
-		let text = crypto::open(
-			store,
-			&CredentialStoreVersions {
-				tenant_id: tenant.get(),
-				resource: resource(id),
-				version,
-				key_id: String::from_utf8(key_id.into()).map_err(|_| broken())?,
-				nonce: nonce.into(),
-				ciphertext: ciphertext.into(),
-				created_at: Utc::now(),
-			},
-		)?;
-		STANDARD
-			.decode_vec(text.expose_secret(), &mut bytes)
-			.map_err(|_| broken())?;
-	}
-	Ok(bytes)
-}
-
-async fn store_bundle(
-	store: &Store,
-	outside: &mut OutsideTx,
-	tenant: TenantId,
-	bytes: &[u8],
-) -> app::Result<Bundle> {
-	let id = Uuid::new_v4();
-	let sealed = seal(store, tenant, id, bytes)?;
-	let digest = Digest::from_bytes(Sha256::digest(&sealed).into());
-	let (size, generation) = (sealed.len() as u64, archives::new_generation()?);
-	let input = Box::pin(io::Cursor::new(sealed));
-	store
-		.blobs
-		.put_generation(outside, files_of(tenant), digest, size, generation, input)
-		.await?;
-	Ok(Bundle {
-		id,
-		digest,
-		generation: generation.get(),
-		size,
-	})
-}
-
-/// Hyper can retain a chunk after handing it to the socket. Keep the charge until
-/// the last reference to the profile bytes is dropped.
-struct Download {
-	bytes: Zeroizing<Vec<u8>>,
-	_permit: HttpMemoryPermit,
-}
-impl AsRef<[u8]> for Download {
-	fn as_ref(&self) -> &[u8] {
-		&self.bytes
-	}
-}
-
-async fn read_bundle(
-	store: &Store,
-	outside: &mut OutsideTx,
-	tenant: TenantId,
-	bundle: &Bundle,
-) -> app::Result<Bytes> {
-	let generation = StorageGeneration::from_column(bundle.generation)?;
-	let permit = reserve_memory(
-		store,
-		tenant,
-		bundle.size.saturating_mul(3),
-		"acp_bundle_get",
-	)
-	.await?;
-	let mut sealed = Vec::new();
-	let files = files_of(tenant);
-	store
-		.blobs
-		.read_generation(outside, files, bundle.digest, generation, None, &mut sealed)
-		.await?
-		.ok_or_else(|| app::Error::Unavailable("The stored login is missing".into()))?;
-	if sealed.len() as u64 != bundle.size
-		|| Sha256::digest(&sealed).as_slice() != bundle.digest.as_bytes()
-	{
-		return Err(app::Error::Internal("invalid stored login".into()));
-	}
-	Ok(Bytes::from_owner(Download {
-		bytes: open(store, tenant, bundle.id, &sealed)?,
-		_permit: permit,
-	}))
-}
-
-async fn discard(store: &Store, outside: &mut OutsideTx, tenant: TenantId, old: Option<Bundle>) {
-	let Some(old) = old else { return };
-	let deleted = match StorageGeneration::from_column(old.generation) {
-		Ok(generation) => {
-			store
-				.blobs
-				.delete_generation(outside, files_of(tenant), old.digest, generation)
-				.await
-		}
-		Err(error) => Err(error),
-	};
-	if let Err(error) = deleted {
-		tracing::warn!(%error, "Could not delete the files of an old login");
-	}
-}
-
-async fn lent(
-	store: &Store,
-	outside: &mut OutsideTx,
-	auth: RunAuthority,
-) -> app::Result<Option<Lent>> {
-	store
-		.read_workspace(outside, auth.workspace_id, move |state, _| {
-			state.task(auth.task_id)?.kept(auth.run_id, LENT)
-		})
-		.await
-}
-
-/// Give a turn the login of the account it runs with.
-pub(super) async fn lend(
-	store: &Store,
-	outside: &mut OutsideTx,
-	tenant: TenantId,
-	auth: RunAuthority,
-	operation: OperationId,
-) -> app::Result<Option<Bytes>> {
-	let turn = store
-		.read_workspace(outside, auth.workspace_id, move |state, now| {
-			aidash_harness::acp::turn(state, auth, operation, now)
-		})
-		.await?;
-	if turn.auth_mode != ExternalAgentAuthMode::SubscriptionOAuth {
-		return Ok(None);
-	}
-	let harness = turn.agent.harness;
-	let row = store
-		.tenant_tx(outside, tenant, async |tx| find(tx, tenant, harness).await)
-		.await?;
-	let Some(row) = row.filter(|row| row.state == "active") else {
-		return Ok(None);
-	};
-	let Some(bundle) = hold(&row)?.bundle else {
-		return Ok(None);
-	};
-	let bytes = read_bundle(store, outside, tenant, &bundle).await?;
-	let generation = row.credential_generation;
-	store
-		.transact(outside, auth.workspace_id, move |state, _| {
-			state.task_mut(auth.task_id)?.keep(
-				auth.run_id,
-				LENT,
-				&Lent {
-					operation,
-					generation,
-				},
-			)
-		})
-		.await?;
-	Ok(Some(bytes))
-}
-
-/// Take the login back that a turn has renewed. It is refused if another one took its place.
-pub(super) async fn take_back(
-	store: &Store,
-	outside: &mut OutsideTx,
-	tenant: TenantId,
-	auth: RunAuthority,
-	operation: OperationId,
-	bytes: Zeroizing<Vec<u8>>,
-) -> app::Result<()> {
-	let (lent, harness) = store
-		.read_workspace(outside, auth.workspace_id, move |state, _| {
-			let task = state.task(auth.task_id)?;
-			let lent: Option<Lent> = task.kept(auth.run_id, LENT)?;
-			let engine = state.engine(task.run(auth.run_id)?)?;
-			let harness = match engine {
-				aidash_domain::AgentEngine::ExternalAcp { harness, .. } => Some(harness),
-				aidash_domain::AgentEngine::InternalModel { .. } => None,
-			};
-			Ok((lent, harness))
-		})
-		.await?;
-	let (Some(lent), Some(harness)) = (lent.filter(|lent| lent.operation == operation), harness)
-	else {
-		return Err(stale().into());
-	};
-	let new = store_bundle(store, outside, tenant, &bytes).await?;
-	let kept = new.clone();
-	let swapped = store
-		.in_tenant(outside, tenant, async |tx| {
-			let mut row = find(tx, tenant, harness).await?.ok_or_else(stale)?;
-			if row.state != "active" || row.credential_generation != lent.generation {
-				return Err(stale());
-			}
-			row.credential_generation += 1;
-			let mut held = hold(&row)?;
-			let old = held.bundle.replace(kept);
-			put(tx, row, &held).await?;
-			Ok(old)
-		})
-		.await;
-	match swapped {
-		Ok(old) => {
-			discard(store, outside, tenant, old).await;
-			// A Pod that did not hear the answer sends the same login again.
-			let generation = lent.generation + 1;
-			store
-				.transact(outside, auth.workspace_id, move |state, _| {
-					state.task_mut(auth.task_id)?.keep(
-						auth.run_id,
-						LENT,
-						&Lent {
-							operation,
-							generation,
-						},
-					)
-				})
-				.await
-		}
-		Err(error) => {
-			discard(store, outside, tenant, Some(new)).await;
-			Err(error)
-		}
-	}
-}
-
-/// `/internal/acp/v1/auth-jobs/{operation}/…`, which only the Pod of that sign-in calls.
+/// `/internal/acp/v1/auth-jobs/{operation}/…`, called only by sign-in and renewal Pods.
 pub(super) async fn serve(
 	store: Store,
 	claims: tokens::SignInClaims,
@@ -864,53 +500,105 @@ pub(super) async fn serve(
 	body: impl Upload,
 ) -> crate::Result<ResponseBody> {
 	let (tenant, harness, operation) = (claims.tenant_id, claims.harness, claims.operation_id);
+	if !matches!(harness, Harness::ClaudeCode | Harness::Antigravity) {
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CredentialsNotIsolated,
+		));
+	}
 	let over = || crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope);
 	match (method, tail) {
 		("GET", ["manifest"]) => {
-			detached(move |outside| {
+			let kind = detached(move |outside| {
 				Box::pin(async move {
-					let open = attempt_of(&store, outside, tenant, harness).await?;
-					open.filter(|open| open.operation_id == operation)
-						.map(drop)
-						.ok_or_else(|| over().into())
+					store
+						.tenant_tx(outside, tenant, async |tx| {
+							let Some(row) = find(tx, tenant, harness).await? else {
+								return Err(over());
+							};
+							let kept = hold(&row)?;
+							if kept
+								.sign_in
+								.as_ref()
+								.is_some_and(|open| open.operation_id == operation)
+							{
+								return Ok("authenticate");
+							}
+							if kept.renewal.as_ref().is_some_and(|r| {
+								r.operation_id == operation
+									&& r.credential_generation == row.credential_generation
+							}) {
+								return Ok("renew");
+							}
+							Err(over())
+						})
+						.await
 				})
 			})
 			.await?;
+			let timeout_seconds = if kind == "renew" {
+				RENEWAL_TIMEOUT_SECONDS as i64
+			} else {
+				SIGN_IN_SECONDS
+			};
 			Ok(reply(
 				StatusCode::OK,
 				&json!({
 					"harness": harness,
-					"timeout_seconds": SIGN_IN_SECONDS,
-					"request": {"operation": "authenticate"},
+					"timeout_seconds": timeout_seconds,
+					"request": {"operation": kind},
 					"gateway": null,
 					"session_archive_url": null,
 					"work_archive_url": null,
-					"profile_archive_url": "archives/profile",
-					"profile_writable": true,
 				}),
 			))
 		}
-		// A new login starts from nothing.
-		("GET", ["archives", _]) => Ok(nothing()),
-		("PUT", ["archives", "profile"]) => {
-			let (bytes, permit) = receive(&store, tenant, body).await?;
+		("GET", ["auth", "refresh"]) => {
+			if harness != Harness::ClaudeCode {
+				return Err(over());
+			}
+			let grant = detached(move |outside| {
+				Box::pin(
+					async move { accounts::take_refresh(&store, outside, tenant, operation).await },
+				)
+			})
+			.await?;
+			Ok(reply(StatusCode::OK, &json!(grant)))
+		}
+		("PUT", ["auth", "credential"]) => {
+			if harness != Harness::ClaudeCode {
+				return Err(over());
+			}
+			let upload: OAuthCredentialUpload =
+				read_json(body, MAX_CREDENTIAL_BYTES + 4096).await?;
 			detached(move |outside| {
 				Box::pin(async move {
-					let _permit = permit;
-					let new = store_bundle(&store, outside, tenant, &bytes).await?;
-					let kept = new.clone();
-					let saved =
-						change(&store, outside, tenant, harness, operation, |_, hold, _| {
-							Ok(hold.sign_in.as_mut().and_then(|s| s.bundle.replace(kept)))
-						})
-						.await;
-					let (unused, result) = match saved {
-						Ok(Some(old)) => (old, Ok(())),
-						Ok(None) => (Some(new), Err(over().into())),
-						Err(error) => (Some(new), Err(error)),
-					};
-					discard(&store, outside, tenant, unused).await;
-					result
+					accounts::store_credential(&store, outside, tenant, operation, upload).await
+				})
+			})
+			.await?;
+			Ok(nothing())
+		}
+		("GET", ["auth", "bundle"]) => {
+			if harness != Harness::Antigravity {
+				return Err(over());
+			}
+			let grant = detached(move |outside| {
+				Box::pin(async move {
+					accounts::take_renewal_bundle(&store, outside, tenant, operation).await
+				})
+			})
+			.await?;
+			Ok(reply(StatusCode::OK, &json!(grant)))
+		}
+		("PUT", ["auth", "bundle"]) => {
+			if harness != Harness::Antigravity {
+				return Err(over());
+			}
+			let upload: LocalAuthBundleUpload =
+				read_json(body, MAX_AUTH_BUNDLE_BYTES * 2 + 4096).await?;
+			detached(move |outside| {
+				Box::pin(async move {
+					accounts::store_auth_bundle(&store, outside, tenant, operation, upload).await
 				})
 			})
 			.await?;
@@ -964,18 +652,19 @@ pub(super) async fn serve(
 			.await?;
 			Ok(nothing())
 		}
-		// What a sign-in tells is of no use to anybody.
+		// What a sign-in or renewal tells is of no use to anybody.
 		("POST", ["events"]) => Ok(reply(StatusCode::OK, &json!({}))),
 		("POST", ["complete"]) => {
 			let completion: Value = read_json(body, SMALL_BYTES).await?;
-			let is_signed_in = completion["reply"]["status"] == "authenticated"
+			let status = completion["reply"]["status"].as_str();
+			let is_ok = matches!(status, Some("authenticated" | "renewed"))
 				&& completion["write_back_failed"]
 					.as_array()
 					.is_none_or(Vec::is_empty);
 			detached(move |outside| {
-				Box::pin(async move {
-					finish(&store, outside, tenant, harness, operation, is_signed_in).await
-				})
+				Box::pin(
+					async move { finish(&store, outside, tenant, harness, operation, is_ok).await },
+				)
 			})
 			.await?;
 			Ok(nothing())
@@ -984,35 +673,69 @@ pub(super) async fn serve(
 	}
 }
 
-/// Put the new login in the place of the old one.
+/// Put the new login in the place of the old one (for either sign-in or renewal).
 async fn finish(
 	store: &Store,
 	outside: &mut OutsideTx,
 	tenant: TenantId,
 	harness: Harness,
 	operation: OperationId,
-	is_signed_in: bool,
+	is_ok: bool,
 ) -> app::Result<()> {
-	if !is_signed_in {
+	let is_sign_in = store
+		.tenant_tx(outside, tenant, async |tx| {
+			let Some(row) = find(tx, tenant, harness).await? else {
+				return Ok(false);
+			};
+			Ok(hold(&row)?
+				.sign_in
+				.is_some_and(|open| open.operation_id == operation))
+		})
+		.await?;
+	if !is_sign_in {
+		return accounts::finish_renewal(store, outside, tenant, harness, operation, is_ok).await;
+	}
+	if !is_ok {
 		return end_attempt(store, outside, tenant, harness, operation).await;
 	}
-	let swapped = change(
+	let activated = change(
 		store,
 		outside,
 		tenant,
 		harness,
 		operation,
-		|row, kept, _| {
-			let Some(new) = kept.sign_in.take().and_then(|open| open.bundle) else {
-				return Ok(None);
+		|row, kept, now| {
+			let Some(open) = kept.sign_in.take() else {
+				return Ok(false);
 			};
+			let Some(sealed) = open.login else {
+				kept.last_sign_in_operation = Some(operation);
+				kept.last_sign_in_succeeded = false;
+				return Ok(false);
+			};
+			match harness {
+				Harness::ClaudeCode => kept.login = Some(sealed),
+				Harness::Antigravity => kept.bundle = Some(sealed),
+				Harness::Codex => {}
+			}
+			kept.login_updated_at = Some(now);
+			kept.renewal = None;
+			kept.last_sign_in_operation = Some(operation);
+			kept.last_sign_in_succeeded = true;
 			row.state = "active".into();
+			row.access_expires_at = open.access_expires_at;
+			if let Some(label) = open.account_label {
+				row.account_label = Some(label);
+			}
 			row.credential_generation += 1;
-			Ok(kept.bundle.replace(new))
+			Ok(true)
 		},
 	)
-	.await?;
-	discard(store, outside, tenant, swapped.flatten()).await;
-	// Runs that wait for this account go on.
-	store.settle_tenant(outside, tenant).await
+	.await?
+	.unwrap_or(false);
+	if activated {
+		// Runs that wait for this account go on.
+		store.settle_tenant(outside, tenant).await?;
+	}
+	Ok(())
 }

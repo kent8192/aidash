@@ -10,12 +10,14 @@ use aidash_domain::identity::dashboard::SignIn;
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::{
-	backends::{DatabaseConnection, PostgresBackend, TransactionExecutor},
-	orm::{Json, Model},
+	backends::{
+		AdvisoryKey, AdvisoryLockExt, AdvisoryLockMode, DatabaseConnection, PostgresBackend,
+		TransactionExecutor,
+	},
+	orm::{DatabaseConnectionLease, Json, Model},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
+	Alias, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
@@ -104,6 +106,51 @@ pub fn released_within_limit(
 	})
 }
 
+#[derive(Debug)]
+struct AtomicFailure(Error);
+
+impl std::fmt::Display for AtomicFailure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.0.fmt(f)
+	}
+}
+
+impl std::error::Error for AtomicFailure {}
+
+impl From<reinhardt::core::exception::Error> for AtomicFailure {
+	fn from(error: reinhardt::core::exception::Error) -> Self {
+		Self(database_failure(error))
+	}
+}
+
+async fn acquire_primary_scope(tx: &mut dyn TransactionExecutor) -> Result<()> {
+	// All authentication lifecycle updates and admissions share a primary lock.
+	// This is deliberately coarse initially: completed stops cannot race a stale
+	// replica read, first association, proof consumption or session creation.
+	tx.advisory_lock(
+		&AdvisoryKey::from_i64(7_100_338),
+		AdvisoryLockMode::Exclusive,
+	)
+	.await
+	.map_err(database_failure)?;
+	let (sql, args) = Query::select()
+		.expr_as(
+			SimpleExpr::FunctionCall(Alias::new("pg_is_in_recovery").into_iden(), vec![]),
+			Alias::new("standby"),
+		)
+		.build(PostgresQueryBuilder);
+	let row = tx
+		.fetch_one(&sql, convert_values(args))
+		.await
+		.map_err(database_failure)?;
+	if row.data.get("standby") != Some(&reinhardt::db::backends::QueryValue::Bool(false)) {
+		return Err(Error::Unavailable(
+			"authentication requires the writable primary".into(),
+		));
+	}
+	Ok(())
+}
+
 impl Store {
 	pub fn from_pool(pool: sqlx::PgPool) -> Self {
 		// A refresh retains its family lock while using the lifecycle/OAuth pool.
@@ -120,33 +167,7 @@ impl Store {
 	#[allow(clippy::disallowed_methods)] // This service owns an isolated schema and contains no Workspace data.
 	pub(crate) async fn scope(&self) -> Result<AuthScope> {
 		let mut tx = self.connection.begin().await.map_err(database_failure)?;
-		// All authentication lifecycle updates and admissions share a primary lock.
-		// This is deliberately coarse initially: completed stops cannot race a stale
-		// replica read, first association, proof consumption or session creation.
-		let (sql, args) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				Alias::new("pg_advisory_xact_lock").into_iden(),
-				vec![Expr::value(7_100_338_i64).into()],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(args))
-			.await
-			.map_err(database_failure)?;
-		let (sql, args) = Query::select()
-			.expr_as(
-				SimpleExpr::FunctionCall(Alias::new("pg_is_in_recovery").into_iden(), vec![]),
-				Alias::new("standby"),
-			)
-			.build(PostgresQueryBuilder);
-		let row = tx
-			.fetch_one(&sql, convert_values(args))
-			.await
-			.map_err(database_failure)?;
-		if row.data.get("standby") != Some(&reinhardt::db::backends::QueryValue::Bool(false)) {
-			return Err(Error::Unavailable(
-				"authentication requires the writable primary".into(),
-			));
-		}
+		acquire_primary_scope(tx.as_mut()).await?;
 		Ok(AuthScope { tx })
 	}
 	#[allow(clippy::disallowed_methods)] // The refresh-family lock is confined to this service-owned schema.
@@ -155,46 +176,56 @@ impl Store {
 		let hash = Sha256::digest(raw.as_bytes());
 		let key = i32::from_be_bytes(hash[..4].try_into().expect("four hash bytes"));
 		let mut tx = self.refresh_locks.begin().await.map_err(database_failure)?;
-		let (sql, args) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				Alias::new("pg_advisory_xact_lock").into_iden(),
-				vec![Expr::value(71_003_339_i32).into(), Expr::value(key).into()],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(args))
+		tx.as_mut()
+			.advisory_lock(
+				&AdvisoryKey::pair(71_003_339, key),
+				AdvisoryLockMode::Exclusive,
+			)
 			.await
 			.map_err(database_failure)?;
 		Ok(tx)
 	}
+	#[allow(clippy::disallowed_methods)] // This service owns an isolated schema and contains no Workspace data.
 	pub async fn purge_expired(&self) -> Result<()> {
 		let now = Utc::now().timestamp();
-		let mut tx = self.scope().await?;
-		for table in [
-			"auth_flows",
-			"auth_proofs",
-			"auth_token_bindings",
-			"auth_refresh_responses",
-			"auth_sessions",
-			"auth_ephemeral_profiles",
-		] {
-			let (sql, args) = Query::delete()
-				.from_table(Alias::new(table))
-				.and_where(Expr::col(Alias::new("expires_at")).lt(Expr::value(now)))
-				.build(PostgresQueryBuilder);
-			tx.executor()
-				.execute(&sql, convert_values(args))
-				.await
-				.map_err(database_failure)?;
-		}
-		let (sql, args) = Query::delete()
-			.from_table(Alias::new("auth_rate_limits"))
-			.and_where(Expr::col(Alias::new("minute")).lt(Expr::value(now / 60 - 2)))
-			.build(PostgresQueryBuilder);
-		tx.executor()
-			.execute(&sql, convert_values(args))
+		let lease =
+			DatabaseConnectionLease::register(self.connection.clone()).map_err(database_failure)?;
+		lease
+			.handle()
+			.atomic(async |tx| -> std::result::Result<(), AtomicFailure> {
+				acquire_primary_scope(tx).await.map_err(AtomicFailure)?;
+				FlowRecord::objects()
+					.filter(FlowRecord::field_expires_at().lt(now))
+					.delete_with_conn(tx)
+					.await?;
+				ProofRecord::objects()
+					.filter(ProofRecord::field_expires_at().lt(now))
+					.delete_with_conn(tx)
+					.await?;
+				TokenBinding::objects()
+					.filter(TokenBinding::field_expires_at().lt(now))
+					.delete_with_conn(tx)
+					.await?;
+				RefreshResponse::objects()
+					.filter(RefreshResponse::field_expires_at().lt(now))
+					.delete_with_conn(tx)
+					.await?;
+				SessionRecord::objects()
+					.filter(SessionRecord::field_expires_at().lt(now))
+					.delete_with_conn(tx)
+					.await?;
+				EphemeralProfile::objects()
+					.filter(EphemeralProfile::field_expires_at().lt(now))
+					.delete_with_conn(tx)
+					.await?;
+				RateLimit::objects()
+					.filter(RateLimit::field_minute().lt(now / 60 - 2))
+					.delete_with_conn(tx)
+					.await?;
+				Ok(())
+			})
 			.await
-			.map_err(database_failure)?;
-		tx.commit().await?;
+			.map_err(|failure| failure.0)?;
 		// Reinhardt's purge helpers return a string, so a temporary failure here
 		// is not typed; the next pass retries it (#787, reinhardt-web#6899).
 		reinhardt::auth::oauth2_server::PostgresOAuthStore::new(self.pool.clone())
@@ -717,14 +748,12 @@ impl AuthScope {
 			.await
 			.map_err(database_failure)?
 			.pop();
-		let (sql, args) = Query::delete()
-			.from_table(Alias::new("auth_proofs"))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-			.build(PostgresQueryBuilder);
-		self.executor()
-			.execute(&sql, convert_values(args))
-			.await
-			.map_err(database_failure)?;
+		if row.is_some() {
+			ProofRecord::objects()
+				.delete_with_executor(self.executor(), id)
+				.await
+				.map_err(database_failure)?;
+		}
 		row.map(|row| decode(row.document.0)).transpose()
 	}
 	pub(crate) async fn revoke_identity_sessions(

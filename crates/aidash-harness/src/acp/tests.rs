@@ -291,6 +291,10 @@ struct Fixture {
 /// One Task for the Agent `visitor`, which is Claude Code paid by a Connection.
 fn visited(now: DateTime<Utc>) -> (WorkspaceState, ScratchSpace, ConnectionId) {
 	let (mut state, others) = participants(1, now);
+	state.isolation = aidash_domain::external_agent::IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let owner = state.tenant.owner_identity_id;
 	state.stop_task(others[0].task_id, owner, now).unwrap();
 	state.tasks.clear();
@@ -360,6 +364,7 @@ impl Fixture {
 			repo.clone(),
 			pod.clone(),
 			Arc::new(Storage::default()),
+			Arc::new(crate::NoopExecutionPods),
 			Settings {
 				worker_id: "host".into(),
 				lease: LEASE.to_std().unwrap(),
@@ -1488,7 +1493,7 @@ async fn each_model_request_is_written_down_and_settled_once() {
 			let grants = fx.pod.grants.lock().unwrap();
 			let grant = grants[0].as_ref().unwrap();
 			assert_eq!(grant.destination, HOST);
-			assert_eq!(grant.connection_id, fx.connection);
+			assert_eq!(grant.payer, GrantPayer::Connection(fx.connection));
 			assert_eq!(grant.expires_at, fx.now + LEASE);
 		}
 		let state = fx.repo.snapshot();
@@ -1835,6 +1840,265 @@ async fn external_recall_is_data_at_the_end_of_the_turn() {
 		let turn = &fx.turns()[0];
 		assert!(turn.prompt.starts_with("Compare the editions."));
 		assert!(turn.prompt.contains("Use the margin index"));
+	})
+	.await;
+}
+
+/// ADR 0298: Antigravity personal-subscription turns reserve `Payment::Included`, refuse
+/// `/v3/external-agent-gateway` grants, and record `Report.usage` (`input_tokens`,
+/// `cache_read_tokens`, `output_tokens`) into `inference_attempts` and `RunActivity`.
+#[tokio::test]
+async fn antigravity_subscription_turn_records_included_usage_and_cache_reads() {
+	use aidash_application::registry::Subscription;
+	use aidash_domain::{
+		budgets::{Charge, Payment},
+		external_agent::Harness,
+	};
+
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, space, _) = visited(now);
+	Arc::make_mut(&mut state.tenant).kind = aidash_domain::TenantKind::Personal;
+	let owner = state.tenant.owner_identity_id;
+	let agy_ref = AgentRef {
+		agent_id: "agy-sub".into(),
+		agent_version: "1.0.0".into(),
+	};
+	in_tenant(&mut state, now, |tenant| {
+		tenant.register_agent(
+			owner,
+			NewSpecialist {
+				agent: agy_ref.clone(),
+				name: "Agy Sub".into(),
+				instructions: "Summarize cleanly.".into(),
+				engine: AgentEngine::ExternalAcp {
+					harness: Harness::Antigravity,
+					model: Some("gemini-3.1-pro".into()),
+					connection_id: None,
+				},
+				uses: Default::default(),
+			},
+			now,
+		)
+	})
+	.unwrap();
+	// Without an active Antigravity profile subscription, the Run parks waiting for sign-in.
+	let task = NewTask {
+		id: Uuid::new_v4().into(),
+		workspace_id: state.workspace.id,
+		requester: owner,
+		title: "Agy task".into(),
+		goal: GoalText::parse("Analyze files").unwrap(),
+		limits: TaskLimits {
+			initial_participants: 1,
+			..Default::default()
+		},
+		duty_event_id: None,
+	};
+	let task_id = state.start_task(task, &[agy_ref], now).unwrap();
+	let run_id = *state.tasks[&task_id].runs.keys().next().unwrap();
+	let repo = Arc::new(MemoryRepository::new(state));
+	OutsideTx::test_root(async |outside| {
+		let auth = repo
+			.transact(outside, space.workspace_id, |state, now| {
+				state.acquire(task_id, run_id, "worker", Duration::minutes(5), now)
+			})
+			.await
+			.unwrap();
+		// Unbound Antigravity subscription parks instead of opening a turn.
+		assert!(open(outside, &*repo, auth).await.unwrap().is_none());
+		let phase = repo
+			.read_workspace(outside, space.workspace_id, |state, _| {
+				Ok(state.task(task_id)?.run(run_id)?.phase)
+			})
+			.await
+			.unwrap();
+		assert_eq!(phase, RunPhase::WaitingForOperation);
+
+		// Activate the Antigravity subscription on the Tenant, settle waits, reacquire, and run a turn.
+		let tenant_id = repo.snapshot().tenant.id;
+		aidash_application::ports::TenantRepository::transact_tenant(
+			&*repo,
+			outside,
+			tenant_id,
+			|tenant, _| {
+				tenant
+					.registry
+					.subscriptions
+					.insert(Subscription::ExternalAgent(Harness::Antigravity));
+				Ok(())
+			},
+		)
+		.await
+		.unwrap();
+		let auth = repo
+			.transact(outside, space.workspace_id, |state, now| {
+				state.apply_tenant_changes(now)?;
+				state.acquire(task_id, run_id, "worker", Duration::minutes(5), now)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*repo, auth).await.unwrap().unwrap();
+		assert_eq!(turn.auth_mode, ExternalAgentAuthMode::SubscriptionOAuth);
+		assert_eq!(turn.agent.harness, Harness::Antigravity);
+		// Antigravity subscription turns must never obtain an Egress gateway grant.
+		assert!(matches!(
+			admit_request(outside, &*repo, auth, turn.operation, None).await,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		));
+
+		let completion: Completion = serde_json::from_value(json!({
+			"reply": {
+				"status": "stopped",
+				"reason": "end_turn",
+				"session": "agy-sess-1",
+				"model": "gemini-3.1-pro",
+				"prompt_queued": true,
+				"final_text": "All done.",
+				"usage": {
+					"input_tokens": 12_000,
+					"cache_read_tokens": 9_600,
+					"cache_write_tokens": 0,
+					"output_tokens": 850,
+					"thinking_tokens": 210
+				}
+			},
+			"write_back_failed": []
+		}))
+		.unwrap();
+		complete(outside, &*repo, auth, turn.operation, completion)
+			.await
+			.unwrap();
+
+		let (payment, charge, input, cache_read, output, activity_usage) = repo
+			.read_workspace(outside, space.workspace_id, |state, _| {
+				let id = attempt(turn.operation);
+				let res = &state.reservations[&id];
+				let usage = &state.inference_usage[&id];
+				let finished = state
+					.task(task_id)?
+					.activities
+					.iter()
+					.find(|a| {
+						a.run_id == run_id && a.activity_kind == RunActivityKind::AcpTurnFinished
+					})
+					.unwrap();
+				Ok((
+					res.payment,
+					res.charge(),
+					usage.input_tokens,
+					usage.cache_read_tokens,
+					usage.output_tokens,
+					(
+						finished.input_tokens,
+						finished.output_tokens,
+						finished.payload.get("cache_read_tokens").cloned(),
+						finished.payload.get("thinking_tokens").cloned(),
+					),
+				))
+			})
+			.await
+			.unwrap();
+		assert_eq!(payment, Payment::Included);
+		assert_eq!(charge, Charge::Included);
+		assert_eq!(input, Some(12_000));
+		assert_eq!(cache_read, Some(9_600));
+		assert_eq!(output, Some(850));
+		assert_eq!(
+			activity_usage,
+			(
+				Some(12_000),
+				Some(850),
+				Some(json!(9_600)),
+				Some(json!(210))
+			)
+		);
+	})
+	.await;
+}
+
+/// ADR 0298: When Egress gateway sub-attempts fired during a turn (and already settled),
+/// `Report.usage` must NOT be recorded onto the outer turn reservation to prevent double-counting.
+#[tokio::test]
+async fn gateway_metered_turn_ignores_report_usage_to_avoid_double_counting() {
+	use aidash_domain::provider::usage::{ReportedUsage, UsageOutcome};
+
+	let now = DateTime::UNIX_EPOCH;
+	let (state, space, _) = visited(now);
+	let repo = Arc::new(MemoryRepository::new(state));
+	OutsideTx::test_root(async |outside| {
+		let auth = repo
+			.transact(outside, space.workspace_id, |state, now| {
+				state.acquire(
+					space.task_id,
+					space.run_id,
+					"worker",
+					Duration::minutes(5),
+					now,
+				)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*repo, auth).await.unwrap().unwrap();
+		let gw_attempt = AttemptId::from(Uuid::new_v4());
+		admit_request(outside, &*repo, auth, turn.operation, Some(gw_attempt))
+			.await
+			.unwrap();
+		settle_request(
+			outside,
+			&*repo,
+			auth,
+			gw_attempt,
+			UsageOutcome::Completed(ReportedUsage {
+				input_tokens: Some(1_000),
+				cache_read_tokens: Some(600),
+				output_tokens: Some(200),
+				..Default::default()
+			}),
+		)
+		.await
+		.unwrap();
+
+		let completion: Completion = serde_json::from_value(json!({
+			"reply": {
+				"status": "stopped",
+				"reason": "end_turn",
+				"session": "s1",
+				"prompt_queued": true,
+				"final_text": "Done",
+				"usage": {
+					"input_tokens": 1_000,
+					"cache_read_tokens": 600,
+					"output_tokens": 200
+				}
+			},
+			"write_back_failed": []
+		}))
+		.unwrap();
+		complete(outside, &*repo, auth, turn.operation, completion)
+			.await
+			.unwrap();
+
+		let (outer, inner) = repo
+			.read_workspace(outside, space.workspace_id, |state, _| {
+				let outer = &state.inference_usage[&attempt(turn.operation)];
+				let inner = &state.inference_usage[&gw_attempt];
+				Ok((
+					(
+						outer.input_tokens,
+						outer.cache_read_tokens,
+						outer.output_tokens,
+					),
+					(
+						inner.input_tokens,
+						inner.cache_read_tokens,
+						inner.output_tokens,
+					),
+				))
+			})
+			.await
+			.unwrap();
+		assert_eq!(outer, (None, None, None));
+		assert_eq!(inner, (Some(1_000), Some(600), Some(200)));
 	})
 	.await;
 }

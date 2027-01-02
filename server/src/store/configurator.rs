@@ -303,8 +303,11 @@ impl ConfiguratorRepository for Store {
 		open: impl for<'a> FnOnce(&'a TenantState, DateTime<Utc>) -> app::Result<ConfiguratorSession>
 		+ Send,
 	) -> app::Result<ConfiguratorSession> {
+		let store = self.clone();
 		self.in_tenant(outside, tenant, async |tx| {
-			let (state, now) = tenants::load(tx, tenant).await?;
+			let (mut state, now) = tenants::load(tx, tenant).await?;
+			state.isolation =
+				store.isolation_for_tenant_workspaces(tenant, state.workspaces.keys().copied());
 			let mut new = open(&state, now)?;
 			if new.tenant_id != tenant {
 				return Err(Error::Internal("A session of another Tenant".into()));
@@ -329,8 +332,11 @@ impl ConfiguratorRepository for Store {
 		) -> app::Result<T>
 		+ Send,
 	) -> app::Result<T> {
+		let store = self.clone();
 		self.in_tenant(outside, tenant, async |tx| {
 			let (mut state, now) = tenants::load(tx, tenant).await?;
+			state.isolation =
+				store.isolation_for_tenant_workspaces(tenant, state.workspaces.keys().copied());
 			let mut conversation = load(tx, tenant, id).await?;
 			let (before, earlier) = (state.clone(), conversation.clone());
 			let output = change(&mut state, &mut conversation, now)?;

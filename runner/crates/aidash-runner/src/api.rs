@@ -19,23 +19,28 @@ use aidash_runner_protocol::{
 	},
 	script::{ScriptReceipt, ScriptRun, ScriptStop, ScriptTest},
 	task::{
-		Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, BrowserRequest,
-		Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus, ClearThread, Cleared,
-		Deleted, EnsurePod, ExpandRequest, ExpandResponse, LayerRelease, McpReply, ObservationPoll,
-		OperationRequest, PodEnded, PodLifecycle, PodsRetired, PoolRequest, PoolResponse, Prune,
-		PruneChunk, Quiesce, Quiescent, RefuseCommand, Released, RetirePods, RunRequest,
-		SnapshotRequest, SpaceRequest, StopRun, Stopped, StorageCapacity, SystemReset, TaskRequest,
-		ThreadWipeProbe, Usage, ViewerHeartbeat,
+		AcpStart, Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest,
+		BrowserRequest, Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus,
+		ClearThread, Cleared, Deleted, EnsurePod, ExpandRequest, ExpandResponse, LayerRelease,
+		MAX_ARCHIVE_FACTS_HEADER_BYTES, McpReply, ObservationPoll, OperationRequest,
+		PackageInventoryResponse, PackagesRequest, PodEnded, PodLifecycle, PodRenewed,
+		PodSuspended, PodsRetired, PoolRequest, PoolResponse, Prune, PruneChunk, Quiesce,
+		Quiescent, RefuseCommand, Released, RenewPod, RetirePods, RunRequest, ScratchArchiveFacts,
+		ScratchArchiveReadRequest, ScratchArchiveWriteRequest, ScratchArchiveWritten,
+		ScratchFingerprint, ScratchFingerprintRequest, SnapshotRequest, SpaceRequest, StopRun,
+		Stopped, StorageCapacity, SuspendPod, SystemReset, TaskRequest, ThreadWipeProbe, Usage,
+		ViewerHeartbeat,
 	},
 };
 use axum::{
 	Json, Router,
 	body::{Body, Bytes},
-	extract::{DefaultBodyLimit, Path, Query, State},
+	extract::{DefaultBodyLimit, Path, Query, Request, State},
 	http::{StatusCode, header::CONTENT_TYPE, request::Parts},
 	response::{IntoResponse, Response},
-	routing::{MethodFilter, get, on, post},
+	routing::{MethodFilter, get, on, post, put},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
@@ -67,6 +72,8 @@ pub trait TaskPodControl: Send + Sync {
 #[async_trait::async_trait]
 pub trait TaskLayerControl: Send + Sync {
 	async fn ensure(&self, task: Uuid, request: TaskRequest<EnsurePod>) -> Reply<PodReceipt>;
+	async fn suspend(&self, task: Uuid, request: TaskRequest<SuspendPod>) -> Reply<PodSuspended>;
+	async fn renew(&self, task: Uuid, request: TaskRequest<RenewPod>) -> Reply<PodRenewed>;
 	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded>;
 	async fn delete(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded>;
 	/// End the Pods of all generations up to one, however many there were.
@@ -74,6 +81,27 @@ pub trait TaskLayerControl: Send + Sync {
 	async fn quiesce(&self, task: Uuid, request: TaskRequest<Quiesce>) -> Reply<Quiescent>;
 	/// The Task Layer as a tar archive, streamed while it is read.
 	async fn checkpoint(&self, task: Uuid, request: TaskRequest<SnapshotRequest>) -> Reply<Body>;
+	async fn scratch_fingerprint(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchFingerprintRequest>,
+	) -> Reply<ScratchFingerprint>;
+	async fn scratch_archive(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveReadRequest>,
+	) -> Reply<(ScratchArchiveFacts, Body)>;
+	async fn scratch_restore(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveWriteRequest>,
+		body: Body,
+	) -> Reply<ScratchArchiveWritten>;
+	async fn packages(
+		&self,
+		task: Uuid,
+		call: TaskRequest<PackagesRequest>,
+	) -> Reply<PackageInventoryResponse>;
 	async fn release(&self, task: Uuid, request: TaskRequest<LayerRelease>) -> Reply<Released>;
 	async fn prune(&self, task: Uuid, request: TaskRequest<Prune>) -> Reply<bool>;
 	async fn prune_chunk(&self, task: Uuid, request: TaskRequest<PruneChunk>) -> Reply<bool>;
@@ -85,6 +113,17 @@ pub trait TaskLayerControl: Send + Sync {
 /// recorded.
 #[async_trait::async_trait]
 pub trait ExecutionPodControl: Send + Sync {
+	async fn acp_start(&self, task: Uuid, call: TaskRequest<AcpStart>) -> Reply<JobResponse>;
+	async fn acp_status(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<JobResponse>;
+	async fn acp_cancel(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<JobResponse>;
 	async fn submit(&self, task: Uuid, call: TaskRequest<CommandRequest>) -> Reply<CommandResult>;
 	async fn result(&self, task: Uuid, call: TaskRequest<OperationRequest>)
 	-> Reply<CommandResult>;
@@ -452,6 +491,59 @@ async fn checkpoint(
 	)
 }
 
+async fn scratch_archive(
+	State(p): State<TaskLayers>,
+	Path(task): Path<String>,
+	body: Bytes,
+) -> Response {
+	let result = async {
+		let (facts, gzip) = p
+			.scratch_archive(uuid(&task)?, parse_within(BODY_LIMIT, &body)?)
+			.await?;
+		let raw = serde_json::to_vec(&facts).map_err(|_| unavailable())?;
+		if raw.len() > MAX_ARCHIVE_FACTS_HEADER_BYTES {
+			return Err(unavailable());
+		}
+		let encoded = STANDARD.encode(&raw);
+		if encoded.len() > MAX_ARCHIVE_FACTS_HEADER_BYTES * 2 {
+			return Err(unavailable());
+		}
+		Ok::<_, crate::Failure>((
+			[
+				("content-type", "application/gzip".to_owned()),
+				("x-aidash-archive-facts", encoded),
+			],
+			gzip,
+		))
+	};
+	logged(&body, result.await)
+}
+
+async fn scratch_restore(
+	State(p): State<TaskLayers>,
+	Path(task): Path<String>,
+	request: Request,
+) -> Reply<Response> {
+	let headers = request.headers();
+	if !headers
+		.get(CONTENT_TYPE)
+		.is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"application/gzip"))
+	{
+		return Err(bad());
+	}
+	let mut values = headers.get_all("x-aidash-task-request").iter();
+	let encoded = values.next().ok_or_else(bad)?;
+	if values.next().is_some() || encoded.len() > BODY_LIMIT * 2 {
+		return Err(bad());
+	}
+	let envelope = Bytes::from(STANDARD.decode(encoded.as_bytes()).map_err(|_| bad())?);
+	let call = parse_within(BODY_LIMIT, &envelope)?;
+	let result = p
+		.scratch_restore(uuid(&task)?, call, request.into_body())
+		.await;
+	Ok(answer(&envelope, result))
+}
+
 async fn purge_legacy_space(State(p): State<TaskLayers>, body: Bytes) -> Response {
 	let result = async {
 		let request: SpaceRequest = parse_within(PURGE_BODY_LIMIT, &body)?;
@@ -466,6 +558,11 @@ pub(crate) fn task_layers(plane: TaskLayers) -> Router<Plane> {
 			"/v3/tasks/{task}/pods/ensure",
 			task_call!(TaskLayers, ensure),
 		)
+		.route(
+			"/v3/tasks/{task}/pods/suspend",
+			task_call!(TaskLayers, suspend),
+		)
+		.route("/v3/tasks/{task}/pods/renew", task_call!(TaskLayers, renew))
 		.route("/v3/tasks/{task}/pods/stop", task_call!(TaskLayers, stop))
 		.route(
 			"/v3/tasks/{task}/pods/delete",
@@ -480,6 +577,21 @@ pub(crate) fn task_layers(plane: TaskLayers) -> Router<Plane> {
 			task_call!(TaskLayers, quiesce),
 		)
 		.route("/v3/tasks/{task}/layer/checkpoint", post(checkpoint))
+		.route(
+			"/v3/tasks/{task}/scratch/fingerprint",
+			task_call!(TaskLayers, scratch_fingerprint),
+		)
+		.route("/v3/tasks/{task}/scratch/archive", post(scratch_archive))
+		.route(
+			"/v3/tasks/{task}/scratch/archive",
+			// Streaming byte limit is enforced dynamically against Pod storage capacity
+			// and request quota_bytes inside `Bound::scratch_restore` (ADR 0295 R2-M4).
+			put(scratch_restore).layer(DefaultBodyLimit::disable()),
+		)
+		.route(
+			"/v3/tasks/{task}/packages",
+			task_call!(TaskLayers, packages),
+		)
 		.route(
 			"/v3/tasks/{task}/layer/release",
 			task_call!(TaskLayers, release),
@@ -518,6 +630,18 @@ async fn refuse_system_reset(body: Bytes) -> Response {
 
 pub(crate) fn execution_pods(plane: ExecutionPods) -> Router<Plane> {
 	Router::new()
+		.route(
+			"/v3/tasks/{task}/acp/start",
+			task_call!(ExecutionPods, acp_start),
+		)
+		.route(
+			"/v3/tasks/{task}/acp/status",
+			task_call!(ExecutionPods, acp_status),
+		)
+		.route(
+			"/v3/tasks/{task}/acp/cancel",
+			task_call!(ExecutionPods, acp_cancel),
+		)
 		.route(
 			"/v3/tasks/{task}/commands/submit",
 			task_call!(ExecutionPods, submit),

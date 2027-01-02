@@ -27,6 +27,7 @@ struct Request<'a> {
 	limit: u64,
 	proof: Option<String>,
 	proxy: Option<String>,
+	inspect_downloads: bool,
 	/// The one folder of a command that sees and leaves no other files.
 	private_files: Option<&'a str>,
 }
@@ -210,7 +211,7 @@ fn register(req: &Request) -> Result<File> {
 /// because a symlink of the Task Layer resolves differently outside its root.
 /// `-p` keeps an image's `BASH_ENV` from running before the command, and still
 /// passes the variable on to it.
-fn shell_selector(bash: &str) -> String {
+pub(crate) fn shell_selector(bash: &str) -> String {
 	format!(
 		r#"if [ -f {bash} ] && [ -x {bash} ]; then exec {bash} -p -c "$1"; fi; exec /bin/sh -c "$1""#
 	)
@@ -234,7 +235,59 @@ impl Request<'_> {
 		self.sign(v);
 		atomic(&path(id, "json"), 0o600, v.to_string().as_bytes())
 	}
+	fn acp_control(&self) -> Result<Command> {
+		ensure!(
+			self.mode == "normal" && self.proof.is_some() && self.private_files.is_none(),
+			"invalid ACP supervisor"
+		);
+		let (harness, url): (String, String) = serde_json::from_str(self.code)?;
+		let state = Path::new("/run/aidash-acp").join(self.id);
+		fs::create_dir(&state)?;
+		let stage_root = crate::scratch::stage_root_dir();
+		fs::create_dir_all(&stage_root)?;
+		directory(&stage_root)?;
+		fs::set_permissions(&stage_root, fs::Permissions::from_mode(0o700))?;
+		#[cfg(target_os = "linux")]
+		linux::layer::acp_turn()?;
+		let mut cmd = Command::new("/.aidash-helpers/aidash-acp");
+		cmd.arg("control")
+			.env_clear()
+			.current_dir(&state)
+			.env("TMPDIR", &state)
+			.env("AIDASH_ACP_HARNESS", harness)
+			.env("AIDASH_ACP_CONTROL_URL", url)
+			.env("AIDASH_ACP_CONTROL_TOKEN_STDIN", "1")
+			.env(
+				"AIDASH_ACP_GUEST_EXEC",
+				"/.aidash-helpers/aidash-pod-helper",
+			)
+			.env(
+				"AIDASH_ACP_ADAPTERS_DIR",
+				"/opt/aidash-acp/opt/aidash/adapters/node_modules/.bin",
+			)
+			.env("AIDASH_ACP_PROFILE_DIR", "/var/lib/aidash-acp/home")
+			.env("AIDASH_ACP_SESSION_DIR", "/var/lib/aidash-acp/session")
+			.env("AIDASH_ACP_TEMP_DIR", "/tmp/aidash-acp")
+			.env("AIDASH_ACP_CONTEXT_DIR", "/context")
+			.env("AIDASH_ACP_STAGE_ROOT", &stage_root)
+			.env("AIDASH_ACP_STAGE_WORK_DIR", base().join("scratch"))
+			.env(
+				"AIDASH_ACP_STAGED_MANIFEST",
+				crate::scratch::staged_manifest_path(self.id),
+			)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.process_group(0);
+		if let Some(proxy) = &self.proxy {
+			cmd.env("AIDASH_ACP_RUN_PROXY", proxy);
+		}
+		Ok(cmd)
+	}
 	fn command(&self) -> Result<Command> {
+		if self.kind == "acp" {
+			return self.acp_control();
+		}
 		let mut cmd = Command::new(env::current_exe()?);
 		cmd.arg("guest-exec");
 		if let Some(stage) = self.private_files {
@@ -262,6 +315,11 @@ impl Request<'_> {
 			if let Some(p) = &self.proxy {
 				cmd.env(k, p);
 			}
+		}
+		if self.inspect_downloads {
+			cmd.env("AIDASH_INSPECT_DOWNLOADS", "1");
+		} else {
+			cmd.env_remove("AIDASH_INSPECT_DOWNLOADS");
 		}
 		cmd.env_remove("NODE_USE_ENV_PROXY")
 			.stdin(Stdio::null())
@@ -307,10 +365,21 @@ impl Request<'_> {
 			|| path(self.id, "stop-command").try_exists()?
 			|| STOP.load(Ordering::Relaxed)
 		{
+			if self.kind == "acp-delegated" {
+				crate::delegated::cleanup_exec_dir();
+			}
 			json!({"status":"stopped","exit_code":null})
+		} else if self.kind == "acp-delegated" {
+			self.execute_delegated()?
 		} else {
 			self.execute(&mut id, channel)?
 		};
+		if matches!(self.kind, "acp" | "acp-delegated") {
+			crate::scratch::cleanup_staged_operation(self.id);
+		}
+		if self.kind == "acp-delegated" {
+			crate::delegated::cleanup_exec_dir();
+		}
 		self.persist(&id, &mut result)?;
 		for name in [&id[..], self.id] {
 			if let Err(e) = fs::remove_file(path(name, "running"))
@@ -321,6 +390,33 @@ impl Request<'_> {
 		}
 		Ok(result)
 	}
+	fn execute_delegated(&self) -> Result<Value> {
+		ensure!(
+			self.mode == "normal" && self.proof.is_some() && self.private_files.is_none(),
+			"invalid delegated ACP supervisor"
+		);
+		let stage_root = crate::scratch::stage_root_dir();
+		crate::delegated::ensure_delegated_dir(&stage_root)?;
+		crate::delegated::ensure_delegated_dir(&crate::scratch::delegated_staged_dir())?;
+		let config = crate::delegated::ServerConfig {
+			operation_id: self.id.to_owned(),
+			rootfs: PathBuf::from("/scratch-system/image-root/rootfs"),
+			socket_path: PathBuf::from(aidash_runner_protocol::job::DELEGATED_EXEC_SOCKET_PATH),
+			token_path: PathBuf::from(aidash_runner_protocol::job::DELEGATED_EXEC_TOKEN_PATH),
+			proxy: self.proxy.clone(),
+			inspect_downloads: self.inspect_downloads
+				|| env::var("AIDASH_INSPECT_DOWNLOADS").as_deref() == Ok("1"),
+			timeout: self.timeout,
+			use_guest_exec: true,
+			reap_subreaper: true,
+			stop_file: path(self.id, "stop"),
+			stop_command_file: path(self.id, "stop-command"),
+			finish_file: path(self.id, "finish"),
+		};
+		crate::delegated::run_server(config, &STOP, || {
+			let _ = self.persist(self.id, &mut json!({"status":"termination_unconfirmed"}));
+		})
+	}
 	fn execute(&self, id: &mut String, channel: &mut Option<io::PipeWriter>) -> Result<Value> {
 		let diagnostic = if self.background() && self.timeout.is_none() {
 			Some(guest_limit()?)
@@ -328,11 +424,19 @@ impl Request<'_> {
 			None
 		};
 		let _ = mkdir(&base().join("operation-output"));
+		let control = (self.kind == "acp").then(|| secret(4096)).transpose()?;
 		let mut child = match self.command()?.spawn() {
 			Ok(c) => c,
 			Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => return refusal(),
 			Err(e) => return Err(e.into()),
 		};
+		if let Some(token) = control {
+			// A closed pipe means control already exited. Reap it below.
+			let _ = writeln!(
+				child.stdin.take().context("missing control stdin")?,
+				"{token}"
+			);
+		}
 		let mut output = match Output::new(self, &mut child) {
 			Ok(o) => o,
 			Err(e) => {
@@ -375,6 +479,12 @@ impl Request<'_> {
 						evidence = s
 					}
 				}
+			}
+			// The control process has committed its result. Reap detached
+			// harness children without waiting for the rest of the turn timeout.
+			if self.kind == "acp" && exited.is_some() && !stopped && !command_only {
+				command_only = true;
+				reason = "completed";
 			}
 			// Both end with the command: what it leaves running has no limit.
 			command_only &= !(self.adopt() && exited.is_some());
@@ -529,7 +639,7 @@ fn key() -> Result<String> {
 pub fn run(args: &[&str]) -> Result<()> {
 	let [
 		mode @ ("normal" | "docker" | "investigation"),
-		kind @ ("command" | "session" | "background"),
+		kind @ ("command" | "session" | "background" | "acp" | "acp-delegated"),
 		id,
 		run,
 		cwd,
@@ -545,6 +655,10 @@ pub fn run(args: &[&str]) -> Result<()> {
 	let (private_files, options) = match options {
 		[rest @ .., "private-files", stage] => (Some(*stage), rest),
 		_ => (None, options),
+	};
+	let (inspect_downloads, options) = match options {
+		[rest @ .., "inspect-downloads"] => (true, rest),
+		_ => (false, options),
 	};
 	if *mode == "investigation" {
 		ensure!(
@@ -611,6 +725,7 @@ pub fn run(args: &[&str]) -> Result<()> {
 		limit: cap.parse()?,
 		proof,
 		proxy,
+		inspect_downloads,
 		private_files,
 	};
 	ensure!(

@@ -181,6 +181,8 @@ impl WorkspaceState {
 				grant.revoked_at.get_or_insert(now);
 			}
 		}
+		self.wake_newly_bound(now)?;
+		self.settle_images(now)?;
 		self.stop_lost_operations(now)
 	}
 

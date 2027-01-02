@@ -299,6 +299,7 @@ async fn a_long_turn_defers_during_a_write_and_reports_ids_until_full_messages_a
 		assert!(!fx.repo.snapshot().tasks[&auth.task_id].inboxes[&auth.run_id].inference_completed_since_interruption);
 		let completion = serde_json::from_value(json!({"reply":{"status":"stopped","reason":"end_turn","prompt_queued":true,"session":"s1"}})).unwrap();
 		complete(outside, &*fx.repo, auth, op, completion).await.unwrap();
+		assert!(settle(outside, &*fx.repo, auth).await.unwrap());
 		assert_eq!(fx.rows(RunActivityKind::AcpTurnFinished)[0].payload["deferral_latency_ms"], 3000);
 		let next = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
 		assert!(next.prompt.contains("x".repeat(100).as_str()));
@@ -403,6 +404,7 @@ async fn only_a_current_gateway_completion_can_release_the_peer_shield() {
 		complete(outside, &*fx.repo, auth, op, completion)
 			.await
 			.unwrap();
+		assert!(settle(outside, &*fx.repo, auth).await.unwrap());
 		let resumed = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
 		assert!(resumed.prompt.contains("read the index"));
 		assert_eq!(fx.task().runs[&auth.run_id].last_progress_at, progress);

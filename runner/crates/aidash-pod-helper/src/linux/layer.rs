@@ -118,15 +118,9 @@ fn mount(source: &str, target: &Path, options: Option<String>) -> Result<()> {
 }
 pub fn runtime(root: &Path) -> Result<()> {
 	directory(root)?;
-	let apt = root.join("etc/apt/apt.conf.d");
-	if apt.try_exists()? {
-		directory(&apt)?;
-		atomic(
-			&apt.join("99-aidash-sandbox"),
-			0o644,
-			&b"APT::Sandbox::User \"root\";\n"[..],
-		)?
-	}
+	let proxy_enabled = env::var("AIDASH_PROXY_ENABLED").as_deref() == Ok("true")
+		|| env::var_os("HTTPS_PROXY").is_some();
+	crate::package_env::configure_root(root, proxy_enabled)?;
 	let run = dirs(root, "run/aidash")?;
 	fs::set_permissions(run, fs::Permissions::from_mode(0o700))?;
 	for (src, dst) in [
@@ -143,8 +137,97 @@ pub fn runtime(root: &Path) -> Result<()> {
 		}
 		mount(src, &dirs(root, dst)?, None)?
 	}
+	if Path::new("/opt/aidash-acp").try_exists()? {
+		let tools = dirs(root, ".aidash-acp")?;
+		mount("/opt/aidash-acp", &tools, None)?;
+		read_only(&tools)?;
+		// Anchor the guest targets before it can replace directories with links.
+		for dir in ["var/lib/aidash-acp", "tmp/aidash-acp", "context"] {
+			let dest = dirs(root, dir)?;
+			mount(&format!("/{dir}"), &dest, None)?;
+			read_only(&dest)?;
+		}
+		mount("/scratch-system/scratch", Path::new("/work"), None)?;
+	} else if Path::new("/context").try_exists()? {
+		// In a 2-container delegated_auth Pod, expose shared `/context` read-only
+		// inside the guest rootfs at the same absolute path so forwarded Plugin
+		// stdio MCP servers and command hooks can read it (ADR 0298).
+		let dest = dirs(root, "context")?;
+		mount("/context", &dest, None)?;
+		read_only(&dest)?;
+	}
 	Ok(())
 }
+fn set(
+	source: &Path,
+	target: &Path,
+	kind: &std::ffi::CStr,
+	flags: libc::c_ulong,
+	options: &std::ffi::CStr,
+) -> Result<()> {
+	let source = CString::new(source.as_os_str().as_encoded_bytes())?;
+	let at = CString::new(target.as_os_str().as_encoded_bytes())?;
+	check(unsafe {
+		libc::mount(
+			source.as_ptr(),
+			at.as_ptr(),
+			kind.as_ptr(),
+			flags,
+			options.as_ptr().cast(),
+		)
+	})
+	.with_context(|| format!("private mount {}", target.display()))
+}
+
+fn private_mounts() -> Result<()> {
+	check(unsafe { libc::unshare(libc::CLONE_NEWNS) })?;
+	set(
+		Path::new("none"),
+		Path::new("/"),
+		c"",
+		libc::MS_REC | libc::MS_PRIVATE,
+		c"",
+	)
+}
+
+/// Only the harness's HOME, session, bridge and read-only Shared Task Context
+/// cross the chroot. Each turn gets fresh mounts, even when another operation
+/// is still using the Pod.
+pub(crate) fn acp_turn() -> Result<()> {
+	private_mounts()?;
+	for (dir, mode, ro) in [
+		("var/lib/aidash-acp", c"mode=0700", false),
+		("tmp/aidash-acp", c"mode=0700", true),
+		("context", c"mode=0755", true),
+	] {
+		let trusted = Path::new("/").join(dir);
+		let guest = Path::new(ROOT).join(dir);
+		directory(&guest)?;
+		set(
+			Path::new("tmpfs"),
+			&trusted,
+			c"tmpfs",
+			libc::MS_NOSUID | libc::MS_NODEV,
+			mode,
+		)?;
+		mount(trusted.to_str().unwrap(), &guest, None)?;
+		if ro {
+			read_only(&guest)?;
+		}
+	}
+	Ok(())
+}
+
+fn read_only(target: &Path) -> Result<()> {
+	set(
+		Path::new("none"),
+		target,
+		c"",
+		libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+		c"",
+	)
+}
+
 /// Leaves this process and its children no file that another command reads, now
 /// or later: the guest is read-only, and what stays writable is an empty folder
 /// in memory that goes with the last of them. Only `stage`, the folder of this
@@ -155,31 +238,8 @@ pub fn private_files(root: &Path, stage: &Path) -> Result<()> {
 		"invalid stage folder"
 	);
 	directory(stage)?;
-	check(unsafe { libc::unshare(libc::CLONE_NEWNS) })?;
-	let set =
-		|source: &Path, target: &Path, kind: &std::ffi::CStr, flags, options: &std::ffi::CStr| {
-			let source = CString::new(source.as_os_str().as_encoded_bytes())?;
-			let at = CString::new(target.as_os_str().as_encoded_bytes())?;
-			check(unsafe {
-				libc::mount(
-					source.as_ptr(),
-					at.as_ptr(),
-					kind.as_ptr(),
-					flags,
-					options.as_ptr().cast(),
-				)
-			})
-			.with_context(|| format!("private mount {}", target.display()))
-		};
+	private_mounts()?;
 	let none = Path::new("none");
-	// Nothing mounted from here on is seen outside.
-	set(
-		none,
-		Path::new("/"),
-		c"",
-		libc::MS_REC | libc::MS_PRIVATE,
-		c"",
-	)?;
 	set(root, root, c"", libc::MS_BIND | libc::MS_REC, c"")?;
 	let read_only = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY;
 	set(none, root, c"", read_only, c"")?;
@@ -518,6 +578,13 @@ pub fn overlay(state: &Path, b: &Value) -> Result<()> {
 	directory(image)?;
 	let root = dirs(state, "image-root/rootfs")?;
 	let upper = dirs(state, "upper")?;
+	// Keep the Task Layer's checkpoint path and expose the same upper to
+	// the supervisor's image usage meter, outside the guest root.
+	mount(
+		upper.to_str().unwrap(),
+		&dirs(state, "image-root/upper")?,
+		None,
+	)?;
 	let workdir = dirs(state, "overlay-work")?;
 	let mut layers = image.display().to_string();
 	if base != "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a" {

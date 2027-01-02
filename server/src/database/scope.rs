@@ -36,8 +36,8 @@ use uuid::Uuid;
 
 mod lookups;
 pub use lookups::{
-	IdentityTenant, TenantWorkspace, identity_tenants, invitation_tenant, tenant_month_spend,
-	tenant_workspaces, workspace_tenant,
+	IdentityTenant, TenantWorkspace, identity_tenants, idle_package_tenants, invitation_tenant,
+	tenant_month_spend, tenant_workspaces, workspace_tenant,
 };
 
 /// The setting that names the kind of scope.
@@ -137,6 +137,12 @@ pub enum SystemScan {
 	/// Deleted Collections and records whose retention has passed, and the texts of steps of Tasks
 	/// that ended long ago.
 	DuePurges,
+	/// Execution Pods due for idle/end release or eligible for early release under resource pressure.
+	ExecutionPods,
+	/// Dependency evidence and image inspections due for scheduled refresh or rematch.
+	DueInspections,
+	/// Custom images due for import, retirement grace expiry, pod stop, byte deletion, or dormancy.
+	ImageUpkeep,
 }
 
 impl SystemScan {
@@ -151,6 +157,9 @@ impl SystemScan {
 			Self::UnsettledInference => "unsettled-inference",
 			Self::AbandonedUploads => "abandoned-uploads",
 			Self::DuePurges => "due-purges",
+			Self::ExecutionPods => "execution-pods",
+			Self::DueInspections => "due-inspections",
+			Self::ImageUpkeep => "image-upkeep",
 		}
 	}
 }

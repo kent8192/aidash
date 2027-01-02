@@ -48,13 +48,74 @@ and Script tools get no tunnel at all; a Script reaches its declared services.
 
 An External Agent on a personal subscription always reaches its own vendor's
 sign-in and model hosts (`Harness::vendor_hosts` in `aidash-domain`), because
-it cannot work without them. Sign-in jobs and Goal judges use the operator's
-vendor proxy, and so do all jobs of a Deployment without a gateway.
+it cannot work without them. The ACP harness process receives a dedicated
+`aidash-harness-v1` credential (Workspace `allowed_hosts` plus `vendor_hosts`),
+while sandbox commands receive `aidash-run-v1` (Workspace `allowed_hosts` only)
+so user commands cannot open vendor tunnels. Sign-in jobs and Goal judges use
+the operator's vendor proxy, and so do all jobs of a Deployment without a
+gateway.
 
 To keep a Deployment from allowing every host, set
 `execution.egress.allowAllHosts` to `false` in the chart, or
 `AIDASH_EGRESS_ALLOW_ALL=false` on the gateway. A Workspace that allows all
 hosts then reaches the official package sources and the hosts it lists.
+
+## Package downloads, inspection mode, and Tenant cache
+
+The Egress gateway never intercepts TLS (ADR 0054). Instead, Execution Pods
+configure package managers (`npm`, `pip`, `uv` proxy-index, and `apt` with gzip
+index ordering) to fetch public packages over plain HTTP through the gateway's
+explicit origin route:
+
+```text
+http://<origin>.packages.aidash.internal/<path> -> https://<origin>/<path>
+```
+
+`<origin>` must be a valid public DNS name (IP literals and `*.aidash.internal`
+are rejected), and up to 5 redirects are followed only across hosts permitted by
+the requesting Workspace and dependency policy. PyPI `/simple/` index responses
+(up to 32 MiB) have `https://files.pythonhosted.org/` links rewritten to
+`http://files.pythonhosted.org.packages.aidash.internal/` so package files stay
+on the package route without leaking `.aidash.internal` into `uv.lock` or
+`package-lock.json`.
+
+- **Default mode** (`inspect_before_install = false`): `CONNECT` tunnels remain
+  available for permitted hosts. Visible package downloads stream directly while
+  staging in object storage; artifacts verified against their origin registry's
+  HTTPS integrity digest (npm `dist.integrity`, PyPI `/pypi/{name}/{version}/json`,
+  or Debian `Packages` gzip index from `deb.debian.org` / `security.debian.org`)
+  are published to the Tenant's shared cache. Unverified artifacts and requests
+  carrying `Authorization`, `Cookie`, `Range`, or query strings are delivered
+  to the requesting Run without entering the shared cache.
+- **Inspection mode** (`inspect_before_install = true`): opaque `CONNECT`
+  tunnels from sandbox credentials are refused with HTTP 403
+  `egress_inspection_required` (ACP harness credentials retain `CONNECT` to
+  their own `vendor_hosts`), and `git` is configured to rewrite
+  `https://github.com/` onto `http://github.com.packages.aidash.internal/`.
+  Plain HTTP and package-route responses are staged completely and inspected
+  before byte 0 is delivered. Missing or failing inspectors fail closed with
+  HTTP 503 `package_inspection_unavailable`; downloads blocked by dependency
+  policy return HTTP 403 `package_refused`; inspections still running past the
+  600 s wait return HTTP 503 `package_inspection_pending` with `Retry-After: 30`;
+  artifacts above 2 GiB return HTTP 413 `package_too_large`.
+- **Tenant package cache**: verified public packages are stored under
+  `package-cache/{sha256(tenant)}/{entry_id}` and shared only within the same
+  Tenant after re-checking the requesting Workspace's current host and policy
+  permissions (including all redirect hosts). Every cache hit verifies the full
+  object's SHA-256 before writing byte 0 (deleting and refetching upstream on
+  mismatch) and meters received bytes normally. Configure per-Tenant capacity
+  and idle expiry on `server` and `worker` via
+  `execution.egress.packageCache.bytesPerTenant`
+  (`AIDASH_PACKAGE_CACHE_BYTES_PER_TENANT`, default `10737418240` / 10 GiB;
+  `0` disables caching) and `execution.egress.packageCache.idleDays`
+  (`AIDASH_PACKAGE_CACHE_IDLE_DAYS`, default `30`). Workers sweep idle entries
+  and orphaned staged objects hourly, and deleting a Tenant removes its
+  `package-cache/{sha256(tenant)}/` prefix.
+
+Standalone `egress-gateway` replicas run under the least-privilege
+`aidash_egress` PostgreSQL role and resolve credentials, budgets, connection
+records, external service admissions, and package cache metadata through the
+signed internal server route `POST /internal/egress/v1/` on `AIDASH_ENDPOINT`.
 
 ## Reconcile an unknown outcome
 

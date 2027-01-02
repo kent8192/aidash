@@ -28,6 +28,9 @@ import {
 import { useChangedItems } from "../configurator/use-changed-items";
 import { ConnectionDialog } from "../connections/connection-dialog";
 import { ModelDialog } from "../connections/model-dialog";
+import { formatBytes } from "../format";
+import { imageCopy } from "../images/copy";
+import { ImageDialog } from "../images/image-dialog";
 import { AddPluginDialog } from "../plugins/add-dialog";
 import { TestDialog } from "../plugins/test-dialog";
 import { ScriptDialog } from "../scripts/script-dialog";
@@ -35,7 +38,7 @@ import { shellCopy } from "../shell/copy";
 import { menuItem } from "../shell/styles";
 import { useTenant } from "../tenants/context";
 import { hasOtherPlaces } from "../tenants/model";
-import { useCopy } from "../ui";
+import { useCopy, useI18n } from "../ui";
 import { registryCopy } from "./copy";
 import { EntryRow } from "./entry-row";
 import {
@@ -51,12 +54,14 @@ import { useRegistry } from "./use-registry";
 /** Everything that the Tenant keeps for its Agents, in one list. */
 export const RegistryPage = () => {
   const copy = useCopy(registryCopy);
+  const imagesText = useCopy(imageCopy);
   const shell = useCopy(shellCopy);
+  const { locale } = useI18n();
   const { tenant, tenants, workspaces, administers } = useTenant();
   const search = useSearch({ from: "/signed-in/t/$tenant/registry" });
   const navigate = useNavigate({ from: "/t/$tenant/registry" });
   const { kind, item } = search;
-  const { entries, supply, lists } = useRegistry();
+  const { entries, imagesView, supply, lists } = useRegistry();
   const [query, setQuery] = useState("");
   const [adding, setAdding] = useState<RegistryKind>();
   const harnesses = useHarnesses();
@@ -105,6 +110,25 @@ export const RegistryPage = () => {
             }
           />
           {kind && <Hint>{copy.about[kind]}</Hint>}
+          {kind === "images" && imagesView && (
+            <>
+              {!imagesView.enabled && imagesView.disabled_reason && (
+                <Notice>
+                  {imagesText.disabledBanner(imagesView.disabled_reason)}
+                </Notice>
+              )}
+              <Hint>
+                {imagesText.quotaSummary(
+                  formatBytes(imagesView.storage_used_bytes, locale),
+                  imagesView.storage_quota_bytes > 0
+                    ? formatBytes(imagesView.storage_quota_bytes, locale)
+                    : "",
+                  imagesView.monthly_usage.registrations,
+                  imagesView.limits.registrations_per_month,
+                )}
+              </Hint>
+            </>
+          )}
         </div>
         {tenant.kind === "shared" &&
           (kind === "connections" || kind === "models") && (
@@ -322,6 +346,7 @@ const Adding = ({
       {kind === "agents" && <AgentDialog close={close} />}
       {kind === "skills" && <SkillDialog close={close} />}
       {kind === "scripts" && <ScriptDialog close={close} />}
+      {kind === "images" && <ImageDialog close={close} />}
       {kind === "connections" && <ConnectionDialog close={close} />}
       {kind === "models" && <ModelDialog close={close} />}
       {(kind === "plugins" || search.artifact) && (

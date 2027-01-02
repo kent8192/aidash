@@ -3,6 +3,10 @@
 //! `deploy/postgres/init-roles.sh`.
 use super::lineage::LineageError;
 use reinhardt::commands::{CommandError, CommandResult};
+use reinhardt::query::{
+	Alias, PostgresQueryBuilder, Query, QueryBuilder as _,
+	dcl::{DefaultPrivilegeObject, GrantRoleStatement, Grantee, Privilege, RoleSpecification},
+};
 
 pub struct Command;
 #[async_trait::async_trait]
@@ -109,8 +113,13 @@ pub(crate) async fn provision<'a>(
 		{
 			return Err(fail("invalid IAM database username in --iam-role-map"));
 		}
+		// `build_grant_role` emits `RoleSpecification::RoleName` verbatim without
+		// identifier quoting, so quote the PostgreSQL role identifier explicitly.
 		let quoted_user = format!("\"{}\"", iam_user.replace('"', "\"\""));
-		let grant_sql = format!("GRANT {target_role} TO {quoted_user}");
+		let grant_role = GrantRoleStatement::new()
+			.role(target_role)
+			.to(RoleSpecification::new(quoted_user));
+		let (grant_sql, _) = PostgresQueryBuilder.build_grant_role(&grant_role);
 		transaction
 			.execute(grant_sql.as_str())
 			.await
@@ -121,25 +130,44 @@ pub(crate) async fn provision<'a>(
 		// default privileges onto that owner principal.
 		if target_role == "aidash_owner" {
 			for stmt in [
-				format!(
-					"ALTER DEFAULT PRIVILEGES FOR ROLE {quoted_user} REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM aidash_dml"
-				),
-				format!(
-					"ALTER DEFAULT PRIVILEGES FOR ROLE {quoted_user} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server"
-				),
-				format!(
-					"ALTER DEFAULT PRIVILEGES FOR ROLE {quoted_user} REVOKE USAGE, SELECT ON SEQUENCES FROM aidash_server"
-				),
-				format!(
-					"ALTER DEFAULT PRIVILEGES FOR ROLE {quoted_user} GRANT USAGE, SELECT ON SEQUENCES TO aidash_dml"
-				),
+				Query::alter_default_privileges()
+					.for_role(iam_user)
+					.revoke([
+						Privilege::Select,
+						Privilege::Insert,
+						Privilege::Update,
+						Privilege::Delete,
+					])
+					.on(DefaultPrivilegeObject::Tables)
+					.from("aidash_dml"),
+				Query::alter_default_privileges()
+					.for_role(iam_user)
+					.grant([
+						Privilege::Select,
+						Privilege::Insert,
+						Privilege::Update,
+						Privilege::Delete,
+					])
+					.on(DefaultPrivilegeObject::Tables)
+					.to("aidash_server"),
+				Query::alter_default_privileges()
+					.for_role(iam_user)
+					.revoke([Privilege::Usage, Privilege::Select])
+					.on(DefaultPrivilegeObject::Sequences)
+					.from("aidash_server"),
+				Query::alter_default_privileges()
+					.for_role(iam_user)
+					.grant([Privilege::Usage, Privilege::Select])
+					.on(DefaultPrivilegeObject::Sequences)
+					.to("aidash_dml"),
 			] {
-				transaction.execute(stmt.as_str()).await.map_err(|_| {
+				let (sql, _) = PostgresQueryBuilder.build_alter_default_privileges(&stmt);
+				transaction.execute(sql.as_str()).await.map_err(|_| {
 					fail("could not configure default privileges for IAM migration owner")
 				})?;
 			}
 		}
-		mapped_users.insert(quoted_user);
+		mapped_users.insert(iam_user.to_owned());
 	}
 	// Isolate Environments sharing one Cloud SQL instance: revoke
 	// default PUBLIC and instance-wide role CONNECT privileges on this
@@ -150,20 +178,37 @@ pub(crate) async fn provision<'a>(
 			.fetch_one(&mut *transaction)
 			.await
 			.map_err(|_| fail("could not determine current database name"))?;
-		let quoted_db = format!("\"{}\"", db_name.replace('"', "\"\""));
-		let revoke_sql = format!(
-			"REVOKE CONNECT ON DATABASE {quoted_db} FROM PUBLIC, aidash_owner, aidash_server, aidash_worker, aidash_egress, aidash_preview, aidash_runner, aidash_memory_recovery, aidash_dml"
-		);
+		let mut revoke = Query::revoke()
+			.privilege(Privilege::Connect)
+			.from_database(Alias::new(&db_name))
+			.grantee(Grantee::Public);
+		for role in [
+			"aidash_owner",
+			"aidash_server",
+			"aidash_worker",
+			"aidash_egress",
+			"aidash_preview",
+			"aidash_runner",
+			"aidash_memory_recovery",
+			"aidash_dml",
+		] {
+			revoke = revoke.from(role);
+		}
+		let (revoke_sql, _) = PostgresQueryBuilder.build_revoke(&revoke);
 		transaction
 			.execute(revoke_sql.as_str())
 			.await
 			.map_err(|_| {
 				fail("could not restrict database CONNECT to Environment IAM principals")
 			})?;
-		for quoted_user in &mapped_users {
-			let grant_connect = format!("GRANT CONNECT ON DATABASE {quoted_db} TO {quoted_user}");
+		for user in &mapped_users {
+			let grant_connect = Query::grant()
+				.privilege(Privilege::Connect)
+				.on_database(Alias::new(&db_name))
+				.to(user.as_str());
+			let (grant_connect_sql, _) = PostgresQueryBuilder.build_grant(&grant_connect);
 			transaction
-				.execute(grant_connect.as_str())
+				.execute(grant_connect_sql.as_str())
 				.await
 				.map_err(|_| {
 					fail("could not grant database CONNECT to Environment IAM principal")

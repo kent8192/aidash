@@ -4,12 +4,16 @@
 //! - generation `g`: `workspaces/{workspace_hash}/sha256-g/{ab}/{cd}/{hex}/g{g}`;
 //! - staged and in-flight writes: `temporary/{workspace_hash}/{uuid}`.
 use crate::{Error, Result};
-use aidash_application::ports::blob_store::{
-	BlobReader, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration, StreamedBlob,
-};
 use aidash_application::upstream::Service;
-use aidash_domain::{WorkspaceId, capabilities::Digest};
+use aidash_application::{
+	packages::PackageObjects,
+	ports::blob_store::{
+		BlobReader, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration, StreamedBlob,
+	},
+};
+use aidash_domain::{TenantId, WorkspaceId, capabilities::Digest};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use object_store::{
 	GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions, WriteMultipart,
@@ -18,6 +22,7 @@ use object_store::{
 use sha2::{Digest as _, Sha256};
 use std::{ops::Range, path::Path, sync::Arc};
 use tokio::io::AsyncReadExt;
+use uuid::Uuid;
 
 fn external(e: impl std::fmt::Display) -> Error {
 	Error::upstream(Service::BlobStore, "call blob store", e.to_string())
@@ -29,6 +34,157 @@ fn integrity() -> Error {
 
 fn workspace_hash(workspace_id: WorkspaceId) -> String {
 	format!("{:x}", Sha256::digest(workspace_id.to_string().as_bytes()))
+}
+
+fn tenant_hash(tenant_id: TenantId) -> String {
+	format!("{:x}", Sha256::digest(tenant_id.to_string().as_bytes()))
+}
+
+/// Tenant-scoped object storage for verified package cache entries and staged downloads
+/// (ADR 0295 EG9, EG11, EG14).
+/// Key layout: `package-cache/{sha256(tenant)}/{id}`.
+pub struct ObjectPackageObjects {
+	store: Arc<dyn ObjectStore>,
+}
+
+impl ObjectPackageObjects {
+	pub fn new(store: Arc<dyn ObjectStore>) -> Self {
+		Self { store }
+	}
+
+	pub fn s3(bucket: &str) -> Result<Self> {
+		let store = object_store::aws::AmazonS3Builder::from_env()
+			.with_bucket_name(bucket)
+			.build()
+			.map_err(external)?;
+		Ok(Self::new(Arc::new(store)))
+	}
+
+	pub fn gcs(bucket: &str) -> Result<Self> {
+		let store = object_store::gcp::GoogleCloudStorageBuilder::from_env()
+			.with_bucket_name(bucket)
+			.build()
+			.map_err(external)?;
+		Ok(Self::new(Arc::new(store)))
+	}
+
+	pub fn local(root: &Path) -> Result<Self> {
+		let store =
+			object_store::local::LocalFileSystem::new_with_prefix(root).map_err(external)?;
+		Ok(Self::new(Arc::new(store)))
+	}
+
+	fn tenant_prefix(tenant: TenantId) -> ObjectPath {
+		ObjectPath::from(format!("package-cache/{}/", tenant_hash(tenant)))
+	}
+
+	fn key(tenant: TenantId, id: Uuid) -> ObjectPath {
+		ObjectPath::from(format!("package-cache/{}/{id}", tenant_hash(tenant)))
+	}
+}
+
+#[async_trait]
+impl PackageObjects for ObjectPackageObjects {
+	async fn put(
+		&self,
+		tenant: TenantId,
+		id: Uuid,
+		mut stream: BlobReader,
+	) -> Result<(Digest, u64)> {
+		let path = Self::key(tenant, id);
+		let mut buffer = vec![0u8; 64 * 1024];
+		let first = stream.read(&mut buffer).await.map_err(external)?;
+		if first == 0 {
+			self.store
+				.put(&path, Vec::<u8>::new().into())
+				.await
+				.map_err(external)?;
+			let digest = Digest::from_bytes(Sha256::digest([]).into());
+			return Ok((digest, 0));
+		}
+		let upload = self.store.put_multipart(&path).await.map_err(external)?;
+		let mut upload = WriteMultipart::new(upload);
+		let mut hash = Sha256::new();
+		hash.update(&buffer[..first]);
+		upload.write(&buffer[..first]);
+		let mut count = first as u64;
+		loop {
+			let n = match stream.read(&mut buffer).await {
+				Ok(n) => n,
+				Err(error) => {
+					let _ = upload.abort().await;
+					return Err(external(error));
+				}
+			};
+			if n == 0 {
+				break;
+			}
+			count = match count.checked_add(n as u64) {
+				Some(next) => next,
+				None => {
+					let _ = upload.abort().await;
+					return Err(integrity());
+				}
+			};
+			hash.update(&buffer[..n]);
+			if let Err(error) = upload.wait_for_capacity(2).await {
+				let _ = upload.abort().await;
+				return Err(external(error));
+			}
+			upload.write(&buffer[..n]);
+		}
+		upload.finish().await.map_err(external)?;
+		Ok((Digest::from_bytes(hash.finalize().into()), count))
+	}
+
+	async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Option<BlobReader>> {
+		let path = Self::key(tenant, id);
+		match self.store.get(&path).await {
+			Ok(value) => {
+				let stream = value.into_stream().map_err(std::io::Error::other);
+				Ok(Some(Box::pin(tokio_util::io::StreamReader::new(stream))))
+			}
+			Err(object_store::Error::NotFound { .. }) => Ok(None),
+			Err(error) => Err(external(error)),
+		}
+	}
+
+	async fn delete(&self, tenant: TenantId, id: Uuid) -> Result<()> {
+		let path = Self::key(tenant, id);
+		match self.store.delete(&path).await {
+			Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+			Err(error) => Err(external(error)),
+		}
+	}
+
+	async fn list_older_than(&self, tenant: TenantId, at: DateTime<Utc>) -> Result<Vec<Uuid>> {
+		let prefix = Self::tenant_prefix(tenant);
+		let mut objects = self.store.list(Some(&prefix));
+		let mut found = Vec::new();
+		while let Some(meta) = objects.try_next().await.map_err(external)? {
+			if meta.last_modified < at
+				&& let Some(id) = meta
+					.location
+					.filename()
+					.and_then(|name| Uuid::parse_str(name).ok())
+			{
+				found.push(id);
+			}
+		}
+		Ok(found)
+	}
+
+	async fn delete_tenant(&self, tenant: TenantId) -> Result<()> {
+		let prefix = Self::tenant_prefix(tenant);
+		let mut objects = self.store.list(Some(&prefix));
+		while let Some(meta) = objects.try_next().await.map_err(external)? {
+			match self.store.delete(&meta.location).await {
+				Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+				Err(error) => return Err(external(error)),
+			}
+		}
+		Ok(())
+	}
 }
 
 /// What a temporary write must turn out to be, when known in advance.
@@ -963,5 +1119,89 @@ mod tests {
 			.await
 			.unwrap_err();
 		assert!(matches!(err, Error::Conflict(ref c) if c == "OBJECT_INTEGRITY"));
+	}
+
+	async fn package_objects_contract(backend: Arc<dyn ObjectStore>) {
+		use aidash_application::packages::PackageObjects as _;
+		use aidash_domain::TenantId;
+		let objects = ObjectPackageObjects::new(backend.clone());
+		let tenant_a = TenantId::from(uuid::Uuid::from_u128(0xAA));
+		let tenant_b = TenantId::from(uuid::Uuid::from_u128(0xBB));
+		let id = uuid::Uuid::from_u128(1);
+		let id2 = uuid::Uuid::from_u128(2);
+
+		let (digest, size) = objects
+			.put(tenant_a, id, Box::pin(std::io::Cursor::new(b"pkg-alpha")))
+			.await
+			.unwrap();
+		assert_eq!(size, 9);
+		assert_eq!(
+			digest.to_string(),
+			format!("{:x}", sha2::Sha256::digest(b"pkg-alpha"))
+		);
+		let (_digest_b, size_b) = objects
+			.put(tenant_b, id, Box::pin(std::io::Cursor::new(b"pkg-beta")))
+			.await
+			.unwrap();
+		assert_eq!(size_b, 8);
+		let _ = objects
+			.put(tenant_a, id2, Box::pin(std::io::Cursor::new(b"pkg-two")))
+			.await
+			.unwrap();
+
+		// Key layout uses `package-cache/{sha256(tenant)}/{id}` and isolates Tenants.
+		let expected_path = ObjectPackageObjects::key(tenant_a, id);
+		assert!(
+			expected_path.as_ref().starts_with("package-cache/")
+				&& expected_path.as_ref().ends_with(&format!("/{id}")),
+			"unexpected package object key: {expected_path}"
+		);
+		assert_eq!(
+			read_all(objects.get(tenant_a, id).await.unwrap().unwrap()).await,
+			b"pkg-alpha"
+		);
+		assert_eq!(
+			read_all(objects.get(tenant_b, id).await.unwrap().unwrap()).await,
+			b"pkg-beta"
+		);
+
+		let future = chrono::Utc::now() + chrono::Duration::hours(1);
+		let mut listed = objects.list_older_than(tenant_a, future).await.unwrap();
+		listed.sort();
+		let mut expected_ids = vec![id, id2];
+		expected_ids.sort();
+		assert_eq!(listed, expected_ids);
+		assert!(
+			objects
+				.list_older_than(tenant_a, chrono::Utc::now() - chrono::Duration::hours(1))
+				.await
+				.unwrap()
+				.is_empty()
+		);
+
+		// Deleting one object leaves sibling objects and other Tenants intact.
+		objects.delete(tenant_a, id).await.unwrap();
+		objects.delete(tenant_a, id).await.unwrap();
+		assert!(objects.get(tenant_a, id).await.unwrap().is_none());
+		assert!(objects.get(tenant_a, id2).await.unwrap().is_some());
+		assert!(objects.get(tenant_b, id).await.unwrap().is_some());
+
+		// Deleting Tenant A removes all its objects without touching Tenant B.
+		objects.delete_tenant(tenant_a).await.unwrap();
+		assert!(objects.get(tenant_a, id2).await.unwrap().is_none());
+		assert_eq!(
+			read_all(objects.get(tenant_b, id).await.unwrap().unwrap()).await,
+			b"pkg-beta"
+		);
+	}
+
+	#[tokio::test]
+	async fn object_package_objects_contract_in_memory_and_local_stores() {
+		package_objects_contract(Arc::new(object_store::memory::InMemory::new())).await;
+		let dir = tempfile::tempdir().unwrap();
+		package_objects_contract(Arc::new(
+			object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+		))
+		.await;
 	}
 }

@@ -347,6 +347,7 @@ mod tests {
 
 	fn settings() -> ScopeSettings {
 		ScopeSettings {
+			tenant_id: Uuid::new_v4().into(),
 			execution_generation: ExecutionGeneration::FIRST.next().unwrap(),
 			services: None,
 			id: ScopeId {
@@ -361,6 +362,9 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
+			inspect_downloads: false,
+			vendor_hosts: Vec::new(),
+			denied_hosts: Default::default(),
 		}
 	}
 
@@ -555,10 +559,12 @@ mod tests {
 			last_progress_at: now,
 			stall_warned_at: None,
 			stall_paused_at: None,
+			paused_at: None,
 			peer_wait: None,
 			peer_wait_history: Default::default(),
 			scratch_checkpoint_id: None,
 			scratch_gap_detected: false,
+			image_digest: None,
 		};
 		let grant = EgressGrant::issue(&run, &run.authority(), now).unwrap();
 		old.check_grant(&grant, &run, now).unwrap();

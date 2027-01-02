@@ -22,7 +22,7 @@ const RUNNING: Duration = Duration::seconds(60);
 pub(super) const MOST_RECEIPTS: usize = 512;
 
 /// The builtins that reach an External Agent. The others work inside a Pod, and it has its own.
-const OFFERED: [BuiltinTool; 21] = [
+const OFFERED: [BuiltinTool; 22] = [
 	BuiltinTool::ParticipantList,
 	BuiltinTool::PeerWait,
 	BuiltinTool::MessageRead,
@@ -31,6 +31,7 @@ const OFFERED: [BuiltinTool; 21] = [
 	BuiltinTool::WorkClaim,
 	BuiltinTool::WorkClaimRenew,
 	BuiltinTool::WorkClaimRelease,
+	BuiltinTool::RecoveryDetails,
 	BuiltinTool::FileSearch,
 	BuiltinTool::FileImport,
 	BuiltinTool::FileRead,
@@ -158,14 +159,24 @@ pub async fn call_tool(
 		// Nothing of it was kept.
 		Err(error) => return refuse(outside, repo, auth, operation, &call, error).await,
 	};
-	let outcome = if is_repeated {
+	let outcome = if BuiltinTool::parse(&invocation.call.name) == Some(BuiltinTool::RecoveryDetails)
+	{
+		coordination::recovery_details(
+			outside,
+			repo,
+			auth,
+			&invocation.call.arguments,
+			runtime.checkpoint_quota(),
+		)
+		.await
+	} else if is_repeated {
 		runtime.reconcile(outside, *invocation).await
 	} else {
 		runtime.invoke(outside, *invocation).await
 	};
-	let (result, _, parting) = match outcome {
+	let (result, _, _, parting) = match outcome {
 		Err(Error::ToolRefused(reason)) if !is_repeated => {
-			(AgentResult::rejected(reason.as_ref()), None, None)
+			(AgentResult::rejected(reason.as_ref()), None, None, None)
 		}
 		outcome => outcome?.into_parts(),
 	};
@@ -234,6 +245,12 @@ fn begin(
 		return answer(state, auth, operation, call, unknown, None, now).map(Begun::Answered);
 	}
 	let effect = match BuiltinTool::parse(&call.name) {
+		Some(BuiltinTool::PeerWait) => Some(coordination::prepare_peer_wait(
+			state,
+			auth,
+			&call.arguments,
+			now,
+		)?),
 		Some(tool) => coordination::carry_out(state, auth, tool, &call.arguments, free_slots, now)?,
 		None => None,
 	};
@@ -335,7 +352,7 @@ fn answer(
 		let receipt = &open.receipts[index];
 		(receipt.asked_at, receipt.answer.clone())
 	});
-	let retires = parting == Some(Parting::Retire);
+	let stops_turn = matches!(parting, Some(Parting::Retire | Parting::PeerWait { .. }));
 	if let Some(parting) = parting {
 		ends_with(&mut open.parting, parting);
 	}
@@ -355,9 +372,10 @@ fn answer(
 					media: vec![],
 				});
 			}
-			// What a Run that retires has not read stays unread.
+			// What a Run that retires or stops for a peer wait has not read stays unread.
 			if why.is_none()
-				&& !retires && let Some(news) = state.turn(auth, now)?
+				&& !stops_turn
+				&& let Some(news) = state.turn(auth, now)?
 			{
 				activity::notices(state, auth, &news.notices, now)?;
 				for notice in &news.notices {
@@ -383,7 +401,7 @@ fn answer(
 				result: keep.then(|| result.clone()),
 				is_read: is_read(&call.name),
 				notices,
-				interrupt: why.or(retires.then_some(Cut::Stop)),
+				interrupt: why.or(stops_turn.then_some(Cut::Stop)),
 			}
 		}
 	};

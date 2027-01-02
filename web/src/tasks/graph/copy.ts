@@ -222,6 +222,11 @@ export const graphCopy = localized<GraphCopy>(
       failed: "Failed",
       cancelled: "Cancelled",
       timed_out: "Timed out",
+      harness_not_isolated: "Harness adapter not verified for isolation",
+      "failed: harness_not_isolated":
+        "Harness adapter not verified for isolation",
+      credentials_not_isolated: "Credentials could not be isolated",
+      "failed: credentials_not_isolated": "Credentials could not be isolated",
     },
     task: {
       working: "In progress",
@@ -423,6 +428,10 @@ export const graphCopy = localized<GraphCopy>(
       failed: "失敗",
       cancelled: "キャンセル",
       timed_out: "タイムアウト",
+      harness_not_isolated: "隔離未検証のアダプタのため拒否",
+      "failed: harness_not_isolated": "隔離未検証のアダプタのため拒否",
+      credentials_not_isolated: "認証情報を隔離できないため拒否",
+      "failed: credentials_not_isolated": "認証情報を隔離できないため拒否",
     },
     task: {
       working: "進行中",

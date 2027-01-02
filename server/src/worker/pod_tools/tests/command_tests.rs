@@ -65,11 +65,22 @@ async fn behind(
 ) -> (Fixture, MockServiceWorker) {
 	let upstream = MockServiceWorker::new();
 	let route = regex::Regex::new("/v3/tasks/").unwrap();
+	upstream.handle(rest::put(route.clone()).respond_with(|_| {
+		MockResponse::json(json!({
+			"code": "route_not_found",
+			"message": "not implemented in mock"
+		}))
+		.with_status(404)
+	}));
 	upstream.handle(rest::post(route).respond_with(move |request| {
-		let mut parts = request.url.rsplit('/');
-		let (action, group) = (parts.next().unwrap(), parts.next().unwrap());
+		let action = request
+			.url
+			.split_once("/v3/tasks/")
+			.and_then(|(_, rest)| rest.split_once('/'))
+			.map(|(_, action)| action.split('?').next().unwrap_or(action))
+			.unwrap_or_default();
 		let ask: Value = request.body_json().unwrap();
-		answer(&format!("{group}/{action}"), &ask)
+		answer(action, &ask)
 	}));
 	upstream.start().await;
 	(Fixture::new(&upstream.url()).await, upstream)
@@ -89,7 +100,14 @@ fn on_files(pod: &Pod, route: &str, ask: &Value) -> Value {
 }
 
 fn receipt() -> Value {
-	json!({"protocol": "aidash-runner/3", "pod": "pod", "claim": "scratch"})
+	json!({
+		"protocol": "aidash-runner/3",
+		"pod": "pod",
+		"claim": "scratch",
+		"pod_uid": "uid-1",
+		"node": "node-1",
+		"reused": false,
+	})
 }
 
 /// What a command does to the files, and what the Runner tells about its end.
@@ -161,6 +179,12 @@ impl Sandbox {
 			}
 			"mcp/start" => json!({"operation_id": operation}),
 			"mcp/call" => json!({"message": self.serve(&ask["message"])}),
+			"packages" | "scratch/fingerprint" | "scratch/archive" => {
+				return MockResponse::json(
+					json!({"code": "route_not_found", "message": "not implemented in mock"}),
+				)
+				.with_status(404);
+			}
 			_ => on_files(&self.files, route, ask),
 		})
 	}
@@ -402,7 +426,10 @@ async fn a_worker_that_takes_over_finds_the_command_or_starts_it_once() {
 
 		// The command ended while nobody watched. It had removed one file and made another.
 		let id = Uuid::new_v4();
-		host_of(&store, auth).sending(outside, id).await.unwrap();
+		host_of(&store, auth)
+			.sending(outside, id, NonZeroU64::MIN)
+			.await
+			.unwrap();
 		*pod.files.files.lock().unwrap() = [("kept.txt", "kept"), ("new.txt", "new")]
 			.map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()))
 			.into();
@@ -420,7 +447,10 @@ async fn a_worker_that_takes_over_finds_the_command_or_starts_it_once() {
 
 		// The Runner never got this one.
 		let id = Uuid::new_v4();
-		host_of(&store, auth).sending(outside, id).await.unwrap();
+		host_of(&store, auth)
+			.sending(outside, id, NonZeroU64::MIN)
+			.await
+			.unwrap();
 		pod.plan(
 			|files| {
 				files.insert("late.txt".into(), b"late".to_vec());
@@ -706,7 +736,7 @@ async fn a_plugin_server_gets_the_pod_of_its_own_run_and_package_only() {
 			judge: true,
 			..host_of(&store, auth)
 		};
-		let lease = judge.lease(outside, auth.generation).await.map(drop);
+		let lease = judge.lease(outside, NonZeroU64::MIN).await.map(drop);
 		assert!(matches!(
 			lease,
 			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
@@ -754,8 +784,16 @@ async fn a_sync_moves_large_files_in_parts_and_leaves_out_what_the_pod_has() {
 	let (_db, store, ws, person) = workspace().await;
 	let pod = Arc::new(Parts::default());
 	let answering = pod.clone();
-	let (front, _upstream) =
-		behind(move |route, ask| MockResponse::json(answering.answer(route, ask))).await;
+	let (front, _upstream) = behind(move |route, ask| {
+		if route == "scratch/archive" {
+			return MockResponse::json(
+				json!({"code": "route_not_found", "message": "unsupported"}),
+			)
+			.with_status(404);
+		}
+		MockResponse::json(answering.answer(route, ask))
+	})
+	.await;
 	let runner = runner_at(&front);
 	test_root(async |outside| {
 		let auth = run_at_work(&store, outside, ws, person).await;
@@ -771,7 +809,14 @@ async fn a_sync_moves_large_files_in_parts_and_leaves_out_what_the_pod_has() {
 		}
 		let small = ("small.txt".to_owned(), b"same".to_vec());
 		*pod.files.files.lock().unwrap() = [small].into();
-		let known = sync_to_pod(&host, outside, &runner).await.unwrap();
+		let synced = sync_to_pod(
+			&host,
+			outside,
+			&runner,
+			&EnsuredPod::reused(NonZeroU64::MIN),
+		)
+		.await
+		.unwrap();
 		let parts = [0, CHUNK_BYTES, 2 * CHUNK_BYTES].map(|at| ("large.bin".to_owned(), at));
 		assert_eq!(*pod.written.lock().unwrap(), parts);
 		assert!(pod.files.files.lock().unwrap()["large.bin"] == large);
@@ -782,7 +827,7 @@ async fn a_sync_moves_large_files_in_parts_and_leaves_out_what_the_pod_has() {
 			.lock()
 			.unwrap()
 			.insert("large.bin".into(), large.clone());
-		sync_from_pod(&host, outside, &runner, auth.generation, &known)
+		sync_from_pod(&host, outside, &runner, NonZeroU64::MIN, &synced.known)
 			.await
 			.unwrap();
 		let back = scratch::read(&store, outside, auth, "large.bin")
@@ -806,6 +851,12 @@ async fn a_sync_with_a_pod_that_loses_data_fails_and_changes_no_private_file(
 ) {
 	let (_db, store, ws, person) = workspace().await;
 	let (front, _upstream) = behind(move |route, _| {
+		if route == "scratch/archive" {
+			return MockResponse::json(
+				json!({"code": "route_not_found", "message": "unsupported"}),
+			)
+			.with_status(404);
+		}
 		MockResponse::json(match route {
 			"files/manifest" if broken == route => {
 				json!({"files": [], "skipped_symlinks": [], "truncated": true})
@@ -829,9 +880,16 @@ async fn a_sync_with_a_pod_that_loses_data_fails_and_changes_no_private_file(
 		let host = host_of(&store, auth);
 		let failure = if broken == "files/read" {
 			let nothing = Inventory::new();
-			sync_from_pod(&host, outside, &runner, auth.generation, &nothing).await
+			sync_from_pod(&host, outside, &runner, NonZeroU64::MIN, &nothing).await
 		} else {
-			sync_to_pod(&host, outside, &runner).await.map(drop)
+			sync_to_pod(
+				&host,
+				outside,
+				&runner,
+				&EnsuredPod::reused(NonZeroU64::MIN),
+			)
+			.await
+			.map(drop)
 		};
 		assert!(
 			matches!(&failure, Err(SyncError::Other(Error::Conflict(words))) if words.contains(why)),

@@ -25,6 +25,7 @@ pub struct IdentityTenant {
 	pub kind: String,
 	pub owner_identity_id: Uuid,
 	pub mcp_clients_enabled: bool,
+	pub separate_image_approver: bool,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 	/// `owner`, `admin` or `member`.
@@ -38,6 +39,7 @@ crate::native_record!(IdentityTenant {
 	kind,
 	owner_identity_id,
 	mcp_clients_enabled,
+	separate_image_approver,
 	created_at,
 	updated_at,
 	role,
@@ -51,7 +53,7 @@ pub async fn identity_tenants(
 	person: Uuid,
 ) -> Result<Vec<IdentityTenant>> {
 	query_as(
-		"SELECT id, slug, label, kind, owner_identity_id, mcp_clients_enabled, \
+		"SELECT id, slug, label, kind, owner_identity_id, mcp_clients_enabled, separate_image_approver, \
 		 created_at, updated_at, role, joined_at FROM public.aidash_identity_tenants($1)",
 	)
 	.bind(person)
@@ -157,4 +159,17 @@ pub async fn tenant_month_spend(
 	.bind(end)
 	.fetch_one(tx)
 	.await
+}
+
+/// Tenants that hold package cache entries unused since before `before`, bounded by `max`.
+pub async fn idle_package_tenants(
+	tx: &mut dyn TransactionExecutor,
+	before: DateTime<Utc>,
+	max: i32,
+) -> Result<Vec<Uuid>> {
+	query_scalar("SELECT tenant_id FROM public.aidash_idle_package_tenants($1, $2)")
+		.bind(before)
+		.bind(max)
+		.scalar_all(tx)
+		.await
 }

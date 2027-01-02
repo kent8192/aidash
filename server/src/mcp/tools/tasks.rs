@@ -13,9 +13,9 @@ use crate::{
 };
 use aidash_application::{OutsideTx, coordination::WorkspaceState, ports::WorkspaceRepository};
 use aidash_domain::{
-	TaskId, TaskStatus, WorkspaceId,
+	ImageChoice, TaskId, TaskStatus, WorkspaceId,
 	ids::{FileId, GoalRevision, IdentityId, RunId},
-	task::{AgentRef, GoalText, MoreRoom, NewTask, TaskLimits, specialist::BaseImage},
+	task::{AgentRef, GoalText, MoreRoom, NewTask, TaskLimits},
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Model;
@@ -147,7 +147,7 @@ pub struct StartTaskArgs {
 	pub case_keys: BTreeSet<String>,
 	#[serde(flatten)]
 	pub limits: TaskLimits,
-	pub base_image: Option<BaseImage>,
+	pub base_image: Option<ImageChoice>,
 }
 
 fn start_in_state(
@@ -649,7 +649,7 @@ struct DecideTaskProposalArgs {
 	max_concurrency: Option<u16>,
 	max_judgment_attempts: Option<u32>,
 	max_all_retired_review_rounds: Option<u32>,
-	base_image: Option<BaseImage>,
+	base_image: Option<ImageChoice>,
 }
 
 pub async fn decide_task_proposal(

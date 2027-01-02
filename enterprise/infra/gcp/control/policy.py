@@ -10,7 +10,7 @@ import re
 SHA = re.compile(r"[0-9a-f]{40}")
 ENVIRONMENT = re.compile(r"(?:develop|test|pr-[1-9][0-9]*|production)")
 DEVELOP = re.compile(r"develop/[0-9]+\.[0-9]+\.[0-9]+")
-IMAGE_KINDS = ("app", "sandbox", "nats", "control", "caddy")
+IMAGE_KINDS = ("app", "sandbox", "nats", "control", "caddy", "inspector")
 PREVIEW = re.compile(
     r"/preview (up|stop|destroy)(?: (spot|normal))?(?: ([0-9a-f]{40}))?"
 )

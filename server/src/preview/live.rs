@@ -3,9 +3,10 @@
 use super::*;
 use crate::registry::Runner;
 use aidash_domain::preview::live::{Lifecycle, LivePreview, StopReason, admit_start};
-use aidash_runner_protocol::PreviewStartRequest;
+use aidash_integrations::runner::RunnerRefusal;
+use aidash_runner_protocol::{ExecutionPodErrorCode, PreviewStartRequest};
 use api::live::{Start, Status};
-use std::net::SocketAddr;
+use std::{net::SocketAddr, num::NonZeroU64};
 
 pub(super) fn pod_port() -> Result<u16> {
 	let declared = port("AIDASH_PREVIEW_POD_PORT", 3000)?;
@@ -21,13 +22,15 @@ struct Saved {
 	status: Status,
 	address: Option<String>,
 	confirmed: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pod_generation: Option<NonZeroU64>,
 }
 
 fn current(
 	state: &WorkspaceState,
 	run: RunId,
 	now: DateTime<Utc>,
-) -> app::Result<Option<(RunAuthority, LivePreview)>> {
+) -> app::Result<Option<(RunAuthority, LivePreview, Option<NonZeroU64>)>> {
 	let Some(task) = state
 		.tasks
 		.values()
@@ -43,6 +46,7 @@ fn current(
 		status: s,
 		address,
 		confirmed,
+		pod_generation,
 	} = serde_json::from_value(row.clone())?;
 	if auth.workspace_id != state.workspace.id || auth.task_id != task.task.id || auth.run_id != run
 	{
@@ -66,14 +70,14 @@ fn current(
 	} else {
 		preview.tick(now);
 	}
-	Ok(Some((auth, preview)))
+	Ok(Some((auth, preview, pod_generation)))
 }
 
 pub(super) fn by_id(
 	state: &WorkspaceState,
 	id: Uuid,
 	now: DateTime<Utc>,
-) -> app::Result<Option<(RunAuthority, LivePreview)>> {
+) -> app::Result<Option<(RunAuthority, LivePreview, Option<NonZeroU64>)>> {
 	let Some(run) = state
 		.tasks
 		.values()
@@ -94,12 +98,17 @@ pub(super) fn by_id(
 	current(state, run, now)
 }
 
-fn saved(auth: RunAuthority, preview: &LivePreview) -> app::Result<Value> {
+fn saved(
+	auth: RunAuthority,
+	preview: &LivePreview,
+	pod_generation: Option<NonZeroU64>,
+) -> app::Result<Value> {
 	Ok(serde_json::to_value(Saved {
 		auth,
 		status: Status::of(preview),
 		address: preview.pod_host.clone(),
 		confirmed: preview.termination_confirmed,
+		pod_generation,
 	})?)
 }
 
@@ -107,8 +116,9 @@ pub(super) fn save(
 	state: &mut WorkspaceState,
 	auth: RunAuthority,
 	preview: &LivePreview,
+	pod_generation: Option<NonZeroU64>,
 ) -> app::Result<()> {
-	let value = saved(auth, preview)?;
+	let value = saved(auth, preview, pod_generation)?;
 	state
 		.task_mut(auth.task_id)?
 		.contexts
@@ -133,11 +143,56 @@ async fn runner() -> app::Result<Runner> {
 		.ok_or_else(|| app::Error::Unavailable("Runner disabled".into()))
 }
 
-pub(super) fn lease(
+pub(super) fn lease_for(
 	auth: RunAuthority,
+	pod_generation: std::num::NonZeroU64,
 	expires_at: DateTime<Utc>,
 ) -> aidash_integrations::runner::PodLease {
-	crate::registry::pod_lease_at(app::ports::tools::SessionScope::Run(auth), expires_at)
+	crate::registry::pod_lease_for(
+		app::ports::tools::SessionScope::Run(auth),
+		pod_generation,
+		expires_at,
+	)
+}
+
+// M2-2: Only confirm termination on refusals that prove the preview is absent
+// or its Pod incarnation is permanently discarded. Never treat PodSuspended
+// (which can occur while suspend_pending is still true) or StaleGeneration
+// (which can occur on a merely expired lease) as termination proof.
+fn preview_stop_confirmed_by_refusal(error: &app::Error) -> bool {
+	RunnerRefusal::of(error).is_some_and(|r| {
+		matches!(
+			r.code,
+			ExecutionPodErrorCode::PodDiscarded
+				| ExecutionPodErrorCode::PodInterrupted
+				| ExecutionPodErrorCode::OperationNotFound
+				| ExecutionPodErrorCode::CommandNotFound
+		)
+	})
+}
+
+/// Persist the ensured `pod_generation` on the `Starting` preview BEFORE dispatching
+/// `previews/start` so a crash mid-dispatch still knows which Pod generation to stop (M2-3).
+pub(super) async fn record_pod_generation(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+	operation: Uuid,
+	pod_generation: NonZeroU64,
+) -> app::Result<()> {
+	store
+		.transact(outside, auth.workspace_id, |state, now| {
+			state.participant(auth, now)?;
+			let (owner, preview, _) = current(state, auth.run_id, now)?
+				.filter(|(a, p, _)| {
+					*a == auth
+						&& p.id == operation
+						&& p.state() == aidash_domain::preview::live::State::Starting
+				})
+				.ok_or_else(denied)?;
+			save(state, owner, &preview, Some(pod_generation))
+		})
+		.await
 }
 
 pub(super) async fn terminate(
@@ -151,24 +206,43 @@ pub(super) async fn terminate(
 	let owner = store
 		.read_workspace(outside, preview.workspace_id, |state, now| {
 			Ok(current(state, preview.run_id, now)?
-				.filter(|(_, p)| p.id == preview.id)
-				.map(|(auth, _)| auth))
+				.filter(|(_, p, _)| p.id == preview.id)
+				.map(|(auth, _, stored_gen)| (auth, stored_gen)))
 		})
 		.await?;
-	let Some(owner) = owner else { return Ok(()) };
-	runner()
+	let Some((owner, stored_gen)) = owner else {
+		return Ok(());
+	};
+	let pod_generation = match stored_gen {
+		Some(pod_gen) => pod_gen,
+		None => store
+			.get_execution_pod(outside, preview.workspace_id, preview.run_id)
+			.await?
+			.map_or(NonZeroU64::MIN, |pod| pod.pod_generation),
+	};
+	let pod_lease = crate::registry::pod_lease_for(
+		app::ports::tools::SessionScope::Run(owner),
+		pod_generation,
+		Utc::now() + chrono::Duration::seconds(30),
+	);
+	match runner()
 		.await?
 		.http
-		.pod(&lease(owner, Utc::now() + chrono::Duration::seconds(30)))
+		.pod(&pod_lease)
 		.preview_stop(outside, &preview.id.to_string())
-		.await?;
+		.await
+	{
+		Ok(()) => {}
+		Err(error) if preview_stop_confirmed_by_refusal(&error) => {}
+		Err(error) => return Err(error),
+	}
 	store
 		.transact(outside, preview.workspace_id, |state, now| {
-			if let Some((auth, mut p)) = current(state, preview.run_id, now)?
+			if let Some((auth, mut p, pod_gen)) = current(state, preview.run_id, now)?
 				&& p.id == preview.id
 			{
 				p.confirm_termination();
-				save(state, auth, &p)?;
+				save(state, auth, &p, pod_gen)?;
 			}
 			Ok(())
 		})
@@ -183,8 +257,8 @@ pub(crate) async fn status(
 	store
 		.read_workspace(outside, auth.workspace_id, |state, now| {
 			state.participant(auth, now)?;
-			let (_, p) = current(state, auth.run_id, now)?
-				.filter(|(a, _)| *a == auth)
+			let (_, p, _) = current(state, auth.run_id, now)?
+				.filter(|(a, _, _)| *a == auth)
 				.ok_or_else(denied)?;
 			Ok(dashboard(&p))
 		})
@@ -208,10 +282,10 @@ pub(crate) async fn start(
 	let prior = store
 		.transact(outside, auth.workspace_id, |state, now| {
 			state.participant(auth, now)?;
-			if let Some((owner, mut old)) = current(state, auth.run_id, now)? {
+			if let Some((owner, mut old, old_gen)) = current(state, auth.run_id, now)? {
 				if old.id != operation {
 					old.stopping(StopReason::Replaced);
-					save(state, owner, &old)?;
+					save(state, owner, &old, old_gen)?;
 				}
 				return Ok(Some(old));
 			}
@@ -227,7 +301,8 @@ pub(crate) async fn start(
 	store
 		.transact(outside, auth.workspace_id, |state, now| {
 			state.participant(auth, now)?;
-			if current(state, auth.run_id, now)?.map(|(_, p)| p.id) != prior.as_ref().map(|p| p.id)
+			if current(state, auth.run_id, now)?.map(|(_, p, _)| p.id)
+				!= prior.as_ref().map(|p| p.id)
 			{
 				return Err(app::Error::Conflict("Live preview replaced".into()));
 			}
@@ -239,7 +314,7 @@ pub(crate) async fn start(
 				limits,
 				now,
 			)?;
-			save(state, auth, &p)
+			save(state, auth, &p, None)
 		})
 		.await?;
 	let request = PreviewStartRequest {
@@ -251,7 +326,8 @@ pub(crate) async fn start(
 		port: request.port,
 		proxy_credential,
 	};
-	let target = upload::dispatch(store, outside, auth, operation, &runner, &request).await;
+	let (dispatched_gen, target) =
+		upload::dispatch(store, outside, auth, operation, &runner, &request).await;
 	let address = target
 		.as_ref()
 		.ok()
@@ -265,15 +341,15 @@ pub(crate) async fn start(
 		});
 	let result = store
 		.transact(outside, auth.workspace_id, |state, now| {
-			let (_, mut p) = current(state, auth.run_id, now)?
-				.filter(|(a, p)| *a == auth && p.id == operation)
+			let (_, mut p, existing_gen) = current(state, auth.run_id, now)?
+				.filter(|(a, p, _)| *a == auth && p.id == operation)
 				.ok_or_else(denied)?;
 			if let Some(addr) = address {
 				p.serving(addr.ip().to_string(), now)
 			} else {
 				p.stopping(StopReason::StartFailed)
 			}
-			save(state, auth, &p)?;
+			save(state, auth, &p, dispatched_gen.or(existing_gen))?;
 			Ok(p)
 		})
 		.await;
@@ -285,11 +361,27 @@ pub(crate) async fn start(
 			Ok(dashboard(&p))
 		}
 		Err(error) => {
-			runner
+			let pod_generation = match dispatched_gen {
+				Some(pod_gen) => pod_gen,
+				None => store
+					.get_execution_pod(outside, auth.workspace_id, auth.run_id)
+					.await?
+					.map_or(NonZeroU64::MIN, |pod| pod.pod_generation),
+			};
+			match runner
 				.http
-				.pod(&lease(auth, Utc::now() + chrono::Duration::seconds(30)))
+				.pod(&lease_for(
+					auth,
+					pod_generation,
+					Utc::now() + chrono::Duration::seconds(30),
+				))
 				.preview_stop(outside, &request.operation_id)
-				.await?;
+				.await
+			{
+				Ok(()) => {}
+				Err(stop_err) if preview_stop_confirmed_by_refusal(&stop_err) => {}
+				Err(stop_err) => return Err(stop_err),
+			}
 			Err(error)
 		}
 	}
@@ -298,7 +390,7 @@ pub(crate) async fn start(
 /// The Live preview of a Run as a person finds or leaves it.
 struct Managed {
 	may_stop: bool,
-	preview: Option<(RunAuthority, LivePreview)>,
+	preview: Option<(RunAuthority, LivePreview, Option<NonZeroU64>)>,
 	/// Whether the Run context says something else, as it does once the time of a preview is over.
 	is_changed: bool,
 }
@@ -323,12 +415,12 @@ fn manage(
 	}
 	let mut preview = current(state, run, now)?;
 	let mut is_changed = false;
-	if let Some((auth, preview)) = &mut preview {
+	if let Some((auth, preview, pod_gen)) = &mut preview {
 		if stop {
 			preview.stopping(StopReason::Stopped);
 		}
 		let kept = task.contexts.get(&run).and_then(|c| c.get("live_preview"));
-		is_changed = kept != Some(&saved(*auth, preview)?);
+		is_changed = kept != Some(&saved(*auth, preview, *pod_gen)?);
 	}
 	Ok(Some(Managed {
 		may_stop,
@@ -355,8 +447,10 @@ pub(super) async fn management(
 			found = store
 				.transact(outside, ws, |state, now| {
 					let found = manage(state, person, run, stop, now)?;
-					if let Some((auth, preview)) = found.as_ref().and_then(|f| f.preview.as_ref()) {
-						save(state, *auth, preview)?;
+					if let Some((auth, preview, pod_gen)) =
+						found.as_ref().and_then(|f| f.preview.as_ref())
+					{
+						save(state, *auth, preview, *pod_gen)?;
 					}
 					Ok(found)
 				})
@@ -366,7 +460,7 @@ pub(super) async fn management(
 			may_stop, preview, ..
 		}) = found
 		{
-			let preview = preview.map(|(_, preview)| preview);
+			let preview = preview.map(|(_, preview, _)| preview);
 			if let Some(p) = &preview {
 				terminate(store, outside, p).await?;
 			}
@@ -419,4 +513,42 @@ pub(super) fn upstream(
 	}
 	let ip = address.and_then(|s| s.parse().ok()).ok_or_else(denied)?;
 	Ok(Some(SocketAddr::new(ip, status.port).to_string()))
+}
+
+#[cfg(test)]
+mod refusal_tests {
+	use super::*;
+
+	fn refusal(code: ExecutionPodErrorCode) -> app::Error {
+		app::Error::Port(Box::new(RunnerRefusal {
+			route: "/v3/tasks/t/previews/stop".into(),
+			status: 409,
+			code,
+			message: "test".into(),
+			detail: None,
+			trace_id: None,
+		}))
+	}
+
+	#[test]
+	fn suspended_and_stale_generation_do_not_confirm_preview_termination() {
+		assert!(!preview_stop_confirmed_by_refusal(&refusal(
+			ExecutionPodErrorCode::PodSuspended
+		)));
+		assert!(!preview_stop_confirmed_by_refusal(&refusal(
+			ExecutionPodErrorCode::StaleGeneration
+		)));
+		assert!(!preview_stop_confirmed_by_refusal(&refusal(
+			ExecutionPodErrorCode::PodUnavailable
+		)));
+		assert!(preview_stop_confirmed_by_refusal(&refusal(
+			ExecutionPodErrorCode::PodDiscarded
+		)));
+		assert!(preview_stop_confirmed_by_refusal(&refusal(
+			ExecutionPodErrorCode::OperationNotFound
+		)));
+		assert!(preview_stop_confirmed_by_refusal(&refusal(
+			ExecutionPodErrorCode::CommandNotFound
+		)));
+	}
 }

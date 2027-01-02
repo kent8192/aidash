@@ -221,8 +221,9 @@ pub(super) fn migration() -> Migration {
 			interleave_in_parent: None,
 			partition: None,
 		})
-		// The sign-in of an external harness on a person's own subscription, kept as one
-		// sealed bundle. Personal for the same reason as `plan_connections`.
+		// The sign-in of Claude Code on a person's own subscription, kept as one sealed
+		// OAuth token record in `hold_state` (ADR 0295 OA6). Personal for the same reason as
+		// `plan_connections`.
 		.add_operation(Operation::CreateTable {
 			name: "external_agent_profiles".into(),
 			columns: vec![
@@ -239,8 +240,8 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("credential_generation", FieldType::BigInteger)
 					.with_not_null(true)
 					.with_default(Some("1".to_owned())),
-				ColumnDefinition::new("bundle_blob_key", FieldType::Text).with_not_null(false),
-				ColumnDefinition::new("bundle_sha256", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("access_expires_at", FieldType::TimestampTz)
+					.with_not_null(false),
 				ColumnDefinition::new("account_label", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("hold_state", FieldType::Jsonb)
 					.with_not_null(true)
@@ -289,20 +290,12 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Check {
 					name: "external_agent_profiles_harness_check".into(),
-					expression: "harness IN ('claude_code', 'codex', 'antigravity')".into(),
+					expression: "harness IN ('claude_code', 'antigravity')".into(),
 				},
 				Constraint::Check {
 					name: "external_agent_profiles_state_check".into(),
 					expression: "state IN ('pending', 'active', 'needs_reconnection', 'revoked') \
 						AND credential_generation > 0 AND jsonb_typeof(hold_state) = 'object'"
-						.into(),
-				},
-				Constraint::Check {
-					name: "external_agent_profiles_bundle_check".into(),
-					expression: "(bundle_blob_key IS NULL) = (bundle_sha256 IS NULL) \
-						AND (state <> 'active' OR bundle_blob_key IS NOT NULL) \
-						AND (bundle_sha256 IS NULL \
-						OR bundle_sha256 ~ '^(sha256:)?[0-9a-f]{64}$')"
 						.into(),
 				},
 			],

@@ -77,8 +77,9 @@ impl<'a> Desk<'a> {
 	}
 
 	async fn done(&self, outside: &mut OutsideTx, name: &str, arguments: Value) -> Value {
-		let (ToolOutcome::Returned(result) | ToolOutcome::Read { result, .. }) =
-			self.call(outside, name, arguments).await
+		let (ToolOutcome::Returned(result)
+		| ToolOutcome::Read { result, .. }
+		| ToolOutcome::Image { result, .. }) = self.call(outside, name, arguments).await
 		else {
 			panic!("{name} does not wait");
 		};
@@ -878,6 +879,184 @@ async fn a_call_that_names_nothing_usable_is_refused_with_its_reason() {
 			panic!("a preview is not waited for");
 		};
 		assert_eq!(result.status(), AgentStatus::Rejected);
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn file_read_as_image_validates_png_jpeg_webp_and_rejects_oversized_or_invalid() {
+	use aidash_domain::provider::ContentPart;
+
+	// Minimal valid 1x1 PNG, JPEG, lossless WebP (VP8L), and GIF89a fixtures.
+	const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12P4z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC";
+	const TINY_JPEG_B64: &str = "/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A+L6KKK/lM/38P//Z";
+	const TINY_WEBP: &[u8] = &[
+		0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+		0x4c, 0x0d, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x11, 0x11, 0x88,
+		0x88, 0xfe, 0x07, 0x00,
+	];
+	const TINY_GIF: &[u8] = &[
+		0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0xff, 0xff, 0xff, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02,
+		0x02, 0x44, 0x01, 0x00, 0x3b,
+	];
+
+	let (_database, store, ws, person) = workspace().await;
+	test_root(async |outside| {
+		let auth = participant(&store, outside, ws, person, "viewer", Default::default()).await;
+		store.mount(outside, auth, None).await.unwrap();
+		let desk = Desk::of(&store, auth);
+
+		for (filename, expected_mime, raw) in [
+			(
+				"slides/slide-1.png",
+				"image/png",
+				STANDARD.decode(TINY_PNG_B64).unwrap(),
+			),
+			(
+				"slides/slide-2.jpg",
+				"image/jpeg",
+				STANDARD.decode(TINY_JPEG_B64).unwrap(),
+			),
+			("slides/slide-3.webp", "image/webp", TINY_WEBP.to_vec()),
+		] {
+			desk.done(
+				outside,
+				"file_save",
+				json!({"path": filename, "content_base64": STANDARD.encode(&raw)}),
+			)
+			.await;
+
+			let ToolOutcome::Image {
+				result,
+				source_bytes,
+				media,
+			} = desk
+				.call(
+					outside,
+					"file_read",
+					json!({"path": filename, "as": "image"}),
+				)
+				.await
+			else {
+				panic!("expected ToolOutcome::Image for {filename}");
+			};
+			assert_eq!(source_bytes, None);
+			let AgentResult::Done { data } = result else {
+				panic!("expected Done result for {filename}");
+			};
+			assert_eq!(data["path"], filename);
+			assert_eq!(data["as"], "image");
+			assert_eq!(data["media_type"], expected_mime);
+			assert_eq!(data["width"], 1);
+			assert_eq!(data["height"], 1);
+			assert_eq!(data["bytes"], raw.len());
+			match &media.part {
+				ContentPart::EncodedImage {
+					media_type,
+					size,
+					base64,
+					sha256,
+				} => {
+					assert_eq!(media_type, expected_mime);
+					assert_eq!(*size, raw.len());
+					assert_eq!(base64, &STANDARD.encode(&raw));
+					assert_eq!(sha256, data["sha256"].as_str().unwrap());
+				}
+				other => panic!("expected EncodedImage, got {other:?}"),
+			}
+
+			// Cross-lease resolution reproduces the exact same EncodedImage while the file is intact.
+			let resolved = super::resolve_media(&store, outside, auth, &media.reference)
+				.await
+				.unwrap()
+				.expect("intact scratch image must re-resolve");
+			assert!(matches!(resolved, ContentPart::EncodedImage { .. }));
+		}
+
+		// Modifying the file invalidates digest-pinned cross-lease re-resolution.
+		let ToolOutcome::Image {
+			media: png_media, ..
+		} = desk
+			.call(
+				outside,
+				"file_read",
+				json!({"path": "slides/slide-1.png", "as": "image"}),
+			)
+			.await
+		else {
+			panic!("expected image");
+		};
+		desk.done(
+			outside,
+			"file_save",
+			json!({"path": "slides/slide-1.png", "content": "overwritten"}),
+		)
+		.await;
+		assert!(
+			super::resolve_media(&store, outside, auth, &png_media.reference)
+				.await
+				.unwrap()
+				.is_none()
+		);
+
+		// Reject corrupt/non-image content, GIF, >5 MiB files, range arguments, and invalid `as`.
+		desk.done(
+			outside,
+			"file_save",
+			json!({"path": "bad.png", "content": "plain text pretending to be png"}),
+		)
+		.await;
+		let refused_bad = desk
+			.refused(
+				outside,
+				"file_read",
+				json!({"path": "bad.png", "as": "image"}),
+			)
+			.await;
+		assert!(
+			refused_bad.contains("valid PNG, JPEG, or WebP"),
+			"{refused_bad}"
+		);
+
+		desk.done(
+			outside,
+			"file_save",
+			json!({"path": "anim.gif", "content_base64": STANDARD.encode(TINY_GIF)}),
+		)
+		.await;
+		desk.refused(
+			outside,
+			"file_read",
+			json!({"path": "anim.gif", "as": "image"}),
+		)
+		.await;
+
+		let oversized = vec![0u8; aidash_integrations::media::MAX_VISUAL_IMAGE_BYTES + 1];
+		super::scratch::save(&store, outside, auth, "huge.png", oversized)
+			.await
+			.unwrap();
+		let refused_huge = desk
+			.refused(
+				outside,
+				"file_read",
+				json!({"path": "huge.png", "as": "image"}),
+			)
+			.await;
+		assert!(refused_huge.contains("limit"), "{refused_huge}");
+
+		desk.refused(
+			outside,
+			"file_read",
+			json!({"path": "slides/slide-2.jpg", "as": "image", "offset": 0}),
+		)
+		.await;
+		desk.refused(
+			outside,
+			"file_read",
+			json!({"path": "slides/slide-2.jpg", "as": "video"}),
+		)
+		.await;
 	})
 	.await;
 }

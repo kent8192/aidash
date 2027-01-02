@@ -34,10 +34,10 @@ async fn the_schema_keeps_tenants_and_workspaces_apart_and_calls_accounted_for(
 			 VALUES ('{id}', '{tenant}', '{kind}', '{owner}', 'pending', '{{}}')"
 		)
 	};
-	let profile = |tenant: Uuid, kind: &str, owner: Uuid| {
+	let profile = |tenant: Uuid, kind: &str, owner: Uuid, harness: &str| {
 		format!(
 			"INSERT INTO external_agent_profiles (id, tenant_id, tenant_kind, owner_identity_id, harness, state) \
-			 VALUES ('{id}', '{tenant}', '{kind}', '{owner}', 'codex', 'pending')"
+			 VALUES ('{id}', '{tenant}', '{kind}', '{owner}', '{harness}', 'pending')"
 		)
 	};
 	let join = |identity: Uuid, accepted: bool| {
@@ -115,11 +115,19 @@ async fn the_schema_keeps_tenants_and_workspaces_apart_and_calls_accounted_for(
 		),
 		(
 			"external_agent_profiles_owner_fkey",
-			profile(shared, "personal", owner),
+			profile(shared, "personal", owner, "claude_code"),
 		),
 		(
 			"external_agent_profiles_personal_check",
-			profile(shared, "shared", owner),
+			profile(shared, "shared", owner, "claude_code"),
+		),
+		(
+			"external_agent_profiles_harness_check",
+			profile(personal, "personal", person, "codex"),
+		),
+		(
+			"external_agent_profiles_harness_check",
+			profile(personal, "personal", person, "unknown_harness"),
 		),
 		// A Tenant is never without an Owner.
 		(
@@ -235,7 +243,7 @@ async fn the_schema_keeps_tenants_and_workspaces_apart_and_calls_accounted_for(
 	tx.rollback().await.unwrap();
 	for statement in [
 		plan(personal, "personal", person),
-		profile(personal, "personal", person),
+		profile(personal, "personal", person, "claude_code"),
 		join(owner, true),
 	] {
 		sqlx::raw_sql(&statement).execute(&admin).await.unwrap();

@@ -421,6 +421,19 @@ mod lost_reply {
 
 	#[async_trait::async_trait]
 	impl TransactionExecutor for LostReply {
+		fn execution_context_id(
+			&self,
+		) -> Option<reinhardt::db::backends::types::ExecutionContextId> {
+			self.inner.execution_context_id()
+		}
+		fn event_hooks(
+			&self,
+		) -> Option<std::sync::Arc<dyn reinhardt::db::backends::ConnectionEventHooks>> {
+			self.inner.event_hooks()
+		}
+		fn __cancellation_poison(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+			self.inner.__cancellation_poison()
+		}
 		async fn execute(&mut self, sql: &str, args: Vec<QueryValue>) -> Result<QueryResult> {
 			self.inner.execute(sql, args).await
 		}

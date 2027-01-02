@@ -65,15 +65,36 @@ fn an_external_agent_works_and_judges_but_does_not_dream(
 	}
 }
 
+const WITH_GATEWAY: IsolationFacts = IsolationFacts {
+	has_gateway: true,
+	has_delegated_sandbox: true,
+};
+const NO_GATEWAY: IsolationFacts = IsolationFacts {
+	has_gateway: false,
+	has_delegated_sandbox: false,
+};
+
 #[rstest]
-fn a_connection_pays_for_any_harness_in_any_tenant(
+fn a_connection_pays_for_any_harness_in_any_tenant_when_gateway_is_configured(
 	#[values(Harness::ClaudeCode, Harness::Codex, Harness::Antigravity)] harness: Harness,
 	#[values(TenantKind::Personal, TenantKind::Shared)] kind: TenantKind,
 	#[values(Offering::SelfHosted, Offering::Cloud, Offering::Dedicated)] offering: Offering,
 ) {
 	assert_eq!(
-		external(harness, Some(CONNECTION)).auth_mode(&tenant(1, kind, person(1)), offering),
+		external(harness, Some(CONNECTION)).auth_mode(
+			&tenant(1, kind, person(1)),
+			offering,
+			WITH_GATEWAY,
+		),
 		Ok(Some(ExternalAgentAuthMode::ApiKeyGateway))
+	);
+	assert_eq!(
+		because(external(harness, Some(CONNECTION)).auth_mode(
+			&tenant(1, kind, person(1)),
+			offering,
+			NO_GATEWAY,
+		)),
+		Some(ForbiddenReason::CredentialsNotIsolated)
 	);
 }
 
@@ -84,12 +105,13 @@ fn a_shared_tenant_never_runs_on_someones_subscription(
 ) {
 	let shared = tenant(1, TenantKind::Shared, person(1));
 	assert_eq!(
-		because(external(harness, None).auth_mode(&shared, offering)),
+		because(external(harness, None).auth_mode(&shared, offering, WITH_GATEWAY)),
 		Some(ForbiddenReason::WrongScope)
 	);
 }
 
-/// ADR 0187 keeps Claude subscriptions out of the Deployments that Aidash runs.
+/// ADR 0187, ADR 0295 & ADR 0298: Claude Code, Codex, and Antigravity subscriptions run only on
+/// SelfHosted when their isolation path is active (Egress broker or 2-container delegated sandbox).
 #[rstest]
 #[case(Harness::ClaudeCode, Offering::SelfHosted, None)]
 #[case(
@@ -103,25 +125,43 @@ fn a_shared_tenant_never_runs_on_someones_subscription(
 	Some(ForbiddenReason::NotGranted)
 )]
 #[case(Harness::Codex, Offering::SelfHosted, None)]
-#[case(Harness::Codex, Offering::Cloud, None)]
-#[case(Harness::Antigravity, Offering::Dedicated, None)]
-fn a_personal_tenant_runs_on_its_persons_subscription(
+#[case(Harness::Codex, Offering::Cloud, Some(ForbiddenReason::NotGranted))]
+#[case(Harness::Codex, Offering::Dedicated, Some(ForbiddenReason::NotGranted))]
+#[case(Harness::Antigravity, Offering::SelfHosted, None)]
+#[case(
+	Harness::Antigravity,
+	Offering::Cloud,
+	Some(ForbiddenReason::NotGranted)
+)]
+#[case(
+	Harness::Antigravity,
+	Offering::Dedicated,
+	Some(ForbiddenReason::NotGranted)
+)]
+fn a_personal_tenant_runs_on_its_persons_subscription_only_when_isolated(
 	#[case] harness: Harness,
 	#[case] offering: Offering,
 	#[case] refusal: Option<ForbiddenReason>,
 ) {
 	let personal = tenant(1, TenantKind::Personal, person(1));
-	let mode = external(harness, None).auth_mode(&personal, offering);
+	let mode = external(harness, None).auth_mode(&personal, offering, WITH_GATEWAY);
 	match refusal {
 		None => assert_eq!(mode, Ok(Some(ExternalAgentAuthMode::SubscriptionOAuth))),
 		Some(_) => assert_eq!(because(mode), refusal),
 	}
+	assert_eq!(
+		because(external(harness, None).auth_mode(&personal, offering, NO_GATEWAY)),
+		Some(ForbiddenReason::CredentialsNotIsolated)
+	);
 }
 
 #[test]
 fn a_model_needs_no_sign_in() {
 	let engine = AgentEngine::InternalModel { model_id: MODEL };
 	let shared = tenant(1, TenantKind::Shared, person(1));
-	assert_eq!(engine.auth_mode(&shared, Offering::Cloud), Ok(None));
+	assert_eq!(
+		engine.auth_mode(&shared, Offering::Cloud, NO_GATEWAY),
+		Ok(None)
+	);
 	assert_eq!(engine.harness_kind(), HarnessKind::InternalModel);
 }

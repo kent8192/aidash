@@ -28,6 +28,59 @@ PIN = json.loads((ROOT / "runner/gvisor.json").read_text())
 GVISOR = PIN["version"]
 CILIUM = "1.20.2"
 HASHES = PIN["sha256"]
+SANDBOX_IMAGE_VARIANTS = ("base", "office", "browser", "data-science")
+
+
+def parse_images(raw):
+    variants = [item.strip() for item in raw.split(",") if item.strip()]
+    if not variants:
+        raise ValueError("--images must name at least one variant")
+    unknown = [v for v in variants if v not in SANDBOX_IMAGE_VARIANTS]
+    if unknown:
+        raise ValueError(
+            f"unknown sandbox image variant(s): {', '.join(unknown)}; "
+            f"choose from {', '.join(SANDBOX_IMAGE_VARIANTS)}"
+        )
+    return list(dict.fromkeys(variants))
+
+
+def kind_cluster_config(workers):
+    nodes = [
+        f"""- role: control-plane
+  image: {NODE}
+  kubeadmConfigPatches:
+  - |
+    kind: KubeletConfiguration
+    containerLogMaxSize: 10Mi
+    containerLogMaxFiles: 2"""
+    ]
+    for _ in range(workers):
+        nodes.append(
+            f"""- role: worker
+  image: {NODE}
+  kubeadmConfigPatches:
+  - |
+    kind: KubeletConfiguration
+    containerLogMaxSize: 10Mi
+    containerLogMaxFiles: 2"""
+        )
+    return (
+        "kind: Cluster\n"
+        "apiVersion: kind.x-k8s.io/v1alpha4\n"
+        "networking:\n"
+        "  disableDefaultCNI: true\n"
+        "  podSubnet: 10.201.0.0/16\n"
+        "nodes:\n" + "\n".join(nodes) + "\n"
+    )
+
+
+def sandbox_nodes(cluster_name, workers):
+    if workers == 0:
+        return [cluster_name + "-control-plane"]
+    return [
+        f"{cluster_name}-worker" if i == 0 else f"{cluster_name}-worker{i + 1}"
+        for i in range(workers)
+    ]
 
 
 def run(args, *, data=None, capture=False):
@@ -66,7 +119,19 @@ def main():
     parser.add_argument('--metadata-server-absent', action='store_true',
                         help='Declare this cluster has no metadata server')
     parser.add_argument('--allow-docker', action='store_true', help='Allow Tenant-dedicated Docker Pods')
+    parser.add_argument('--workers', type=int, default=0,
+                        help='Number of worker nodes to provision for multi-node sandbox placement (default: 0)')
+    parser.add_argument('--images', default='browser',
+                        help='Comma-separated sandbox image variants to build/load (base,office,browser,data-science)')
+    parser.add_argument('--acp-image-target', choices=('job', 'acceptance'), default=None,
+                        help='Optional runner/acp.Dockerfile build target to build, load, and pin in acp-image.txt')
     args = parser.parse_args()
+    if args.workers < 0:
+        parser.error("--workers must be >= 0")
+    try:
+        image_variants = parse_images(args.images)
+    except ValueError as error:
+        parser.error(str(error))
     if not re.fullmatch(r"aidash-[a-z0-9][a-z0-9-]{0,35}", args.name):
         parser.error("name must begin with aidash- and contain lowercase letters/digits/hyphens")
     if not 1024 <= args.port <= 65535:
@@ -116,33 +181,29 @@ def main():
     write_private(directory / "owner.json", json.dumps({"cluster": args.name, "purpose": "Aidash capability acceptance", "source": str(ROOT)}))
     kubeconfig = directory / "kubeconfig"
     kind_config = directory / "kind.yaml"
-    write_private(kind_config, f"""kind: Cluster
-apiVersion: kind.x-k8s.io/v1alpha4
-networking:
-  disableDefaultCNI: true
-  podSubnet: 10.201.0.0/16
-nodes:
-- role: control-plane
-  image: {NODE}
-  kubeadmConfigPatches:
-  - |
-    kind: KubeletConfiguration
-    containerLogMaxSize: 10Mi
-    containerLogMaxFiles: 2
-""")
+    write_private(kind_config, kind_cluster_config(args.workers))
     run([executables["kind"], "create", "cluster", "--name", args.name,
          "--config", kind_config, "--kubeconfig", kubeconfig])
     kubeconfig.chmod(0o600)
-    node = args.name + "-control-plane"
-    docker = [executables["docker"], "exec", "-i", node]
-    ctr = run(docker + ["sh", "-c", "command -v ctr"], capture=True).decode().strip()
-    if not re.fullmatch(r"/[A-Za-z0-9_./+-]+", ctr):
-        raise SystemExit("invalid node ctr executable path")
-    run(docker + ["test", "-x", ctr])
-    ctr_version = run(docker + [ctr, "--version"], capture=True).decode().strip()
-    if not ctr_version:
-        raise SystemExit("node ctr executable returned no version")
-    print(json.dumps({"node_ctr": ctr, "node_ctr_version": ctr_version}), flush=True)
+    control_plane = args.name + "-control-plane"
+    nodes = sandbox_nodes(args.name, args.workers)
+    write_private(directory / "nodes.json", json.dumps({"control_plane": control_plane, "nodes": nodes}, indent=2) + "\n")
+
+    def node_exec(target_node):
+        return [executables["docker"], "exec", "-i", target_node]
+
+    ctr = None
+    for target_node in nodes:
+        docker = node_exec(target_node)
+        node_ctr = run(docker + ["sh", "-c", "command -v ctr"], capture=True).decode().strip()
+        if not re.fullmatch(r"/[A-Za-z0-9_./+-]+", node_ctr):
+            raise SystemExit(f"invalid node ctr executable path on {target_node}")
+        run(docker + ["test", "-x", node_ctr])
+        ctr_version = run(docker + [node_ctr, "--version"], capture=True).decode().strip()
+        if not ctr_version:
+            raise SystemExit(f"node ctr executable returned no version on {target_node}")
+        ctr = node_ctr
+        print(json.dumps({"node": target_node, "node_ctr": node_ctr, "node_ctr_version": ctr_version}), flush=True)
     kube = [executables["kubectl"], "--kubeconfig", kubeconfig]
     chart = run([executables["helm"], "template", "cilium", "cilium", "--repo", "https://helm.cilium.io/",
                  "--version", CILIUM, "--namespace", "kube-system", "--set", "operator.replicas=1",
@@ -152,8 +213,9 @@ nodes:
     # never persist or print it as an evidence artifact.
     run(kube + ["apply", "-f", "-"], data=chart)
     run(kube + ["-n", "kube-system", "rollout", "status", "daemonset/cilium", "--timeout=240s"])
-    run(kube + ["wait", "--for=condition=Ready", "node/" + node, "--timeout=180s"])
-    arch = run(docker + ["uname", "-m"], capture=True).decode().strip()
+    for target_node in [control_plane, *[n for n in nodes if n != control_plane]]:
+        run(kube + ["wait", "--for=condition=Ready", "node/" + target_node, "--timeout=180s"])
+    arch = run(node_exec(nodes[0]) + ["uname", "-m"], capture=True).decode().strip()
     if arch not in HASHES:
         raise SystemExit("unsupported node architecture")
     archive = directory / "gvisor.tar.bz2"
@@ -162,11 +224,7 @@ nodes:
         archive.write_bytes(response.read())
     if hashlib.sha256(archive.read_bytes()).hexdigest() != HASHES[arch]:
         raise SystemExit("gVisor archive integrity mismatch")
-    # Stream directly: Docker cp can write beneath a kind tmpfs mount on some
-    # desktop engines. The verified archive already has runsc at its root.
-    run(docker + ["tar", "-xf", "-", "-C", "/usr/local/bin"], data=bz2.decompress(archive.read_bytes()))
-    run(docker + ["apt-get", "update", "-qq"])
-    run(docker + ["apt-get", "install", "-y", "--no-install-recommends", "python3"])
+    gvisor_tar = bz2.decompress(archive.read_bytes())
     configuration = b'''from pathlib import Path
 Path('/etc/containerd/runsc.toml').write_text('[runsc_config]\\n  platform = "systrap"\\n')
 Path('/etc/containerd/runsc-docker.toml').write_text('[runsc_config]\\n  platform = "systrap"\\n  net-raw = "true"\\n')
@@ -175,21 +233,31 @@ with Path('/etc/containerd/config.toml').open('a') as f:
  f.write('\\n[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc-docker]\\n runtime_type = "io.containerd.runsc.v1"\\n [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc-docker.options]\\n  TypeUrl = "io.containerd.runsc.v1.options"\\n  ConfigPath = "/etc/containerd/runsc-docker.toml"\\n')
 Path('/opt/aidash').mkdir(exist_ok=True)
 '''
-    run(docker + ["python3", "-"], data=configuration)
-    run(docker + ["systemctl", "restart", "containerd"])
-    run(docker + ["test", "-x", ctr])
+    for target_node in nodes:
+        docker = node_exec(target_node)
+        # Stream directly: Docker cp can write beneath a kind tmpfs mount on some
+        # desktop engines. The verified archive already has runsc at its root.
+        run(docker + ["tar", "-xf", "-", "-C", "/usr/local/bin"], data=gvisor_tar)
+        run(docker + ["apt-get", "update", "-qq"])
+        run(docker + ["apt-get", "install", "-y", "--no-install-recommends", "python3"])
+        run(docker + ["python3", "-"], data=configuration)
+        run(docker + ["systemctl", "restart", "containerd"])
+        run(docker + ["test", "-x", ctr])
     # kube-rs locates the guard by Pod selector and uses pods/exec. Install the
-    # chart's actual privileged DaemonSet in its own namespace on this kind node.
+    # chart's actual privileged DaemonSet in its own namespace on the sandbox nodes.
     guard_tag = "docker.io/library/aidash-guard:" + args.name
     guard_meta = directory / "guard-metadata.json"
     run([executables["docker"], "buildx", "build", "--load", "--provenance=false",
          "--metadata-file", guard_meta, "--target", "control", "--tag", guard_tag,
          "--file", ROOT / "runner/control.Dockerfile", ROOT])
     guard_image = "docker.io/library/aidash-guard@" + json.loads(guard_meta.read_text())["containerimage.digest"]
+    write_private(directory / "guard-image.txt", guard_image + "\n")
     run([executables["kind"], "load", "docker-image", "--name", args.name, guard_tag])
-    run(docker + [ctr, "-n", "k8s.io", "images", "tag", guard_tag, guard_image])
+    for target_node in nodes:
+        run(node_exec(target_node) + [ctr, "-n", "k8s.io", "images", "tag", guard_tag, guard_image])
     run(kube + ["create", "namespace", "aidash-guard"])
-    run(kube + ["label", "node", node, "aidash.run/gvisor-installed=true"])
+    for target_node in nodes:
+        run(kube + ["label", "node", target_node, "aidash.run/gvisor-installed=true"])
     values = {"deployment": {"id": "aidash://local"}, "existingSecret": "runtime",
               "execution": {"sandboxNamespace": "aidash-sandbox", "paths": {"ctr": ctr},
                             "guard": {"enabled": True, "image": guard_image}}}
@@ -206,18 +274,40 @@ Path('/opt/aidash').mkdir(exist_ok=True)
             "pod-security.kubernetes.io/enforce-version": "v1.34"}}},
     ]}
     run(kube + ["apply", "-f", "-"], data=json.dumps(resources).encode())
-    tag = "docker.io/library/aidash-sandbox:" + args.name
-    metadata = directory / "image-metadata.json"
-    run([executables["docker"], "buildx", "build", "--load", "--provenance=false", "--metadata-file", metadata,
-         "--tag", tag, "--file", ROOT / "runner/Dockerfile", ROOT])
-    digest = json.loads(metadata.read_text())["containerimage.digest"]
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-        raise SystemExit("invalid built image digest")
-    run([executables["kind"], "load", "docker-image", "--name", args.name, tag])
-    image = "docker.io/library/aidash-sandbox@" + digest
-    run(docker + [ctr, "-n", "k8s.io", "images", "tag", tag, image])
+    built_images = {}
+    for variant in image_variants:
+        tag = f"docker.io/library/aidash-sandbox-{variant}:{args.name}"
+        metadata = directory / f"image-metadata-{variant}.json"
+        run([executables["docker"], "buildx", "build", "--load", "--provenance=false",
+             "--metadata-file", metadata, "--target", variant,
+             "--tag", tag, "--file", ROOT / "runner/Dockerfile", ROOT])
+        digest = json.loads(metadata.read_text())["containerimage.digest"]
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise SystemExit(f"invalid built image digest for {variant}")
+        run([executables["kind"], "load", "docker-image", "--name", args.name, tag])
+        pinned = f"docker.io/library/aidash-sandbox-{variant}@{digest}"
+        for target_node in nodes:
+            run(node_exec(target_node) + [ctr, "-n", "k8s.io", "images", "tag", tag, pinned])
+        built_images[variant] = pinned
+    image = built_images.get("browser") or next(iter(built_images.values()))
+    write_private(directory / "sandbox-images.json", json.dumps(built_images, indent=2) + "\n")
+    acp_image = None
+    if args.acp_image_target:
+        acp_tag = f"docker.io/library/aidash-acp-{args.acp_image_target}:{args.name}"
+        acp_meta = directory / "acp-metadata.json"
+        run([executables["docker"], "buildx", "build", "--load", "--provenance=false",
+             "--metadata-file", acp_meta, "--target", args.acp_image_target,
+             "--tag", acp_tag, "--file", ROOT / "runner/acp.Dockerfile", ROOT])
+        acp_digest = json.loads(acp_meta.read_text())["containerimage.digest"]
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", acp_digest):
+            raise SystemExit("invalid built ACP image digest")
+        run([executables["kind"], "load", "docker-image", "--name", args.name, acp_tag])
+        acp_image = f"docker.io/library/aidash-acp-{args.acp_image_target}@{acp_digest}"
+        for target_node in nodes:
+            run(node_exec(target_node) + [ctr, "-n", "k8s.io", "images", "tag", acp_tag, acp_image])
+        write_private(directory / "acp-image.txt", acp_image + "\n")
     # Shared with the Rust capability runtime, whose Profile denies unknown fields:
-    # Runner-only settings such as host_tasks stay out (the Runner defaults to 512).
+    # Runner-only settings such as host_tasks and per-variant images stay in runner-profile.json.
     profile = {
         "admission": True, "storage": str(directory / "objects"), "outbound_origins": [],
         "working_bytes": 1073741824, "temporary_bytes": 268435456,
@@ -230,19 +320,20 @@ Path('/opt/aidash').mkdir(exist_ok=True)
         "approval_seconds": 86400, "output_bytes": 8388608, "staging_seconds": 86400,
         "runner": {
             "endpoint": f"https://runner.default.workload.aidash.internal:{args.port}", "image": image,
+            "images": built_images,
             "runtime_class": "aidash-gvisor", "namespace": "aidash-sandbox", "journal": str(directory / "journal"),
             "kubectl": kubectl, "kubeconfig": str(kubeconfig), "listen_host": "127.0.0.1", "listen_port": args.port,
             "node_guard": {"namespace": "aidash-guard", "selector": "aidash.run/guard=aidash",
                            "container": "guard", "command": ["/opt/aidash/aidash-node-guard"]},
-
         },
     }
     # The server accepts command arrays only. Keep Kubernetes discovery in
     # the Runner-only profile, as the chart does for its ConfigMap.
     write_private(directory / "runner-profile.json", json.dumps(profile, indent=2) + "\n")
     del profile["runner"]["node_guard"]
+    del profile["runner"]["images"]
     write_private(directory / "profile.json", json.dumps(profile, indent=2) + "\n")
-    cache = {"cache_node": node, "node_cache": "/var/lib/aidash-node-cache/default/aidash"}
+    cache = {"node_cache": "/var/lib/aidash-node-cache/default/aidash"}
     if args.prepare_execution_pod_cache:
         write_private(directory / 'execution-pod-cache.json', json.dumps(cache, indent=2) + '\n')
     if args.execution_pods:
@@ -255,8 +346,17 @@ Path('/opt/aidash').mkdir(exist_ok=True)
                           'allow_docker': args.allow_docker, 'metadata_server_absent': args.metadata_server_absent}
         write_private(directory / 'execution-pods.json', json.dumps(execution_pods, indent=2) + '\n')
     certificates(directory)
-    print(json.dumps({"cluster": args.name, "profile": str(directory / "profile.json"), "image": image,
-                      "next": f"python3 {ROOT / 'scripts/start-capability-runner.py'} {directory}"}, indent=2))
+    summary = {
+        "cluster": args.name,
+        "nodes": nodes,
+        "profile": str(directory / "profile.json"),
+        "image": image,
+        "images": built_images,
+        "guard_image": guard_image,
+    }
+    if acp_image:
+        summary["acp_image"] = acp_image
+    print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":

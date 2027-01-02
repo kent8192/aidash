@@ -31,11 +31,12 @@ use uuid::Uuid;
 mod binding;
 pub use binding::{brokered, install_credential_broker};
 pub(crate) use binding::{is_issued, origins, plugin_package};
-mod pod_tools;
+mod execution_pods;
+pub(crate) mod pod_tools;
 #[cfg(test)]
 mod required_checks_tests;
-mod scratch;
-pub(crate) use scratch::{read as read_private, volume};
+pub(crate) mod scratch;
+pub(crate) use scratch::{checkpoint_quota, read as read_private, volume};
 mod tools;
 pub(crate) use tools::shared_files;
 
@@ -154,14 +155,24 @@ fn executor(
 	drain: watch::Receiver<bool>,
 ) -> Result<Arc<Worker<Store>>> {
 	let retry = match std::env::var("AIDASH_CHECKPOINT_RETRY_SECONDS") {
-		Ok(value) => Duration::from_secs(
-			value
-				.parse()
-				.map_err(|_| Error::Invalid("Invalid AIDASH_CHECKPOINT_RETRY_SECONDS".into()))?,
-		),
-		Err(std::env::VarError::NotPresent) => Duration::from_secs(300),
+		Ok(value) => value
+			.parse()
+			.ok()
+			.map(Duration::from_secs)
+			.filter(|retry| *retry <= aidash_domain::CheckpointPolicy::MAX_RETRY)
+			.ok_or_else(|| {
+				Error::Invalid(format!(
+					"AIDASH_CHECKPOINT_RETRY_SECONDS must be an integer from 0 to {}",
+					aidash_domain::CheckpointPolicy::MAX_RETRY.as_secs()
+				))
+			})?,
+		Err(std::env::VarError::NotPresent) => aidash_domain::CheckpointPolicy::default().retry,
 		Err(error) => return Err(Error::Invalid(error.to_string())),
 	};
+	let quota = scratch::checkpoint_quota()?;
+	scratch::checkpoint_interval()?;
+	crate::execution_pods::configured_idle_grace()?;
+	crate::egress::packages::cache_policy()?;
 	let steps_per_slot = std::env::var("AIDASH_WORKER_STEPS_PER_SLOT")
 		.ok()
 		.and_then(|s| s.parse().ok())
@@ -173,6 +184,7 @@ fn executor(
 			Arc::new(store.for_control()),
 			runtime,
 			Arc::new(store.clone()),
+			Arc::new(execution_pods::WorkerExecutionPods::new(store.clone())),
 			Settings {
 				worker_id: Uuid::new_v4().to_string(),
 				lease: configured_lease()?,
@@ -180,7 +192,8 @@ fn executor(
 			},
 			drain,
 		)?
-		.with_checkpoint_retry(retry),
+		.with_checkpoint_retry(retry)
+		.with_checkpoint_quota(quota),
 	))
 }
 
@@ -538,6 +551,7 @@ async fn coordinate(
 	let mut tick = tokio::time::interval(RECOVERY);
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	let mut refresh = tokio::time::Instant::now();
+	let mut next_package_sweep = tokio::time::Instant::now() + Duration::from_secs(3600);
 	let mut passes = Passes::new("execution", RECOVERY);
 	let mut listening = true;
 	while !*drain.borrow() {
@@ -615,15 +629,21 @@ async fn coordinate(
 					slots.push(slot.join());
 				}
 				if focus.is_none() && maintenance.is_empty() {
-					let sample = refresh <= tokio::time::Instant::now();
+					let now_inst = tokio::time::Instant::now();
+					let sample = refresh <= now_inst;
 					if sample {
-						refresh = tokio::time::Instant::now() + Duration::from_secs(30);
+						refresh = now_inst + Duration::from_secs(30);
+					}
+					let sweep_packages = next_package_sweep <= now_inst;
+					if sweep_packages {
+						next_package_sweep = now_inst + Duration::from_secs(3600);
 					}
 					let store = recovery.clone();
 					maintenance.push(
 						spawn_isolated_root(outside, move |child| {
 							Box::pin(async move {
-								maintain(&store, child, page.candidates, sample).await
+								maintain(&store, child, page.candidates, sample, sweep_packages)
+									.await
 							})
 						})
 						.join(),
@@ -680,6 +700,7 @@ async fn maintain(
 	outside: &mut OutsideTx,
 	candidates: Vec<Candidate>,
 	sample: bool,
+	sweep_packages: bool,
 ) -> Result<()> {
 	let mut resources = BTreeSet::new();
 	let mut result = Ok(());
@@ -698,6 +719,13 @@ async fn maintain(
 		}
 		if telemetry::should_sample_metrics() {
 			telemetry::runs::record_census(&store.census(outside).await?);
+		}
+	}
+	if sweep_packages {
+		let limits = crate::egress::packages::cache_policy()?;
+		if let Err(error) = crate::egress::packages::sweep_idle_cache(store, outside, limits).await
+		{
+			tracing::warn!(%error, "Hourly idle package cache sweep failed");
 		}
 	}
 	result

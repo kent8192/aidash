@@ -38,6 +38,7 @@ fn runner() -> MockServiceWorker {
 		match route(&request.url).as_str() {
 			"pods/ensure" => MockResponse::json(json!({
 				"protocol": "aidash-runner/3", "pod": "new", "claim": "new-scratch",
+				"pod_uid": "uid-1", "node": "node-1", "reused": false,
 				"reset": false, "image_changed": false, "claim_uid": null, "clears": 0,
 			})),
 			"files/write" => {

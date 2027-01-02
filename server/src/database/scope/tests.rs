@@ -69,6 +69,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 		[
 			"migrations/execution/sql/forward/0004_tenant_month_spend.sql",
 			"migrations/execution/sql/forward/0009_core_nats_notices_and_peer_wait.sql",
+			"migrations/execution/sql/forward/0010_run_environments.sql",
 			"migrations/workspaces/sql/forward/0003_workspace_lookups.sql",
 			"src/database/scope.rs",
 		]

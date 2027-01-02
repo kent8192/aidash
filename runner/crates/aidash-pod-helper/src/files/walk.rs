@@ -367,7 +367,7 @@ fn walk(
 	}
 	Ok(())
 }
-pub(super) fn list(root: &File, op: &str, q: &Value) -> Result<Value> {
+pub(super) fn list(root: &File, root_path: &Path, op: &str, q: &Value) -> Result<Value> {
 	let start = Instant::now();
 	if op == "search" {
 		return search(root, q, start);
@@ -401,7 +401,18 @@ pub(super) fn list(root: &File, op: &str, q: &Value) -> Result<Value> {
 	let mut truncated = false;
 	let mut remaining = 30 << 20;
 	let mut cache = HashMap::new();
+	let (staged_skills, _) = crate::scratch::load_staged_exclusions(root_path)?;
+	let staged_prefixes: Vec<String> = staged_skills
+		.into_iter()
+		.filter_map(|p| p.to_str().map(str::to_owned))
+		.collect();
 	let result = walk(root, path, None, start, |path, d, name, link| {
+		if staged_prefixes
+			.iter()
+			.any(|prefix| path == prefix || path.starts_with(&format!("{prefix}/")))
+		{
+			return Ok(true);
+		}
 		if !after.is_empty() && order(path) <= order(after) {
 			return Ok(true);
 		}
@@ -409,8 +420,7 @@ pub(super) fn list(root: &File, op: &str, q: &Value) -> Result<Value> {
 			json!(path)
 		} else {
 			if !include.iter().any(|r| r.matches(path, false))
-				&& (path.split('/').any(|p| p == ".git")
-					|| exclude.iter().any(|r| r.matches(path, false))
+				&& (exclude.iter().any(|r| r.matches(path, false))
 					|| ignored(root, path, &names, &mut cache)?)
 			{
 				return Ok(true);

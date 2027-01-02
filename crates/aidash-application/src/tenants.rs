@@ -15,6 +15,7 @@ use aidash_domain::{
 	WorkspaceMembership, WorkspaceSlug,
 	budgets::BudgetMonth,
 	egress::AllowedHosts,
+	external_agent::IsolationFacts,
 	ids::{IdentityId, InvitationId},
 	offering::Offering,
 	tenant::InvitedRole,
@@ -109,8 +110,13 @@ pub struct TenantState {
 	pub joined: Vec<WorkspaceMembership>,
 	pub registry: Registry,
 	pub offering: Offering,
+	pub isolation: IsolationFacts,
 	/// What all Workspaces and the Tenant Configurator spent this month.
 	pub spending: Spending,
+	/// Audit events appended during this Tenant transaction, persisted before entering Workspace scopes.
+	pub audit: Vec<aidash_domain::AuditEvent>,
+	/// Current stored image + checkpoint bytes counted against Tenant storage quota (`IM47`, `IM48`).
+	pub storage_used_bytes: u64,
 }
 
 /// A change of the Tenant's own settings. Absent means unchanged.
@@ -118,6 +124,7 @@ pub struct TenantState {
 pub struct TenantSettings {
 	pub label: Option<String>,
 	pub mcp_clients_enabled: Option<bool>,
+	pub separate_image_approver: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +166,8 @@ pub struct UsageSummary {
 	pub month: String,
 	#[serde(flatten)]
 	pub spending: Spending,
+	#[serde(default)]
+	pub stored_bytes: u64,
 }
 
 fn no_invitation() -> Error {
@@ -178,8 +187,15 @@ impl TenantState {
 			joined: Vec::new(),
 			registry: Registry::default(),
 			offering: Offering::default(),
+			isolation: IsolationFacts::default(),
 			spending: Spending::default(),
+			audit: Vec::new(),
+			storage_used_bytes: 0,
 		}
+	}
+
+	pub fn audit(&mut self, event: aidash_domain::AuditEvent) {
+		self.audit.push(event);
 	}
 
 	pub fn access(&self, person: IdentityId) -> Result<TenantAccess> {
@@ -201,6 +217,7 @@ impl TenantState {
 		UsageSummary {
 			month: BudgetMonth::of(now).to_string(),
 			spending: self.spending,
+			stored_bytes: self.storage_used_bytes,
 		}
 	}
 
@@ -217,6 +234,9 @@ impl TenantState {
 		}
 		if let Some(enabled) = change.mcp_clients_enabled {
 			updated.set_mcp_clients_enabled(by, enabled, now)?;
+		}
+		if let Some(separate) = change.separate_image_approver {
+			updated.set_separate_image_approver(by, separate, now)?;
 		}
 		self.tenant = updated;
 		Ok(())

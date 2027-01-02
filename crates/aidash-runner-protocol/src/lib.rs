@@ -20,6 +20,9 @@ pub struct PodReceipt {
 	pub protocol: String,
 	pub pod: String,
 	pub claim: String,
+	pub pod_uid: String,
+	pub node: String,
+	pub reused: bool,
 	#[serde(default)]
 	pub reset: bool,
 	/// The persisted system tree was initialized from a different or unknown image.
@@ -81,6 +84,8 @@ pub struct CommandRequest {
 	pub notify_on_exit: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub proxy_credential: Option<EgressCredential>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub inspect_downloads: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CommandResult {
@@ -405,6 +410,7 @@ pub struct CommandRefusal {
 pub mod app_pod;
 pub mod canonical;
 pub mod control;
+pub mod inspection;
 pub mod isolated;
 pub mod job;
 pub use isolated::*;

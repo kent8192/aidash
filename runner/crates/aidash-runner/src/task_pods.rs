@@ -6,9 +6,10 @@
 mod bound;
 mod layer;
 mod lifecycle;
-mod live;
+pub(crate) mod live;
 mod observations;
 mod reservation;
+mod scratch;
 mod storage;
 mod thread_wipe;
 use crate::{
@@ -24,8 +25,8 @@ use aidash_runner_protocol::task::{PoolRequest, PoolResponse, TaskRequest};
 use axum::http::StatusCode;
 pub(crate) use bound::{Bound, Gate};
 pub(crate) use live::{Placed, Volume};
-pub(crate) use observations::{ObservationState, out_of_memory, unschedulable};
-pub(crate) use reservation::{memory_bytes, reservation};
+pub(crate) use observations::{ObservationState, out_of_memory, terminal_reason, unschedulable};
+pub(crate) use reservation::{base_reservation, memory_bytes, reservation};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -175,15 +176,64 @@ fn renew(folder: &Path, gen_id: u64, expires: u64) -> Reply<()> {
 }
 impl Controller {
 	fn task_folder(&self, p: &V) -> Reply<PathBuf> {
-		Ok(self.root.join("task-pods").join(id(&p["pod_id"])?))
+		Ok(self.global_root.join("task-pods").join(id(&p["pod_id"])?))
 	}
-	async fn renew_lease(&self, p: &V, deadline: u64) -> Reply<()> {
-		let _lock = self.task_lock.lock().await;
+	/// A different Pod row can claim the same layer. Serialize writer checks
+	/// with creation and deletion, always after taking the Pod lock.
+	fn layer_lock(&self, p: &V) -> Reply<crate::controller::Lock> {
+		self.session_lock(format!("layer:{}", id(&p["layer_id"])?))
+	}
+
+	/// Operations also renew outside the Pod lock. Keep the check and write
+	/// atomic with suspension, independently of storage and base transfers.
+	pub(crate) fn lease_lock(&self, p: &V) -> Reply<crate::controller::Lock> {
+		self.session_lock(format!("lease:{}", id(&p["pod_id"])?))
+	}
+
+	pub(crate) async fn renew_lease(&self, p: &V, deadline: u64) -> Reply<()> {
+		let _lock = self.lease_lock(p)?.lock_owned().await;
+		self.require_running(p)?;
+		if deadline <= now() {
+			return Err(stale());
+		}
 		renew(
 			&self.task_folder(p)?,
 			positive(&p["pod_generation"])?,
 			deadline,
 		)
+	}
+	/// The previous generation's later grant must not extend this one.
+	pub(crate) async fn replace_lease(&self, p: &V, deadline: u64) -> Reply<()> {
+		let _lock = self.lease_lock(p)?.lock_owned().await;
+		if deadline <= now() {
+			return Err(stale());
+		}
+		let generation = positive(&p["pod_generation"])?;
+		store(
+			&self
+				.task_folder(p)?
+				.join(format!("lease-{generation}.json")),
+			&json!(deadline),
+		)
+	}
+	/// Re-verify live placement, non-suspended state, and the latest renewed
+	/// lease after a potentially slow archive upload finishes (ADR 0295).
+	pub(super) async fn confirm_live_restore(&self, p: &V) -> Reply<()> {
+		self.live_placement(p).await?;
+		let _lease = self.lease_lock(p)?.lock_owned().await;
+		self.require_running(p)?;
+		let generation = positive(&p["pod_generation"])?;
+		let stored = load(
+			&self
+				.task_folder(p)?
+				.join(format!("lease-{generation}.json")),
+		)?
+		.as_u64()
+		.unwrap_or(0);
+		if stored <= now() {
+			return Err(stale_placement(p, "lease_expired_while_waiting"));
+		}
+		Ok(())
 	}
 	pub(crate) async fn pool(&self, request: PoolRequest) -> Reply<PoolResponse> {
 		let (pod_id, generation, space, settings) = match request {
@@ -207,7 +257,8 @@ impl Controller {
 		let own = name(&placement);
 		let claim_name = live::claim_name(&own);
 
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.pod_lock(&pod_id)?.lock_owned().await;
+		let _layer = self.layer_lock(&placement)?.lock_owned().await;
 		let pods = if settings.is_some() {
 			self.pods_of(&pod_id).await?
 		} else {
@@ -264,11 +315,13 @@ impl Controller {
 			let request = json!({"placement":p});
 			self.execution_scope(&request)?.stop_pod(&request).await?;
 		}
+		let runtime = self.runtime(settings.runtime)?;
+		runtime.admit(&settings.accelerators)?;
 		let mut body = serde_json::to_value(settings).map_err(|_| bad())?;
 		body["scratch_space_id"] = space.into();
 		body["placement"] = placement;
 		self.execution_scope(&body)?
-			.ensure_pod(&body, &Volume::New)
+			.ensure_pod(&body, &Volume::New, runtime.as_ref(), None)
 			.await?;
 		Ok(PoolResponse {
 			accepted: true,

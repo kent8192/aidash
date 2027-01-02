@@ -5,12 +5,16 @@ use std::{
 	env,
 	error::Error,
 	fs,
-	io::{self, Read, Write},
+	io::{self, BufRead, Read, Write},
 	path::{Path, PathBuf},
 	sync::{Arc, Mutex},
 	time::{Duration, Instant},
 };
 
+use aidash_acp::process::Harness;
+use aidash_runner_protocol::job::{
+	ACP_ADAPTER_HEADER, LocalAuthBundleUpload, OAuthCredentialUpload,
+};
 use futures_util::stream;
 use reqwest::{
 	Body, Certificate, Client, Identity, Method, RequestBuilder, Response, StatusCode, Url,
@@ -141,22 +145,34 @@ pub(crate) struct ControlClient {
 	/// The job's own URL, ending in a slash.
 	job: Url,
 	token: String,
+	pub(crate) adapter: Option<String>,
 }
 
 impl ControlClient {
 	pub(crate) fn from_env() -> Result<Self, Box<dyn Error>> {
 		let url =
 			env::var("AIDASH_ACP_CONTROL_URL").map_err(|_| "AIDASH_ACP_CONTROL_URL is required")?;
-		let token = match env::var("AIDASH_ACP_CONTROL_TOKEN_FILE") {
-			Ok(path) => fs::read_to_string(path)?,
-			Err(_) => env::var("AIDASH_ACP_CONTROL_TOKEN").map_err(
-				|_| "AIDASH_ACP_CONTROL_TOKEN or AIDASH_ACP_CONTROL_TOKEN_FILE is required",
-			)?,
+		let token = if env::var("AIDASH_ACP_CONTROL_TOKEN_STDIN").as_deref() == Ok("1")
+			|| (env::var_os("AIDASH_ACP_CONTROL_TOKEN").is_none()
+				&& env::var_os("AIDASH_ACP_CONTROL_TOKEN_FILE").is_none())
+		{
+			let mut line = String::new();
+			io::stdin().lock().take(4097).read_line(&mut line)?;
+			if line.trim().len() > 4096 {
+				return Err("invalid control token".into());
+			}
+			line
+		} else if let Some(path) = env::var_os("AIDASH_ACP_CONTROL_TOKEN_FILE") {
+			fs::read_to_string(path)?
+		} else {
+			env::var("AIDASH_ACP_CONTROL_TOKEN")?
 		};
 		// Reach Aidash directly, never through the vendors' CONNECT proxy. A call
 		// may run for as long as the turn, so only a dead peer ends it early.
 		let mut http = Client::builder()
 			.no_proxy()
+			.redirect(reqwest::redirect::Policy::none())
+			.retry(reqwest::retry::never())
 			.connect_timeout(Duration::from_secs(15))
 			.tcp_keepalive(Duration::from_secs(30))
 			.tcp_keepalive_interval(Duration::from_secs(10))
@@ -184,6 +200,7 @@ impl ControlClient {
 			http,
 			job: format!("{}/", job.trim_end_matches('/')).parse()?,
 			token: token.to_owned(),
+			adapter: None,
 		})
 	}
 
@@ -192,7 +209,12 @@ impl ControlClient {
 	fn request(&self, method: Method, target: &str) -> Result<RequestBuilder, Failure> {
 		let url = self.job.join(target).map_err(|_| Failure::Url)?;
 		let own = url.origin() == self.job.origin();
-		let request = self.http.request(method, url);
+		let mut request = self.http.request(method, url);
+		if target == "manifest"
+			&& let Some(adapter) = &self.adapter
+		{
+			request = request.header(ACP_ADAPTER_HEADER, adapter);
+		}
 		Ok(if own {
 			request.bearer_auth(&self.token)
 		} else {
@@ -217,6 +239,45 @@ impl ControlClient {
 			.await?;
 		body.map(|body| serde_json::from_slice(&body).map_err(Failure::Unreadable))
 			.transpose()
+	}
+
+	pub(crate) fn operation_id(&self) -> Option<String> {
+		self.job
+			.path_segments()?
+			.rfind(|segment| !segment.is_empty())
+			.map(str::to_owned)
+	}
+
+	pub(crate) async fn upload_credential(
+		&self,
+		credential: &OAuthCredentialUpload,
+		patience: Patience,
+	) -> Result<(), Failure> {
+		patience
+			.persist(async |limit| {
+				let request = self
+					.request(Method::PUT, "auth/credential")?
+					.json(credential)
+					.timeout(limit);
+				accepted(request.send().await).await.map(drop)
+			})
+			.await
+	}
+
+	pub(crate) async fn upload_auth_bundle(
+		&self,
+		bundle: &LocalAuthBundleUpload,
+		patience: Patience,
+	) -> Result<(), Failure> {
+		patience
+			.persist(async |limit| {
+				let request = self
+					.request(Method::PUT, "auth/bundle")?
+					.json(bundle)
+					.timeout(limit);
+				accepted(request.send().await).await.map(drop)
+			})
+			.await
 	}
 
 	/// Send JSON to a path and return the body of the answer.
@@ -298,6 +359,7 @@ impl ControlClient {
 		root: &Path,
 		kept: Kept,
 		skip: &[PathBuf],
+		sessions: Option<(&Path, Harness)>,
 		patience: Patience,
 	) -> Result<(), Failure> {
 		patience
@@ -307,9 +369,18 @@ impl ControlClient {
 				let failed = Arc::new(Mutex::new(None));
 				let failure = Arc::clone(&failed);
 				let (root, skip) = (root.to_owned(), skip.to_owned());
+				let sessions = sessions.map(|(dir, harness)| (dir.to_owned(), harness));
 				spawn_blocking(move || {
 					let mut outgoing = Outgoing(chunks);
-					if let Err(error) = archive::pack(&root, kept, &skip, &mut outgoing) {
+					if let Err(error) = archive::pack(
+						&root,
+						kept,
+						&skip,
+						sessions
+							.as_ref()
+							.map(|(dir, harness)| (dir.as_path(), *harness)),
+						&mut outgoing,
+					) {
 						*failure.lock().expect("packing failure") = Some(error);
 						// Aidash must not take the part it got for the whole.
 						let cut = io::ErrorKind::UnexpectedEof.into();
@@ -363,7 +434,10 @@ async fn error_code(mut response: Response) -> Option<String> {
 		}
 	}
 	let body: Value = serde_json::from_slice(&body).ok()?;
-	body["error"].as_str().map(str::to_owned)
+	body["code"]
+		.as_str()
+		.or_else(|| body["error"].as_str())
+		.map(str::to_owned)
 }
 
 /// Reads on a blocking thread what an async task receives.
@@ -472,10 +546,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_refusal_is_final_and_reveals_only_its_code() {
 		for (body, code) in [
-			(
-				br#"{"error":"PROFILE_GENERATION_STALE"}"#.to_vec(),
-				Some("PROFILE_GENERATION_STALE"),
-			),
+			(br#"{"error":"NOT_ACTIVE"}"#.to_vec(), Some("NOT_ACTIVE")),
 			(b"not json".to_vec(), None),
 			(vec![b' '; MAX_ERROR_BODY_BYTES + 1], None),
 		] {
@@ -518,7 +589,7 @@ mod tests {
 			fs::write(from.path().join(name), name.repeat(5_000)).unwrap();
 		}
 		let mut whole = Vec::new();
-		archive::pack(from.path(), archive::WORK, &[], &mut whole).unwrap();
+		archive::pack(from.path(), archive::WORK, &[], None, &mut whole).unwrap();
 		let half = &whole[..whole.len() / 2];
 		let (client, requests) = serve(vec![
 			announce("200 OK", whole.len(), half),
@@ -573,7 +644,14 @@ mod tests {
 		});
 		let client = ControlClient::new(Client::new(), &job, "test-token").unwrap();
 		let saved = client
-			.save("session", from.path(), archive::SESSION, &[], patience(5))
+			.save(
+				"session",
+				from.path(),
+				archive::SESSION,
+				&[],
+				None,
+				patience(5),
+			)
 			.await;
 		assert!(matches!(saved, Err(Failure::Local(_))), "{saved:?}");
 		let request = receiving.await.unwrap();

@@ -23,6 +23,7 @@ const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
 
 fn scope(auth: RunAuthority) -> ScopeSettings {
 	ScopeSettings {
+		tenant_id: uuid::Uuid::new_v4().into(),
 		execution_generation: auth.generation,
 		services: None,
 		id: ScopeId {
@@ -37,6 +38,9 @@ fn scope(auth: RunAuthority) -> ScopeSettings {
 		anomaly: AnomalyRule::default(),
 		operator_allows_all: false,
 		tunnel_limits: Default::default(),
+		inspect_downloads: false,
+		vendor_hosts: Vec::new(),
+		denied_hosts: Default::default(),
 	}
 }
 
@@ -199,4 +203,59 @@ fn a_response_for_claimed_work_ends_with_the_claim() {
 	assert!(is_revoked(response.check_active(&released, &scope, NOW)));
 	state.task_mut(auth.task_id).unwrap().claims.clear();
 	assert!(is_revoked(response.check_active(&state, &scope, NOW)));
+}
+
+#[test]
+fn scope_settings_permits_host_separates_vendor_denied_and_workspace_hosts() {
+	let mut settings = scope(RunAuthority {
+		workspace_id: uuid::Uuid::new_v4().into(),
+		task_id: uuid::Uuid::new_v4().into(),
+		run_id: uuid::Uuid::new_v4().into(),
+		generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
+	});
+	settings.allowed_hosts = AllowedHosts {
+		hosts: vec!["registry.npmjs.org".into(), "pypi.org".into()],
+		allow_all: false,
+	};
+	settings.denied_hosts = ["pypi.org".into()].into();
+	assert_eq!(settings.permits_host("registry.npmjs.org"), Ok(()));
+	assert_eq!(
+		settings.permits_host("pypi.org"),
+		Err(aidash_domain::egress::SOURCE_FORBIDDEN)
+	);
+	assert_eq!(
+		settings.permits_host("api.anthropic.com"),
+		Err("egress_host_forbidden")
+	);
+	settings.vendor_hosts = vec!["api.anthropic.com".into()];
+	assert!(settings.is_vendor_host("API.ANTHROPIC.COM"));
+	assert_eq!(settings.permits_host("api.anthropic.com"), Ok(()));
+
+	let wire = serde_json::to_string(&settings).unwrap();
+	let roundtrip: ScopeSettings = serde_json::from_str(&wire).unwrap();
+	assert_eq!(roundtrip, settings);
+}
+
+#[test]
+fn vendor_hosts_only_populates_for_external_acp_runs() {
+	use aidash_domain::external_agent::Harness;
+	let (mut ws, auths) = participants(1, NOW);
+	let auth = auths[0];
+	ws.workspace.network = AllowedHosts::none();
+	assert!(ws.vendor_hosts(auth, NOW).unwrap().is_empty());
+	let agent = ws.participant(auth, NOW).unwrap().agent();
+	std::sync::Arc::make_mut(&mut ws.registry)
+		.agents
+		.get_mut(&agent)
+		.unwrap()
+		.definition
+		.engine = AgentEngine::ExternalAcp {
+		harness: Harness::ClaudeCode,
+		model: None,
+		connection_id: None,
+	};
+	// Workspace allowed_hosts stays strictly workspace.network, while vendor_hosts returns harness hosts.
+	assert_eq!(ws.allowed_hosts(auth, NOW).unwrap(), AllowedHosts::none());
+	let vendors = ws.vendor_hosts(auth, NOW).unwrap();
+	assert!(vendors.contains(&"api.anthropic.com".to_owned()));
 }

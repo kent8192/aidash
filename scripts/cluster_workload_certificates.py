@@ -24,13 +24,16 @@ def provision_root(apply, release):
                "data": {"ca.pem": cert.read_text()}})
 
 
-def render(release, namespace, namespace_uid, image, postgres_image, database, values):
+def render(release, namespace, namespace_uid, image, postgres_image, database, values, *, kube_version=None):
     repo, tag = image.rsplit(":", 1)
     config = {**values, "image": {"repository": repo, "tag": tag},
               "workloadCertificates": {"rootKeySecret": release + "-root", "databaseName": database,
                                        "postgresImage": postgres_image}}
-    manifest = subprocess.check_output(["helm", "template", release, str(CHART), "--namespace", namespace,
-                                        "--values", "-"], input=json.dumps(config), text=True)
+    command = ["helm", "template", release, str(CHART), "--namespace", namespace]
+    if kube_version:
+        command.extend(["--kube-version", kube_version])
+    command.extend(["--values", "-"])
+    manifest = subprocess.check_output(command, input=json.dumps(config), text=True)
     objects = [obj for obj in yaml.safe_load_all(manifest) if obj]
     for obj in objects:
         if obj["kind"] in ("ClusterRole", "ClusterRoleBinding"):

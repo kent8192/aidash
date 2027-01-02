@@ -3,9 +3,12 @@ use aidash_runner_protocol::{
 	PodReceipt,
 	task::{
 		AllocationHealth, CapacityMetrics, Deleted, EnsurePod, ExpandRequest, ExpandResponse,
-		LayerRelease, ObservationPoll, PodEnded, PodLifecycle, PodsRetired, PoolRequest,
-		PoolResponse, Prune, PruneChunk, Quiesce, Quiescent, Released, RetirePods, SnapshotRequest,
-		StorageCapacity, TaskRequest,
+		LayerRelease, ObservationPoll, PackageInventoryResponse, PackagesRequest, PodEnded,
+		PodLifecycle, PodRenewed, PodSuspended, PodsRetired, PoolRequest, PoolResponse, Prune,
+		PruneChunk, Quiesce, Quiescent, Released, RenewPod, RetirePods, ScratchArchiveFacts,
+		ScratchArchiveReadRequest, ScratchArchiveWriteRequest, ScratchArchiveWritten,
+		ScratchFingerprint, ScratchFingerprintRequest, SnapshotRequest, StorageCapacity,
+		SuspendPod, TaskRequest,
 	},
 };
 use axum::{body::Body, http::request::Parts};
@@ -32,13 +35,17 @@ pub struct Controller {
 	pub(crate) global_root: PathBuf,
 	pub(crate) config: Value,
 	pub(crate) probe: Arc<OnceLock<Probe>>,
+	/// Runtime classes that passed the offline package probe in an Execution Pod.
+	pub(crate) package_runtimes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 	pub(crate) index: Arc<std::sync::Mutex<Option<Arc<allocation::Index>>>>,
 	pub(crate) postgres_journal: Option<Arc<crate::journal::postgres::PostgresJournal>>,
 	pub(crate) ready_file: Option<PathBuf>,
 	pub(crate) external_state: Arc<external_agent::State>,
 	pub(crate) external_lock: Lock,
 	pub(crate) task_lock: Lock,
-	pub(crate) execution_lock: Lock,
+	/// The current journal's lock. Task scopes replace the legacy journal
+	/// lock with the lock shared by all generations of their Pod row.
+	pub(crate) journal_lock: Lock,
 	pub(crate) allocation_lock: Lock,
 	pub(crate) isolated_lock: Lock,
 	pub(crate) scripts: Arc<script::Works>,
@@ -53,6 +60,7 @@ pub struct Controller {
 	pub(crate) pool_retired: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 	/// The Task Pod this controller acts for, once `execution_scope` chose one.
 	pub(crate) placement: Option<Value>,
+	pub(crate) read_deadline: Option<u64>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 	verified: Arc<std::sync::Mutex<Option<bool>>>,
 	supervised: Arc<std::sync::Mutex<Option<bool>>>,
@@ -87,6 +95,7 @@ impl Controller {
 			root,
 			config,
 			probe: Default::default(),
+			package_runtimes: Default::default(),
 			index: Default::default(),
 			postgres_journal: None,
 			ready_file: std::env::var_os("AIDASH_RUNNER_READY_FILE")
@@ -95,7 +104,7 @@ impl Controller {
 			external_state: Default::default(),
 			external_lock: Default::default(),
 			task_lock: Default::default(),
-			execution_lock: Default::default(),
+			journal_lock: Default::default(),
 			allocation_lock: Default::default(),
 			isolated_lock: Default::default(),
 			scripts: Default::default(),
@@ -106,6 +115,7 @@ impl Controller {
 			observations: Arc::new(Mutex::new(task_pods::ObservationState::new())),
 			pool_retired: Default::default(),
 			placement: None,
+			read_deadline: None,
 			sessions: Default::default(),
 			verified: Default::default(),
 			supervised: Default::default(),
@@ -176,7 +186,8 @@ impl Controller {
 				.ok_or_else(|| {
 					anyhow::anyhow!("missing Execution Pod image for imageSource probe")
 				})?;
-			let runtime = self.config["runtime_class"].as_str().unwrap_or("runsc");
+			let sandbox = runtime::configured(&self.config).map_err(anyhow::Error::msg)?;
+			let runtime = sandbox.class(false).map_err(anyhow::Error::msg)?;
 			let name = format!(
 				"aidash-image-probe-{}",
 				&Uuid::new_v4().simple().to_string()[..16]
@@ -272,6 +283,11 @@ impl Controller {
 			.await;
 		ended
 	}
+	/// Use the same weak registry as sessions. No registry guard crosses an await.
+	pub(crate) fn pod_lock(&self, pod_id: &str) -> Reply<Lock> {
+		self.session_lock(format!("pod:{pod_id}"))
+	}
+
 	pub(crate) fn session_lock(&self, key: String) -> Reply<Lock> {
 		Ok({
 			let mut locks = self.sessions.lock().map_err(|_| unavailable())?;
@@ -428,7 +444,7 @@ impl Controller {
 				tokio::time::sleep(std::time::Duration::from_secs(10)).await;
 			}
 		};
-		tokio::join!(recovery, self.monitor_work());
+		tokio::join!(recovery, self.monitor_work(), self.revoke_expired());
 		Ok(())
 	}
 
@@ -728,7 +744,7 @@ impl Controller {
 							self.gc_isolated_outputs().await;
 						}
 					};
-					tokio::join!(recovery, monitor_loop, output_gc);
+					tokio::join!(recovery, monitor_loop, output_gc, self.revoke_expired());
 					Ok::<(), anyhow::Error>(())
 				};
 				tokio::select! {
@@ -868,8 +884,14 @@ impl TaskLayerControl for Controller {
 	async fn ensure(&self, task: Uuid, request: TaskRequest<EnsurePod>) -> Reply<PodReceipt> {
 		self.start_task_pod(task, request).await
 	}
+	async fn suspend(&self, task: Uuid, request: TaskRequest<SuspendPod>) -> Reply<PodSuspended> {
+		self.suspend_task_pod(task, request).await
+	}
+	async fn renew(&self, task: Uuid, request: TaskRequest<RenewPod>) -> Reply<PodRenewed> {
+		self.renew_task_pod(task, request).await
+	}
 	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
-		let stopped = self.end_task_pod(task, request, "stopped").await?;
+		let stopped = self.end_task_pod(task, request).await?;
 		Ok(PodEnded {
 			gone: !stopped,
 			stopped,
@@ -877,7 +899,7 @@ impl TaskLayerControl for Controller {
 		})
 	}
 	async fn delete(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
-		let deleted = self.end_task_pod(task, request, "pod_lost").await?;
+		let deleted = self.end_task_pod(task, request).await?;
 		Ok(PodEnded {
 			gone: !deleted,
 			stopped: false,
@@ -894,6 +916,39 @@ impl TaskLayerControl for Controller {
 	}
 	async fn checkpoint(&self, task: Uuid, request: TaskRequest<SnapshotRequest>) -> Reply<Body> {
 		self.copy_layer(task, request).await
+	}
+	async fn scratch_fingerprint(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchFingerprintRequest>,
+	) -> Reply<ScratchFingerprint> {
+		let (at, request) = self.bind(task, call, task_pods::Gate::Read).await?;
+		at.scratch_fingerprint(request.quota_bytes).await
+	}
+	async fn scratch_archive(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveReadRequest>,
+	) -> Reply<(ScratchArchiveFacts, Body)> {
+		let (at, request) = self.bind(task, call, task_pods::Gate::Read).await?;
+		at.scratch_archive(request).await
+	}
+	async fn scratch_restore(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveWriteRequest>,
+		body: Body,
+	) -> Reply<ScratchArchiveWritten> {
+		let (at, request) = self.bind(task, call, task_pods::Gate::Placement).await?;
+		at.scratch_restore(self, request, body).await
+	}
+	async fn packages(
+		&self,
+		task: Uuid,
+		call: TaskRequest<PackagesRequest>,
+	) -> Reply<PackageInventoryResponse> {
+		let (at, _) = self.bind(task, call, task_pods::Gate::Read).await?;
+		at.packages().await
 	}
 	async fn release(&self, task: Uuid, request: TaskRequest<LayerRelease>) -> Reply<Released> {
 		let released = self.release_layer(task, request).await?;
@@ -990,6 +1045,12 @@ impl ControlPlane for Controller {
 					"checkpoint",
 					"mcp_session",
 					"probe",
+					"packages",
+					"scratch-archive",
+					"scratch-fingerprint",
+					"scratch-restore",
+					"terminate-all",
+					"rebind-task",
 				]
 				.map(String::from)
 				.into(),

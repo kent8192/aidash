@@ -623,6 +623,7 @@ async fn consent_enforces_tenant_visibility_disabled_switch_empty_selection_and_
 					TenantSettings {
 						label: None,
 						mcp_clients_enabled: Some(false),
+						separate_image_approver: None,
 					},
 					now,
 				)
@@ -1381,6 +1382,7 @@ async fn api_mcp_clients_lists_updates_and_revokes_sessions_independently() {
 					TenantSettings {
 						label: None,
 						mcp_clients_enabled: Some(false),
+						separate_image_approver: None,
 					},
 					now,
 				)

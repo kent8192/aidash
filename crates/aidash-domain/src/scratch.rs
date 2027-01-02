@@ -1,12 +1,18 @@
 //! Scratch Space settings and authority, independent of storage and execution.
 pub mod execution_pod;
+pub mod ledger;
 pub mod lifecycle;
 pub mod storage;
 
 use std::{collections::BTreeSet, fmt};
 
 use crate::{Error, Result};
-pub use lifecycle::{ScratchCheckpoint, ScratchSpace};
+pub use ledger::{
+	CheckpointLedger, CheckpointPolicy, CheckpointPurpose, CheckpointRecord, RecoveryReport,
+	RestoredCheckpoint, SaveFailure, SaveFailureKind, ScratchSettling, SettlingReason,
+	StoredArchive,
+};
+pub use lifecycle::ScratchSpace;
 use serde::{Deserialize, Serialize};
 
 const GIB: u64 = 1024 * 1024 * 1024;

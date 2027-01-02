@@ -1181,7 +1181,8 @@ class SharedManifestTests(unittest.TestCase):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         protocol, proof = (f"crates/aidash-runner-{name}/Cargo.toml" for name in ("protocol", "proof"))
-        for name in (protocol, proof):
+        scratch = "crates/aidash-scratch-archive/Cargo.toml"
+        for name in (protocol, proof, scratch):
             tree.write(name, (static_checks.ROOT / name).read_text())
         self.assertEqual(static_checks.check_shared_manifests(tree.root), [])
         for text, where in (
@@ -1312,8 +1313,12 @@ class RunnerDockerManifestTests(unittest.TestCase):
                 self.assertIn("must not generate a Cargo.toml", error)
 
     def test_every_runner_builder_copies_both_shared_crates(self):
-        for name, stages in (("runner/Dockerfile", (1,)), ("runner/control.Dockerfile", (1, 3))):
-            for crate in ("aidash-runner-protocol", "aidash-runner-proof"):
+        for name, stages in (
+            ("runner/Dockerfile", (1,)),
+            ("runner/control.Dockerfile", (1, 3)),
+            ("runner/inspector.Dockerfile", (1,)),
+        ):
+            for crate in ("aidash-runner-protocol", "aidash-runner-proof", "aidash-scratch-archive"):
                 with self.subTest(name=name, crate=crate):
                     errors = self.errors_after(name, f"COPY crates/{crate}/ crates/{crate}/\n", "")
                     self.assertEqual(

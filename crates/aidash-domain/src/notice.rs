@@ -18,6 +18,9 @@ text_enum! {
 	pub enum Interrupt {
 		Stopped => "stopped",
 		AccessLost => "access_lost",
+		Paused => "paused",
+		ImageRevoked => "image_revoked",
+		ImageMalware => "image_malware",
 	}
 	#[derive(Default)]
 	pub enum NoticePriority {
@@ -64,6 +67,13 @@ pub enum NoticeKind {
 		#[serde(default)]
 		goal_revision: Option<GoalRevision>,
 		excerpt: String,
+	},
+	/// The Run's base image digest was replaced after revocation or retirement (ADR 0295 IM9).
+	ImageReplaced {
+		from_digest: String,
+		to_digest: String,
+		image: crate::custom_image::ImageChoice,
+		reason: String,
 	},
 }
 
@@ -207,7 +217,7 @@ impl NoticeKind {
 			| Self::Question { message_id, .. }
 			| Self::GoalRevised { message_id, .. }
 			| Self::Broadcast { message_id, .. } => Some(*message_id),
-			Self::Interrupt { .. } | Self::StallWarning { .. } => None,
+			Self::Interrupt { .. } | Self::StallWarning { .. } | Self::ImageReplaced { .. } => None,
 		}
 	}
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-distribution="${1:?Usage: scripts/test-cluster.sh kubernetes [platform]}"
-if [[ "$distribution" != kubernetes || "${2:-platform}" != platform || $# -gt 2 ]]; then
+distribution="${1:?Usage: scripts/test-cluster.sh kubernetes [platform|run-environments]}"
+suite="${2:-platform}"
+if [[ "$distribution" != kubernetes || ( "$suite" != platform && "$suite" != run-environments ) || $# -gt 2 ]]; then
   exit 2
 fi
 cluster="aidash-ci-$(date +%s)-$$"
@@ -62,11 +63,42 @@ docker build --build-arg CARGO_PROFILE=dev --target frontend -t aidash-frontend:
 postgres_image="${AIDASH_CLUSTER_POSTGRES_IMAGE:-aidash-postgres:17-pgvector-0.8.7}"
 docker build -f deploy/postgres/Dockerfile -t "$postgres_image" .
 docker build -f deploy/nats/Dockerfile -t aidash-nats:2.12.15 .
-# The cluster starts after the builds: a Docker machine of 16 GB holds only one of the two.
-created=true
-kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 --wait 180s
-# The disposable cluster needs the ScaledObject CRD and an active metrics adapter.
-helm install keda keda --repo https://kedacore.github.io/charts --version 2.18.2 \
-  --kubeconfig "$KUBECONFIG" --namespace keda --create-namespace --wait --timeout 5m
-kind load docker-image "$backend_image" aidash-frontend:cluster-acceptance aidash-nats:2.12.15 "$postgres_image" --name "$cluster"
-python3 scripts/cluster_acceptance.py --kubeconfig "$KUBECONFIG" --image "$backend_image" --frontend-image aidash-frontend:cluster-acceptance --postgres-image "$postgres_image"
+
+if [[ "$suite" == platform ]]; then
+  # The cluster starts after the builds: a Docker machine of 16 GB holds only one of the two.
+  created=true
+  kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 --wait 180s
+  # The disposable cluster needs the ScaledObject CRD and an active metrics adapter.
+  helm install keda keda --repo https://kedacore.github.io/charts --version 2.18.2 \
+    --kubeconfig "$KUBECONFIG" --namespace keda --create-namespace --wait --timeout 5m
+  kind load docker-image "$backend_image" aidash-frontend:cluster-acceptance aidash-nats:2.12.15 "$postgres_image" --name "$cluster"
+  python3 scripts/cluster_acceptance.py --kubeconfig "$KUBECONFIG" --image "$backend_image" --frontend-image aidash-frontend:cluster-acceptance --postgres-image "$postgres_image"
+else
+  # ADR 0295 S7 scripted run-environments suite on a 3-node kind cluster (1 control-plane + 2 sandbox workers).
+  state="$PWD/private/run-environment/$cluster"
+  mkdir -p "$state"
+  runner_image="docker.io/library/aidash-control:$cluster"
+  docker buildx build --load --provenance=false --metadata-file "$state/control.json" \
+    --target control --tag "$runner_image" --file runner/control.Dockerfile .
+  created=true
+  python3 scripts/setup-capability-runtime.py \
+    --name "$cluster" \
+    --directory "$state/private" \
+    --workers 2 \
+    --images browser,base,office,data-science \
+    --acp-image-target acceptance \
+    --prepare-execution-pod-cache
+  export KUBECONFIG="$state/private/kubeconfig"
+  export AIDASH_KIND_METADATA_SERVER_ABSENT="${AIDASH_KIND_METADATA_SERVER_ABSENT:-true}"
+  scripts/setup-capability-test-pods.sh "$cluster" "$state"
+  helm install keda keda --repo https://kedacore.github.io/charts --version 2.18.2 \
+    --kubeconfig "$KUBECONFIG" --namespace keda --create-namespace --wait --timeout 5m
+  kind load docker-image "$backend_image" aidash-frontend:cluster-acceptance aidash-nats:2.12.15 "$postgres_image" "$runner_image" --name "$cluster"
+  python3 scripts/run_environment_acceptance.py scripted \
+    --kubeconfig "$KUBECONFIG" \
+    --image "$backend_image" \
+    --frontend-image aidash-frontend:cluster-acceptance \
+    --postgres-image "$postgres_image" \
+    --runner-image "$runner_image" \
+    --profile "$state/private"
+fi

@@ -52,6 +52,9 @@ def begin(opening="session/new"):
         "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
         "agentInfo": {"name": "fixture", "version": "1.2.3"},
     })
+    auth = receive("authenticate")
+    assert auth["params"]["methodId"] == "gateway"
+    reply(auth, {})
     session = receive(opening)
     reply(session, {"sessionId": SESSION, **options(model="gemini", mode="auto")})
     # The client wants the mode in which it is asked for permission.

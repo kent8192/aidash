@@ -31,14 +31,25 @@ fn slug(name: &str, id: Uuid) -> String {
 	slug
 }
 
+/// Outcome of building a turn manifest: either the JSON manifest or an isolation refusal when
+/// the `x-aidash-acp-adapter` header is missing or does not match `Harness::verified_adapter()`.
+pub(super) enum ManifestReply {
+	Ok(Value),
+	NotIsolated {
+		expected: String,
+		got: Option<String>,
+	},
+}
+
 pub(super) async fn of(
 	store: &Store,
 	outside: &mut OutsideTx,
 	tenant: TenantId,
 	auth: RunAuthority,
 	operation: OperationId,
-) -> app::Result<Value> {
-	let (turn, skills, index) = store
+	adapter_header: Option<&str>,
+) -> app::Result<ManifestReply> {
+	let (turn, skills, index, workspace_allows_all_hosts) = store
 		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			let turn = aidash_harness::acp::turn(state, auth, operation, now)?;
 			state.admit(auth, now)?;
@@ -59,9 +70,28 @@ pub(super) async fn of(
 					}));
 				}
 			}
-			Ok((turn, skills, index(state, auth, now)?))
+			let workspace_allows_all_hosts =
+				turn.role == RunKind::Participant && state.workspace.network.allow_all;
+			Ok((
+				turn,
+				skills,
+				index(state, auth, now)?,
+				workspace_allows_all_hosts,
+			))
 		})
 		.await?;
+	let expected_adapter = format!(
+		"{}@{}",
+		turn.agent.harness.as_str(),
+		turn.agent.harness.verified_adapter()
+	);
+	if adapter_header.map(str::trim) != Some(expected_adapter.as_str()) {
+		return Ok(ManifestReply::NotIsolated {
+			expected: expected_adapter,
+			got: adapter_header.map(str::to_owned),
+		});
+	}
+
 	let turn = archives::verified_turn(store, outside, turn).await?;
 	archives::prune(store, outside, &turn).await?;
 
@@ -81,27 +111,39 @@ pub(super) async fn of(
 			plugins.push(json!({
 				"name": loaded.manifest.name,
 				"files": files.into_iter().map(file).collect::<Vec<_>>(),
+				"skill_directories": loaded
+					.skills
+					.iter()
+					.map(|skill| &skill.directory)
+					.collect::<Vec<_>>(),
 			}));
 		}
 	}
 
-	let is_subscription = turn.auth_mode == ExternalAgentAuthMode::SubscriptionOAuth;
 	let runner = Runner::for_agents(store)
 		.await?
 		.ok_or_else(|| app::Error::Unavailable("Runner disabled".into()))?;
-	let proxy = if turn.role == RunKind::Participant {
+	let delegated_sandbox = turn.auth_mode == ExternalAgentAuthMode::SubscriptionOAuth
+		&& turn.agent.harness == Harness::Antigravity;
+	let allow_search_web = delegated_sandbox
+		&& workspace_allows_all_hosts
+		&& crate::egress::operator_allows_all_from_env();
+	let proxy = if !delegated_sandbox && turn.role == RunKind::Participant {
 		gateway::proxy(store, &runner, tenant, auth)?
 	} else {
 		None
 	};
-	let gateway = if is_subscription {
+	// Brokered and API-key turns route model requests through the Egress gateway (ADR 0295 OA1,
+	// OA3). Delegated-sandbox Antigravity personal-subscription turns authenticate directly from
+	// `acp-auth` over the vendor proxy and receive `gateway: null` (ADR 0298).
+	let gateway = if delegated_sandbox {
 		Value::Null
 	} else {
 		let (base_url, token) = gateway::address(store, &runner, tenant, &turn)?;
 		let header = aidash_domain::external_agent::GATEWAY_HEADER;
 		json!({"base_url": base_url, "headers": {header: token.expose_secret()}})
 	};
-	Ok(json!({
+	Ok(ManifestReply::Ok(json!({
 		"harness": turn.agent.harness,
 		"timeout_seconds": jobs::TURN_SECONDS,
 		"request": {
@@ -110,6 +152,8 @@ pub(super) async fn of(
 			"text": turn.prompt,
 			"model": turn.agent.model,
 		},
+		"delegated_sandbox": delegated_sandbox,
+		"allow_search_web": allow_search_web,
 		"gateway": gateway,
 		"proxy": proxy.as_ref().map(ExposeSecret::expose_secret),
 		"role_kind": turn.role,
@@ -117,10 +161,8 @@ pub(super) async fn of(
 		"plugins": plugins,
 		"context_index": index,
 		"session_archive_url": "archives/session",
-		"work_archive_url": "archives/work",
-		"profile_archive_url": is_subscription.then_some("archives/profile"),
-		"profile_writable": is_subscription,
-	}))
+		"work_archive_url": Value::Null,
+	})))
 }
 
 /// What the Agent finds in its context directory. It reads the files themselves with tools.

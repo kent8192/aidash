@@ -128,6 +128,10 @@ struct Distribution {
 	secret_file: PathBuf,
 }
 
+pub(crate) async fn marketplace_client(tenant: TenantId) -> app::Result<marketplace::Client> {
+	marketplace(tenant).await
+}
+
 async fn marketplace(tenant: TenantId) -> app::Result<marketplace::Client> {
 	let unavailable = || app::Error::Unavailable("Marketplace is not connected".into());
 	let settings = std::env::var_os("AIDASH_MARKETPLACE_SETTINGS").ok_or_else(unavailable)?;
@@ -262,7 +266,92 @@ impl PluginRepository for Store {
 	) -> app::Result<TenantPlugin> {
 		by.within(plugin.tenant_id)?;
 		validate(plugin, files)?;
+		// Extract lockfile inventory, optionally scan via inspector, and gate against DependencyPolicy
+		// before storing the package in the Registry (`PO.md`).
+		let loaded = agent_plugin::load(files).map_err(aidash_domain::Error::from)?;
+		let inventory = aidash_domain::dependency_policy::plugin_inventory(
+			&loaded,
+			files,
+			&plugin.package.source,
+		);
 		let bytes = pack(files)?;
+		let mut matches = Vec::new();
+		let mut scan = None;
+		let mut malware = false;
+		if let Some(inspector) = &self.inspector {
+			let sha = aidash_domain::digest::raw_hex_sha256(&bytes);
+			if let Ok(file_res) = inspector.inspect_file(outside, &sha, bytes.clone()).await {
+				matches = file_res.matches;
+				malware = matches!(
+					file_res.scan.verdict,
+					aidash_domain::dependency_policy::FileVerdict::Malware { .. }
+				);
+				scan = Some(file_res.scan);
+			}
+		}
+		let subject = if matches!(
+			&plugin.package.source,
+			aidash_domain::agent_plugin::PluginSource::Marketplace { .. }
+		) {
+			aidash_domain::dependency_policy::Subject::Marketplace
+		} else {
+			aidash_domain::dependency_policy::Subject::AgentPlugin
+		};
+		let bare_digest = plugin
+			.package
+			.digest
+			.strip_prefix("sha256:")
+			.unwrap_or(&plugin.package.digest)
+			.to_owned();
+		let evidence = aidash_domain::dependency_policy::Evidence {
+			subject,
+			sha256: bare_digest,
+			inventory,
+			matches,
+			malware,
+			scan,
+			evaluated_at: Utc::now(),
+			recalled: None,
+		};
+		let eval = crate::inspection::evaluate_and_record_evidence(
+			self,
+			outside,
+			plugin.tenant_id,
+			None,
+			&evidence,
+		)
+		.await?;
+		use aidash_domain::agent_result::Explain as _;
+		match eval.decision {
+			aidash_domain::dependency_policy::Decision::RejectMalware => {
+				return Err(app::Error::Refused(
+					aidash_domain::dependency_policy::DependencyRefusal::Malware
+						.explain()
+						.code()
+						.as_str()
+						.into(),
+				));
+			}
+			aidash_domain::dependency_policy::Decision::Block => {
+				return Err(app::Error::Refused(
+					aidash_domain::dependency_policy::DependencyRefusal::Blocked
+						.explain()
+						.code()
+						.as_str()
+						.into(),
+				));
+			}
+			aidash_domain::dependency_policy::Decision::ApprovalRequired => {
+				return Err(app::Error::Refused(
+					aidash_domain::dependency_policy::DependencyRefusal::ApprovalRequired
+						.explain()
+						.code()
+						.as_str()
+						.into(),
+				));
+			}
+			aidash_domain::dependency_policy::Decision::Allow => {}
+		}
 		let kept = outside
 			.exclusive(async || {
 				self.blobs

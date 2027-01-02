@@ -2,18 +2,25 @@
 //! Connection. The gateway may read a Connection but no shared work, so the server admits and
 //! settles each request for it.
 use super::*;
+use crate::{identity::crypto, models::CredentialStoreVersions};
+use aidash_capability::workspace_secret::Attach;
 use aidash_domain::{
 	ForbiddenReason,
 	ids::ConnectionId,
 	keyless::{Destination, PermittedOrigins, destination},
 	provider::usage::{ProviderCost, ReportedUsage, UsageOutcome, parse_nanocredits},
+	provider_credentials::Provider,
 };
-use aidash_harness::acp;
+use aidash_harness::acp::{self, GrantPayer};
 use aidash_integrations::{
 	egress::{ExternalAgentAuthority, ExternalAgentGatewayAdmission, ModelApi, ModelCall},
 	openrouter::{CatalogModel, OpenRouterCatalog},
 };
-use app::workspace_secrets::{SecretCall, endpoint_destination};
+use app::{
+	provider_access::{Context as AccessContext, ProviderAccess as _, Source as AccessSource},
+	registry::Subscription,
+	workspace_secrets::{SecretCall, endpoint_destination},
+};
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 use std::time::Instant;
@@ -40,9 +47,9 @@ pub(super) fn address(
 	Ok((url, token))
 }
 
-/// The proxy through which the harness of a Run and the commands it starts reach the hosts that
-/// their Workspace allows. `None` if this Deployment has no gateway: a Pod then only has the way to
-/// the vendors that its operator set up.
+/// The proxy through which an ACP harness reaches the hosts that its Workspace allows plus its
+/// own `vendor_hosts` (`aidash-harness-v1`). `None` if this Deployment has no gateway: a Pod then
+/// only has the way to the vendors that its operator set up.
 pub(super) fn proxy(
 	store: &Store,
 	runner: &Runner,
@@ -52,7 +59,7 @@ pub(super) fn proxy(
 	let Ok(origin) = runner.external_agents()?.gateway(tenant, auth.workspace_id) else {
 		return Ok(None);
 	};
-	let credential = crate::egress::issue_for_pod(store, tenant, auth)?;
+	let credential = crate::egress::issue_for_harness(store, tenant, auth)?;
 	let invalid = || app::Error::Internal("invalid address of the Egress gateway".into());
 	let mut url = reqwest::Url::parse(origin).map_err(|_| invalid())?;
 	url.set_username("aidash").map_err(|()| invalid())?;
@@ -77,6 +84,10 @@ enum Ask {
 		authority: RunAuthority,
 		attempt: AttemptId,
 		outcome: Box<Settled>,
+	},
+	RejectedSubscription {
+		authority: RunAuthority,
+		generation: i64,
 	},
 }
 
@@ -110,18 +121,34 @@ impl From<Settled> for UsageOutcome {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Paid {
+	Connection {
+		connection_id: ConnectionId,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		access: Option<CredentialStoreVersions>,
+	},
+	Subscription {
+		access: CredentialStoreVersions,
+	},
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case")]
 enum Told {
 	Admitted {
 		tenant_id: TenantId,
 		authority: RunAuthority,
-		connection_id: ConnectionId,
+		payer: Box<Paid>,
 		destination: String,
 		expires_at: DateTime<Utc>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		subscription_generation: Option<i64>,
 	},
 	Done,
 	Unauthorized,
 	Forbidden,
+	SecretUnavailable,
 }
 
 /// What the gateway sends about `outcome`.
@@ -136,6 +163,9 @@ fn told(result: app::Result<Told>) -> app::Result<Told> {
 		Err(app::Error::Unauthorized) => Ok(Told::Unauthorized),
 		// A rule of the shared work, such as that its Task or Run has ended.
 		Err(app::Error::ToolRefused(_)) => Ok(Told::Forbidden),
+		Err(app::Error::Invalid(code)) if code == "secret_unavailable" => {
+			Ok(Told::SecretUnavailable)
+		}
 		Err(error) if error.is_forbidden() => Ok(Told::Forbidden),
 		result => result,
 	}
@@ -167,12 +197,125 @@ async fn answer(
 				return Err(forbidden());
 			}
 			let grant = acp::admit_request(outside, store, auth, operation, attempt).await?;
+			let (payer, subscription_generation) = match grant.payer {
+				GrantPayer::Connection(connection_id) => {
+					if store.connection_broker.is_some() {
+						// Cloud / Dedicated: gateway routes through the Tenant Secret Broker.
+						(
+							Paid::Connection {
+								connection_id,
+								access: None,
+							},
+							None,
+						)
+					} else {
+						// SelfHosted PostgreSQL Store (ADR 0295 H-R2-04): resolve on the server
+						// and seal in transit using the domain-separated gateway transit key so
+						// standalone `egress-gateway` never needs `AIDASH_PROVIDER_STORE_MASTER_KEY`.
+						let sealed = match resolve_connection_key(
+							store,
+							outside,
+							claims.tenant_id,
+							connection_id,
+							api,
+							&grant.destination,
+						)
+						.await
+						.and_then(|key| {
+							crypto::seal_gateway_transit(store, claims.tenant_id, operation, &key)
+								.map_err(app::Error::from)
+						}) {
+							Ok(sealed) => sealed,
+							Err(error) => {
+								tracing::warn!(
+									%error,
+									%operation,
+									"No Connection key for External Agent gateway request"
+								);
+								if let Some(attempt) = attempt {
+									let _ = acp::settle_request(
+										outside,
+										store,
+										auth,
+										attempt,
+										UsageOutcome::not_dispatched(),
+									)
+									.await;
+								}
+								return Err(app::Error::Invalid("secret_unavailable".into()));
+							}
+						};
+						(
+							Paid::Connection {
+								connection_id,
+								access: Some(sealed),
+							},
+							None,
+						)
+					}
+				}
+				GrantPayer::Subscription(subscription) => {
+					let resolved = resolve_subscription_token(
+						store,
+						outside,
+						claims.tenant_id,
+						auth,
+						subscription,
+					)
+					.await;
+					let (token, cred_generation) = match resolved {
+						Ok(resolved) => resolved,
+						Err(error) => {
+							tracing::warn!(
+								%error,
+								%operation,
+								"No subscription token for External Agent gateway request"
+							);
+							if let Some(attempt) = attempt {
+								let _ = acp::settle_request(
+									outside,
+									store,
+									auth,
+									attempt,
+									UsageOutcome::not_dispatched(),
+								)
+								.await;
+							}
+							return Err(app::Error::Invalid("secret_unavailable".into()));
+						}
+					};
+					// M-R2-07: Never silently drop generation tracking errors; fail closed and
+					// release the reserved attempt if the initial generation cannot be recorded.
+					if let Some(generation) = cred_generation
+						&& let Err(error) = acp::record_subscription_generation(
+							outside, store, auth, operation, generation,
+						)
+						.await
+					{
+						if let Some(attempt) = attempt {
+							let _ = acp::settle_request(
+								outside,
+								store,
+								auth,
+								attempt,
+								UsageOutcome::not_dispatched(),
+							)
+							.await;
+						}
+						return Err(error);
+					}
+					let sealed =
+						crypto::seal_gateway_transit(store, claims.tenant_id, operation, &token)?;
+					(Paid::Subscription { access: sealed }, cred_generation)
+				}
+			};
 			Ok(Told::Admitted {
 				tenant_id: claims.tenant_id,
 				authority: auth,
-				connection_id: grant.connection_id,
+				payer: Box::new(payer),
 				destination: grant.destination,
 				expires_at: grant.expires_at,
+				subscription_generation,
 			})
 		}
 		Ask::Active { authority } => {
@@ -199,6 +342,16 @@ async fn answer(
 				});
 			}
 			acp::settle_request(outside, store, authority, attempt, outcome).await?;
+			Ok(Told::Done)
+		}
+		Ask::RejectedSubscription {
+			authority,
+			generation,
+		} => {
+			acp::record_rejected_subscription_generation(
+				outside, store, authority, operation, generation,
+			)
+			.await?;
 			Ok(Told::Done)
 		}
 	}
@@ -316,23 +469,45 @@ struct Authority {
 	client: reqwest::Client,
 }
 
-/// What lets the Egress gateway serve External Agents.
-pub(crate) async fn authority(store: Store) -> app::Result<Arc<dyn ExternalAgentAuthority>> {
-	let configured = Runner::for_agents(&store).await?.and_then(|runner| {
-		let agents = runner.external_agents().ok()?;
-		Some(agents.control_url.clone())
-	});
-	let server = std::env::var("AIDASH_ENDPOINT").ok().or(configured);
+/// What lets the Egress gateway serve External Agents. Returns `None` when External Agents are
+/// disabled so ordinary Egress deployments without ACP or provider-credential keys still start
+/// cleanly (ADR 0295 M-R2-09).
+pub(crate) async fn authority(
+	store: Store,
+) -> app::Result<Option<Arc<dyn ExternalAgentAuthority>>> {
+	let env_endpoint = std::env::var("AIDASH_ENDPOINT")
+		.ok()
+		.map(|url| url.trim().to_owned())
+		.filter(|url| !url.is_empty());
+	let server = match Runner::for_agents(&store).await? {
+		Some(runner) => match runner.external_agents() {
+			Ok(agents) => env_endpoint.or_else(|| Some(agents.control_url.clone())),
+			Err(_) => return Ok(None),
+		},
+		None => {
+			// Standalone Egress (`AIDASH_ENDPOINT` set) with no capability profile enabling
+			// External Agents keeps `agents = None`; local in-process mode serves directly.
+			if env_endpoint.is_some() {
+				return Ok(None);
+			}
+			None
+		}
+	};
+	if server.is_some() {
+		// Fail closed at standalone gateway startup if `service_proof` or transit decryption
+		// keys are missing when External Agents ARE enabled (ADR 0295 H1, M-R2-09).
+		crypto::require_gateway_transit(&store)?;
+	}
 	let client = reqwest::Client::builder()
 		.timeout(Duration::from_secs(30))
 		.redirect(reqwest::redirect::Policy::none())
 		.build()
 		.map_err(|error| app::Error::Port(Box::new(error)))?;
-	Ok(Arc::new(Authority {
+	Ok(Some(Arc::new(Authority {
 		store,
 		server: server.map(|url| url.trim_end_matches('/').to_owned()),
 		client,
-	}))
+	})))
 }
 
 impl Authority {
@@ -366,6 +541,7 @@ impl Authority {
 		match told {
 			Told::Unauthorized => Err(app::Error::Unauthorized),
 			Told::Forbidden => Err(app::Error::ForbiddenBecause(ForbiddenReason::NotGranted)),
+			Told::SecretUnavailable => Err(app::Error::Invalid("secret_unavailable".into())),
 			told => Ok(told),
 		}
 	}
@@ -377,6 +553,16 @@ pub(super) fn local(store: Store) -> impl ExternalAgentAuthority {
 	Authority {
 		store,
 		server: None,
+		client: reqwest::Client::new(),
+	}
+}
+
+/// A standalone gateway pointing at a test server origin.
+#[cfg(test)]
+pub(super) fn remote(store: Store, server: String) -> impl ExternalAgentAuthority {
+	Authority {
+		store,
+		server: Some(server.trim_end_matches('/').to_owned()),
 		client: reqwest::Client::new(),
 	}
 }
@@ -401,28 +587,72 @@ impl ExternalAgentAuthority for Authority {
 		let Told::Admitted {
 			tenant_id,
 			authority,
-			connection_id,
+			payer,
 			destination: host,
 			expires_at,
+			subscription_generation,
 		} = self.ask(operation_id, ask).await?
 		else {
 			return Err(app::Error::Internal(
 				"invalid answer about a model request".into(),
 			));
 		};
-		let secret = self
-			.secret(tenant_id, authority, connection_id, api, &host)
-			.await;
-		let (credential, route) = match secret {
-			Ok(secret) => secret,
-			Err(error) => {
-				tracing::warn!(%error, "No key for a model request of an External Agent");
-				if let ModelCall::Inference(attempt) = call {
-					let unsent = UsageOutcome::not_dispatched();
-					self.settle_external_agent_gateway(operation_id, &authority, attempt, &unsent)
-						.await?;
-				}
-				return Err(app::Error::Invalid("secret_unavailable".into()));
+		let (credential, route, attach, is_subscription) = match *payer {
+			Paid::Connection {
+				connection_id,
+				access,
+			} => {
+				let secret = match access {
+					Some(sealed) => self
+						.open_transit_secret(operation_id, api, &host, &sealed)
+						.map(|key| (Some(key), None)),
+					None => {
+						self.secret(tenant_id, authority, connection_id, api, &host)
+							.await
+					}
+				};
+				let (credential, route) = match secret {
+					Ok(secret) => secret,
+					Err(error) => {
+						tracing::warn!(%error, "No key for a model request of an External Agent");
+						if let ModelCall::Inference(attempt) = call {
+							let unsent = UsageOutcome::not_dispatched();
+							self.settle_external_agent_gateway(
+								operation_id,
+								&authority,
+								attempt,
+								&unsent,
+							)
+							.await?;
+						}
+						return Err(app::Error::Invalid("secret_unavailable".into()));
+					}
+				};
+				(credential, route, api.attach(), false)
+			}
+			Paid::Subscription { access } => {
+				let opened = self.open_transit_secret(operation_id, api, &host, &access);
+				let token = match opened {
+					Ok(token) => token,
+					Err(error) => {
+						tracing::warn!(
+							%error,
+							"Could not open subscription token for External Agent gateway request"
+						);
+						if let ModelCall::Inference(attempt) = call {
+							let unsent = UsageOutcome::not_dispatched();
+							self.settle_external_agent_gateway(
+								operation_id,
+								&authority,
+								attempt,
+								&unsent,
+							)
+							.await?;
+						}
+						return Err(app::Error::Invalid("secret_unavailable".into()));
+					}
+				};
+				(Some(token), None, Attach::Bearer, true)
 			}
 		};
 		Ok(ExternalAgentGatewayAdmission {
@@ -431,8 +661,10 @@ impl ExternalAgentAuthority for Authority {
 			destination: Destination::PublicOnly,
 			expires_at,
 			credential,
-			attach: api.attach(),
+			attach,
 			route,
+			is_subscription,
+			subscription_generation,
 		})
 	}
 
@@ -461,6 +693,19 @@ impl ExternalAgentAuthority for Authority {
 		};
 		self.ask(operation_id, ask).await.map(drop)
 	}
+
+	async fn report_subscription_auth_rejected(
+		&self,
+		operation_id: OperationId,
+		authority: &RunAuthority,
+		generation: i64,
+	) -> app::Result<()> {
+		let ask = Ask::RejectedSubscription {
+			authority: *authority,
+			generation,
+		};
+		self.ask(operation_id, ask).await.map(drop)
+	}
 }
 
 type Secret = (
@@ -469,6 +714,28 @@ type Secret = (
 );
 
 impl Authority {
+	fn open_transit_secret(
+		&self,
+		operation: OperationId,
+		api: ModelApi,
+		host: &str,
+		sealed: &CredentialStoreVersions,
+	) -> app::Result<SecretString> {
+		let refused = || app::Error::ForbiddenBecause(ForbiddenReason::WrongScope);
+		let origin = api.origin();
+		let url = reqwest::Url::parse(origin).map_err(|_| refused())?;
+		if url.host_str() != Some(host)
+			|| destination(origin, &PermittedOrigins::default())? == Destination::Forbidden
+		{
+			return Err(refused());
+		}
+		Ok(crypto::open_gateway_transit(
+			&self.store,
+			operation,
+			sealed,
+		)?)
+	}
+
 	/// The key itself, or the way through the broker that has it.
 	async fn secret(
 		&self,
@@ -511,6 +778,74 @@ impl Authority {
 		})
 		.await
 		.map_err(|_| app::Error::Unavailable("The gateway is stopping".into()))?
+	}
+}
+
+/// Resolve a SelfHosted PostgreSQL Connection API key on the server side inside `Ask::Admit`
+/// after verifying the destination matches the vendor's public origin, so standalone
+/// `egress-gateway` can receive it sealed under `gateway_transit` without holding the database
+/// master key (ADR 0295 H-R2-04).
+async fn resolve_connection_key(
+	store: &Store,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	connection: ConnectionId,
+	api: ModelApi,
+	host: &str,
+) -> app::Result<SecretString> {
+	let refused = || app::Error::ForbiddenBecause(ForbiddenReason::WrongScope);
+	let origin = api.origin();
+	let url = reqwest::Url::parse(origin).map_err(|_| refused())?;
+	if url.host_str() != Some(host)
+		|| destination(origin, &PermittedOrigins::default())? == Destination::Forbidden
+	{
+		return Err(refused());
+	}
+	let (bound, key) =
+		crate::identity::credential(store, outside, tenant, connection, host).await?;
+	if bound != host {
+		return Err(refused());
+	}
+	Ok(key)
+}
+
+/// Resolve the server-held subscription bearer token inside `Ask::Admit` so neither refresh tokens
+/// nor plaintext credentials cross the wire to the gateway or any Pod (ADR 0295 OA3, OA5, OA6).
+async fn resolve_subscription_token(
+	store: &Store,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	auth: RunAuthority,
+	subscription: Subscription,
+) -> app::Result<(SecretString, Option<i64>)> {
+	match subscription {
+		Subscription::ChatgptPlan => {
+			let plan = crate::identity::plan_access(store, outside, auth).await?;
+			let context = AccessContext {
+				tenant_id: tenant,
+				workspace_id: Some(auth.workspace_id),
+				run: Some(auth),
+				..AccessContext::default()
+			};
+			let resolved = plan
+				.resolve(
+					outside,
+					&context,
+					Provider::Chatgpt.base_url(),
+					&AccessSource::Plan {
+						provider: Provider::Chatgpt.id().into(),
+					},
+				)
+				.await?;
+			Ok((resolved.bearer, None))
+		}
+		Subscription::ExternalAgent(Harness::ClaudeCode) => {
+			let (token, generation) = accounts::access(store, outside, tenant).await?;
+			Ok((token, Some(generation)))
+		}
+		Subscription::ExternalAgent(_) => Err(app::Error::ForbiddenBecause(
+			ForbiddenReason::CredentialsNotIsolated,
+		)),
 	}
 }
 

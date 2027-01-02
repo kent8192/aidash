@@ -25,6 +25,9 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("mcp_clients_enabled", FieldType::Boolean)
 					.with_not_null(true)
 					.with_default(Some("true".to_owned())),
+				ColumnDefinition::new("separate_image_approver", FieldType::Boolean)
+					.with_not_null(true)
+					.with_default(Some("false".to_owned())),
 				ColumnDefinition::new("owner_role", FieldType::Text)
 					.with_not_null(true)
 					.with_generated(Some(GeneratedColumnDefinition::raw_sql(
@@ -66,7 +69,7 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Check {
 					name: "tenants_kind_check".into(),
-					expression: "kind IN ('personal', 'shared') AND (kind = 'shared' OR mcp_clients_enabled)"
+					expression: "kind IN ('personal', 'shared') AND (kind = 'shared' OR (mcp_clients_enabled AND NOT separate_image_approver))"
 						.into(),
 				},
 				Constraint::Check {

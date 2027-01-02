@@ -85,7 +85,8 @@ async fn no_key_goes_to_another_host_than_the_vendors_and_the_request_costs_noth
 	let authority = of_a_run(ws);
 	let admitted = json!({
 		"answer": "admitted", "tenant_id": Uuid::new_v4(), "authority": authority,
-		"connection_id": Uuid::new_v4(), "destination": "proxy.test", "expires_at": Utc::now(),
+		"payer": {"kind": "connection", "connection_id": Uuid::new_v4()},
+		"destination": "proxy.test", "expires_at": Utc::now(),
 	});
 	let answers = vec![
 		(200, admitted.clone()),
@@ -143,4 +144,192 @@ fn only_a_plain_model_of_a_known_vendor_has_a_price(#[case] id: &str, #[case] is
 		output: 15_000_000_000,
 	});
 	assert_eq!(price(&listed), known);
+}
+
+/// H1: A standalone SelfHosted `egress-gateway` configured with ONLY `AIDASH_PROVIDER_FINGERPRINT_KEY`
+/// (and NO `AIDASH_PROVIDER_STORE_MASTER_KEY`) can sign `service_proof` and open per-request
+/// `Paid::Subscription` transit tokens sealed by the server, while remaining unable to decrypt any
+/// database secret sealed by the server's master key.
+#[tokio::test]
+async fn standalone_egress_with_fingerprint_key_opens_subscription_transit_without_master_key() {
+	use crate::database::test_root;
+	use aidash_application::tenants::TenantDirectory as _;
+	let (_db, base, ws, _) = workspace().await;
+	let fingerprint = SecretString::from("shared-selfhosted-fingerprint-key-at-least-32-bytes");
+	let master_file = tempfile::NamedTempFile::new().unwrap();
+	std::fs::write(master_file.path(), "33".repeat(32)).unwrap();
+
+	let mut server_store = base.clone();
+	crate::identity::configure_store_for_test(
+		&mut server_store,
+		Some(&json!({
+			"store": {"kind": "postgres", "master_key": {"file": master_file.path()}},
+		})),
+		Some(fingerprint.clone()),
+	)
+	.unwrap();
+
+	// Standalone egress-gateway has NO `master_key` (`keys` is empty) and ONLY `fingerprint_key`.
+	let mut gateway_store = base.clone();
+	crate::identity::configure_store_for_test(&mut gateway_store, None, Some(fingerprint)).unwrap();
+
+	let tenant = test_root(async |outside| {
+		server_store
+			.workspace_tenant(outside, ws)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	// Egress CANNOT seal or open any database credential sealed with the server's master key.
+	let db_secret = crypto::seal(
+		&server_store,
+		tenant,
+		"external-agent-login/db-row",
+		1,
+		&SecretString::from("db-refresh-secret"),
+	)
+	.unwrap();
+	assert!(crypto::open(&gateway_store, &db_secret).is_err());
+	assert!(
+		crypto::seal(
+			&gateway_store,
+			tenant,
+			"external-agent-login/db-row",
+			1,
+			&SecretString::from("cannot-seal"),
+		)
+		.is_err()
+	);
+
+	// Server seals an ephemeral subscription bearer in transit; standalone gateway verifies
+	// `service_proof` and opens the bearer end-to-end through `Authority::admit_external_agent_gateway`.
+	let authority = of_a_run(ws);
+	let operation = OperationId::from(Uuid::new_v4());
+	let sealed = crypto::seal_gateway_transit(
+		&server_store,
+		tenant,
+		operation,
+		&SecretString::from("live-oauth-bearer"),
+	)
+	.unwrap();
+	let admitted = json!({
+		"answer": "admitted",
+		"tenant_id": tenant,
+		"authority": authority,
+		"payer": {"kind": "subscription", "access": sealed},
+		"destination": "api.anthropic.com",
+		"expires_at": Utc::now() + chrono::Duration::minutes(5),
+	});
+	let (mock_server, gateway) = facing(&gateway_store, vec![(200, admitted)]).await;
+	let admission = gateway
+		.admit_external_agent_gateway(
+			operation,
+			ModelApi::Anthropic,
+			"op-token",
+			ModelCall::Lookup,
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		admission.credential.as_ref().unwrap().expose_secret(),
+		"live-oauth-bearer"
+	);
+	assert!(admission.is_subscription);
+	assert_eq!(admission.attach, Attach::Bearer);
+	// Server verifies the gateway's `service_proof` using the shared derived signing key.
+	let _ = asked(&mock_server, &server_store, operation);
+
+	// Wrong operation cannot open another operation's transit envelope.
+	let other_op = OperationId::from(Uuid::new_v4());
+	assert!(crypto::open_gateway_transit(&gateway_store, other_op, &sealed).is_err());
+
+	// An unkeyed standalone gateway fails startup validation loudly.
+	let mut unkeyed = base.clone();
+	crate::identity::configure_store_for_test(&mut unkeyed, None, None).unwrap();
+	assert!(crypto::require_gateway_transit(&unkeyed).is_err());
+}
+
+/// H-R2-04: On SelfHosted PostgreSQL Store, standalone `egress-gateway` (holding ONLY
+/// `AIDASH_PROVIDER_FINGERPRINT_KEY`, NO `AIDASH_PROVIDER_STORE_MASTER_KEY`, and NO
+/// `connection_broker`) completes `Paid::Connection` admission (Claude/Codex/Antigravity API key)
+/// when `server` resolves the key in `answer(Ask::Admit)` and seals it with `gateway_transit`.
+#[tokio::test]
+async fn standalone_egress_with_fingerprint_key_opens_connection_key_without_master_key() {
+	use crate::database::test_root;
+	use aidash_application::tenants::TenantDirectory as _;
+	let (_db, base, ws, _) = workspace().await;
+	let fingerprint = SecretString::from("shared-selfhosted-fingerprint-key-at-least-32-bytes");
+	let master_file = tempfile::NamedTempFile::new().unwrap();
+	std::fs::write(master_file.path(), "44".repeat(32)).unwrap();
+
+	let mut server_store = base.clone();
+	crate::identity::configure_store_for_test(
+		&mut server_store,
+		Some(&json!({
+			"store": {"kind": "postgres", "master_key": {"file": master_file.path()}},
+		})),
+		Some(fingerprint.clone()),
+	)
+	.unwrap();
+
+	// Standalone egress-gateway has NO `master_key` and NO `connection_broker`.
+	let mut gateway_store = base.clone();
+	crate::identity::configure_store_for_test(&mut gateway_store, None, Some(fingerprint)).unwrap();
+	assert!(gateway_store.connection_broker.is_none());
+
+	let tenant = test_root(async |outside| {
+		server_store
+			.workspace_tenant(outside, ws)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let authority = of_a_run(ws);
+	let operation = OperationId::from(Uuid::new_v4());
+	let connection_id = ConnectionId::from(Uuid::new_v4());
+	let sealed = crypto::seal_gateway_transit(
+		&server_store,
+		tenant,
+		operation,
+		&SecretString::from("live-google-api-key"),
+	)
+	.unwrap();
+	let admitted = json!({
+		"answer": "admitted",
+		"tenant_id": tenant,
+		"authority": authority,
+		"payer": {"kind": "connection", "connection_id": connection_id, "access": sealed},
+		"destination": "generativelanguage.googleapis.com",
+		"expires_at": Utc::now() + chrono::Duration::minutes(5),
+	});
+	let (mock_server, gateway) = facing(
+		&gateway_store,
+		vec![
+			(200, admitted),
+			(200, json!({"answer": "secret_unavailable"})),
+		],
+	)
+	.await;
+	let admission = gateway
+		.admit_external_agent_gateway(operation, ModelApi::Google, "op-token", ModelCall::Lookup)
+		.await
+		.unwrap();
+	assert_eq!(admission.authority, authority);
+	assert_eq!(
+		admission.credential.as_ref().unwrap().expose_secret(),
+		"live-google-api-key"
+	);
+	assert!(!admission.is_subscription);
+	assert_eq!(admission.attach, ModelApi::Google.attach());
+	// Wire `secret_unavailable` preserves its typed error across HTTP instead of turning into 503.
+	let unavailable = gateway
+		.admit_external_agent_gateway(operation, ModelApi::Google, "op-token", ModelCall::Lookup)
+		.await;
+	assert!(matches!(
+		unavailable,
+		Err(app::Error::Invalid(code)) if code == "secret_unavailable"
+	));
+	let _ = asked(&mock_server, &server_store, operation);
 }

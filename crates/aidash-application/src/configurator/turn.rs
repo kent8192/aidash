@@ -46,7 +46,8 @@ const NOT_OVER: &str = "The turn ended before this call was over. It may still h
 
 const INSTRUCTIONS: &str = "\
 You are the Tenant Configurator of Aidash. You help an administrator to set up their Tenant: its \
-Connections, Models, Skills, Agents, Plugins, Scripts, Workspaces and people.
+Connections, Models, Skills, Agents, Plugins, Scripts, custom Images, Dependency Policy, Workspaces \
+and people.
 
 Do what the person asks for with your tools. Then say in a few plain sentences what changed and \
 what is left for them to do, in the language they write in. Look up ids with `registry_list`, never \
@@ -932,12 +933,20 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		call: TenantCall,
 	) -> Result<Done> {
 		let person = self.person;
-		// Work that waits for a Connection may have lost it with this.
-		let reaches_workspaces = matches!(call, TenantCall::Connection(_));
+		let session = self.session;
+		// Work that waits for a Connection or depends on policy/image state may change with this.
+		let reaches_workspaces = matches!(
+			call,
+			TenantCall::Connection(_)
+				| TenantCall::DependencyPolicySet(_)
+				| TenantCall::DependencyPolicyImport(_)
+				| TenantCall::DependencyExceptionGrant(_)
+				| TenantCall::DependencyExceptionRevoke(_)
+		);
 		let (done, workspaces) = self
 			.go_on(outside, |state, entry, now| {
 				let before = state.clone();
-				let effect = call.apply(&before, state, person, now);
+				let effect = call.apply(&before, state, person, session, now);
 				if effect.is_err() {
 					*state = before;
 				}

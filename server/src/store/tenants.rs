@@ -26,6 +26,7 @@ pub(super) fn tenant_row(tenant: &Tenant) -> Tenants {
 		kind: tenant.kind.to_string(),
 		owner_identity_id: tenant.owner_identity_id.get(),
 		mcp_clients_enabled: tenant.mcp_clients_enabled,
+		separate_image_approver: tenant.separate_image_approver,
 		created_at: tenant.created_at,
 		updated_at: tenant.updated_at,
 	}
@@ -156,7 +157,7 @@ pub(super) fn workspace_member(row: WorkspaceMembers) -> WorkspaceMembership {
 }
 
 /// The Workspaces of the scope's Tenant as `person` sees them, with whether each is open to them.
-pub(super) async fn read_workspaces(
+pub(crate) async fn read_workspaces(
 	tx: &mut Tx,
 	person: IdentityId,
 ) -> Result<Vec<(Workspace, bool)>> {
@@ -264,6 +265,12 @@ pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, Date
 	let owner = tenant.owner_identity_id;
 	let mut registry = registry::load(tx, &tenant).await?;
 	registry.operator = super::configurator::operator(tx, id).await?;
+	let storage_used_bytes: u64 = registry
+		.images
+		.values()
+		.filter(|img| img.bytes_deleted_at.is_none())
+		.map(|img| img.size_bytes)
+		.sum();
 	let state = TenantState {
 		registry_proposals: from_value(
 			Tenants::rows(tx, id.get())
@@ -284,9 +291,17 @@ pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, Date
 		joined: Vec::new(),
 		registry,
 		offering: offering(),
+		isolation: aidash_domain::external_agent::IsolationFacts::default(),
 		spending: scope::tenant_month_spend(tx, month.starts_at(), month.ends_at()).await?,
+		storage_used_bytes,
+		audit: Vec::new(),
 		tenant,
 	};
+	let mut state = state;
+	state.isolation = crate::registry::Runner::configured_isolation_for_tenant_workspaces(
+		id,
+		state.workspaces.keys().copied(),
+	);
 	Ok((state, now))
 }
 
@@ -346,18 +361,21 @@ pub(crate) async fn save(
 			_ => {}
 		}
 	}
-	registry::save(tx, tenant, &before.registry, &state.registry).await?;
+	registry::save(tx, tenant, &before.registry, &state.registry, now).await?;
 	let (old, new) = (&before.registry.operator, &state.registry.operator);
 	super::configurator::save_operator(tx, tenant, old, new, now).await?;
+	let mut entered_workspace = false;
 	for (id, workspace) in &state.workspaces {
 		if before.workspaces.contains_key(id) {
 			continue;
 		}
 		enter_workspace(tx, tenant, *id).await?;
+		entered_workspace = true;
 		workspace_row(workspace).add(tx).await?;
 	}
 	for member in &state.joined {
 		enter_workspace(tx, tenant, member.workspace_id).await?;
+		entered_workspace = true;
 		let is_in = WorkspaceMembers::rows(tx, member.workspace_id.get())
 			.await?
 			.iter()
@@ -366,6 +384,12 @@ pub(crate) async fn save(
 		if !is_in {
 			workspace_member_row(tenant, member).add(tx).await?;
 		}
+	}
+	if state.audit.len() > before.audit.len() {
+		if entered_workspace {
+			scope::enter(tx, &DatabaseScope::Tenant(tenant.get()), None).await?;
+		}
+		registry::write_audit_events(tx, tenant, &state.audit[before.audit.len()..]).await?;
 	}
 	Ok(())
 }
@@ -418,8 +442,15 @@ impl Store {
 		tenant: TenantId,
 		read: impl FnOnce(&TenantState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
+		let store = self.clone();
 		let (state, now) = self
-			.look_at_tenant(outside, tenant, async |tx| Box::pin(load(tx, tenant)).await)
+			.look_at_tenant(outside, tenant, async |tx| {
+				let (mut state, now) = Box::pin(load(tx, tenant)).await?;
+				state.registry.image_settings = store.image_settings();
+				state.isolation =
+					store.isolation_for_tenant_workspaces(tenant, state.workspaces.keys().copied());
+				Ok((state, now))
+			})
 			.await?;
 		read(&state, now)
 	}
@@ -476,8 +507,12 @@ impl TenantRepository for Store {
 		tenant: TenantId,
 		change: impl for<'a> FnOnce(&'a mut TenantState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
+		let store = self.clone();
 		self.in_tenant(outside, tenant, async |tx| {
 			let (mut state, now) = load(tx, tenant).await?;
+			state.registry.image_settings = store.image_settings();
+			state.isolation =
+				store.isolation_for_tenant_workspaces(tenant, state.workspaces.keys().copied());
 			let before = state.clone();
 			let output = change(&mut state, now)?;
 			save(tx, &before, &state, now).await?;

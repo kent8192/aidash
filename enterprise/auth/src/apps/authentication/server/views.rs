@@ -67,7 +67,7 @@ impl Http {
 				json!({"service":"aidash-auth-server"}),
 			));
 		}
-		request.set_trusted_proxies(reinhardt::http::TrustedProxies::new(
+		request.set_trusted_upstreams(reinhardt::http::TrustedUpstreams::new(
 			crate::config::settings::trusted_peer(
 				&self.auth.config.trusted_proxy_ips,
 				request.remote_addr,

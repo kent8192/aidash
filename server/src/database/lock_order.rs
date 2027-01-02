@@ -121,14 +121,17 @@ macro_rules! entities {
 entities!(Identities => "id", OidcExchanges => "id", McpClientSessions => "id", McpProtocolSessions => "id", Tenants => "id", Workspaces => "id",
     TenantInvitations => "id", ConfiguratorSessions => "id", PlanConnections => "id",
     ExternalAgentProfiles => "id", TenantConnections => "id", TenantModels => "id",
-    TenantSkills => "id", TenantScriptTools => "id", Duties => "id",
+    TenantSkills => "id", TenantScriptTools => "id", TenantImages => "id",
+    TenantDependencyExceptions => "id", PackageCacheEntries => "id",
+    TenantAuditEvents => "id", Duties => "id",
     DutyAdvanceConsents => "id", DutyEvents => "id", Tasks => "id", TaskRuns => "id", TaskStateEvents => "id",
     TaskSpecialists => "id", TaskHelpRequests => "id", ScriptCalls => "id", WorkClaims => "id",
     Messages => "id", RunNotices => "id", CompletionCandidates => "id",
     JudgmentAttempts => "id", ToolConsents => "id", InferenceAttempts => "id",
-    ExternalOperations => "id", RunActivities => "id", RunPhaseTransitions => "id", TenantAgents => "id",
+    ExternalOperations => "id", RunActivities => "id", RunPackageEvents => "id", RunPhaseTransitions => "id", TenantAgents => "id",
     TenantPlugins => "id", Uploads => "id", MemoryNotes => "id", Collections => "id",
     CollectionRules => "id", CollectionRecords => "id", ConfiguratorMessages => "id");
+entities!(ExecutionPods => "run_id");
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SortedIds<T>(Vec<T>);

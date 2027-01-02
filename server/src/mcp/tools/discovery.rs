@@ -46,7 +46,7 @@ fn agent_summary(
 		"model_id": model_id,
 		"skill_ids": skill_ids,
 		"plugin_ids": def.uses.plugins,
-		"base_image": def.uses.base_image.unwrap_or_default(),
+		"base_image": def.uses.base_image.clone().unwrap_or_default(),
 		"created_at": agent.created_at,
 	});
 	if include_instructions {

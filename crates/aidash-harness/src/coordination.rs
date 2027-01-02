@@ -423,6 +423,23 @@ pub(crate) fn left_open(tool: &str) -> Option<AgentResult> {
 	.then(|| AgentResult::uncertain(&LeftOpen))
 }
 
+/// Validate a `peer_wait` call for an External ACP turn without releasing the lease yet.
+/// The Worker commits the wait atomically with its post-suspend release checkpoint.
+pub(crate) fn prepare_peer_wait(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	args: &Value,
+	now: DateTime<Utc>,
+) -> Result<Effect> {
+	let outcome = state.prepare_peer_wait(auth, decode(args)?, now)?;
+	Ok(match outcome {
+		PeerWaitOutcome::Waiting(registration) => {
+			Effect::Parting(Parting::PeerWait { registration })
+		}
+		resolved @ PeerWaitOutcome::Resolved(_) => Effect::Done(serde_json::to_value(resolved)?),
+	})
+}
+
 /// Carry out a tool that works on the shared Task. `None` is for the [`Runtime`](crate::Runtime).
 pub(crate) fn carry_out(
 	state: &mut WorkspaceState,
@@ -664,6 +681,99 @@ pub(crate) fn carry_out(
 		_ => return Ok(None),
 	};
 	Ok(Some(Effect::Done(result)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+/// Execute the `recovery_details` builtin tool for both internal models and external
+/// ACP harnesses, combining the kept `RunEnvironment` / `RecoveryReport`, ACP
+/// `WorkCheckpoints`, live Execution Pod row (`execution_pods`), and bounded
+/// chronological OS package history from `run_package_events`.
+pub(crate) async fn recovery_details(
+	outside: &mut aidash_application::OutsideTx,
+	repo: &impl aidash_application::ports::WorkspaceRepository,
+	auth: RunAuthority,
+	args: &Value,
+	quota_bytes: u64,
+) -> Result<crate::ToolOutcome> {
+	let _: EmptyArgs = decode(args)?;
+	let mut details = repo
+		.read_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| {
+				let mut details = state.recovery_details_with_quota(auth, quota_bytes, now)?;
+				let task = state.task(auth.task_id)?;
+				let work = crate::acp::WorkCheckpoints::load(task, auth.run_id)?;
+				if work.latest.is_some()
+					|| work.fallback.is_some()
+					|| work.failed_at.is_some()
+					|| work.recovery_gap
+				{
+					let env = &mut details.environment;
+					env.checkpoint = work.latest.as_ref().map(|latest| {
+						aidash_domain::run_environment::CheckpointView {
+							saved_at: latest.saved_at,
+							bytes: latest.size,
+							archive_bytes: latest.size,
+							purpose: aidash_domain::CheckpointPurpose::Release,
+						}
+					});
+					env.storage.used_bytes = work.retained_bytes();
+					env.storage.quota_bytes = quota_bytes;
+					if env.save.state == aidash_domain::run_environment::SaveState::Saved
+						&& let Some(failed_at) = work.failed_at
+					{
+						env.save = aidash_domain::run_environment::SaveView {
+							state: aidash_domain::run_environment::SaveState::Unsaved,
+							since: Some(failed_at),
+							reason: Some("storage".into()),
+							unsaved_since: env.save.unsaved_since.or(Some(failed_at)),
+						};
+					}
+					if env.recovery.status == aidash_domain::run_environment::RecoveryStatus::None
+						&& work.recovery_gap
+					{
+						env.recovery = aidash_domain::run_environment::RecoveryView {
+							status: if work.latest.is_some() {
+								aidash_domain::run_environment::RecoveryStatus::Previous
+							} else {
+								aidash_domain::run_environment::RecoveryStatus::Lost
+							},
+							at: None,
+							gap: true,
+							rebuild_needed: false,
+						};
+					}
+				}
+				Ok(details)
+			},
+		)
+		.await?;
+	if let Some(pod) = repo.execution_pod(outside, auth).await? {
+		details.environment.pod =
+			aidash_domain::run_environment::PodEnvironmentView::from_run_pod(&pod);
+		if details.environment.base_image.is_none() && !pod.image.is_empty() {
+			details.environment.base_image =
+				Some(aidash_domain::ImageIdentity::from_reference(&pod.image));
+		}
+	}
+	let (history, omitted) = repo
+		.package_history(
+			outside,
+			auth,
+			aidash_application::coordination::MAX_RECOVERY_DETAILS_PACKAGES,
+		)
+		.await?;
+	if !history.is_empty() || omitted > 0 {
+		details.set_bounded_package_history(history, omitted);
+	}
+	Ok(crate::ToolOutcome::Returned(AgentResult::Done {
+		data: serde_json::to_value(details)?,
+	}))
 }
 
 /// What the Agent reads about a change that was refused and rolled back. Other errors stay errors.

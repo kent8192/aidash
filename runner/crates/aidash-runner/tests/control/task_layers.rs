@@ -214,9 +214,9 @@ async fn ending_a_pod_deletes_its_ephemeral_task_layer() {
 		// The ended generation stays ended and its ephemeral claim is gone; the
 		// next generation gets a fresh ephemeral volume.
 		let again = ensure(Some(&uid), None, false);
-		refused(&rig.server, &again, "layer_gone").await;
+		refused(&rig.server, &again, "pod_discarded").await;
 		let repeat_fresh = ensure(None, None, true);
-		refused(&rig.server, &repeat_fresh, "stale_generation").await;
+		refused(&rig.server, &repeat_fresh, "pod_discarded").await;
 		let next = accepted(&rig.server, &successor(&rig.cluster, &claim)).await;
 		let next_claim = next["claim"].as_str().unwrap();
 		assert_ne!(next_claim, claim);
@@ -236,13 +236,13 @@ async fn a_pod_that_is_already_gone_is_reported_gone() {
 	let end = request("pod_delete");
 	assert_eq!(accepted(&rig.server, &end).await, json!({"gone": true}));
 	let late = ensure(Some(&uid), None, false);
-	refused(&rig.server, &late, "layer_gone").await;
+	refused(&rig.server, &late, "pod_discarded").await;
 	assert!(rig.cluster.pod(&pod).is_none());
 
 	let never = at(request("pod_stop"), 7, 1);
 	assert_eq!(accepted(&rig.server, &never).await, json!({"gone": true}));
 	let late = at(ensure(None, None, true), 7, 1);
-	refused(&rig.server, &late, "stale_generation").await;
+	refused(&rig.server, &late, "pod_discarded").await;
 }
 
 /// Under ADR 0278, quiescing a busy Pod returns `false`, and quiescing an idle

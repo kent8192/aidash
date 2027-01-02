@@ -14,9 +14,9 @@ use aidash_domain::{
 use chrono::Duration;
 
 /// What is to be done about `run`. One whose lease ran out has nobody to warn, and whoever takes it
-/// over goes on.
-fn stall(run: &TaskRun, now: DateTime<Utc>) -> Stall {
-	if run.lease_has_expired(now) {
+/// over goes on. One actively retrying a bounded release save is waiting on storage, not stalled.
+fn stall(state: &TaskState, run: &TaskRun, now: DateTime<Utc>) -> Stall {
+	if run.lease_has_expired(now) || state.is_retrying_release_save(run.id, now) {
 		Stall::None
 	} else {
 		run.stall(now)
@@ -126,6 +126,7 @@ impl WorkspaceState {
 		crate::egress::revoke_stale(&mut state.grants, run, now);
 		state.grants.push(EgressGrant::issue(run, &auth, now)?);
 		state.released_waits.remove(&id);
+		state.pod_leaves.remove(&id);
 		self.keep_engine(auth)?;
 		Ok(auth)
 	}
@@ -135,9 +136,19 @@ impl WorkspaceState {
 		lease: Duration,
 		now: DateTime<Utc>,
 	) -> Result<Stall> {
-		self.admit(auth, now)?;
 		if lease <= Duration::zero() {
 			return Err(Error::Invalid("Lease must be positive".into()));
+		}
+		if self.admit(auth, now).is_err() {
+			self.admit_settling(auth, now)?;
+			if self.task(auth.task_id)?.is_settling_for(
+				auth,
+				aidash_domain::SettlingReason::Stop,
+				now,
+			) {
+				return Ok(Stall::Stop);
+			}
+			return Err(aidash_domain::Error::from(RunRefusal::Superseded).into());
 		}
 		let state = self.task_mut(auth.task_id)?;
 		let run = state
@@ -146,13 +157,19 @@ impl WorkspaceState {
 			.ok_or_else(|| missing("Run"))?;
 		run.renew_lease(&auth, lease, now)
 			.map_err(aidash_domain::Error::from)?;
+		if run.paused_at.is_some() {
+			return Ok(Stall::Pause);
+		}
 		self.detect_stall(auth.task_id, auth.run_id, now)
 	}
 
 	/// Whether [`keep_up`](Self::keep_up) would change anything now.
 	pub fn upkeep_is_due(&self, now: DateTime<Utc>) -> Result<bool> {
-		let mut runs = self.tasks.values().flat_map(|task| task.runs.values());
-		Ok(runs.any(|run| stall(run, now) != Stall::None)
+		let mut runs = self
+			.tasks
+			.values()
+			.flat_map(|task| task.runs.values().map(move |run| (task, run)));
+		Ok(runs.any(|(task, run)| stall(task, run, now) != Stall::None)
 			|| !self.stale_dispatches(now)?.is_empty())
 	}
 
@@ -162,9 +179,9 @@ impl WorkspaceState {
 		let stalled: Vec<_> = self
 			.tasks
 			.values()
-			.flat_map(|task| task.runs.values())
-			.filter(|run| stall(run, now) != Stall::None)
-			.map(|run| (run.task_id, run.id))
+			.flat_map(|task| task.runs.values().map(move |run| (task, run)))
+			.filter(|(task, run)| stall(task, run, now) != Stall::None)
+			.map(|(_, run)| (run.task_id, run.id))
 			.collect();
 		for (task, run) in stalled {
 			self.detect_stall(task, run, now)?;
@@ -184,10 +201,10 @@ impl WorkspaceState {
 	/// The scheduler also runs this independently of Worker heartbeats.
 	pub fn detect_stall(&mut self, task: TaskId, id: RunId, now: DateTime<Utc>) -> Result<Stall> {
 		let state = self.task_mut(task)?;
-		let run = state.runs.get_mut(&id).ok_or_else(|| missing("Run"))?;
-		if stall(run, now) == Stall::None {
+		if stall(state, state.run(id)?, now) == Stall::None {
 			return Ok(Stall::None);
 		}
+		let run = state.runs.get_mut(&id).ok_or_else(|| missing("Run"))?;
 		let stall = run.act_on_stall(now);
 		match stall {
 			Stall::Warn => state.notify(
@@ -201,7 +218,7 @@ impl WorkspaceState {
 				state.cleanup(id, now);
 				self.advance(task, now)?;
 			}
-			Stall::None => {}
+			Stall::None | Stall::Pause | Stall::Stop => {}
 		}
 		Ok(stall)
 	}
@@ -221,6 +238,22 @@ impl WorkspaceState {
 		}
 		Ok(())
 	}
+
+	/// Record the Execution Pod state transition (`Idle` or `Release`) to commit in the same
+	/// transaction as the Run's lease release so no crash or stop signal can separate them.
+	pub fn note_pod_leave(&mut self, auth: RunAuthority, leave: PodLeave) -> Result<()> {
+		let state = self.task_mut(auth.task_id)?;
+		let run = state.run(auth.run_id)?;
+		if run.execution_generation != auth.generation {
+			return Err(aidash_domain::Error::from(RunRefusal::Superseded).into());
+		}
+		if !run.phase.has_ended() {
+			state
+				.pod_leaves
+				.insert(auth.run_id, (auth.generation, leave));
+		}
+		Ok(())
+	}
 	pub fn stop_task(
 		&mut self,
 		task: TaskId,
@@ -230,7 +263,11 @@ impl WorkspaceState {
 		let by = self.access(person)?;
 		let state = self.task_mut(task)?;
 		state.task.stop(by, now)?;
-		self.end_task(task, now)
+		let learns = self.workspace.dreaming_enabled;
+		let state = self.task_mut(task)?;
+		state.end_all_explicit_stop(now)?;
+		state.dreaming_pending = learns;
+		Ok(())
 	}
 	/// Let go of everyone who worked on a Task that has just ended, and note that there is something
 	/// to learn from it. That outlives the delivery of its outcome.
@@ -252,12 +289,47 @@ impl WorkspaceState {
 			.run(auth.run_id)?
 			.admits(&auth, now)
 			.map_err(aidash_domain::Error::from)?;
+		let malware_quarantined = state.is_malware_quarantined(auth.run_id);
 		state.notify(auth.run_id, NoticeKind::Interrupt { cause }, now)?;
 		let run = state
 			.runs
 			.get_mut(&auth.run_id)
 			.ok_or_else(|| missing("Run"))?;
+		if cause == Interrupt::Paused {
+			let _ = run.pause(now);
+			run.leave(&auth, Leave::Yield, now)
+				.map_err(aidash_domain::Error::from)?;
+			state.cleanup(auth.run_id, now);
+			state.pod_leaves.insert(
+				auth.run_id,
+				(
+					auth.generation,
+					PodLeave::Release(aidash_domain::PodReason::Paused),
+				),
+			);
+			return Ok(());
+		}
+		if cause == Interrupt::Stopped && !malware_quarantined {
+			let had_live_lease =
+				run.phase == aidash_domain::RunPhase::Running && !run.lease_has_expired(now);
+			run.stop_preserving_checkpoint();
+			state.cleanup(auth.run_id, now);
+			state.set_stop_checkpoint_retained(auth.run_id, true)?;
+			if had_live_lease {
+				state.set_settling(
+					auth.run_id,
+					aidash_domain::ScratchSettling {
+						generation: auth.generation,
+						until: super::scratch::default_settling_until(now),
+						reason: aidash_domain::SettlingReason::Stop,
+					},
+				)?;
+			}
+			return state.resolve_peer_waits(now);
+		}
 		run.stop();
+		state.clear_settling(auth.run_id);
+		let _ = state.set_stop_checkpoint_retained(auth.run_id, false);
 		state.cleanup(auth.run_id, now);
 		state.resolve_peer_waits(now)
 	}
@@ -447,14 +519,62 @@ impl TaskState {
 		for id in self.runs.keys().copied().collect::<Vec<_>>() {
 			let run = self.runs.get_mut(&id).expect("existing Run");
 			if self.task.status == TaskStatus::Completed {
-				run.wind_down()
+				run.wind_down();
 			} else {
-				run.stop()
+				run.stop();
+				self.clear_settling(id);
+				let _ = self.set_stop_checkpoint_retained(id, false);
 			}
 			self.cleanup(id, now);
 		}
 		for request in &mut self.help {
 			request.status = HelpStatus::Dropped
 		}
+	}
+
+	/// Explicit stop of the whole Task (not access loss or malware revocation): grant bounded
+	/// `SettlingReason::Stop` authority to any Run holding an active lease so its Worker can
+	/// quiesce its Pod and save a final `Release` checkpoint, and retain checkpoints until the
+	/// Task's outcome is delivered (ADR 0295 CK15).
+	pub(crate) fn end_all_explicit_stop(&mut self, now: DateTime<Utc>) -> Result<()> {
+		for id in self.runs.keys().copied().collect::<Vec<_>>() {
+			let (already_ended, settling_gen) = {
+				let run = self.runs.get(&id).expect("existing Run");
+				let ended = run.phase.has_ended();
+				let live_gen = (!ended
+					&& run.phase == aidash_domain::RunPhase::Running
+					&& !run.lease_has_expired(now))
+				.then_some(run.execution_generation);
+				(ended, live_gen)
+			};
+			if !already_ended {
+				if self.is_malware_quarantined(id) {
+					let run = self.runs.get_mut(&id).expect("existing Run");
+					run.stop();
+					self.clear_settling(id);
+					let _ = self.set_stop_checkpoint_retained(id, false);
+					self.cleanup(id, now);
+					continue;
+				}
+				let run = self.runs.get_mut(&id).expect("existing Run");
+				run.stop_preserving_checkpoint();
+				self.cleanup(id, now);
+				self.set_stop_checkpoint_retained(id, true)?;
+				if let Some(generation) = settling_gen {
+					self.set_settling(
+						id,
+						aidash_domain::ScratchSettling {
+							generation,
+							until: super::scratch::default_settling_until(now),
+							reason: aidash_domain::SettlingReason::Stop,
+						},
+					)?;
+				}
+			}
+		}
+		for request in &mut self.help {
+			request.status = HelpStatus::Dropped
+		}
+		Ok(())
 	}
 }

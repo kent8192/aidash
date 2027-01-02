@@ -25,8 +25,21 @@ Workspaces.
 Script tools, Connections, Tenant secrets and Custom images available to
 Workspaces in that Tenant.
 
-**Custom image** is a Tenant-provided base environment for an Agent's
-work. Each Workspace approves the versions it may use.
+**Custom image** is a Tenant-provided prebuilt OCI base environment for an
+Agent's work. Aidash imports and pins each version by digest, inspects it
+for malware, vulnerabilities and prohibited licenses, and requires explicit
+Workspace approval per digest before Runs can select it.
+
+**Dependency policy** is the declarative rule set governing allowed package
+sources, prohibited licenses, banned packages, blocked advisories, and
+pre-install inspection across official images, Custom images, Agent Plugins,
+runtime packages and Marketplace packages. A Deployment sets minimum rules
+(optionally marked `mandatory`), Tenants may tighten them, and scoped
+time-limited exceptions are audited.
+
+**Tenant audit log** (`tenant_audit_events`) is the append-only Tenant
+record of administrative decisions on dependency policies, exceptions, and
+Custom images. Run-level execution facts stay in Workspace `run_activities`.
 
 **Inbox** is a person's view of outstanding decisions and other matters
 that need attention across their Tenants and Workspaces. An item leaves
@@ -534,6 +547,14 @@ person or an external result does not need a Slot.
 **Execution Pod** is a temporary execution environment dedicated to one
 Run. The same Run can reuse it across execution generations or continue
 in a replacement Pod.
+
+**Sandbox** is the isolated environment of an Execution Pod where commands,
+package installers and Plugin servers run on the Scratch Space without
+access to personal OAuth credentials.
+
+**Authentication environment** is a separate environment in an Execution Pod
+that holds an External Agent's local personal OAuth credentials for one turn
+and delegates command and Plugin server execution to the Sandbox.
 
 **Execution generation** identifies a Worker's current lease to execute
 a Run. Acquiring the lease advances the generation, blocking stale writes

@@ -68,6 +68,10 @@ text_enum! {
 		NoticeDelivered => "notice_delivered",
 		/// A file or Artifact of the Workspace reached the model.
 		SourceRead => "source_read",
+		/// Execution Pod lifecycle transition (created, reused, released, discarded, lost).
+		ExecutionPod => "execution_pod",
+		/// Run environment event (checkpoint saved/failed, restored, packages changed, image pinned/replaced).
+		Environment => "environment",
 	}
 }
 

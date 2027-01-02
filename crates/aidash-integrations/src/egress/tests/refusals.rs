@@ -556,6 +556,8 @@ impl ExternalAgentAuthority for Agents {
 				base: self.broker.clone(),
 				token: "capability".into(),
 			}),
+			is_subscription: false,
+			subscription_generation: None,
 		})
 	}
 	async fn external_agent_gateway_active(&self, _: OperationId, _: &RunAuthority) -> Result<()> {

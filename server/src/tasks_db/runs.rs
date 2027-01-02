@@ -284,10 +284,12 @@ pub(crate) fn run_from_row(row: &TaskRuns) -> Result<TaskRun> {
 		last_progress_at: row.last_progress_at,
 		stall_warned_at: row.stall_warned_at,
 		stall_paused_at: row.stall_paused_at,
+		paused_at: row.paused_at,
 		peer_wait: None,
 		peer_wait_history: Default::default(),
 		scratch_checkpoint_id: row.scratch_checkpoint_id,
 		scratch_gap_detected: row.scratch_gap_detected,
+		image_digest: row.image_digest.clone(),
 	})
 }
 
@@ -457,7 +459,7 @@ fn same_wait(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
 }
 
 /// Every column but `context_state` and those that find the row. A new column has to be named here.
-fn beside_context(row: &TaskRuns) -> [FieldAssignment; 21] {
+fn beside_context(row: &TaskRuns) -> [FieldAssignment; 23] {
 	let TaskRuns {
 		id: _,
 		workspace_id: _,
@@ -478,8 +480,10 @@ fn beside_context(row: &TaskRuns) -> [FieldAssignment; 21] {
 		peer_wait_deadline_at,
 		retry_wait_at,
 		stall_paused_at,
+		paused_at,
 		scratch_checkpoint_id,
 		scratch_gap_detected,
+		image_digest,
 		context_state: _,
 		created_at,
 		updated_at,
@@ -502,8 +506,10 @@ fn beside_context(row: &TaskRuns) -> [FieldAssignment; 21] {
 		TaskRuns::field_peer_wait_deadline_at().assign(*peer_wait_deadline_at),
 		TaskRuns::field_retry_wait_at().assign(*retry_wait_at),
 		TaskRuns::field_stall_paused_at().assign(*stall_paused_at),
+		TaskRuns::field_paused_at().assign(*paused_at),
 		TaskRuns::field_scratch_checkpoint_id().assign(*scratch_checkpoint_id),
 		TaskRuns::field_scratch_gap_detected().assign(*scratch_gap_detected),
+		TaskRuns::field_image_digest().assign(image_digest.clone()),
 		TaskRuns::field_created_at().assign(*created_at),
 		TaskRuns::field_updated_at().assign(*updated_at),
 	]
@@ -631,8 +637,10 @@ pub(super) async fn save(
 			peer_wait_deadline_at: peer_deadline(s, id),
 			retry_wait_at: s.retry_waits.get(&id).copied(),
 			stall_paused_at: run.stall_paused_at,
+			paused_at: run.paused_at,
 			scratch_checkpoint_id: run.scratch_checkpoint_id,
 			scratch_gap_detected: run.scratch_gap_detected,
+			image_digest: run.image_digest.clone(),
 			// Otherwise this value is not written, or filled in below.
 			context_state: if write == ContextWrite::Whole {
 				to_value(context())?
@@ -656,6 +664,54 @@ pub(super) async fn save(
 			}
 		}
 		steps::note_condition(tx, old, s, run, now).await?;
+	}
+	// Apply atomic post-lease Execution Pod updates (H6) and mark Pods releasing when a Run
+	// enters a terminal phase (ADR 0295, PL20), while preserving an active Pod across bounded
+	// explicit-stop settling so the Worker can capture its final Release checkpoint (CK15).
+	// Strictly ordered at rank 425 after TaskRuns (420) and before TaskSpecialists (430).
+	for (&id, run) in &s.runs {
+		let prior = old.and_then(|p| p.runs.get(&id));
+		let settling_stop = run.phase == aidash_domain::RunPhase::Stopped
+			&& s.scratch_settling(id)
+				.ok()
+				.flatten()
+				.is_some_and(|settling| settling.active(run.execution_generation, now));
+		let prior_settling_stop = prior.is_some_and(|p| {
+			p.phase == aidash_domain::RunPhase::Stopped
+				&& old
+					.and_then(|prev| prev.scratch_settling(id).ok().flatten())
+					.is_some_and(|settling| settling.active(p.execution_generation, now))
+		});
+		let should_release = !settling_stop
+			&& run.phase.has_ended()
+			&& (prior.is_some_and(|p| !p.phase.has_ended()) || prior_settling_stop);
+		if should_release {
+			let now_ts = crate::database::postgres_timestamp(now);
+			ExecutionPods::objects()
+				.filter(ExecutionPods::field_workspace_id().eq(run.workspace_id.get()))
+				.filter(ExecutionPods::field_run_id().eq(id.get()))
+				.filter(
+					ExecutionPods::field_state()
+						.ne(aidash_domain::RunPodState::Gone.as_str().to_owned()),
+				)
+				.update_fields_with_conn(
+					tx,
+					[
+						ExecutionPods::field_state()
+							.assign(aidash_domain::RunPodState::Releasing.as_str().to_owned()),
+						ExecutionPods::field_idle_since().assign(None),
+						ExecutionPods::field_release_at().assign(Some(now_ts)),
+						ExecutionPods::field_reason()
+							.assign(aidash_domain::PodReason::RunEnded.as_str().to_owned()),
+						ExecutionPods::field_updated_at().assign(now_ts),
+					],
+				)
+				.await?;
+		} else if let Some(pod) = metadata.pod_updates.get(&id) {
+			crate::store::execution_pods::row_from_pod(pod)?
+				.put(tx)
+				.await?;
+		}
 	}
 	for (agent, specialist) in &s.specialists {
 		// A definition that a Run made for this Task never changes.
@@ -916,8 +972,10 @@ mod tests {
 			peer_wait_deadline_at: None,
 			retry_wait_at: None,
 			stall_paused_at: None,
+			paused_at: None,
 			scratch_checkpoint_id: None,
 			scratch_gap_detected: false,
+			image_digest: None,
 			context_state: Value::Null,
 			created_at: now,
 			updated_at: now,

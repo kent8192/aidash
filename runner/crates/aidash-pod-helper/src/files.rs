@@ -242,12 +242,64 @@ fn wipe_thread(root: &File, state: &Path, id: &str, ticket: &str) -> Result<()> 
 	Ok(())
 }
 
-fn dispatch(root: &File, state: &Path, op: &str, q: &Value) -> Result<Value> {
-	match op {
-		"usage" => {
-			let s = at::fstatvfs(root)?;
-			Ok(json!({"bytes":(s.f_blocks-s.f_bfree)*s.f_frsize}))
+// Count file contents, including ignored files, without following guest links.
+// The two trees share a volume, so statvfs cannot distinguish them.
+fn tree_bytes(root: &File, upper: bool) -> Result<u64> {
+	let mut bytes = 0u64;
+	let mut stack = vec![at::Dir::read_from(root)?];
+	while !stack.is_empty() {
+		let top = stack.len() == 1;
+		let dir = stack.last_mut().unwrap();
+		let Some(entry) = dir.next() else {
+			stack.pop();
+			continue;
+		};
+		let entry = entry?;
+		let name = entry.file_name();
+		let parent = dir.fd()?;
+		if matches!(name.to_bytes(), b"." | b"..") || upper && top && name.to_bytes() == b"work" {
+			continue;
 		}
+		let st = match at::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+			Err(Errno::NOENT) => continue,
+			st => st?,
+		};
+		match FileType::from_raw_mode(st.st_mode) {
+			FileType::Directory => {
+				let fd = match at::openat(
+					parent,
+					name,
+					aidash_scratch_archive::DIRECTORY,
+					Mode::empty(),
+				) {
+					Err(Errno::NOENT) => continue,
+					fd => fd?,
+				};
+				stack.push(at::Dir::new(fd)?);
+			}
+			FileType::RegularFile => bytes = bytes.saturating_add(st.st_size as u64),
+			_ => {}
+		}
+	}
+	Ok(bytes)
+}
+
+fn usage(root: &File, state: &Path) -> Result<Value> {
+	let state = File::open(state)?;
+	let root_bytes = match dir(&state, "image-root/upper", false) {
+		Ok(upper) => tree_bytes(&upper, true)?,
+		Err(e) if errno(&e) == Some(libc::ENOENT) => 0,
+		Err(e) => return Err(e),
+	};
+	Ok(json!(aidash_runner_protocol::task::Usage {
+		bytes: tree_bytes(root, false)?,
+		root_bytes
+	}))
+}
+
+fn dispatch(root: &File, root_path: &Path, state: &Path, op: &str, q: &Value) -> Result<Value> {
+	match op {
+		"usage" => usage(root, state.parent().context("missing volume")?),
 		"clear_thread" | "clear-thread" | "wipe_thread" => {
 			let id = string(&q["thread_id"])?;
 			ensure!(
@@ -286,7 +338,7 @@ fn dispatch(root: &File, state: &Path, op: &str, q: &Value) -> Result<Value> {
 		}
 		"write" => write(root, state, q),
 		"patch" => patch::apply(root, state, q),
-		"search" | "manifest" => walk::list(root, op, q),
+		"search" | "manifest" => walk::list(root, root_path, op, q),
 		_ => bail!("invalid file operation"),
 	}
 }
@@ -347,7 +399,7 @@ extern "C" fn expired(_: i32) {
 pub fn run(op: &str, uid: &str) -> Result<()> {
 	pod(uid)?;
 	let state = operations::base();
-	let bounded = matches!(op, "read" | "search" | "manifest");
+	let bounded = matches!(op, "read" | "search" | "manifest" | "usage");
 	if bounded {
 		unsafe {
 			ensure!(
@@ -358,14 +410,21 @@ pub fn run(op: &str, uid: &str) -> Result<()> {
 		}
 	}
 	let result = (|| {
+		let work_path = state.join("scratch");
 		let root = File::options()
 			.read(true)
 			.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-			.open(state.join("scratch"))?;
+			.open(&work_path)?;
 		// Patch payloads can exceed 2 MiB on the wire (e.g. JSON-escaped non-ASCII text);
 		// align patch admission with the 16 MiB PATCH contract while keeping other ops at 2 MiB.
 		let stdin_limit = if op == "patch" { 16 * MB } else { 2 * MB };
-		dispatch(&root, &state.join("file-writes"), op, &input(stdin_limit)?)
+		dispatch(
+			&root,
+			&work_path,
+			&state.join("file-writes"),
+			op,
+			&input(stdin_limit)?,
+		)
 	})();
 	if bounded {
 		unsafe {
@@ -386,6 +445,34 @@ pub fn run(op: &str, uid: &str) -> Result<()> {
 mod tests {
 	use super::*;
 	use std::os::unix::fs::symlink;
+	#[test]
+	fn usage_separates_work_from_the_writable_image() -> Result<()> {
+		let tmp = tempfile::tempdir()?;
+		let root = tmp.path();
+		fs::create_dir_all(root.join("scratch/node_modules"))?;
+		fs::write(root.join("scratch/node_modules/a"), b"work")?;
+		let work_path = root.join("scratch");
+		let work = File::open(&work_path)?;
+		let query = || {
+			dispatch(
+				&work,
+				&work_path,
+				&root.join("file-writes"),
+				"usage",
+				&json!({}),
+			)
+		};
+		assert_eq!(query()?, json!({"bytes":4,"root_bytes":0}));
+		let upper = root.join("image-root/upper");
+		fs::create_dir_all(upper.join("usr/bin"))?;
+		fs::create_dir_all(upper.join("work"))?;
+		fs::write(upper.join("usr/bin/app"), b"package")?;
+		fs::write(upper.join("work/a"), b"work")?;
+		symlink(root, upper.join("link"))?;
+		assert_eq!(query()?, json!({"bytes":4,"root_bytes":7}));
+		Ok(())
+	}
+
 	#[test]
 	fn staged_chunks_and_link_refusal() -> Result<()> {
 		let temp = tempfile::tempdir()?;
@@ -427,17 +514,23 @@ mod tests {
 			fs::write(temp.path().join(name), b"hit\n")?
 		}
 		let mut q = json!({"include":[],"exclude":["*.log"],"ignore_files":[],"max_files":1});
-		let m = walk::list(&d, "manifest", &q)?;
+		let m = walk::list(&d, temp.path(), "manifest", &q)?;
 		assert_eq!(m["files"][0]["path"], "a.txt");
 		assert_eq!(m["truncated"], true);
 		q["after"] = json!("b");
-		assert_eq!(walk::list(&d, "manifest", &q)?["files"][0]["path"], "a/z");
+		assert_eq!(
+			walk::list(&d, temp.path(), "manifest", &q)?["files"][0]["path"],
+			"a/z"
+		);
 		let mut q = json!({"pattern":"hit","regex":false,"max_results":1});
-		let result = walk::list(&d, "search", &q)?;
+		let result = walk::list(&d, temp.path(), "search", &q)?;
 		assert_eq!(result["matches"][0]["path"], "a/b.log");
 		q["after"] = result["next"].clone();
 		fs::remove_file(temp.path().join("a/z"))?;
-		assert_eq!(walk::list(&d, "search", &q)?["matches"][0]["path"], "a.txt");
+		assert_eq!(
+			walk::list(&d, temp.path(), "search", &q)?["matches"][0]["path"],
+			"a.txt"
+		);
 		Ok(())
 	}
 	#[test]
@@ -488,6 +581,7 @@ mod tests {
 		let wipe = |ticket: &str, clears: u64| {
 			dispatch(
 				&root,
+				temp.path(),
 				&state,
 				"wipe_thread",
 				&json!({"thread_id":thread, "ticket":ticket, "clears":clears}),
@@ -523,7 +617,7 @@ mod tests {
 		};
 		patch(1, 0, true, "applied")?;
 		let wipe = json!({"thread_id":thread,"clears":1});
-		dispatch(&d, &state, "clear_thread", &wipe)?;
+		dispatch(&d, temp.path(), &state, "clear_thread", &wipe)?;
 		for (claim, apply, file) in [
 			(1, false, "applied"),
 			(1, true, "applied"),
@@ -539,14 +633,15 @@ mod tests {
 		let first = patch(3, 1, true, "after")?;
 		assert_eq!(patch(3, 1, true, "after")?, first);
 		// A repeated or delayed wipe never lowers the stored count.
-		dispatch(&d, &state, "clear_thread", &wipe)?;
+		dispatch(&d, temp.path(), &state, "clear_thread", &wipe)?;
 		dispatch(
 			&d,
+			temp.path(),
 			&state,
 			"clear_thread",
 			&json!({"thread_id":thread,"clears":3}),
 		)?;
-		dispatch(&d, &state, "clear_thread", &wipe)?;
+		dispatch(&d, temp.path(), &state, "clear_thread", &wipe)?;
 		assert_eq!(
 			error(patch(3, 1, false, "after").unwrap_err())["code"],
 			"layer_gone"
@@ -557,6 +652,7 @@ mod tests {
 		patch(5, 4, true, "early")?;
 		dispatch(
 			&d,
+			temp.path(),
 			&state,
 			"clear_thread",
 			&json!({"thread_id":thread,"clears":4}),
@@ -582,6 +678,7 @@ mod tests {
 		fs::write(temp.path().join("jp.txt"), &jp)?;
 		let first = walk::list(
 			&d,
+			temp.path(),
 			"search",
 			&json!({"pattern":"目標行","regex":false,"max_results":1}),
 		)?;
@@ -591,6 +688,7 @@ mod tests {
 		assert_eq!(first["truncated"], true);
 		let second = walk::list(
 			&d,
+			temp.path(),
 			"search",
 			&json!({"pattern":"目標行","regex":false,"max_results":1,"after":first["next"]}),
 		)?;
@@ -599,6 +697,7 @@ mod tests {
 		assert_eq!(second["truncated"], false);
 		let accent = walk::list(
 			&d,
+			temp.path(),
 			"search",
 			&json!({"pattern":"日本語","regex":false,"max_results":5}),
 		)?;

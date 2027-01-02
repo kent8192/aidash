@@ -1,11 +1,19 @@
-//! The requests that an External Agent makes of its model with the key of a Connection.
+//! The requests that an External Agent makes of its model through the Egress gateway.
 use super::*;
-use aidash_domain::{ids::ConnectionId, provider::usage::UsageOutcome};
+use aidash_application::registry::Subscription;
+use aidash_domain::{external_agent::Harness, ids::ConnectionId, provider::usage::UsageOutcome};
 
-/// The key of this Connection may go to `destination`, and nowhere else.
+/// Who pays for an External Agent's gateway request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantPayer {
+	Connection(ConnectionId),
+	Subscription(Subscription),
+}
+
+/// The credential of this payer may go to `destination`, and nowhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
-	pub connection_id: ConnectionId,
+	pub payer: GrantPayer,
 	pub destination: String,
 	/// The end of the Run's lease. Ask again after that.
 	pub expires_at: DateTime<Utc>,
@@ -13,7 +21,7 @@ pub struct Grant {
 
 /// Admit one request of the turn's harness. One that costs money names an `attempt`, which is
 /// written down before the request leaves. Without one this only looks up whether the turn may
-/// still use the Connection.
+/// still use the gateway.
 pub async fn admit_request(
 	outside: &mut OutsideTx,
 	repo: &impl WorkspaceRepository,
@@ -64,16 +72,29 @@ fn grant(
 		return Err(forbidden());
 	}
 	admit(state, run, &agent, auth, now)?;
+	let expires_at = run.lease_expires_at.unwrap_or(now);
 	match state.payer(run)? {
 		Payer::Connection {
 			connection,
 			destination,
 		} => Ok(Grant {
-			connection_id: connection.id(),
+			payer: GrantPayer::Connection(connection.id()),
 			destination,
-			expires_at: run.lease_expires_at.unwrap_or(now),
+			expires_at,
 		}),
-		Payer::Subscription(_) | Payer::Nobody => Err(forbidden()),
+		Payer::Subscription(subscription) => {
+			let destination = match subscription {
+				Subscription::ChatgptPlan => "api.openai.com",
+				Subscription::ExternalAgent(Harness::ClaudeCode) => "api.anthropic.com",
+				Subscription::ExternalAgent(_) => return Err(forbidden()),
+			};
+			Ok(Grant {
+				payer: GrantPayer::Subscription(subscription),
+				destination: destination.to_owned(),
+				expires_at,
+			})
+		}
+		Payer::Nobody => Err(forbidden()),
 	}
 }
 
@@ -89,20 +110,21 @@ fn reserve(
 		.as_mut()
 		.filter(|open| open.urgent_cancel.is_none())
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
+	let route = InferenceRoute {
+		model: open.model_name(),
+		connection_id: open.agent.connection_id,
+	};
 	let reservation = NewReservation {
 		attempt_id: attempt,
 		tenant_id: state.tenant.id,
 		authority: auth,
 		purpose: open.role.into(),
 		request_digest: raw_hex_sha256(format!("{}/{attempt}", open.operation).as_bytes()),
-		payment: Payment::Metered,
-	};
-	let route = InferenceRoute {
-		model: open.model_name(),
-		connection_id: open.agent.connection_id,
+		payment: route.payment(),
 	};
 	dispatch::begin(state, reservation, route, now)?;
 	open.active_gateway_attempts.insert(attempt);
+	open.had_gateway_attempts = true;
 	exchange.save(state, auth)
 }
 

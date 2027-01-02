@@ -58,7 +58,7 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		DutyCreate | DutyUpdate | DutyList => "core.duties@1",
 		CollectionCreate | CollectionRuleSet | RecordQuery | RecordWrite => "core.collections@1",
 		FileRead | FileSearch | FileImport => "core.files@1",
-		FileSave | FileRemove | FileCopy => "core.scratch@1",
+		RecoveryDetails | FileSave | FileRemove | FileCopy => "core.scratch@1",
 		ApplyPatch => "core.files@1",
 		DocumentRead | DocumentCreate | DocumentPoll | DocumentCancel => "core.documents@1",
 		Shell | ShellPoll | ShellCancel | CodeInterpreter | PythonPoll | PythonCancel => {

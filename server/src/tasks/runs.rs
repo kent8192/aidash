@@ -32,6 +32,16 @@ pub(super) async fn act(
 				state.stop_run(task, run, person, now)?;
 				Ok(Value::Null)
 			}
+			["pause"] => {
+				let Nothing {} = serde_json::from_value(body)?;
+				state.pause_run(task, run, person, now)?;
+				Ok(Value::Null)
+			}
+			["resume"] => {
+				let Nothing {} = serde_json::from_value(body)?;
+				state.resume_run(task, run, person, now)?;
+				Ok(Value::Null)
+			}
 			["redo"] => {
 				let Nothing {} = serde_json::from_value(body)?;
 				let new = state.redo_run(task, run, person, now)?;
@@ -51,8 +61,20 @@ pub(super) async fn act(
 		.map_err(semantic)?;
 	// Another change can come right after this one, so the Task is read as a whole from then on.
 	match action {
-		["stop"] => view = timeline::now(store, outside, actor, ws, task).await?,
-		["redo"] => view["task"] = timeline::now(store, outside, actor, ws, task).await?,
+		["stop"] | ["pause"] | ["resume"] => {
+			if matches!(action, ["stop"]) {
+				let _ = store
+					.release_pod(outside, ws, task, run, aidash_domain::PodReason::RunEnded)
+					.await;
+			}
+			view = timeline::now(store, outside, actor, ws, task).await?;
+		}
+		["redo"] => {
+			let _ = store
+				.release_pod(outside, ws, task, run, aidash_domain::PodReason::RunEnded)
+				.await;
+			view["task"] = timeline::now(store, outside, actor, ws, task).await?;
+		}
 		_ => {}
 	}
 	Reply::json(view)

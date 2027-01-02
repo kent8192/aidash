@@ -53,7 +53,7 @@ fn page(query: &mut SelectStatement, key: &str, after: Option<Uuid>, bounded: bo
 fn scheduled_runs(scan: Scan) -> Expr {
 	let running = if scan.bounded {
 		format!(
-			"item.phase = 'running' AND (
+			"item.phase = 'running' AND item.paused_at IS NULL AND (
             item.lease_expires_at IS NULL OR item.lease_expires_at <= statement_timestamp()
             OR COALESCE(item.stall_warned_at + interval '{} seconds',
                        item.last_progress_at + interval '{} seconds') <= statement_timestamp())",
@@ -64,10 +64,10 @@ fn scheduled_runs(scan: Scan) -> Expr {
 		"item.phase = 'running'".into()
 	};
 	let branches = [
-		"item.phase = 'ready'",
+		"item.phase = 'ready' AND item.paused_at IS NULL",
 		&running,
-		"item.retry_wait_at <= statement_timestamp()",
-		"item.peer_wait_deadline_at <= statement_timestamp()",
+		"item.retry_wait_at <= statement_timestamp() AND item.paused_at IS NULL",
+		"item.peer_wait_deadline_at <= statement_timestamp() AND item.paused_at IS NULL",
 	];
 	if scan.hint.is_some() {
 		return Expr::exists(related("task_runs", &branches.join(" OR ")));
@@ -118,14 +118,18 @@ fn tasks(scan: Scan) -> SelectStatement {
 		)));
 	let exceptional = deferred.or(dreaming).or(stale()).or(Expr::exists(related(
 		"task_runs",
-		"item.phase = 'waiting_for_operation' AND item.wait_key = 'model_unbound:' || item.id::text",
+		"item.phase = 'waiting_for_operation' AND (\
+			item.wait_key = 'model_unbound:' || item.id::text \
+			OR item.wait_key = 'image_revoked:' || item.id::text \
+			OR item.wait_key = 'image_check:' || item.id::text\
+		)",
 	)));
 	// orm-query-exception: project just the live Run scheduling fields and preserve Run-ID tie order.
 	let runs = Query::select()
 		.expr(Expr::cust(
 			"COALESCE(jsonb_agg(jsonb_build_array(
             r.phase,r.role_kind,r.last_progress_at,r.lease_expires_at,
-            r.wait_reason,r.retry_wait_at,r.peer_wait_deadline_at
+            r.wait_reason,r.retry_wait_at,r.peer_wait_deadline_at,r.paused_at
         ) ORDER BY r.id),'[]'::jsonb)",
 		))
 		.from_as(Alias::new("task_runs"), Alias::new("r"))
@@ -204,6 +208,7 @@ struct Run(
 	Option<String>,
 	Option<Time>,
 	Option<Time>,
+	Option<Time>,
 );
 
 struct Task {
@@ -219,10 +224,13 @@ impl Task {
 	fn count(self, now: Time, units: &mut ActionableUnits) {
 		let mut queue = Vec::new();
 		let mut executing = 0;
-		for Run(phase, kind, since, lease, reason, retry, peer) in self.runs {
+		for Run(phase, kind, since, lease, reason, retry, peer, paused_at) in self.runs {
 			executing += usize::from(phase.is_executing());
 			if phase == RunPhase::Running && lease.is_some_and(|end| end > now) {
 				units.add(RunDemand::Active);
+				continue;
+			}
+			if paused_at.is_some() {
 				continue;
 			}
 			let eligible = match kind {
@@ -264,13 +272,19 @@ impl Task {
 }
 
 /// One Task as whoever only looks sees it.
-pub(super) async fn scoped(tx: &mut Tx, ws: WorkspaceId, id: TaskId) -> Result<WorkspaceState> {
+pub(super) async fn scoped(
+	store: &Store,
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	id: TaskId,
+) -> Result<WorkspaceState> {
 	let left_out = tasks_db::Conversations::LeftOut;
-	let (state, _) = Box::pin(load_scope(tx, ws, Some(id), left_out)).await?;
+	let (mut state, _) = Box::pin(load_scope(tx, ws, Some(id), left_out)).await?;
+	state.isolation = store.isolation_for(state.tenant.id, Some(ws));
 	Ok(state)
 }
 
-pub(super) async fn read(tx: &mut Tx, scan: Scan) -> Result<Page> {
+pub(super) async fn read(store: &Store, tx: &mut Tx, scan: Scan) -> Result<Page> {
 	let mut found = Page::default();
 	let (sql, args) = tasks(scan).build(PostgresQueryBuilder);
 	let rows = TransactionExecutor::fetch_all(tx, &sql, convert_values(args)).await?;
@@ -286,7 +300,7 @@ pub(super) async fn read(tx: &mut Tx, scan: Scan) -> Result<Page> {
 		let task = TaskId::from(id);
 		let mut units = ActionableUnits::NONE;
 		if row.try_get::<bool>("exceptional")? {
-			units = scoped(tx, ws, task).await?.actionable_units(now)?;
+			units = scoped(store, tx, ws, task).await?.actionable_units(now)?;
 		} else {
 			if row.try_get::<bool>("outcome")? {
 				units.undelivered_outcomes = 1;

@@ -327,6 +327,11 @@ async fn a_stop_ends_the_script_and_keeps_a_late_one_from_starting() {
 	assert_eq!(rig.receipt(&path, &body).await, stopped);
 	assert_eq!(supervised(&rig.cluster, &operation).len(), 1);
 	assert!(rig.cluster.staged.lock().unwrap().is_empty());
+	assert!(rig.cluster.commands.lock().unwrap().iter().any(|cmd| {
+		cmd.get(1).is_some_and(|s| s == "fenced-exec")
+			&& cmd.iter().any(|s| s == r#"rm -rf -- "$1""#)
+			&& serde_json::from_str::<Value>(&cmd[2]).unwrap() == body["placement"]
+	}));
 
 	let (_, late, operation) = call();
 	stop["operation_id"] = json!(operation);

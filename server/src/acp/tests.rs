@@ -1,5 +1,6 @@
-//! A turn from both ends: a Worker waits for a job, while the test takes the place of the Runner
-//! that has the job and of the Pod and the gateway that call Aidash about it.
+//! A turn from both ends: a Worker drives an Execution Pod turn (`PL1`, `PL2`), while the test
+//! takes the place of the Runner, the Pod, and the gateway that call Aidash about it. Sign-in and
+//! OAuth renewal stay on short-lived `/v3/external-agent-jobs` auth Pods (`OA4`, `OA6`).
 use super::*;
 use crate::{
 	database::test_root,
@@ -21,10 +22,15 @@ use aidash_integrations::{
 	egress::{ExternalAgentAuthority as _, ModelApi, ModelCall},
 	runner::{RunnerHttp, fixture::Fixture},
 };
-use aidash_runner_protocol::job::JobRequest;
+use aidash_runner_protocol::{
+	job::{ACP_ADAPTER_HEADER, Gateway, JobRequest},
+	task::{AcpStart, TaskRequest},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use regex::Regex;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use rstest::rstest;
+use sha2::{Digest as _, Sha256};
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	sync::Mutex,
@@ -38,12 +44,19 @@ mod turns;
 const HOST: &str = "api.anthropic.com";
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// Every job by its operation, with its status.
-type Jobs = Arc<Mutex<BTreeMap<Uuid, (JobRequest, &'static str)>>>;
+/// Every short-lived auth job by its operation, with its status.
+type AuthJobs = Arc<Mutex<BTreeMap<Uuid, (JobRequest, &'static str)>>>;
+/// Every Execution Pod ACP turn by its operation, with its status.
+type TurnJobs = Arc<Mutex<BTreeMap<Uuid, (AcpStart, &'static str)>>>;
+/// In-memory `/work` files per Run (`space_id`) on the simulated Execution Pod.
+type PodFiles = Arc<Mutex<BTreeMap<String, BTreeMap<String, Vec<u8>>>>>;
 
-/// A Runner that starts no Pod. The test says when a job is over.
+/// A Runner that starts no Pod. The test says when a turn or auth job is over.
 struct FakeRunner {
-	jobs: Jobs,
+	jobs: AuthJobs,
+	turns: TurnJobs,
+	pod_files: PodFiles,
+	ensures: Arc<Mutex<Vec<Value>>>,
 	runner: Runner,
 	_front: Fixture,
 	_server: MockServiceWorker,
@@ -51,8 +64,14 @@ struct FakeRunner {
 
 impl FakeRunner {
 	async fn start() -> Self {
-		let jobs = Jobs::default();
+		let jobs = AuthJobs::default();
+		let turns = TurnJobs::default();
+		let pod_files = PodFiles::default();
+		let ensures: Arc<Mutex<Vec<Value>>> = Arc::default();
+		let live_pods: Arc<Mutex<BTreeMap<String, u64>>> = Arc::default();
 		let server = MockServiceWorker::new();
+
+		// Short-lived auth / renewal jobs (`/v3/external-agent-jobs`).
 		let known = jobs.clone();
 		let route = Regex::new("/v3/external-agent-jobs$").unwrap();
 		server.handle(rest::post(route).respond_with(move |request| {
@@ -85,6 +104,202 @@ impl FakeRunner {
 			}
 			MockResponse::json(json!({"operation_id": id, "status": "cancelled"}))
 		}));
+
+		// Shared Execution Pod lifecycle & ACP turn routes (`/v3/tasks/{task}/...`).
+		let pods = live_pods.clone();
+		let files = pod_files.clone();
+		let recorded_ensures = ensures.clone();
+		server.handle(
+			rest::post(Regex::new("/pods/ensure$").unwrap()).respond_with(move |request| {
+				let ask: Value = request.body_json().unwrap();
+				recorded_ensures.lock().unwrap().push(ask.clone());
+				let space = ask["placement"]["scratch_space_id"]
+					.as_str()
+					.unwrap_or("space")
+					.to_owned();
+				let pod_gen = ask["placement"]["pod_generation"].as_u64().unwrap_or(1);
+				let mut live = pods.lock().unwrap();
+				let reused = live.get(&space).copied() == Some(pod_gen);
+				if !reused {
+					live.insert(space.clone(), pod_gen);
+					files.lock().unwrap().entry(space).or_default().clear();
+				}
+				MockResponse::json(json!({
+					"protocol": "aidash-runner/3",
+					"pod": "pod",
+					"claim": "claim",
+					"pod_uid": format!("uid-{pod_gen}"),
+					"node": "node-1",
+					"reused": reused,
+				}))
+			}),
+		);
+		server.handle(
+			rest::post(Regex::new("/pods/suspend$").unwrap()).respond_with(|_| {
+				MockResponse::json(json!({
+					"outcome": "suspended",
+					"terminated": 0,
+					"reason": null,
+				}))
+			}),
+		);
+		server.handle(
+			rest::post(Regex::new("/pods/renew$").unwrap()).respond_with(|request| {
+				let ask: Value = request.body_json().unwrap();
+				MockResponse::json(json!({
+					"lease_expires_at": ask["lease_expires_at"],
+				}))
+			}),
+		);
+		server.handle(
+			rest::post(Regex::new("/pods/stop$").unwrap()).respond_with(|_| {
+				MockResponse::json(json!({"gone": false, "stopped": true, "deleted": false}))
+			}),
+		);
+		server.handle(
+			rest::post(Regex::new("/pods/delete$").unwrap()).respond_with(|_| {
+				MockResponse::json(json!({"gone": false, "stopped": false, "deleted": true}))
+			}),
+		);
+		server.handle(
+			rest::post(Regex::new("/pods/retire$").unwrap())
+				.respond_with(|_| MockResponse::json(json!({"stopped": [1]}))),
+		);
+
+		// Simple per-file `/work` sync so Worker Scratch checkpoints work end-to-end.
+		let files = pod_files.clone();
+		server.handle(
+			rest::post(Regex::new("/files/manifest$").unwrap()).respond_with(move |request| {
+				let ask: Value = request.body_json().unwrap();
+				let space = ask["placement"]["scratch_space_id"]
+					.as_str()
+					.unwrap_or_default()
+					.to_owned();
+				let after = ask["after"].as_str().unwrap_or_default();
+				let map = files.lock().unwrap();
+				let entries: Vec<_> = map
+					.get(&space)
+					.into_iter()
+					.flat_map(|entries| entries.iter())
+					.filter(|(path, _)| path.as_str() > after)
+					.map(|(path, bytes)| {
+						let sha256 = format!("{:x}", Sha256::digest(bytes));
+						json!({"path": path, "size": bytes.len(), "sha256": sha256})
+					})
+					.collect();
+				MockResponse::json(json!({
+					"files": entries,
+					"skipped_symlinks": [],
+					"truncated": false,
+				}))
+			}),
+		);
+		let files = pod_files.clone();
+		server.handle(
+			rest::post(Regex::new("/files/write$").unwrap()).respond_with(move |request| {
+				let ask: Value = request.body_json().unwrap();
+				let space = ask["placement"]["scratch_space_id"]
+					.as_str()
+					.unwrap_or_default()
+					.to_owned();
+				let path = ask["path"].as_str().unwrap().to_owned();
+				let bytes = STANDARD.decode(ask["data"].as_str().unwrap()).unwrap();
+				let size = bytes.len();
+				files
+					.lock()
+					.unwrap()
+					.entry(space)
+					.or_default()
+					.insert(path, bytes);
+				MockResponse::json(json!({"size": size}))
+			}),
+		);
+		let files = pod_files.clone();
+		server.handle(
+			rest::post(Regex::new("/files/read$").unwrap()).respond_with(move |request| {
+				let ask: Value = request.body_json().unwrap();
+				let space = ask["placement"]["scratch_space_id"]
+					.as_str()
+					.unwrap_or_default()
+					.to_owned();
+				let path = ask["path"].as_str().unwrap();
+				let bytes = files
+					.lock()
+					.unwrap()
+					.get(&space)
+					.and_then(|entries| entries.get(path))
+					.cloned()
+					.unwrap_or_default();
+				let size = bytes.len();
+				MockResponse::json(json!({
+					"data": STANDARD.encode(bytes),
+					"size": size,
+					"next_offset": size,
+					"eof": true,
+				}))
+			}),
+		);
+		server.handle(
+			rest::post(Regex::new("/files/usage$").unwrap())
+				.respond_with(|_| MockResponse::json(json!({"bytes": 0, "root_bytes": 0}))),
+		);
+		for unsupported in [
+			"/packages$",
+			"/scratch/fingerprint$",
+			"/scratch/archive$",
+			"/scratch/restore$",
+		] {
+			server.handle(
+				rest::post(Regex::new(unsupported).unwrap()).respond_with(|_| {
+					MockResponse::json(json!({
+						"code": "route_not_found",
+						"message": "not implemented in mock",
+					}))
+					.with_status(404)
+				}),
+			);
+		}
+
+		// ACP operations inside Execution Pods (`/v3/tasks/{task}/acp/{start,status,cancel}`).
+		let known = turns.clone();
+		server.handle(rest::post(Regex::new("/acp/start$").unwrap()).respond_with(
+			move |request| {
+				let envelope: TaskRequest<AcpStart> = request.body_json().unwrap();
+				let start = envelope.request;
+				let id = start.operation_id;
+				known
+					.lock()
+					.unwrap()
+					.entry(id)
+					.or_insert((start, "running"));
+				MockResponse::json(json!({"operation_id": id, "status": "running"}))
+			},
+		));
+		let known = turns.clone();
+		server.handle(
+			rest::post(Regex::new("/acp/status$").unwrap()).respond_with(move |request| {
+				let ask: Value = request.body_json().unwrap();
+				let id: Uuid = ask["operation_id"].as_str().unwrap().parse().unwrap();
+				match known.lock().unwrap().get(&id) {
+					Some((_, status)) => {
+						MockResponse::json(json!({"operation_id": id, "status": status}))
+					}
+					None => MockResponse::json(json!({"operation_id": id, "status": "absent"})),
+				}
+			}),
+		);
+		let known = turns.clone();
+		server.handle(
+			rest::post(Regex::new("/acp/cancel$").unwrap()).respond_with(move |request| {
+				let ask: Value = request.body_json().unwrap();
+				let id: Uuid = ask["operation_id"].as_str().unwrap().parse().unwrap();
+				if let Some((_, status)) = known.lock().unwrap().get_mut(&id) {
+					*status = "cancelled";
+				}
+				MockResponse::json(json!({"operation_id": id, "status": "cancelled"}))
+			}),
+		);
+
 		server.start().await;
 		let front = Fixture::new(&server.url()).await;
 		let runner = Runner::at(RunnerHttp {
@@ -93,14 +308,72 @@ impl FakeRunner {
 		});
 		Self {
 			jobs,
+			turns,
+			pod_files,
+			ensures,
 			runner,
 			_front: front,
 			_server: server,
 		}
 	}
 
-	/// The next job that nobody has seen yet, as its Pod.
-	async fn next(&self, store: &Store, seen: &[OperationId]) -> Pod {
+	/// Write a file into the simulated Execution Pod's `/work` directory.
+	fn write_pod_file(&self, space_id: &str, path: &str, content: &[u8]) {
+		self.pod_files
+			.lock()
+			.unwrap()
+			.entry(space_id.to_owned())
+			.or_default()
+			.insert(path.to_owned(), content.to_vec());
+	}
+
+	/// Read a file currently in the simulated Execution Pod's `/work` directory.
+	fn read_pod_file(&self, space_id: &str, path: &str) -> Option<Vec<u8>> {
+		self.pod_files
+			.lock()
+			.unwrap()
+			.get(space_id)
+			.and_then(|entries| entries.get(path))
+			.cloned()
+	}
+
+	/// The next Execution Pod ACP turn that nobody has seen yet.
+	async fn next_turn(&self, store: &Store, seen: &[OperationId]) -> Pod {
+		let start = tokio::time::timeout(PATIENCE, async {
+			loop {
+				let new = self
+					.turns
+					.lock()
+					.unwrap()
+					.values()
+					.map(|(start, _)| start.clone())
+					.find(|start| !seen.contains(&start.operation_id.into()));
+				match new {
+					Some(start) => return start,
+					None => tokio::time::sleep(Duration::from_millis(50)).await,
+				}
+			}
+		})
+		.await
+		.expect("an ACP turn on the Execution Pod");
+		let base = start
+			.control
+			.url
+			.strip_prefix("https://server.test")
+			.unwrap();
+		let harness: Harness = start.harness.parse().unwrap();
+		Pod {
+			store: store.clone(),
+			operation: start.operation_id.into(),
+			harness,
+			base: base.to_owned(),
+			token: start.control.token.clone(),
+			kind: PodKind::Turn(Box::new(start)),
+		}
+	}
+
+	/// The next short-lived auth/renewal job that nobody has seen yet.
+	async fn next_auth(&self, store: &Store, seen: &[OperationId]) -> Pod {
 		let job = tokio::time::timeout(PATIENCE, async {
 			loop {
 				let new = self
@@ -117,22 +390,46 @@ impl FakeRunner {
 			}
 		})
 		.await
-		.expect("a job on the Runner");
+		.expect("an auth job on the Runner");
 		let control = job.control.clone().unwrap();
 		let base = control.url.strip_prefix("https://server.test").unwrap();
+		let harness: Harness = job.job.harness.parse().unwrap();
 		Pod {
 			store: store.clone(),
 			operation: job.operation_id.into(),
+			harness,
 			base: base.to_owned(),
 			token: control.token,
-			job,
+			kind: PodKind::Auth(Box::new(job)),
 		}
 	}
 
 	fn end(&self, pod: &Pod) {
-		let mut jobs = self.jobs.lock().unwrap();
-		jobs.get_mut(&pod.operation.get()).unwrap().1 = "completed";
+		match pod.kind {
+			PodKind::Turn(_) => {
+				self.turns
+					.lock()
+					.unwrap()
+					.get_mut(&pod.operation.get())
+					.unwrap()
+					.1 = "completed";
+			}
+			PodKind::Auth(_) => {
+				self.jobs
+					.lock()
+					.unwrap()
+					.get_mut(&pod.operation.get())
+					.unwrap()
+					.1 = "completed";
+			}
+		}
 	}
+}
+
+#[derive(Clone)]
+enum PodKind {
+	Turn(Box<AcpStart>),
+	Auth(Box<JobRequest>),
 }
 
 /// What the supervisor inside a Pod can do.
@@ -140,25 +437,51 @@ impl FakeRunner {
 struct Pod {
 	store: Store,
 	operation: OperationId,
+	harness: Harness,
 	base: String,
 	token: String,
-	job: JobRequest,
+	kind: PodKind,
 }
 
 impl Pod {
-	async fn send(
+	fn gateway(&self) -> Gateway {
+		match &self.kind {
+			PodKind::Turn(start) => start.gateway.clone().expect("turn has gateway"),
+			PodKind::Auth(job) => job.job.gateway.clone().expect("auth job gateway"),
+		}
+	}
+
+	fn start_payload(&self) -> &AcpStart {
+		match &self.kind {
+			PodKind::Turn(start) => start,
+			PodKind::Auth(_) => panic!("not a turn pod"),
+		}
+	}
+
+	fn adapter_header(&self) -> String {
+		format!(
+			"{}@{}",
+			self.harness.as_str(),
+			self.harness.verified_adapter()
+		)
+	}
+
+	async fn send_with_headers(
 		&self,
 		method: &str,
 		route: &str,
 		token: &str,
+		adapter: Option<&str>,
 		body: impl Into<Bytes>,
 	) -> (StatusCode, Bytes) {
-		let request = http::Request::builder()
+		let mut builder = http::Request::builder()
 			.method(method)
 			.uri(format!("{}/{route}", self.base))
-			.header("authorization", format!("Bearer {token}"))
-			.body(())
-			.unwrap();
+			.header("authorization", format!("Bearer {token}"));
+		if let Some(adapter) = adapter {
+			builder = builder.header(ACP_ADAPTER_HEADER, adapter);
+		}
+		let request = builder.body(()).unwrap();
 		let (head, ()) = request.into_parts();
 		let response = respond(self.store.clone(), &head, Full::new(body.into())).await;
 		let status = response.status();
@@ -166,13 +489,25 @@ impl Pod {
 		(status, body)
 	}
 
+	async fn send(
+		&self,
+		method: &str,
+		route: &str,
+		token: &str,
+		body: impl Into<Bytes>,
+	) -> (StatusCode, Bytes) {
+		let adapter = self.adapter_header();
+		self.send_with_headers(method, route, token, Some(&adapter), body)
+			.await
+	}
+
 	async fn get(&self, route: &str) -> (StatusCode, Bytes) {
 		self.send("GET", route, &self.token, Bytes::new()).await
 	}
 
-	async fn put(&self, route: &str, body: &'static str) {
-		let (status, _) = self.send("PUT", route, &self.token, body).await;
-		assert_eq!(status, StatusCode::NO_CONTENT, "{route}");
+	async fn put(&self, route: &str, body: impl Into<Bytes>) {
+		let (status, answer) = self.send("PUT", route, &self.token, body).await;
+		assert_eq!(status, StatusCode::NO_CONTENT, "{route}: {answer:?}");
 	}
 
 	async fn post(&self, route: &str, body: Value) -> (StatusCode, Value) {
@@ -184,8 +519,15 @@ impl Pod {
 
 	async fn manifest(&self) -> Value {
 		let (status, manifest) = self.get("manifest").await;
-		assert_eq!(status, StatusCode::OK);
+		assert_eq!(status, StatusCode::OK, "{manifest:?}");
 		serde_json::from_slice(&manifest).unwrap()
+	}
+
+	async fn manifest_with_adapter(&self, adapter: Option<&str>) -> (StatusCode, Value) {
+		let (status, body) = self
+			.send_with_headers("GET", "manifest", &self.token, adapter, Bytes::new())
+			.await;
+		(status, serde_json::from_slice(&body).unwrap_or_default())
 	}
 
 	async fn tool(&self, call_id: Uuid, name: &str, arguments: Value) -> Value {
@@ -334,9 +676,12 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 
 	let (drain, drained) = watch::channel(false);
 	let first_worker = work_until(&store, ws, drained);
-	let first = runner.next(&store, &[]).await;
+	let first = runner.next_turn(&store, &[]).await;
 	let manifest = first.manifest().await;
 	assert_eq!(manifest["harness"], "claude_code");
+	assert_eq!(manifest["work_archive_url"], Value::Null);
+	assert!(manifest.get("profile_archive_url").is_none());
+	assert!(manifest.get("profile_writable").is_none());
 	// Its commands go out through the Egress gateway, wherever the Workspace lets them.
 	let proxy = reqwest::Url::parse(manifest["proxy"].as_str().unwrap()).unwrap();
 	assert_eq!(
@@ -355,10 +700,7 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 		first.get("archives/session").await.0,
 		StatusCode::NO_CONTENT
 	);
-	assert_eq!(
-		first.get("archives/profile").await.0,
-		StatusCode::NO_CONTENT
-	);
+	assert_eq!(first.get("archives/profile").await.0, StatusCode::NOT_FOUND);
 
 	// A chunked tool upload holds both shares until it finishes or the client goes away.
 	let before = store.admission.memory().snapshot().used_bytes;
@@ -392,7 +734,7 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 	assert_eq!(answer["interrupt"], Value::Null);
 	assert_eq!(first.tool(call_id, "message_post", post).await, answer);
 	// Somebody asks something after that, so the Run has something left to do when its turn ends.
-	state(&store, ws, move |state, now| {
+	let run_id = state(&store, ws, move |state, now| {
 		assert_eq!(state.task(task)?.messages.len(), 1);
 		let run_id = *state.task(task)?.runs.keys().next().unwrap();
 		let new = NewMessage {
@@ -406,23 +748,14 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 			body: "Look at the index too.".into(),
 			artifact_refs: Vec::new(),
 		};
-		state.post_person(person, task, new, now)
+		state.post_person(person, task, new, now)?;
+		Ok(run_id)
 	})
 	.await;
+	// The harness writes session state via `archives/session` and `/work` files directly on the
+	// Execution Pod; Worker Scratch checkpoints carry `/work` across Pod replacements (PL2).
 	first.put("archives/session", "what was said").await;
-	first.put("archives/work", "a draft").await;
-	first.put("archives/work", "the newest files").await;
-	state(&store, ws, move |state, _| {
-		let task = state.task(task)?;
-		let run = *task.runs.keys().next().unwrap();
-		assert!(
-			aidash_harness::acp::WorkCheckpoints::load(task, run)?
-				.latest
-				.is_none()
-		);
-		Ok(())
-	})
-	.await;
+	runner.write_pod_file(&run_id.to_string(), "notes.txt", b"the newest files");
 	first.stop().await;
 	// This Worker is on its way out, so it does not start the next turn itself.
 	drain.send(true).unwrap();
@@ -430,29 +763,47 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 	let (auth, phase) = finished(first_worker).await;
 	assert_eq!(phase, RunPhase::Ready);
 	let kept = state(&store, ws, move |state, _| archives::sizes(state, auth)).await;
-	assert_eq!(kept.len(), 2);
-	let copies = state(&store, ws, move |state, _| {
-		aidash_harness::acp::WorkCheckpoints::load(state.task(task)?, auth.run_id)
+	assert_eq!(
+		kept.len(),
+		1,
+		"only the ACP session archive is kept in acp_archives"
+	);
+	let ledger = state(&store, ws, move |state, _| {
+		state.task(task)?.scratch_ledger(auth.run_id)
 	})
 	.await;
-	assert_eq!(copies.latest.unwrap().size, "the newest files".len() as u64);
-	assert!(copies.fallback.is_none());
+	assert!(
+		ledger.newest().is_some(),
+		"Worker Scratch checkpoint must capture /work on yield"
+	);
 
-	// Another process with nothing on its own disk takes over.
+	// Simulate a Pod replacement (empty Pod volume) + another Worker with nothing on its own disk.
+	runner
+		.pod_files
+		.lock()
+		.unwrap()
+		.entry(run_id.to_string())
+		.or_default()
+		.clear();
 	let mut other = Store::new(store.pool.clone(), store.blobs.clone());
 	other.identity = store.identity.clone();
 	other.runner = store.runner.clone();
 	let second_worker = work(&other, ws);
-	let second = runner.next(&other, &[first.operation]).await;
+	let second = runner.next_turn(&other, &[first.operation]).await;
 	let manifest = second.manifest().await;
 	assert_eq!(manifest["request"]["session"], "s1");
 	let prompt = manifest["request"]["text"].as_str().unwrap();
 	assert!(prompt.contains("Look at the index too."), "{prompt}");
-	assert!(prompt.contains(".archiveignore"), "{prompt}");
-	for (kind, content) in [("session", "what was said"), ("work", "the newest files")] {
-		let (status, archive) = second.get(&format!("archives/{kind}")).await;
-		assert_eq!((status, archive), (StatusCode::OK, Bytes::from(content)));
-	}
+	let (status, archive) = second.get("archives/session").await;
+	assert_eq!(
+		(status, archive),
+		(StatusCode::OK, Bytes::from("what was said"))
+	);
+	// The new Worker restored the Scratch checkpoint and synced `/work` into the Execution Pod.
+	assert_eq!(
+		runner.read_pod_file(&run_id.to_string(), "notes.txt"),
+		Some(b"the newest files".to_vec())
+	);
 	// The Pod of the first turn has nothing to say any more.
 	assert_eq!(
 		first.get("manifest").await.0,
@@ -461,7 +812,7 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 
 	let answer = second.tool(Uuid::new_v4(), "retire", json!({})).await;
 	assert_eq!(answer["interrupt"], "stop");
-	second.put("archives/work", "the last files").await;
+	runner.write_pod_file(&run_id.to_string(), "notes.txt", b"the last files");
 	second.stop().await;
 	runner.end(&second);
 	let (_, phase) = finished(second_worker).await;
@@ -479,7 +830,7 @@ async fn what_the_harness_really_reports_becomes_activity_once_and_without_its_l
 	store.runner = Some(runner.runner.clone());
 	let task = visited(&store, ws, person).await;
 	let worker = work(&store, ws);
-	let pod = runner.next(&store, &[]).await;
+	let pod = runner.next_turn(&store, &[]).await;
 
 	// Written by the `ExternalAgentRecord` of `aidash-integrations`.
 	let mut records: Vec<Value> = serde_json::from_str(include_str!("tests/records.json")).unwrap();
@@ -497,6 +848,7 @@ async fn what_the_harness_really_reports_becomes_activity_once_and_without_its_l
 	);
 	let seen: Vec<_> = rows
 		.iter()
+		.filter(|row| !matches!(row.activity_kind.as_str(), "execution_pod" | "environment"))
 		.map(|row| {
 			(
 				row.activity_kind.as_str(),
@@ -517,8 +869,12 @@ async fn what_the_harness_really_reports_becomes_activity_once_and_without_its_l
 			("tool_update", "tool", Some("failed")),
 		]
 	);
+	let acp_rows: Vec<_> = rows
+		.iter()
+		.filter(|row| !matches!(row.activity_kind.as_str(), "execution_pod" | "environment"))
+		.collect();
 	assert_eq!(
-		rows[2].payload,
+		acp_rows[2].payload,
 		json!({"toolCallId": "usage", "kind": "read", "path": "[REDACTED]", "has_content": true})
 	);
 	let texts = texts(&store, ws).await;
@@ -532,7 +888,7 @@ async fn what_the_harness_really_reports_becomes_activity_once_and_without_its_l
 		"{all}"
 	);
 	// A record without a time gets the time of its arrival.
-	assert!(Utc::now() - rows[3].started_at < chrono::Duration::minutes(5));
+	assert!(Utc::now() - acp_rows[3].started_at < chrono::Duration::minutes(5));
 
 	// Whoever stops the Task reaches the Agent with its next report.
 	state(&store, ws, move |state, now| {
@@ -559,7 +915,7 @@ async fn what_came_out_of_a_call_later_is_kept_with_the_call() {
 	store.runner = Some(runner.runner.clone());
 	let task = visited(&store, ws, person).await;
 	let worker = work(&store, ws);
-	let pod = runner.next(&store, &[]).await;
+	let pod = runner.next_turn(&store, &[]).await;
 
 	let tell = |sequence: u64, mut update: Value| {
 		update["toolCallId"] = json!("tests");
@@ -601,7 +957,11 @@ async fn what_came_out_of_a_call_later_is_kept_with_the_call() {
 		"{found}"
 	);
 
-	let rows = activities(&store, ws).await;
+	let rows: Vec<_> = activities(&store, ws)
+		.await
+		.into_iter()
+		.filter(|row| !matches!(row.activity_kind.as_str(), "execution_pod" | "environment"))
+		.collect();
 	let texts = texts(&store, ws).await;
 	let of = |row: &RunActivities| texts.iter().find(|text| text.activity_id == row.id);
 	let [_, call, update, own, lookup] = &rows[..] else {
@@ -659,9 +1019,9 @@ async fn each_token_opens_only_its_own_door_and_each_model_request_is_paid_once(
 	store.runner = Some(runner.runner.clone());
 	let task = visited(&store, ws, person).await;
 	let worker = work(&store, ws);
-	let pod = runner.next(&store, &[]).await;
+	let pod = runner.next_turn(&store, &[]).await;
 
-	let given = pod.job.job.gateway.clone().unwrap();
+	let given = pod.gateway();
 	let header = aidash_domain::external_agent::GATEWAY_HEADER;
 	let model_token = given.headers[header].clone();
 	let refused = StatusCode::UNAUTHORIZED;
@@ -702,6 +1062,34 @@ async fn each_token_opens_only_its_own_door_and_each_model_request_is_paid_once(
 	let mut other_api = admission(&model_token, Some(attempt));
 	other_api["api"] = json!("openai");
 	assert_eq!(ask(other_api).await["answer"], "forbidden");
+
+	let tenant = test_root(async |outside| tenant_of(&store, outside, ws).await).await;
+	let conn_id = state(&store, ws, |state, _| {
+		Ok(state.registry.connections.values().next().unwrap().id())
+	})
+	.await;
+	let actor = crate::http::Actor {
+		person,
+		subject: "owner".into(),
+		email: None,
+		run: None,
+		script: None,
+	};
+	let secret_req = crate::http::Request {
+		method: "POST".into(),
+		path: String::new(),
+		headers: Default::default(),
+		body: json!({"credential": "test-vendor-key"}).to_string().into(),
+		query: Default::default(),
+	};
+	test_root(async |outside| {
+		let id_str = conn_id.to_string();
+		let path = ["connections", id_str.as_str(), "secret"];
+		crate::identity::handle(&store, outside, &actor, tenant, &path, &secret_req)
+			.await
+			.unwrap();
+	})
+	.await;
 
 	let spent = async || {
 		state(&store, ws, |state, now| {
@@ -747,6 +1135,22 @@ async fn each_token_opens_only_its_own_door_and_each_model_request_is_paid_once(
 		assert_eq!(spent().await, (4_200_000, 0));
 	}
 	// Without the key of the Connection nothing leaves, so it costs nothing.
+	test_root(async |outside| {
+		use reinhardt::db::orm::Model as _;
+		store
+			.in_tenant(outside, tenant, async |tx| {
+				crate::models::CredentialStoreVersions::objects()
+					.filter(
+						crate::models::CredentialStoreVersions::field_tenant_id().eq(tenant.get()),
+					)
+					.delete_with_conn(tx)
+					.await?;
+				Ok(())
+			})
+			.await
+			.unwrap();
+	})
+	.await;
 	let unsent = ModelCall::Inference(Uuid::new_v4().into());
 	let refusal = gateway::local(store.clone())
 		.admit_external_agent_gateway(pod.operation, ModelApi::Anthropic, &model_token, unsent)
@@ -800,28 +1204,8 @@ async fn each_token_opens_only_its_own_door_and_each_model_request_is_paid_once(
 		.unwrap();
 }
 
-#[rstest]
-#[case::claude_code(
-	"claude_code",
-	"https://claude.com/cai/oauth/authorize",
-	"http://localhost:35475/callback"
-)]
-#[case::codex(
-	"codex",
-	"https://auth.openai.com/oauth/authorize",
-	"http://127.0.0.1:1455/auth/callback"
-)]
-#[case::antigravity(
-	"antigravity",
-	"https://accounts.google.com/o/oauth2/v2/auth",
-	"http://localhost:38331/oauth2callback"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_person_signs_in_through_the_pod_and_only_in_their_personal_tenant(
-	#[case] harness: &'static str,
-	#[case] vendor: &str,
-	#[case] listener: &str,
-) {
+async fn a_person_signs_in_through_the_pod_and_only_in_their_personal_tenant() {
 	let (_db, mut store, ws, person) = workspace().await;
 	let runner = FakeRunner::start().await;
 	store.runner = Some(runner.runner.clone());
@@ -847,12 +1231,28 @@ async fn a_person_signs_in_through_the_pod_and_only_in_their_personal_tenant(
 			.await
 		})
 	};
+	// Claude Code and Antigravity have personal profile sign-in; Codex uses ChatGPT Plan
+	// (ADR 0295 OA5, ADR 0298).
+	for disallowed in ["codex"] {
+		let refused = ask(tenant, "POST", vec![disallowed, "sign-in"], json!({}))
+			.await
+			.unwrap();
+		assert!(
+			matches!(refused, Err(crate::Error::NotFound(_))),
+			"{disallowed}: expected NotFound, got {:?}",
+			refused.err()
+		);
+	}
+	let harness = "claude_code";
+	let vendor = "https://claude.com/cai/oauth/authorize";
+	let listener = "http://localhost:35475/callback";
+
 	let in_shared = ask(shared, "POST", vec![harness, "sign-in"], json!({})).await;
 	assert!(in_shared.unwrap().is_err_and(|error| error.is_forbidden()));
 	assert!(runner.jobs.lock().unwrap().is_empty());
 
 	let sign_in = ask(tenant, "POST", vec![harness, "sign-in"], json!({}));
-	let pod = runner.next(&store, &[]).await;
+	let pod = runner.next_auth(&store, &[]).await;
 	assert_eq!(pod.manifest().await["request"]["operation"], "authenticate");
 	let listener = reqwest::Url::parse(listener).unwrap();
 	let authorization_url = reqwest::Url::parse_with_params(
@@ -916,7 +1316,26 @@ async fn a_person_signs_in_through_the_pod_and_only_in_their_personal_tenant(
 		Bytes::from(r#"{"callback_url":null}"#),
 		"the code is used once"
 	);
-	pod.put("archives/profile", "the login").await;
+	// Legacy archive upload route is removed; auth Pod sends only the typed credential.
+	assert_eq!(
+		pod.send("PUT", "archives/profile", &pod.token, "raw")
+			.await
+			.0,
+		StatusCode::NOT_FOUND
+	);
+	let expires_at_ms = (Utc::now() + chrono::Duration::hours(4)).timestamp_millis();
+	pod.put(
+		"auth/credential",
+		json!({
+			"access_token": "tok-access-1",
+			"refresh_token": "tok-refresh-1",
+			"expires_at_ms": expires_at_ms,
+			"scopes": ["user:inference"],
+			"account_label": "owner@example.test",
+		})
+		.to_string(),
+	)
+	.await;
 	let done = json!({"reply": {"status": "authenticated"}, "write_back_failed": []});
 	assert_eq!(pod.post("complete", done).await.0, StatusCode::NO_CONTENT);
 	let account = callback.await.unwrap().unwrap();

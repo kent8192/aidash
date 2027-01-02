@@ -52,6 +52,8 @@ pub(crate) struct Metadata {
 	past_claims: BTreeMap<RunId, Vec<WorkClaim>>,
 	/// The limits of new Tasks whose Duty has one of its own.
 	pub(crate) concurrency: BTreeMap<TaskId, u16>,
+	/// Atomic post-lease Execution Pod updates prepared for this transaction (ADR 0295).
+	pub(crate) pod_updates: BTreeMap<RunId, aidash_domain::RunPod>,
 }
 
 fn inconsistent() -> Error {
@@ -134,9 +136,11 @@ pub(crate) fn insert_task(state: &mut WorkspaceState, row: Tasks) -> Result<()> 
 			discovery: Default::default(),
 			activities: Vec::new(),
 			activity_contents: Vec::new(),
+			package_events: Vec::new(),
 			counted_calls: Vec::new(),
 			counted_replies: Vec::new(),
 			run_phase_changed_at: BTreeMap::new(),
+			pod_leaves: BTreeMap::new(),
 		},
 	);
 	Ok(())

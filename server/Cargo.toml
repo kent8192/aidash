@@ -42,6 +42,7 @@ aidash-application.workspace = true
 aidash-capability.workspace = true
 aidash-harness.workspace = true
 aidash-runner-protocol.workspace = true
+aidash-scratch-archive.workspace = true
 aidash-runtime.workspace = true
 aidash-integrations = { workspace = true, features = [
   "cloud-adapters",
@@ -134,7 +135,7 @@ cfg_aliases = "0.2"
 
 [dev-dependencies]
 aidash-test-infra.workspace = true
-reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
+reinhardt-test = { version = "=0.4.0-alpha.24", default-features = false, features = [
   "msw",
 ] }
 # Test-only Provider Credential write port and fake-provider constructors
@@ -157,7 +158,6 @@ aidash-server-test-support.workspace = true
 [features]
 default = []
 commands-shell = ["reinhardt/commands-shell"]
-capability-runtime-tests = []
 # Deterministic integration-test scheduling seams; never enabled by default.
 test-support = []
 

@@ -1,14 +1,15 @@
 //! Ports for the internal streaming gateway; authority and counters stay durable.
 use crate::{Error, Result, workspace_secrets::SecretRoute};
 use aidash_domain::{
-	ExecutionGeneration, ForbiddenReason, RunAuthority, RunPhase, TaskRun,
+	ExecutionGeneration, ForbiddenReason, RunAuthority, RunPhase, TaskRun, TenantId,
 	egress::{EgressGrant, ExternalService, ScopeId},
 	external_operations::DispatchPermit,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use secrecy::SecretString;
-use std::sync::Arc;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
 mod live;
@@ -22,7 +23,8 @@ pub fn revoke_stale(grants: &mut [EgressGrant], run: &TaskRun, now: DateTime<Utc
 		if grant.workspace_id == run.workspace_id
 			&& grant.run_id == run.id
 			&& (grant.execution_generation != run.execution_generation
-				|| run.phase != RunPhase::Running)
+				|| run.phase != RunPhase::Running
+				|| run.paused_at.is_some())
 		{
 			grant.revoked_at.get_or_insert(now);
 		}
@@ -99,14 +101,15 @@ impl DebitRefusal {
 	}
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Direction {
 	Sent,
 	Received,
 }
 
 /// What one request cost at the gateway, in milliseconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestTimes {
 	/// From the end of admission to the end of the response. A response that
 	/// ends its own stream includes its final debit, unless that debit failed
@@ -163,7 +166,7 @@ pub fn credentials_match(expected: &str, provided: &str) -> bool {
 }
 
 /// Limits for one gateway instance and scope tunnel.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunnelLimits {
 	pub idle_timeout: std::time::Duration,
 	pub max_lifetime: std::time::Duration,
@@ -178,19 +181,42 @@ impl Default for TunnelLimits {
 }
 
 /// Settings resolved from a revocable Execution Pod proxy credential.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeSettings {
+	pub tenant_id: TenantId,
 	/// Immutable credential generation. Accounting stays with the same Run across takeovers.
 	pub execution_generation: ExecutionGeneration,
 	/// The only External services this credential may use: a Script tool's
 	/// declared ones (#1657). `None` leaves the Scratch Space's own set.
-	pub services: Option<std::collections::BTreeSet<String>>,
+	pub services: Option<BTreeSet<String>>,
 	pub id: ScopeId,
 	pub allowed_hosts: aidash_domain::egress::AllowedHosts,
 	pub budget: aidash_domain::egress::DailyBudget,
 	pub anomaly: aidash_domain::egress::AnomalyRule,
 	pub operator_allows_all: bool,
 	pub tunnel_limits: TunnelLimits,
+	/// True when the Tenant requires download inspection before installation (ADR 0295 EG6, PO9).
+	#[serde(default)]
+	pub inspect_downloads: bool,
+	/// Vendor hosts permitted only on ACP harness credentials (`aidash-harness-v1`),
+	/// empty on sandbox credentials (`aidash-run-v1`) (ADR 0295 EG27).
+	#[serde(default)]
+	pub vendor_hosts: Vec<String>,
+	/// Package registry hosts blocked by the Tenant's effective `allowed_sources` (ADR 0295 PO7).
+	#[serde(default)]
+	pub denied_hosts: BTreeSet<String>,
+}
+
+fn host_matches(host: &str, pattern: &str) -> bool {
+	let pattern = pattern.to_ascii_lowercase();
+	if let Some(suffix) = pattern.strip_prefix("*.") {
+		!suffix.is_empty()
+			&& host
+				.strip_suffix(suffix)
+				.is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+	} else {
+		host == pattern
+	}
 }
 
 impl ScopeSettings {
@@ -220,10 +246,64 @@ impl ScopeSettings {
 			.as_ref()
 			.is_none_or(|services| services.contains(service))
 	}
+
+	/// Whether `host` is one of this harness credential's own vendor hosts.
+	/// Always false for sandbox credentials (`vendor_hosts` is empty).
+	pub fn is_vendor_host(&self, host: &str) -> bool {
+		let trimmed = host.trim();
+		if trimmed.is_empty() || !trimmed.is_ascii() {
+			return false;
+		}
+		self.vendor_hosts
+			.iter()
+			.any(|vendor| vendor.eq_ignore_ascii_case(trimmed))
+	}
+
+	/// Check whether this credential may reach `host` under Workspace policy,
+	/// dependency policy source denials, and harness vendor-host separation.
+	pub fn permits_host(&self, host: &str) -> std::result::Result<(), &'static str> {
+		let trimmed = host.trim();
+		if trimmed.is_empty() || !trimmed.is_ascii() {
+			return Err("egress_host_forbidden");
+		}
+		let lower = trimmed.to_ascii_lowercase();
+		if self.is_vendor_host(&lower) {
+			return Ok(());
+		}
+		if self
+			.denied_hosts
+			.iter()
+			.any(|denied| host_matches(&lower, denied))
+		{
+			return Err(aidash_domain::egress::SOURCE_FORBIDDEN);
+		}
+		if self.allowed_hosts.permits(&lower, self.operator_allows_all) {
+			Ok(())
+		} else {
+			Err("egress_host_forbidden")
+		}
+	}
+
+	/// Authorize a host for an opaque `CONNECT` tunnel (`EG7`, `PO9`, `PO10`): enforces
+	/// [`Self::permits_host`] and refuses general tunnels with `egress_inspection_required`
+	/// when `inspect_downloads` is enabled (exempting only harness `vendor_hosts` and
+	/// Aidash internal service hosts).
+	pub fn permits_tunnel(&self, host: &str) -> std::result::Result<(), &'static str> {
+		self.permits_host(host)?;
+		let lower = host.trim().to_ascii_lowercase();
+		if self.inspect_downloads
+			&& !self.is_vendor_host(&lower)
+			&& lower != aidash_domain::egress::SERVICES_HOST
+			&& !lower.ends_with(".aidash.internal")
+		{
+			return Err(aidash_domain::egress::INSPECTION_REQUIRED);
+		}
+		Ok(())
+	}
 }
 
 /// Metadata for a completed connection; URL paths and bodies are never recorded.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionRecord {
 	pub execution_generation: ExecutionGeneration,
 	pub admission_ms: Option<u64>,
@@ -324,7 +404,7 @@ pub trait EgressScopes: Send + Sync {
 
 /// How many connections of one scope to one host ended for one reason, before
 /// they held a Host connection limit, within one minute (#845).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefusalTally {
 	pub execution_generation: ExecutionGeneration,
 	pub scope: ScopeId,

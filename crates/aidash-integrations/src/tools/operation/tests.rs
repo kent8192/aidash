@@ -342,6 +342,7 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 		assert!((&mut server).await.unwrap_err().is_cancelled());
 	}
 	let scope = ScopeSettings {
+		tenant_id: Uuid::nil().into(),
 		id: ScopeId {
 			workspace_id: auth.workspace_id,
 			run_id: auth.run_id,
@@ -352,11 +353,14 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 			auth.generation
 		},
 		allowed_hosts: Default::default(),
+		denied_hosts: Default::default(),
+		inspect_downloads: false,
 		budget: Default::default(),
 		anomaly: Default::default(),
 		services: Some(["mail".into()].into()),
 		operator_allows_all: false,
 		tunnel_limits: Default::default(),
+		vendor_hosts: Vec::new(),
 	};
 	let replay = Replay::Idempotent;
 	let configuration = if mcp {

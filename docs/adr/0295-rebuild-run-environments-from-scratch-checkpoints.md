@@ -263,8 +263,10 @@ after recovery can explicitly keep it in its checkpoint.
 Choose the isolation mechanism per harness. Prefer an external OAuth
 broker so the harness can use native tools inside the Sandbox. If the
 harness requires local credentials, keep it in a separate authentication
-environment and delegate commands to the Sandbox. Disable configurations
-where neither approach isolates credentials from arbitrary code.
+environment and delegate commands to the Sandbox
+([ADR 0298](0298-delegate-sandbox-execution-for-local-credential-harnesses.md)).
+Disable configurations where neither approach isolates credentials from
+arbitrary code.
 Check isolation when registering the Agent and again at Run start to
 account for changes to the harness or Deployment.
 

@@ -53,6 +53,7 @@ impl preview::Authority for NoAuthority {
 
 fn scope_settings() -> ScopeSettings {
 	ScopeSettings {
+		tenant_id: Uuid::nil().into(),
 		execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 		id: ScopeId {
 			workspace_id: Uuid::new_v4().into(),
@@ -69,6 +70,9 @@ fn scope_settings() -> ScopeSettings {
 		operator_allows_all: false,
 		tunnel_limits: Default::default(),
 		services: None,
+		inspect_downloads: false,
+		vendor_hosts: Vec::new(),
+		denied_hosts: Default::default(),
 	}
 }
 

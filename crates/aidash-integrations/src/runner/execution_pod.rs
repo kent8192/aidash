@@ -6,16 +6,53 @@ use aidash_application::{
 	ports::tools::{SessionScope, TrialPlace},
 	upstream::Service,
 };
-use aidash_domain::{ForbiddenReason, scratch::execution_pod::PodCapacity};
+use aidash_domain::{ForbiddenReason, PodNeeds, RuntimeKind, scratch::execution_pod::PodCapacity};
 use aidash_runner_protocol::{
-	task::{BackgroundEnded, OperationRequest, Released, Stopped, Usage},
+	task::{
+		BackgroundEnded, MAX_ARCHIVE_FACTS_HEADER_BYTES, OperationRequest, Released, Stopped, Usage,
+	},
 	*,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{num::NonZeroU64, time::Duration};
+use sha2::{Digest as _, Sha256};
+use std::{num::NonZeroU64, path::Path, time::Duration};
+use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
+
+/// Options controlling `POST scratch/archive` capture behavior (ADR 0295).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScratchArchiveReadOptions {
+	pub expected_fingerprint: Option<String>,
+	pub require_quiet: bool,
+	pub unfiltered: bool,
+}
+
+/// A verified gzip tar stream downloaded from an Execution Pod via `POST scratch/archive`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedArchive {
+	pub facts: task::ScratchArchiveFacts,
+	pub compressed_bytes: u64,
+	pub compressed_sha256: String,
+}
+
+/// Decode a Runner error response body, tolerating empty/plain 404 responses from older
+/// Runners that have not yet registered optional S3 scratch archive routes.
+async fn read_error_json(
+	response: reqwest::Response,
+	status: reqwest::StatusCode,
+) -> Result<Value> {
+	match crate::response::json::<Value>(response, MAX_RUNNER_RESPONSE_BYTES).await {
+		Ok(value) => Ok(value),
+		Err(_) if status == reqwest::StatusCode::NOT_FOUND => Ok(json!({
+			"code": "route_not_found",
+			"message": "Runner route not found"
+		})),
+		Err(error) => Err(error),
+	}
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("Runner did not answer {route} within {seconds} seconds")]
@@ -133,10 +170,18 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 		"/v2/browser/call" => 180,
 		"/v2/browser/state" | "/v2/browser/stop" => 60,
 		// These routes share the 60 s stop loop.
-		"/v2/runs/stop" | "/v2/mcp/stop_run" | "/v2/runs/stop_sessions" | "/v2/python/stop" => 75,
+		"/v2/runs/stop"
+		| "/v2/mcp/stop_run"
+		| "/v2/runs/stop_sessions"
+		| "/v2/python/stop"
+		| "/v2/acp/cancel" => 75,
 		script::STOP_PATH => 75,
-		// Python start/cell cover Kubernetes lookup via kube().
-		"/v2/python/start" | "/v2/python/cell" => 60,
+		// Python start/cell and ACP start/status cover Kubernetes lookup via kube().
+		"/v2/python/start" | "/v2/python/cell" | "/v2/acp/start" | "/v2/acp/status" => 60,
+		"/v2/pods/suspend" => 30,
+		"/v2/pods/renew" => 15,
+		"/v2/scratch/fingerprint" | "/v2/packages" => 30,
+		"/v2/scratch/archive" => 600,
 		// Pod creation includes the 1800 s readiness wait (ADR 0113).
 		"/v2/layer/checkpoint" | "/v2/files/usage" => 1900,
 		path if path.starts_with("/v2/pods/") => 1900,
@@ -259,8 +304,93 @@ impl ExecutionPod<'_> {
 		image: &str,
 		slots: u32,
 		claim_uid: Option<String>,
+		tenant_id: &str,
 	) -> Result<PodReceipt> {
+		self.ensure_with_needs(
+			outside,
+			image,
+			slots,
+			claim_uid,
+			&PodNeeds::default(),
+			tenant_id,
+		)
+		.await
+	}
+
+	pub async fn ensure_with_needs(
+		&self,
+		outside: &mut OutsideTx,
+		image: &str,
+		slots: u32,
+		claim_uid: Option<String>,
+		needs: &PodNeeds,
+		tenant_id: &str,
+	) -> Result<PodReceipt> {
+		self.ensure_with_architectures(
+			outside,
+			image,
+			slots,
+			claim_uid,
+			needs,
+			Vec::new(),
+			tenant_id,
+		)
+		.await
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub async fn ensure_with_architectures(
+		&self,
+		outside: &mut OutsideTx,
+		image: &str,
+		slots: u32,
+		claim_uid: Option<String>,
+		needs: &PodNeeds,
+		architectures: Vec<String>,
+		tenant_id: &str,
+	) -> Result<PodReceipt> {
+		self.ensure_with_options(
+			outside,
+			image,
+			slots,
+			claim_uid,
+			needs,
+			architectures,
+			false,
+			tenant_id,
+		)
+		.await
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub async fn ensure_with_options(
+		&self,
+		outside: &mut OutsideTx,
+		image: &str,
+		slots: u32,
+		claim_uid: Option<String>,
+		needs: &PodNeeds,
+		architectures: Vec<String>,
+		delegated_auth: bool,
+		tenant_id: &str,
+	) -> Result<PodReceipt> {
+		let tenant_id = tenant_id.trim();
+		if tenant_id.is_empty() {
+			return Err(Error::Invalid("missing tenant_id for Execution Pod".into()));
+		}
 		let capacity = self.lease.capacity;
+		let runtime = match needs.runtime {
+			RuntimeKind::Gvisor => task::RuntimeKind::Gvisor,
+			RuntimeKind::MicroVm => task::RuntimeKind::MicroVm,
+		};
+		let accelerators = needs
+			.accelerators
+			.iter()
+			.map(|req| task::AcceleratorRequest {
+				resource: req.resource.clone(),
+				count: req.count,
+			})
+			.collect();
 		let settings = task::EnsurePod {
 			scratch_space_id: self.run_id().to_string(),
 			image: image.into(),
@@ -270,8 +400,11 @@ impl ExecutionPod<'_> {
 			memory_bytes: capacity.memory_bytes,
 			capacity_bytes: capacity.storage_bytes,
 			docker_enabled: false,
-			tenant_id: None,
-			fallback_images: None,
+			delegated_auth,
+			runtime,
+			accelerators,
+			architectures,
+			tenant_id: Some(tenant_id.to_owned()),
 			task_reservation: None,
 			incarnation: Some(task::Incarnation {
 				pod_generation: self.lease.pod_generation.get(),
@@ -286,6 +419,8 @@ impl ExecutionPod<'_> {
 		};
 		let receipt: PodReceipt = self.pod_call(outside, "/v2/pods/ensure", &settings).await?;
 		if receipt.protocol != "aidash-runner/3"
+			|| receipt.pod_uid.trim().is_empty()
+			|| receipt.node.trim().is_empty()
 			|| (claim_uid.is_some() && receipt.claim_uid != claim_uid)
 		{
 			return Err(Error::upstream(
@@ -295,6 +430,33 @@ impl ExecutionPod<'_> {
 			));
 		}
 		Ok(receipt)
+	}
+
+	/// Terminate every guest process in the Pod and fence new starts/writes while keeping the volume.
+	pub async fn suspend(&self, outside: &mut OutsideTx) -> Result<task::PodSuspended> {
+		self.pod_call(
+			outside,
+			"/v2/pods/suspend",
+			&task::SuspendPod {
+				scratch_space_id: self.run_id(),
+				pod_generation: self.lease.pod_generation.get(),
+				run_id: self.run_id(),
+			},
+		)
+		.await
+	}
+
+	/// Extend the Pod's execution lease while the Worker still holds the Run.
+	pub async fn renew(&self, outside: &mut OutsideTx) -> Result<task::PodRenewed> {
+		self.pod_call(
+			outside,
+			"/v2/pods/renew",
+			&task::RenewPod {
+				scratch_space_id: self.run_id(),
+				pod_generation: self.lease.pod_generation.get(),
+			},
+		)
+		.await
 	}
 
 	pub async fn snapshot_stream<'a>(
@@ -398,20 +560,313 @@ impl ExecutionPod<'_> {
 		.await
 	}
 
+	/// Allocated bytes of the admitted Scratch Space volume and writable rootfs, while its Pod is running.
+	pub async fn scratch_usage(
+		&self,
+		outside: &mut OutsideTx,
+		scratch_space_id: uuid::Uuid,
+	) -> Result<Usage> {
+		self.pod_call(
+			outside,
+			"/v2/files/usage",
+			&json!({ "scratch_space_id": scratch_space_id }),
+		)
+		.await
+	}
+
 	/// Allocated bytes of the admitted Scratch Space volume, while its Pod is running.
 	pub async fn scratch_bytes(
 		&self,
 		outside: &mut OutsideTx,
 		scratch_space_id: uuid::Uuid,
 	) -> Result<u64> {
-		let usage: Usage = self
-			.pod_call(
-				outside,
-				"/v2/files/usage",
-				&json!({ "scratch_space_id": scratch_space_id }),
-			)
-			.await?;
-		Ok(usage.bytes)
+		Ok(self.scratch_usage(outside, scratch_space_id).await?.bytes)
+	}
+
+	/// Survey `/work` inside the Execution Pod without reading file contents.
+	pub async fn scratch_fingerprint(
+		&self,
+		outside: &mut OutsideTx,
+		quota_bytes: u64,
+	) -> Result<task::ScratchFingerprint> {
+		self.pod_call(
+			outside,
+			"/v2/scratch/fingerprint",
+			&task::ScratchFingerprintRequest {
+				scratch_space_id: self.run_id().to_string(),
+				quota_bytes,
+			},
+		)
+		.await
+	}
+
+	/// Pack and stream `/work` from the Execution Pod into `dest`, returning the Runner's
+	/// `X-Aidash-Archive-Facts` metadata along with the measured compressed size and SHA-256.
+	pub async fn scratch_archive_read(
+		&self,
+		outside: &mut OutsideTx,
+		quota_bytes: u64,
+		dest: &Path,
+	) -> Result<DownloadedArchive> {
+		self.scratch_archive_read_with_options(
+			outside,
+			quota_bytes,
+			ScratchArchiveReadOptions::default(),
+			dest,
+		)
+		.await
+	}
+
+	/// Same as [`Self::scratch_archive_read`], forwarding optional fingerprint, quiet-tree,
+	/// or unfiltered live-sync flags (ADR 0295 H3, H4, H5).
+	pub async fn scratch_archive_read_with_options(
+		&self,
+		outside: &mut OutsideTx,
+		quota_bytes: u64,
+		options: ScratchArchiveReadOptions,
+		dest: &Path,
+	) -> Result<DownloadedArchive> {
+		let expected_fp = options.expected_fingerprint.clone();
+		let body = serde_json::to_value(task::ScratchArchiveReadRequest {
+			scratch_space_id: self.run_id().to_string(),
+			quota_bytes,
+			expected_fingerprint: options.expected_fingerprint,
+			require_quiet: options.require_quiet,
+			unfiltered: options.unfiltered,
+		})?;
+		let (route, request_body) = self.lease.envelope("/v2/scratch/archive", &body)?;
+		let deadline = pod_timeout("/v2/scratch/archive", &body);
+		let max_stream_bytes = task::scratch_archive_stream_limit(
+			quota_bytes,
+			Some(self.lease.capacity.storage_bytes),
+		);
+		let dest = dest.to_path_buf();
+		let span = tracing::info_span!(
+			"runner.call",
+			route,
+			run_id = %self.run_id(),
+			pod_id = %self.lease.pod_id
+		);
+		tracing::Instrument::instrument(
+			outside.exclusive(async || {
+				let trace = crate::telemetry::traceparent();
+				let client = self.runner.tls.client(&self.runner.endpoint).await?;
+				let mut request = client.post(format!(
+					"{}{route}",
+					self.runner.endpoint.trim_end_matches('/')
+				));
+				if let Some(trace) = &trace {
+					request = request.header("traceparent", &trace.header);
+				}
+				let result = tokio::time::timeout(deadline, async {
+					let mut response = request
+						.json(&request_body)
+						.send()
+						.await
+						.map_err(crate::http_error)?;
+					let status = response.status();
+					if !status.is_success() {
+						let value = read_error_json(response, status).await?;
+						return Err(refusal(&route, status.as_u16(), &value, trace));
+					}
+					let encoded_facts = response
+						.headers()
+						.get("x-aidash-archive-facts")
+						.and_then(|v| v.to_str().ok())
+						.ok_or_else(|| {
+							Error::upstream(
+								Service::Runner,
+								"read Scratch archive",
+								"missing X-Aidash-Archive-Facts header",
+							)
+						})?;
+					if encoded_facts.len() > MAX_ARCHIVE_FACTS_HEADER_BYTES * 2 {
+						return Err(Error::upstream(
+							Service::Runner,
+							"read Scratch archive",
+							"X-Aidash-Archive-Facts header exceeds size limit",
+						));
+					}
+					let decoded_facts = STANDARD.decode(encoded_facts).map_err(|error| {
+						Error::upstream(Service::Runner, "decode X-Aidash-Archive-Facts", error)
+					})?;
+					if decoded_facts.len() > MAX_ARCHIVE_FACTS_HEADER_BYTES {
+						return Err(Error::upstream(
+							Service::Runner,
+							"read Scratch archive",
+							"decoded X-Aidash-Archive-Facts exceeds size limit",
+						));
+					}
+					let facts: task::ScratchArchiveFacts = serde_json::from_slice(&decoded_facts)
+						.map_err(|error| {
+						Error::upstream(Service::Runner, "parse X-Aidash-Archive-Facts", error)
+					})?;
+					if facts.sha256.len() != 64
+						|| !facts
+							.sha256
+							.bytes()
+							.all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+					{
+						return Err(Error::upstream(
+							Service::Runner,
+							"read Scratch archive",
+							"invalid archive sha256 in X-Aidash-Archive-Facts",
+						));
+					}
+					if expected_fp
+						.as_deref()
+						.is_some_and(|expected| facts.fingerprint != expected)
+					{
+						let body = json!({
+							"code": "scratch_archive_unstable",
+							"message": "Scratch files changed after fingerprint",
+							"detail": { "kind": "unstable" }
+						});
+						return Err(refusal(&route, 409, &body, trace));
+					}
+					if let Some(len) = response.content_length()
+						&& len > max_stream_bytes
+					{
+						return Err(Error::upstream(
+							Service::Runner,
+							"read Scratch archive",
+							"archive stream exceeds maximum transfer size",
+						));
+					}
+					let mut file = tokio::fs::File::create(&dest)
+						.await
+						.map_err(|error| Error::Port(Box::new(error)))?;
+					let mut hasher = Sha256::new();
+					let mut compressed_bytes = 0u64;
+					while let Some(chunk) = response.chunk().await.map_err(crate::http_error)? {
+						compressed_bytes = compressed_bytes.saturating_add(chunk.len() as u64);
+						if compressed_bytes > max_stream_bytes {
+							return Err(Error::upstream(
+								Service::Runner,
+								"read Scratch archive",
+								"archive stream exceeded maximum transfer size",
+							));
+						}
+						hasher.update(&chunk);
+						file.write_all(&chunk)
+							.await
+							.map_err(|error| Error::Port(Box::new(error)))?;
+					}
+					file.flush()
+						.await
+						.map_err(|error| Error::Port(Box::new(error)))?;
+					Ok::<_, Error>(DownloadedArchive {
+						facts,
+						compressed_bytes,
+						compressed_sha256: format!("{:x}", hasher.finalize()),
+					})
+				})
+				.await
+				.map_err(|_| {
+					Error::Port(Box::new(RunnerTimeout {
+						route: route.clone(),
+						seconds: deadline.as_secs(),
+					}))
+				})?;
+				if result.is_err() {
+					let _ = tokio::fs::remove_file(&dest).await;
+				}
+				result
+			}),
+			span,
+		)
+		.await
+	}
+
+	/// Stream a gzip tar archive into `/work` inside the Execution Pod via `PUT scratch/archive`.
+	pub async fn scratch_archive_write(
+		&self,
+		outside: &mut OutsideTx,
+		quota_bytes: u64,
+		replace: bool,
+		archive: &Path,
+	) -> Result<task::ScratchArchiveWritten> {
+		let body = serde_json::to_value(task::ScratchArchiveWriteRequest {
+			scratch_space_id: self.run_id().to_string(),
+			quota_bytes,
+			replace,
+		})?;
+		let (route, request_envelope) = self.lease.envelope("/v2/scratch/archive", &body)?;
+		let encoded_envelope = STANDARD.encode(serde_json::to_vec(&request_envelope)?);
+		let deadline = pod_timeout("/v2/scratch/archive", &body);
+		let archive = archive.to_path_buf();
+		let span = tracing::info_span!(
+			"runner.call",
+			route,
+			run_id = %self.run_id(),
+			pod_id = %self.lease.pod_id
+		);
+		tracing::Instrument::instrument(
+			outside.exclusive(async || {
+				let trace = crate::telemetry::traceparent();
+				let client = self.runner.tls.client(&self.runner.endpoint).await?;
+				let file = tokio::fs::File::open(&archive)
+					.await
+					.map_err(|error| Error::Port(Box::new(error)))?;
+				let size = file
+					.metadata()
+					.await
+					.map_err(|error| Error::Port(Box::new(error)))?
+					.len();
+				let stream = tokio_util::io::ReaderStream::new(file);
+				let mut request = client
+					.put(format!(
+						"{}{route}",
+						self.runner.endpoint.trim_end_matches('/')
+					))
+					.header("content-type", "application/gzip")
+					.header("content-length", size)
+					.header("x-aidash-task-request", &encoded_envelope)
+					.body(reqwest::Body::wrap_stream(stream));
+				if let Some(trace) = &trace {
+					request = request.header("traceparent", &trace.header);
+				}
+				let (status, value) = tokio::time::timeout(deadline, async {
+					let response = request.send().await.map_err(crate::http_error)?;
+					let status = response.status();
+					let value = if status.is_success() {
+						crate::response::json::<Value>(response, MAX_RUNNER_RESPONSE_BYTES).await?
+					} else {
+						read_error_json(response, status).await?
+					};
+					Ok::<_, Error>((status, value))
+				})
+				.await
+				.map_err(|_| {
+					Error::Port(Box::new(RunnerTimeout {
+						route: route.clone(),
+						seconds: deadline.as_secs(),
+					}))
+				})??;
+				if !status.is_success() {
+					return Err(refusal(&route, status.as_u16(), &value, trace));
+				}
+				serde_json::from_value(value)
+					.map_err(|error| Error::upstream(Service::Runner, "decode Pod response", error))
+			}),
+			span,
+		)
+		.await
+	}
+
+	/// Inspect installed OS packages inside the Execution Pod rootfs.
+	pub async fn packages(
+		&self,
+		outside: &mut OutsideTx,
+	) -> Result<task::PackageInventoryResponse> {
+		self.pod_call(
+			outside,
+			"/v2/packages",
+			&task::PackagesRequest {
+				scratch_space_id: self.run_id().to_string(),
+			},
+		)
+		.await
 	}
 
 	/// Ask for proof that an adopted Background process can no longer run.
@@ -838,16 +1293,64 @@ impl ExecutionPod<'_> {
 		.await
 	}
 	pub async fn stop(&self, outside: &mut OutsideTx, scratch_space_id: &str) -> Result<()> {
-		self.pod_effect(
-			outside,
-			"/v2/pods/stop",
-			&json!({"scratch_space_id":scratch_space_id,"pod_generation":self.lease.pod_generation}),
-			"stopped",
-		)
-		.await
+		self.stop_with_reason(outside, scratch_space_id, Some("stopped"))
+			.await
+	}
+	pub async fn stop_with_reason(
+		&self,
+		outside: &mut OutsideTx,
+		scratch_space_id: &str,
+		reason: Option<&str>,
+	) -> Result<()> {
+		let reason = reason
+			.map(str::trim)
+			.filter(|r| !r.is_empty())
+			.unwrap_or("stopped");
+		let body = json!({
+			"scratch_space_id": scratch_space_id,
+			"pod_generation": self.lease.pod_generation,
+			"reason": reason,
+		});
+		self.pod_effect(outside, "/v2/pods/stop", &body, "stopped")
+			.await
 	}
 	/// End what is left of this Run's Pods up to the generation `through`, in one request.
 	pub async fn retire(&self, outside: &mut OutsideTx, through: NonZeroU64) -> Result<()> {
+		self.retire_with_reason(outside, through, Some("replaced"))
+			.await
+	}
+	pub async fn retire_with_reason(
+		&self,
+		outside: &mut OutsideTx,
+		through: NonZeroU64,
+		reason: Option<&str>,
+	) -> Result<()> {
+		self.retire_with_options(outside, through, reason, false)
+			.await
+	}
+
+	pub async fn retire_discard(
+		&self,
+		outside: &mut OutsideTx,
+		through: NonZeroU64,
+		reason: Option<&str>,
+	) -> Result<()> {
+		self.retire_with_options(outside, through, reason, true)
+			.await
+	}
+
+	async fn retire_with_options(
+		&self,
+		outside: &mut OutsideTx,
+		through: NonZeroU64,
+		reason: Option<&str>,
+		discard: bool,
+	) -> Result<()> {
+		let reason = reason
+			.map(str::trim)
+			.filter(|r| !r.is_empty())
+			.unwrap_or("replaced")
+			.to_owned();
 		let retired: task::PodsRetired = self
 			.pod_call(
 				outside,
@@ -855,18 +1358,65 @@ impl ExecutionPod<'_> {
 				&task::RetirePods {
 					scratch_space_id: self.run_id(),
 					through_generation: through.get(),
+					reason,
+					discard,
 				},
 			)
 			.await?;
-		tracing::debug!(run_id = %self.run_id(), stopped = ?retired.stopped, "retired Pods");
+		tracing::debug!(run_id = %self.run_id(), stopped = ?retired.stopped, discard, "retired Pods");
 		Ok(())
 	}
 	pub async fn delete(&self, outside: &mut OutsideTx, scratch_space_id: &str) -> Result<()> {
 		self.pod_effect(
 			outside,
 			"/v2/pods/delete",
-			&json!({"scratch_space_id":scratch_space_id,"pod_generation":self.lease.pod_generation}),
+			&json!({
+				"scratch_space_id": scratch_space_id,
+				"pod_generation": self.lease.pod_generation,
+				"reason": "deleted",
+			}),
 			"deleted",
+		)
+		.await
+	}
+
+	/// Start an External ACP turn inside the Run's Execution Pod (`POST /v3/tasks/{task}/acp/start`).
+	pub async fn acp_start(
+		&self,
+		outside: &mut OutsideTx,
+		request: &task::AcpStart,
+	) -> Result<job::JobResponse> {
+		self.pod_call(outside, "/v2/acp/start", request).await
+	}
+
+	/// Poll an External ACP turn inside the Run's Execution Pod (`POST /v3/tasks/{task}/acp/status`).
+	pub async fn acp_status(
+		&self,
+		outside: &mut OutsideTx,
+		operation_id: Uuid,
+	) -> Result<job::JobResponse> {
+		self.pod_call(
+			outside,
+			"/v2/acp/status",
+			&OperationRequest {
+				operation_id: operation_id.to_string(),
+			},
+		)
+		.await
+	}
+
+	/// Cancel an External ACP turn inside the Run's Execution Pod (`POST /v3/tasks/{task}/acp/cancel`).
+	pub async fn acp_cancel(
+		&self,
+		outside: &mut OutsideTx,
+		operation_id: Uuid,
+	) -> Result<job::JobResponse> {
+		self.pod_call(
+			outside,
+			"/v2/acp/cancel",
+			&OperationRequest {
+				operation_id: operation_id.to_string(),
+			},
 		)
 		.await
 	}
@@ -890,6 +1440,12 @@ mod timeout_tests {
 			("/v2/python/stop", json!({}), 75),
 			("/v2/commands/submit", json!({}), 60),
 			("/v2/commands/refuse", json!({}), 60),
+			("/v2/scratch/fingerprint", json!({}), 30),
+			("/v2/scratch/archive", json!({}), 600),
+			("/v2/packages", json!({}), 30),
+			("/v2/acp/start", json!({}), 60),
+			("/v2/acp/status", json!({}), 60),
+			("/v2/acp/cancel", json!({}), 75),
 			("/v2/pods/ensure", json!({}), 1900),
 		] {
 			assert_eq!(

@@ -7,7 +7,11 @@ use aidash_domain::provider::usage::ReportedUsage;
 use hyper::Method;
 use rstest::rstest;
 use serde_json::json;
-use std::{collections::BTreeMap, net::SocketAddr, sync::Mutex};
+use std::{
+	collections::BTreeMap,
+	net::SocketAddr,
+	sync::{Mutex, atomic::AtomicBool},
+};
 use tokio::{io::AsyncWriteExt as _, sync::mpsc};
 
 const TOKEN: &str = "token-of-one-operation";
@@ -150,6 +154,10 @@ struct Server {
 	run: Mutex<RunAuthority>,
 	attach: Attach,
 	broker: Option<SecretRoute>,
+	is_subscription: bool,
+	subscription_generation: Option<i64>,
+	rejected_generations: Mutex<Vec<i64>>,
+	fail_auth_rejected: AtomicBool,
 	/// Why the next request is refused.
 	refusal: Mutex<Option<Error>>,
 	admitted: Mutex<Vec<(ModelApi, ModelCall)>>,
@@ -168,6 +176,10 @@ impl Server {
 			run: Mutex::new(runs[0]),
 			attach: api.attach(),
 			broker: None,
+			is_subscription: false,
+			subscription_generation: None,
+			rejected_generations: Mutex::default(),
+			fail_auth_rejected: AtomicBool::new(false),
 			refusal: Mutex::new(None),
 			admitted: Mutex::default(),
 			settled,
@@ -205,6 +217,8 @@ impl ExternalAgentAuthority for Server {
 			credential: self.broker.is_none().then(|| KEY.into()),
 			attach: self.attach.clone(),
 			route: self.broker.clone(),
+			is_subscription: self.is_subscription,
+			subscription_generation: self.subscription_generation,
 		})
 	}
 
@@ -240,6 +254,22 @@ impl ExternalAgentAuthority for Server {
 			return Err(Error::Unavailable("the database is away".into()));
 		}
 		self.settled.send(outcome.clone()).unwrap();
+		Ok(())
+	}
+
+	async fn report_subscription_auth_rejected(
+		&self,
+		operation_id: OperationId,
+		_: &RunAuthority,
+		generation: i64,
+	) -> crate::Result<()> {
+		assert_eq!(operation_id, self.operation);
+		if self.fail_auth_rejected.load(Ordering::SeqCst) {
+			return Err(Error::Unavailable(
+				"server rejected-generation store down".into(),
+			));
+		}
+		self.rejected_generations.lock().unwrap().push(generation);
 		Ok(())
 	}
 }
@@ -394,6 +424,24 @@ struct Gateway {
 
 impl Gateway {
 	async fn start(server: Arc<Server>, services: Clients, models: Clients) -> Self {
+		Self::start_with_settings(
+			server.clone(),
+			services,
+			models,
+			GatewaySettings {
+				agents: Some(server),
+				..Default::default()
+			},
+		)
+		.await
+	}
+
+	async fn start_with_settings(
+		server: Arc<Server>,
+		services: Clients,
+		models: Clients,
+		settings: GatewaySettings,
+	) -> Self {
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let origin = format!("http://{}", listener.local_addr().unwrap());
 		let (stop, stopping) = watch::channel(false);
@@ -401,6 +449,7 @@ impl Gateway {
 		let scopes = MemoryScopes::new(
 			"proxy-credential".into(),
 			ScopeSettings {
+				tenant_id: uuid::Uuid::nil().into(),
 				execution_generation: run.generation,
 				services: None,
 				id: ScopeId {
@@ -408,25 +457,29 @@ impl Gateway {
 					run_id: run.run_id,
 				},
 				allowed_hosts: AllowedHosts::default(),
+				denied_hosts: Default::default(),
+				inspect_downloads: false,
 				budget: DailyBudget::default(),
 				anomaly: AnomalyRule {
 					distinct_hosts_per_minute: 0,
 				},
 				operator_allows_all: false,
 				tunnel_limits: Default::default(),
+				vendor_hosts: Vec::new(),
 			},
 		);
-		let settings = GatewaySettings {
-			agents: Some(server),
-			..Default::default()
-		};
 		let revocations = settings.revocations.clone();
+		let packages = services.clone();
 		tokio::spawn(serve_with_upstreams(
 			listener,
 			Arc::new(scopes),
 			settings,
 			stopping,
-			Upstreams { services, models },
+			Upstreams {
+				services,
+				models,
+				packages,
+			},
 		));
 		Self {
 			origin,
@@ -496,6 +549,7 @@ async fn each_provider_gets_the_workspace_key_and_its_usage_is_settled(
 			format!("Bearer {TOKEN}"),
 		),
 		Attach::Header { name } => (name, KEY.to_owned(), TOKEN.to_owned()),
+		Attach::Basic { .. } => unreachable!("model APIs do not use Basic auth"),
 	};
 	let path = model_path(api);
 	let request = gateway
@@ -854,4 +908,228 @@ async fn a_settlement_is_repeated_until_the_server_takes_it() {
 	let response = ask.header(GATEWAY_HEADER, TOKEN).send().await.unwrap();
 	response.bytes().await.unwrap();
 	assert_eq!(settled.recv().await.unwrap(), usage);
+}
+
+#[tokio::test]
+async fn claude_subscription_sends_bearer_strips_auth_headers_and_merges_oauth_beta() {
+	let api = ModelApi::Anthropic;
+	let (events, usage) = stream(api);
+	let answer = Answer::Whole(StatusCode::OK, "text/event-stream", events.clone());
+	let mut provider = Provider::start(answer, true).await;
+	let (mut server, mut settled) = Server::new(api);
+	server.attach = Attach::Bearer;
+	server.is_subscription = true;
+	let operation = server.operation;
+	let gateway = Gateway::before(&provider, Arc::new(server)).await;
+
+	let response = gateway
+		.post(api, operation, model_path(api))
+		.header(GATEWAY_HEADER, TOKEN)
+		.header("x-api-key", "placeholder-api-key")
+		.header("authorization", "Bearer placeholder-auth")
+		.header("anthropic-beta", "prompt-caching-2024-07-31, extra-beta")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::OK);
+	assert_eq!(response.text().await.unwrap(), events);
+
+	let seen = soon(provider.requests.recv()).await.unwrap();
+	assert_eq!(seen.headers["authorization"], format!("Bearer {KEY}"));
+	assert!(!seen.headers.contains_key("x-api-key"));
+	assert!(!seen.headers.contains_key(GATEWAY_HEADER));
+	assert!(!format!("{:?}", seen.headers).contains(TOKEN));
+	assert!(!format!("{:?}", seen.headers).contains("placeholder"));
+	assert_eq!(
+		seen.headers["anthropic-beta"],
+		"prompt-caching-2024-07-31,extra-beta,oauth-2025-04-20"
+	);
+	assert_eq!(soon(settled.recv()).await.unwrap(), usage);
+}
+
+#[tokio::test]
+async fn claude_subscription_adds_oauth_beta_without_duplicating_it() {
+	let api = ModelApi::Anthropic;
+	let (events, _) = stream(api);
+	let answer = Answer::Whole(StatusCode::OK, "text/event-stream", events);
+	let mut provider = Provider::start(answer, true).await;
+	let (mut server, _settled) = Server::new(api);
+	server.attach = Attach::Bearer;
+	server.is_subscription = true;
+	let operation = server.operation;
+	let gateway = Gateway::before(&provider, Arc::new(server)).await;
+
+	// Without any incoming anthropic-beta header.
+	let response = gateway
+		.post(api, operation, model_path(api))
+		.header(GATEWAY_HEADER, TOKEN)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::OK);
+	let seen = soon(provider.requests.recv()).await.unwrap();
+	assert_eq!(seen.headers["anthropic-beta"], "oauth-2025-04-20");
+
+	// When the incoming header already includes oauth-2025-04-20.
+	let response = gateway
+		.post(api, operation, model_path(api))
+		.header(GATEWAY_HEADER, TOKEN)
+		.header("anthropic-beta", "oauth-2025-04-20, another-flag")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::OK);
+	let seen = soon(provider.requests.recv()).await.unwrap();
+	assert_eq!(
+		seen.headers["anthropic-beta"],
+		"oauth-2025-04-20,another-flag"
+	);
+}
+
+/// M-R2-10 & M-R2-07: Dedicated IP group gateways accept ACP requests whose Tenant belongs to
+/// `tenant_groups` (refusing unassigned Tenants and refusing assigned Tenants on `shared`),
+/// and upstream HTTP 401 reports the exact `subscription_generation` that was injected.
+#[tokio::test]
+async fn dedicated_ip_group_accepts_assigned_tenant_and_401_reports_rejected_generation() {
+	let api = ModelApi::Anthropic;
+	let (events, _) = stream(api);
+	let provider = Provider::start(
+		Answer::Whole(StatusCode::OK, "text/event-stream", events),
+		true,
+	)
+	.await;
+	let (server, _settled) = Server::new(api);
+	let tenant = server.tenant;
+	let operation = server.operation;
+	let server = Arc::new(server);
+	let clients = provider.clients(SILENCE);
+
+	// Dedicated group "eu" with `tenant` mapped in `tenant_groups` -> ACCEPTED (200).
+	let mut tenant_groups = std::collections::HashMap::new();
+	tenant_groups.insert(tenant, "eu".to_owned());
+	let dedicated = Gateway::start_with_settings(
+		server.clone(),
+		clients.clone(),
+		clients.clone(),
+		GatewaySettings {
+			agents: Some(server.clone()),
+			group: Some("eu".into()),
+			tenant_groups: tenant_groups.clone(),
+			..Default::default()
+		},
+	)
+	.await;
+	let ok = dedicated
+		.post(api, operation, model_path(api))
+		.header(GATEWAY_HEADER, TOKEN)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(ok.status(), StatusCode::OK);
+
+	// Dedicated group "us" does NOT own `tenant` -> 403 `egress_wrong_ip_group`.
+	let wrong_group = Gateway::start_with_settings(
+		server.clone(),
+		clients.clone(),
+		clients.clone(),
+		GatewaySettings {
+			agents: Some(server.clone()),
+			group: Some("us".into()),
+			tenant_groups: tenant_groups.clone(),
+			..Default::default()
+		},
+	)
+	.await;
+	let refused = wrong_group
+		.post(api, operation, model_path(api))
+		.header(GATEWAY_HEADER, TOKEN)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+	assert!(
+		refused
+			.text()
+			.await
+			.unwrap()
+			.contains("egress_wrong_ip_group")
+	);
+
+	// Shared group rejects a Tenant assigned to dedicated group "eu".
+	let shared = Gateway::start_with_settings(
+		server.clone(),
+		clients.clone(),
+		clients,
+		GatewaySettings {
+			agents: Some(server.clone()),
+			group: Some("shared".into()),
+			tenant_groups,
+			..Default::default()
+		},
+	)
+	.await;
+	let refused_shared = shared
+		.post(api, operation, model_path(api))
+		.header(GATEWAY_HEADER, TOKEN)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(refused_shared.status(), StatusCode::FORBIDDEN);
+	assert!(
+		refused_shared
+			.text()
+			.await
+			.unwrap()
+			.contains("egress_wrong_ip_group")
+	);
+
+	// M-R2-07 & M-R3-04: Upstream HTTP 401 synchronously persists the exact injected
+	// `subscription_generation` BEFORE forwarding 401 to the harness (zero race with `/complete`).
+	let rejecting = Provider::start(
+		Answer::Whole(
+			StatusCode::UNAUTHORIZED,
+			"application/json",
+			r#"{"error":{"type":"authentication_error"}}"#.into(),
+		),
+		true,
+	)
+	.await;
+	let (mut sub_server, _settled) = Server::new(api);
+	sub_server.attach = Attach::Bearer;
+	sub_server.is_subscription = true;
+	sub_server.subscription_generation = Some(7);
+	let sub_op = sub_server.operation;
+	let sub_server = Arc::new(sub_server);
+	let sub_gw = Gateway::before(&rejecting, sub_server.clone()).await;
+	let resp = sub_gw
+		.request(Method::GET, api, sub_op, "/v1/models")
+		.header(GATEWAY_HEADER, TOKEN)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+	// MUST already be recorded BEFORE reading the body or waiting (no async race with `/complete`).
+	assert_eq!(*sub_server.rejected_generations.lock().unwrap(), vec![7]);
+	let _ = resp.text().await;
+	// Dropping/finishing the response must NOT double-report the rejected generation.
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	assert_eq!(*sub_server.rejected_generations.lock().unwrap(), vec![7]);
+
+	// M-R3-04 fail-closed: If persisting the rejected generation fails all retries, the gateway
+	// MUST return 503 (`broker_unavailable`) rather than forwarding an unrecorded 401.
+	sub_server.fail_auth_rejected.store(true, Ordering::SeqCst);
+	let resp_unrecorded = sub_gw
+		.request(Method::GET, api, sub_op, "/v1/models")
+		.header(GATEWAY_HEADER, TOKEN)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(resp_unrecorded.status(), StatusCode::SERVICE_UNAVAILABLE);
+	assert!(
+		resp_unrecorded
+			.text()
+			.await
+			.unwrap()
+			.contains("broker_unavailable")
+	);
 }

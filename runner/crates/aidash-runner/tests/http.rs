@@ -102,10 +102,27 @@ impl TaskLayerControl for Controller {
 			protocol: "aidash-runner/3".into(),
 			pod: trace().to_string(),
 			claim: request.request.scratch_space_id,
+			pod_uid: "00000000-0000-0000-0000-000000000012".into(),
+			node: "test".into(),
+			reused: false,
 			reset: false,
 			image_changed: false,
 			claim_uid: None,
 			clears: 0,
+		})
+	}
+	async fn suspend(&self, task: Uuid, request: TaskRequest<SuspendPod>) -> Reply<PodSuspended> {
+		placed(task, &request)?;
+		Ok(PodSuspended {
+			outcome: SuspendOutcome::Suspended,
+			terminated: 0,
+			reason: None,
+		})
+	}
+	async fn renew(&self, task: Uuid, request: TaskRequest<RenewPod>) -> Reply<PodRenewed> {
+		placed(task, &request)?;
+		Ok(PodRenewed {
+			lease_expires_at: request.lease_expires_at,
 		})
 	}
 	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
@@ -136,6 +153,43 @@ impl TaskLayerControl for Controller {
 	async fn checkpoint(&self, task: Uuid, request: TaskRequest<SnapshotRequest>) -> Reply<Body> {
 		placed(task, &request)?;
 		Ok(Body::from(trace().to_string()))
+	}
+	async fn scratch_fingerprint(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchFingerprintRequest>,
+	) -> Reply<ScratchFingerprint> {
+		placed(task, &call)?;
+		Err(stale())
+	}
+	async fn scratch_archive(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveReadRequest>,
+	) -> Reply<(ScratchArchiveFacts, Body)> {
+		placed(task, &call)?;
+		Err(stale())
+	}
+	async fn scratch_restore(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ScratchArchiveWriteRequest>,
+		_: Body,
+	) -> Reply<ScratchArchiveWritten> {
+		placed(task, &call)?;
+		Err(stale())
+	}
+	async fn packages(
+		&self,
+		task: Uuid,
+		call: TaskRequest<PackagesRequest>,
+	) -> Reply<PackageInventoryResponse> {
+		placed(task, &call)?;
+		Ok(PackageInventoryResponse {
+			packages: vec![],
+			complete: true,
+			present_managers: vec![],
+		})
 	}
 	async fn release(&self, task: Uuid, request: TaskRequest<LayerRelease>) -> Reply<Released> {
 		placed(task, &request)?;
@@ -168,6 +222,9 @@ macro_rules! task_calls {
 	};
 }
 task_calls!(ExecutionPodControl {
+	acp_start(AcpStart) -> JobResponse = {"operation_id":Uuid::nil(),"status":"running"};
+	acp_status(OperationRequest) -> JobResponse = {"operation_id":Uuid::nil(),"status":"running"};
+	acp_cancel(OperationRequest) -> JobResponse = {"operation_id":Uuid::nil(),"status":"cancelled"};
 	submit(CommandRequest) -> CommandResult = {"operation_id":"submit","status":"running"};
 	result(OperationRequest) -> CommandResult = {"operation_id":"result","status":"running"};
 	stop_command(OperationRequest) -> CommandResult = {"operation_id":"stop","status":"cancelled"};
@@ -659,6 +716,8 @@ async fn task_layer_routes_take_their_own_requests_only() {
 	let trace = "0123456789abcdef0123456789abcdef";
 	for (scenario, want) in [
 		("pod_ensure", trace),
+		("pod_renew", r#"{"lease_expires_at":"#),
+		("pod_suspend", r#"{"outcome":"suspended""#),
 		("pod_stop", r#"{"stopped":true}"#),
 		("pod_delete", r#"{"deleted":true}"#),
 		("pod_retire", r#"{"stopped":[1]}"#),
@@ -820,7 +879,7 @@ async fn task_pod_routes_take_their_own_requests_only() {
 		(
 			"files/usage",
 			json!({"scratch_space_id":space}),
-			r#"{"bytes":12}"#,
+			r#"{"bytes":12,"root_bytes":0}"#,
 		),
 		(
 			"files/clear-status",
@@ -966,7 +1025,9 @@ async fn the_routes_of_a_space_answer_its_state_and_refuse_its_reset() {
 #[tokio::test]
 async fn external_agent_routes_take_their_own_requests_only() {
 	let (addr, _) = start(Auth::Loopback).await;
-	let submit = sent("external_agent_job").to_string();
+	let mut submission = sent("external_agent_job");
+	submission["job"]["request"] = serde_json::json!({"operation":"inspect_authentication"});
+	let submit = submission.to_string();
 	let answer = r#"{"answer":"allow_once"}"#;
 	let callback = r#"{"callback_url":"http://localhost/"}"#;
 	let jobs = "/v3/external-agent-jobs";

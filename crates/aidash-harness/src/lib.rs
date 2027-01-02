@@ -15,8 +15,30 @@ mod brief;
 mod coordination;
 mod dispatch;
 pub mod execution;
+pub mod execution_pods;
 pub mod recovery;
 pub use execution::{Settings, Worker};
+pub use execution_pods::{ExecutionPods, NoopExecutionPods, PodLeave, PodRecoveryFacts};
+
+/// Compute the updated `harness.gap` JSON payload after a mid-lease Execution Pod
+/// replacement, preserving any earlier unacknowledged `"Last save failed"` advice (ADR 0295 M5).
+pub fn pod_replacement_gap(
+	existing: Option<&serde_json::Value>,
+	report: &aidash_domain::RecoveryReport,
+	role: aidash_domain::RunKind,
+) -> serde_json::Value {
+	let mut told = serde_json::json!({ "scratch_recovery": report.summary(role) });
+	if report.has_gap() || existing.is_some_and(|prior| prior["scratch_gap_detected"] == true) {
+		told["scratch_gap_detected"] = serde_json::json!(true);
+	}
+	if report.failure.is_none()
+		&& let Some(prior) = existing.and_then(|prior| prior["scratch_recovery"].as_str())
+		&& prior.contains("Last save failed")
+	{
+		told["prior_scratch_recovery"] = serde_json::json!(prior);
+	}
+	told
+}
 
 use aidash_application::{
 	OutsideTx, Result,
@@ -84,6 +106,14 @@ pub struct Invocation {
 	pub started_in: Option<ExecutionGeneration>,
 }
 
+/// An image returned by a tool call (such as `file_read` with `as: "image"`),
+/// pairing its durable history reference with the encoded bytes for immediate attachment.
+#[derive(Debug, Clone)]
+pub struct ToolMedia {
+	pub reference: aidash_domain::media::MediaReference,
+	pub part: aidash_domain::provider::ContentPart,
+}
+
 /// A waiting tool returns a receipt. Its eventual answer arrives separately.
 #[derive(Clone)]
 pub enum ToolOutcome {
@@ -93,23 +123,35 @@ pub enum ToolOutcome {
 		result: AgentResult,
 		source_bytes: u64,
 	},
+	/// The answer returns a validated image to attach as `ContentPart::EncodedImage` on the
+	/// next model request (ADR 0295 AC8).
+	Image {
+		result: AgentResult,
+		source_bytes: Option<u64>,
+		media: Box<ToolMedia>,
+	},
 	WaitingForOperation(OperationId),
 	WaitingForEvent(String),
 }
 
 impl ToolOutcome {
-	/// The answer, the bytes it read from the Workspace, and what the Run now waits for.
-	fn into_parts(self) -> (AgentResult, Option<u64>, Option<Parting>) {
+	/// The answer, the bytes it read from the Workspace, any attached media, and what the Run now waits for.
+	fn into_parts(self) -> (AgentResult, Option<u64>, Option<ToolMedia>, Option<Parting>) {
 		let parting = match self {
-			Self::Returned(result) => return (result, None, None),
+			Self::Returned(result) => return (result, None, None, None),
 			Self::Read {
 				result,
 				source_bytes,
-			} => return (result, Some(source_bytes), None),
+			} => return (result, Some(source_bytes), None, None),
+			Self::Image {
+				result,
+				source_bytes,
+				media,
+			} => return (result, source_bytes, Some(*media), None),
 			Self::WaitingForOperation(id) => Parting::Operation { id },
 			Self::WaitingForEvent(key) => Parting::Key { key },
 		};
-		(parting.answer(), None, Some(parting))
+		(parting.answer(), None, None, Some(parting))
 	}
 }
 
@@ -120,6 +162,11 @@ pub trait Runtime: Send + Sync {
 	/// Latest effective spare capacity, excluding occupied or draining Slots.
 	/// With none, a help request is kept as demand for the scheduler.
 	fn free_slots(&self) -> u64;
+
+	/// Deployment's configured checkpoint quota in bytes (`AIDASH_CHECKPOINT_QUOTA_BYTES`).
+	fn checkpoint_quota(&self) -> u64 {
+		aidash_domain::CheckpointPolicy::default().quota_bytes
+	}
 
 	/// Binds the provider's credentials and late usage callback to this attempt.
 	/// No model dispatch or effect is made here.
@@ -139,6 +186,17 @@ pub trait Runtime: Send + Sync {
 		outside: &mut OutsideTx,
 		invocation: Invocation,
 	) -> Result<ToolOutcome>;
+
+	/// Re-resolve an anchored media reference (e.g., a Scratch Space image across a lease
+	/// handoff) into `ContentPart::EncodedImage` before inference (ADR 0295 AC8).
+	async fn resolve_media(
+		&self,
+		_outside: &mut OutsideTx,
+		_auth: RunAuthority,
+		_reference: &aidash_domain::media::MediaReference,
+	) -> Result<Option<aidash_domain::provider::ContentPart>> {
+		Ok(None)
+	}
 
 	/// A runtime with positive knowledge of safe, cancellable inference may
 	/// attest to it here. A quiet event stream is insufficient.

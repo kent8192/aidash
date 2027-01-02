@@ -1,8 +1,11 @@
 use super::*;
 mod desktop;
 use crate::models::{Identities, OidcExchanges};
-use crate::registry::Runner;
-use aidash_domain::{external_agent::Harness, identity::Principal};
+use aidash_domain::{
+	Tenant,
+	external_agent::{ExternalAgentAuthMode, Harness},
+	identity::Principal,
+};
 use aidash_integrations::oidc;
 use app::{
 	sign_in::{Callback, Service},
@@ -416,12 +419,57 @@ async fn begin_login(
 	Ok(response)
 }
 
-/// The External Agents that this Deployment can run, so that no screen offers another one.
-async fn runnable_harnesses(store: &Store) -> &'static [Harness] {
-	match Runner::for_agents(store).await {
-		Ok(Some(runner)) if runner.external_agents().is_ok() => Harness::ALL,
-		_ => &[],
+/// The External Agents that can run under `isolation`, so that no screen offers another one.
+pub(crate) fn runnable_harnesses_for(
+	isolation: aidash_domain::external_agent::IsolationFacts,
+) -> &'static [Harness] {
+	if isolation.has_gateway {
+		Harness::ALL
+	} else if isolation.has_delegated_sandbox {
+		&[Harness::Antigravity]
+	} else {
+		&[]
 	}
+}
+
+/// The External Agents that this Deployment can run for `tenant` / `workspace`, so that no screen
+/// offers another one.
+fn runnable_harnesses(
+	store: &Store,
+	tenant: TenantId,
+	workspace: Option<aidash_domain::WorkspaceId>,
+) -> &'static [Harness] {
+	runnable_harnesses_for(store.isolation_for(tenant, workspace))
+}
+
+/// The External Agents whose personal subscription can run isolated on this Deployment
+/// for `tenant` under `isolation` (ADR 0295 OA5/OA6, M-R2-04).
+pub(crate) fn subscription_harnesses_for(
+	store: &Store,
+	tenant: &Tenant,
+	isolation: aidash_domain::external_agent::IsolationFacts,
+) -> Vec<Harness> {
+	if store.identity.keys.is_empty() {
+		return Vec::new();
+	}
+	let offering = crate::store::offering();
+	Harness::ALL
+		.iter()
+		.copied()
+		.filter(|&harness| {
+			ExternalAgentAuthMode::select(harness, None, tenant, offering, isolation).is_ok()
+		})
+		.collect()
+}
+
+/// The External Agents whose personal subscription can run isolated on this Deployment
+/// for `tenant` (ADR 0295 OA5/OA6).
+fn subscription_harnesses(
+	store: &Store,
+	tenant: &Tenant,
+	workspace: Option<aidash_domain::WorkspaceId>,
+) -> Vec<Harness> {
+	subscription_harnesses_for(store, tenant, store.isolation_for(tenant.id, workspace))
 }
 
 fn redirect(destination: &str) -> Result<Reply> {
@@ -582,7 +630,8 @@ pub(crate) async fn auth(store: &Store, outside: &mut OutsideTx, req: &Request) 
 				"email": who.verified_email,
 				"default_tenant_id": tenant.id,
 				"default_workspace_id": workspace.id,
-				"harnesses": runnable_harnesses(store).await,
+				"harnesses": runnable_harnesses(store, tenant.id, Some(workspace.id)),
+				"subscription_harnesses": subscription_harnesses(store, &tenant, Some(workspace.id)),
 			}))?
 		}
 		("POST", "/auth/logout" | "/auth/logout-all") => {

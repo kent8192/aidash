@@ -78,6 +78,7 @@ pub type Ending = fn() -> Execution;
 type Launched = (Pod, Vec<u8>);
 type HeldResult = Arc<Mutex<Option<(String, Arc<Hold>)>>>;
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
+type AcpAuthExecs = Arc<Mutex<Vec<(Vec<String>, String)>>>;
 #[derive(Clone, Default)]
 pub struct Cluster {
 	pub cache_decision: Arc<Mutex<String>>,
@@ -112,6 +113,9 @@ pub struct Cluster {
 	pub retain_volumes: Arc<AtomicBool>,
 	/// What the helper reads from a Task Layer. A default is one empty file.
 	pub layer: Arc<Mutex<Option<Vec<u8>>>>,
+	pub scratch_root: Arc<Mutex<Option<std::path::PathBuf>>>,
+	pub scratch_refusal: Arc<Mutex<Option<Value>>>,
+	pub scratch_finished: Gate,
 	/// The copy stops after its first chunk until this is notified.
 	pub hold_copy: Arc<Mutex<Option<Arc<Notify>>>>,
 	/// The connection to the helper breaks after this many bytes.
@@ -131,6 +135,12 @@ pub struct Cluster {
 	completed_exit_codes: Arc<Mutex<HashMap<String, i32>>>,
 	/// Override the helper manifest returned by `aidash-pod-helper manifest`.
 	pub helper_manifest: Arc<Mutex<Option<Value>>>,
+	pub control_readable: Arc<AtomicBool>,
+	pub package_report: Arc<Mutex<Option<Value>>>,
+	pub fail_finalizer_patch: Arc<AtomicBool>,
+	pub termination: Arc<Mutex<Option<Vec<u8>>>>,
+	pub fail_binding_patch: Arc<AtomicBool>,
+	bindings: Arc<Mutex<HashMap<String, Value>>>,
 	/// Fail `aidash-pod-helper manifest` as a transient RPC outage.
 	pub fail_helper_manifest: Arc<AtomicBool>,
 	/// Replace the Pod UID when `aidash-pod-helper manifest` runs.
@@ -138,6 +148,11 @@ pub struct Cluster {
 	/// What a supervised command has printed to its stdout, by its operation ID.
 	pub printed: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
+	pub acp_inputs: Arc<Mutex<Vec<String>>>,
+	pub acp_auth_execs: AcpAuthExecs,
+	pub acp_auth_termination: Arc<Mutex<Option<Vec<u8>>>>,
+	pub fail_acp_auth_terminate: Arc<AtomicBool>,
+	pub acp_auth_hold: Gate,
 	/// How long each command run by `exec` may take, in the order they ran.
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
@@ -375,6 +390,7 @@ impl Cluster {
 					"startTime": "2026-12-01T00:00:00Z",
 					"containerStatuses": [{
 						"name": "acp",
+						"containerID": format!("containerd://{}", "a".repeat(64)),
 						"ready": false,
 						"restartCount": 0,
 						"image": "runner",
@@ -393,6 +409,41 @@ impl Cluster {
 		}
 	}
 	/// The Pod's sandbox ended and Kubernetes still lists it.
+	pub fn finish_task(&self, name: &str, phase: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods.get_mut(name).unwrap();
+		ended(pod);
+		pod.metadata.deletion_timestamp = None;
+		let status = pod.status.as_mut().unwrap();
+		status.phase = Some(phase.into());
+		if phase == "Succeeded" {
+			for container in status.container_statuses.iter_mut().flatten() {
+				container
+					.state
+					.as_mut()
+					.unwrap()
+					.terminated
+					.as_mut()
+					.unwrap()
+					.exit_code = 0;
+			}
+		}
+	}
+	pub fn finish_time(&self, name: &str, time: Option<&str>) {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods.get_mut(name).unwrap();
+		let status = pod.status.as_mut().unwrap();
+		let container = &mut status.container_statuses.as_mut().unwrap()[0];
+		let end = container
+			.state
+			.as_mut()
+			.unwrap()
+			.terminated
+			.as_mut()
+			.unwrap();
+		end.finished_at = serde_json::from_value(json!(time)).unwrap();
+		revise(&mut pod.metadata);
+	}
 	pub fn crash(&self, name: &str) {
 		let mut pods = self.pods.lock().unwrap();
 		pods.get_mut(name).unwrap().status.as_mut().unwrap().phase = Some("Failed".into());
@@ -411,11 +462,26 @@ impl Cluster {
 		);
 		revise(&mut pod.metadata);
 	}
+	pub fn mark_evicted(&self, name: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods.get_mut(name).unwrap();
+		let status = pod.status.as_mut().unwrap();
+		status.phase = Some("Failed".into());
+		status.reason = Some("Evicted".into());
+		status.message = Some("The node was low on resource: ephemeral-storage.".into());
+		revise(&mut pod.metadata);
+	}
 	/// The Pod's sandbox runs, but its helper has not answered yet.
 	pub fn starting(&self, name: &str) {
 		let mut pods = self.pods.lock().unwrap();
 		let status = pods.get_mut(name).unwrap().status.as_mut().unwrap();
 		status.conditions.as_mut().unwrap()[0].status = "False".into();
+	}
+	pub fn set_identity(&self, name: &str, uid: Option<String>, node: Option<String>) {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods.get_mut(name).unwrap();
+		pod.metadata.uid = uid;
+		pod.spec.as_mut().unwrap().node_name = node;
 	}
 	pub fn pod(&self, name: &str) -> Option<Pod> {
 		self.pods.lock().unwrap().get(name).cloned()
@@ -521,7 +587,17 @@ fn ready(mut pod: Pod) -> Pod {
 	pod.metadata.uid = Some("00000000-0000-0000-0000-000000000012".into());
 	pod.metadata.resource_version = Some("1".into());
 	pod.spec.get_or_insert_default().node_name = Some("test".into());
-	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":image,"state":{"running":{}}}]})).unwrap());
+	let mut statuses = vec![
+		json!({"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":image,"state":{"running":{}}}),
+	];
+	if pod
+		.spec
+		.as_ref()
+		.is_some_and(|s| s.containers.iter().any(|c| c.name == "acp-auth"))
+	{
+		statuses.push(json!({"containerID":format!("containerd://{}","c".repeat(64)),"name":"acp-auth","ready":true,"restartCount":0,"image":"acp","imageID":"acp","state":{"running":{}}}));
+	}
+	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":statuses})).unwrap());
 	// Kubernetes reports only the containers a Pod has.
 	if pod.spec.iter().any(|s| s.init_containers.is_some()) {
 		pod.status.get_or_insert_default().init_container_statuses = Some(serde_json::from_value(json!([{"name":"image-root","ready":true,"restartCount":0,"image":"test/image","imageID":format!("docker.io/test/image@{TASK_IMAGE}")}])).unwrap());
@@ -537,7 +613,11 @@ fn ended(pod: &mut Pod) {
 		.flat_map(|s| &s.containers)
 		.map(|c| c.name.clone())
 		.collect();
+	let init = pod.spec.iter().flat_map(|s| s.init_containers.iter().flatten()).map(|c| json!({"name":c.name,"ready":false,"restartCount":0,"image":"test","imageID":"test","state":{"terminated":{"exitCode":0,"finishedAt":"2026-12-01T00:00:01Z"}}})).collect::<Vec<_>>();
 	let status = pod.status.get_or_insert_default();
+	if !init.is_empty() {
+		status.init_container_statuses = Some(serde_json::from_value(json!(init)).unwrap());
+	}
 	status.start_time = Some(serde_json::from_value(json!("2026-12-01T00:00:00Z")).unwrap());
 	status.container_statuses = Some(serde_json::from_value(json!(names.iter().map(|name| json!({"containerID":format!("containerd://{}","a".repeat(64)),"name":name,"ready":false,"restartCount":0,"image":"runner","imageID":"runner","state":{"terminated":{"exitCode":137,"finishedAt":"2026-12-01T00:00:07Z"}}})).collect::<Vec<_>>())).unwrap());
 	revise(&mut pod.metadata);
@@ -612,6 +692,7 @@ impl KubeTransport for Cluster {
 					"startTime": "2026-12-01T00:00:00Z",
 					"containerStatuses": [{
 						"name": "acp",
+						"containerID": format!("containerd://{}", "a".repeat(64)),
 						"ready": false,
 						"restartCount": 0,
 						"image": "runner",
@@ -749,6 +830,7 @@ impl KubeTransport for Cluster {
 		Ok(p)
 	}
 	async fn get(&self, name: &str) -> Result<Option<Pod>> {
+		self.readable("get")?;
 		if self.pod_reads_hang.load(Ordering::SeqCst) {
 			std::future::pending::<()>().await;
 		}
@@ -802,7 +884,15 @@ impl KubeTransport for Cluster {
 				&& !held.finalizers().is_empty()
 			{
 				if held.metadata.deletion_timestamp.is_none() {
-					ended(held);
+					if held.status.as_ref().is_some_and(|s| {
+						s.start_time.is_some()
+							&& matches!(s.phase.as_deref(), Some("Failed" | "Succeeded"))
+					}) {
+						held.metadata.deletion_timestamp = deleting();
+						revise(&mut held.metadata);
+					} else {
+						ended(held);
+					}
 				}
 				anyhow::bail!("the Pod still exists");
 			} else if let Some(mut pod) = pods.remove(name) {
@@ -822,13 +912,32 @@ impl KubeTransport for Cluster {
 		let mut pods = self.pods.lock().unwrap();
 		let pod = pods.get_mut(name).unwrap();
 		precondition(&pod.metadata, &patch)?;
+		if patch["metadata"]["annotations"]["aidash.run/task-placement"].is_string() {
+			assert!(patch["metadata"]["resourceVersion"].is_string());
+			assert!(patch["metadata"]["uid"].is_string());
+			if self.fail_binding_patch.swap(false, Ordering::SeqCst) {
+				anyhow::bail!("lost placement patch");
+			}
+		}
 		let finalizers = patch["metadata"].get("finalizers").cloned();
+		if finalizers.is_some() && self.fail_finalizer_patch.load(Ordering::SeqCst) {
+			anyhow::bail!("finalizer patch unavailable");
+		}
 		pod.merge_from(serde_json::from_value(patch)?);
 		if let Some(finalizers) = finalizers {
 			// A merge patch replaces a list; `merge_from` appends to it.
 			pod.metadata.finalizers = serde_json::from_value(finalizers)?;
 			if pod.finalizers().is_empty() && pod.metadata.deletion_timestamp.is_some() {
-				return Ok(pods.remove(name).unwrap());
+				let removed = pods.remove(name).unwrap();
+				if let Some(successor) = self.replace_on_delete.lock().unwrap().take() {
+					let mut replacement = ready(removed.clone());
+					replacement.metadata.uid = Some(successor);
+					replacement.metadata.deletion_timestamp = None;
+					pods.insert(name.into(), replacement);
+				}
+				drop(pods);
+				self.gc_owned_claims(removed.metadata.uid.as_deref().unwrap());
+				return Ok(removed);
 			}
 		}
 		revise(&mut pod.metadata);
@@ -1003,7 +1112,45 @@ impl KubeTransport for Cluster {
 	async fn exec(&self, mut r: Exec) -> Execution {
 		self.commands.lock().unwrap().push(r.command.clone());
 		self.deadlines.lock().unwrap().push(r.deadline);
-		unfence(&mut r.command);
+		if r.command.get(1).is_some_and(|s| s == "fenced-exec")
+			&& r.command.last().is_some_and(|s| s == "ready")
+			&& self.bindings.lock().unwrap().get(&r.pod)
+				!= Some(&serde_json::from_str::<Value>(&r.command[2]).unwrap())
+		{
+			return failed();
+		}
+		let fenced = unfence(&mut r.command);
+		if r.container == "acp-auth" {
+			let stdin = String::from_utf8_lossy(&r.input).into_owned();
+			self.acp_auth_execs
+				.lock()
+				.unwrap()
+				.push((r.command.clone(), stdin));
+			if r.command == ["/usr/local/bin/aidash-acp", "terminate-all"] {
+				if self.fail_acp_auth_terminate.load(Ordering::SeqCst) {
+					return failed();
+				}
+				if let Some(bytes) = self.acp_auth_termination.lock().unwrap().clone() {
+					return output(bytes);
+				}
+				return output(br#"{"terminated":1,"confirmed":true}"#.to_vec());
+			}
+			pass(&self.acp_auth_hold).await;
+			return output(vec![]);
+		}
+		if r.container == "acp" || r.command.get(3).is_some_and(|s| s == "acp") {
+			self.acp_inputs
+				.lock()
+				.unwrap()
+				.push(String::from_utf8(r.input.clone()).unwrap());
+		}
+		if matches!(
+			r.command.get(1).map(String::as_str),
+			Some("scratch-fingerprint" | "scratch-restore" | "packages")
+		) {
+			assert!(fenced);
+			return self.scratch_helper(r).await;
+		}
 		let cmd = r.command.join(" ");
 		let mut payload = serde_json::from_slice::<Value>(&r.input).unwrap_or(Value::Null);
 		if cmd.contains("script_launch.py") && r.command.last().is_some_and(|s| s == "stdin") {
@@ -1103,6 +1250,47 @@ impl KubeTransport for Cluster {
 				}
 				_ => json!({}),
 			}
+		} else if r.command.get(1).is_some_and(|s| s == "claim-task") {
+			self.bindings
+				.lock()
+				.unwrap()
+				.insert(r.pod, serde_json::from_str(&r.command[2]).unwrap());
+			json!({})
+		} else if r.command.get(1).is_some_and(|s| s == "rebind-task") {
+			let mut bindings = self.bindings.lock().unwrap();
+			if bindings.get(&r.pod) != Some(&serde_json::from_str::<Value>(&r.command[2]).unwrap())
+			{
+				return failed();
+			}
+			bindings.insert(r.pod, serde_json::from_str(&r.command[3]).unwrap());
+			json!({})
+		} else if r.command.get(1).is_some_and(|s| s == "terminate-all") {
+			if let Some(bytes) = self.termination.lock().unwrap().clone() {
+				return output(bytes);
+			}
+			let mut proofs = self.proofs.lock().unwrap();
+			let terminated = proofs.len();
+			proofs.clear();
+			self.port_busy.store(false, Ordering::SeqCst);
+			json!({"terminated":terminated, "confirmed":true})
+		} else if r.command.get(1).is_some_and(|s| s == "delegated-ready") {
+			let id = &r.command[2];
+			let ready = self.proofs.lock().unwrap().contains_key(id);
+			json!({"ready": ready})
+		} else if r.command.get(1).is_some_and(|s| s == "finish-delegated") {
+			let id = &r.command[2];
+			let code: i32 = r.command[4].parse().unwrap();
+			let mut proofs = self.proofs.lock().unwrap();
+			let already_ended = proofs
+				.get_mut(id)
+				.is_some_and(|proof| std::mem::replace(&mut proof.2, true));
+			if !already_ended {
+				self.ends
+					.lock()
+					.unwrap()
+					.insert(id.clone(), json!({"status":"completed","exit_code":code}));
+			}
+			json!({"ok": true})
 		} else if r.command.get(1).is_some_and(|s| s == "supervise") {
 			if r.command[3] == "background" {
 				self.port_busy.store(true, Ordering::SeqCst);
@@ -1125,6 +1313,14 @@ impl KubeTransport for Cluster {
 		} else if r.command.get(1).is_some_and(|s| s == "room") {
 			let (threads, limit) = self.sampled_threads.lock().unwrap().unwrap_or((5, 128));
 			json!({"pod_uid":r.command[2],"memory_bytes":4096,"memory_limit":2147483648_u64,"threads":threads,"process_limit":limit})
+		} else if r.command.get(1).is_some_and(|s| s == "probe")
+			&& r.command.last().is_some_and(|kind| kind == "packages")
+		{
+			self.package_report
+				.lock()
+				.unwrap()
+				.clone()
+				.unwrap_or_else(|| json!({"installed":true,"user_created":true,"user_switch":true}))
 		} else if r.command.get(1).is_some_and(|s| s == "probe") {
 			let n = self.guest_limit.lock().unwrap().unwrap_or(128);
 			if r.command.last().is_some_and(|arg| arg == "user-fork")
@@ -1146,7 +1342,7 @@ impl KubeTransport for Cluster {
 			} else {
 				n.min(64)
 			};
-			json!({"uid":0,"kernel":"gVisor","no_new_privs":1,"caps":{"CapInh":0,"CapPrm":0,"CapEff":0,"CapBnd":0,"CapAmb":0},"process_limit":[ceiling,ceiling],"process_limit_locked":true,"process_limit_unraiseable":true,"fork_denied":ceiling <= 64,"raw_socket":false,"system_absent":true,"user_namespace_blocked":true,"proc_root_blocked":true,"service_account_absent":true,"root_writable":true,"helpers_read_only":true})
+			json!({"uid":0,"kernel":"gVisor","no_new_privs":1,"caps":{"CapInh":0,"CapPrm":0,"CapEff":192,"CapBnd":192,"CapAmb":0},"process_limit":[ceiling,ceiling],"process_limit_locked":true,"process_limit_unraiseable":true,"fork_denied":ceiling <= 64,"raw_socket":false,"system_absent":true,"user_namespace_blocked":true,"proc_root_blocked":true,"control_environ_blocked":!self.control_readable.load(Ordering::SeqCst),"service_account_absent":true,"root_writable":true,"helpers_read_only":true})
 		} else if cmd.contains("probe.py") {
 			json!({"protocol":"aidash-admission-probe/2","kernel":"gVisor","python":"3.12.0","uid":10000,"process_limit":128,"physical_page_size":4096,"service_account_absent":true,"host_sockets_absent":true,"root_read_only":true,"egress_denied":{"1.1.1.1":!self.fail_probe.load(Ordering::SeqCst),"169.254.169.254":true},"environment":[],"disk_enforced":{"/work":true,"/tmp":true},"guest_capacity_target":112,"guest_capacity_verified":112,"fork_probe_limit":8,"fork_denied":true,"fork_error":"EAGAIN","children_before_limit":7,"base_packages":{"ipykernel":"1","numpy":"1","pandas":"1","matplotlib":"1","openpyxl":"1","pypdf":"1"}})
 		} else if cmd.contains("/opt/aidash/aidash-sandbox-tools render 1 ") {
@@ -1197,7 +1393,7 @@ impl KubeTransport for Cluster {
 				"search" => {
 					json!({"matches":[{"path":"a","line":1,"text":"needle"}],"truncated":false})
 				}
-				"usage" => json!({"bytes":2048}),
+				"usage" => json!({"bytes":2048,"root_bytes":321}),
 				"clear_thread" | "wipe_thread" => json!({"cleared":true}),
 				_ => panic!("unexpected file operation {op}"),
 			};
@@ -1226,7 +1422,7 @@ impl KubeTransport for Cluster {
 				.lock()
 				.unwrap()
 				.clone()
-				.unwrap_or_else(|| json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","prepare","probe","stop","stop-command","supervise"]}))
+				.unwrap_or_else(|| json!({"protocol_version":"2.1.0","capabilities":["acp-control","bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","packages","scratch-archive","scratch-fingerprint","scratch-restore","prepare","probe","rebind-task","terminate-all","stop","stop-command","supervise"]}))
 		} else if cmd.contains("prune-layer") {
 			json!(true)
 		} else if cmd.contains("usage-layer") {
@@ -1342,6 +1538,29 @@ impl KubeTransport for Cluster {
 		let pod = self.pod(&r.pod).expect("exec in a Pod that is not there");
 		let containers = pod.spec.unwrap().containers;
 		assert!(containers.iter().any(|c| c.name == r.container));
+		if r.command[1] == "scratch-archive" {
+			let mut done = self.scratch_helper(r).await;
+			let mut frame = std::mem::take(&mut done.stdout.data);
+			if let Some(at) = *self.break_copy.lock().unwrap() {
+				frame.truncate(at);
+			}
+			// Split both the JSON line and the binary payload.
+			let split = frame.len().min(89);
+			for chunk in frame[..split]
+				.chunks(89)
+				.chain(frame[split..].chunks(64 << 10))
+			{
+				if stdout.send(Bytes::copy_from_slice(chunk)).await.is_err() {
+					break;
+				}
+			}
+			pass(&self.scratch_finished).await;
+			if let Some(detail) = self.scratch_refusal.lock().unwrap().take() {
+				done = failed();
+				done.stderr.data = serde_json::to_vec(&detail).unwrap();
+			}
+			return done;
+		}
 		assert_eq!(r.command[1], "checkpoint");
 		let mut layer = self.layer.lock().unwrap().clone().unwrap_or_else(archive);
 		let broken = *self.break_copy.lock().unwrap();
@@ -1461,6 +1680,49 @@ pub fn failed() -> Execution {
 		})),
 	}
 }
+impl Cluster {
+	/// Run the workspace helper against a disposable guest tree. Translate
+	/// only the mount path, leaving the command, flags and bytes intact.
+	async fn scratch_helper(&self, r: Exec) -> Execution {
+		use std::process::Stdio;
+		use tokio::io::AsyncWriteExt;
+		assert_eq!(r.container, "execution");
+		assert_eq!(r.command[0], "/opt/aidash/aidash-pod-helper");
+		let root = self.scratch_root.lock().unwrap().clone().unwrap();
+		let mount = match r.command[2].as_str() {
+			"/scratch-system/image-root/rootfs/work" => root.join("work"),
+			"/scratch-system/image-root/rootfs" => root,
+			other => panic!("unexpected mount {other}"),
+		};
+		let helper = std::path::Path::new(env!("CARGO_BIN_EXE_aidash-runner"))
+			.with_file_name("aidash-pod-helper");
+		let mut child = tokio::process::Command::new(helper)
+			.arg(&r.command[1])
+			.arg(mount)
+			.args(&r.command[3..])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()
+			.expect("build aidash-pod-helper with the Runner workspace");
+		child
+			.stdin
+			.take()
+			.unwrap()
+			.write_all(&r.input)
+			.await
+			.unwrap();
+		let result = child.wait_with_output().await.unwrap();
+		if result.status.success() {
+			output(result.stdout)
+		} else {
+			let mut done = failed();
+			done.stderr.data = result.stderr;
+			done
+		}
+	}
+}
+
 fn output(data: Vec<u8>) -> Execution {
 	Execution {
 		stdout: Output {

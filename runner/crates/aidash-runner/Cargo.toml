@@ -46,6 +46,7 @@ rustix = { version = "1", features = ["fs"] }
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 subtle = "2"
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = [
   "with-chrono-0_4",
@@ -66,6 +67,5 @@ x509-parser = "0.18"
 [dev-dependencies]
 rcgen = "0.14"
 tar = "0.4"
-tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

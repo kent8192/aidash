@@ -75,6 +75,65 @@ pub(crate) async fn plugin_package(
 	if AgentPluginRef::of(&loaded, &plugin.package.source) != plugin.package {
 		return Err(denied());
 	}
+	// Enforce dependency policy on retained evidence (or freshly extracted lockfile inventory)
+	// on every Run use so policy tightenings or recalls take effect immediately (`PO.md`).
+	let subject = if matches!(
+		&plugin.package.source,
+		aidash_domain::agent_plugin::PluginSource::Marketplace { .. }
+	) {
+		aidash_domain::dependency_policy::Subject::Marketplace
+	} else {
+		aidash_domain::dependency_policy::Subject::AgentPlugin
+	};
+	let subject_str = subject.as_str().to_owned();
+	let digest = plugin
+		.package
+		.digest
+		.strip_prefix("sha256:")
+		.unwrap_or(&plugin.package.digest)
+		.to_owned();
+	let tenant_id = plugin.tenant_id;
+	let fallback_inventory =
+		aidash_domain::dependency_policy::plugin_inventory(&loaded, &files, &plugin.package.source);
+	let (policy, stored_ev, now) = store
+		.look(outside, auth.workspace_id, async |tx, now| {
+			use reinhardt::db::orm::Model;
+			let tenant = crate::store::tenants::read_tenant(tx, tenant_id).await?;
+			let reg = crate::store::registry::load(tx, &tenant).await?;
+			let row = crate::models::DependencyEvidence::objects()
+				.filter(crate::models::DependencyEvidence::field_tenant_id().eq(tenant_id.get()))
+				.filter(crate::models::DependencyEvidence::field_subject().eq(subject_str))
+				.filter(crate::models::DependencyEvidence::field_sha256().eq(digest.clone()))
+				.all_with_executor(tx)
+				.await?
+				.pop();
+			let ev = row.and_then(|r| {
+				serde_json::from_value::<aidash_domain::dependency_policy::Evidence>(r.evidence)
+					.ok()
+			});
+			Ok((reg.dependencies, ev, now))
+		})
+		.await?;
+	let evidence = stored_ev.unwrap_or_else(|| aidash_domain::dependency_policy::Evidence {
+		subject,
+		sha256: digest,
+		inventory: fallback_inventory,
+		matches: Vec::new(),
+		malware: false,
+		scan: None,
+		evaluated_at: now,
+		recalled: None,
+	});
+	use aidash_domain::agent_result::Explain as _;
+	policy
+		.require(
+			&evidence,
+			aidash_domain::dependency_policy::EvalContext {
+				workspace: Some(auth.workspace_id),
+				now,
+			},
+		)
+		.map_err(|refusal| Error::Refused(refusal.explain().code().as_str().into()))?;
 	Ok((loaded, files))
 }
 
@@ -293,6 +352,11 @@ impl aidash_harness::Runtime for Runtime {
 		}
 	}
 
+	fn checkpoint_quota(&self) -> u64 {
+		super::scratch::checkpoint_quota()
+			.unwrap_or_else(|_| aidash_domain::CheckpointPolicy::default().quota_bytes)
+	}
+
 	async fn bind(
 		&self,
 		outside: &mut OutsideTx,
@@ -457,6 +521,14 @@ impl aidash_harness::Runtime for Runtime {
 		invocation: Invocation,
 	) -> Result<ToolOutcome> {
 		tools::execute(&self.store, outside, invocation, true).await
+	}
+	async fn resolve_media(
+		&self,
+		outside: &mut OutsideTx,
+		auth: aidash_domain::RunAuthority,
+		reference: &aidash_domain::media::MediaReference,
+	) -> Result<Option<aidash_domain::provider::ContentPart>> {
+		tools::resolve_media(&self.store, outside, auth, reference).await
 	}
 	async fn cancel_turn(
 		&self,

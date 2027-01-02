@@ -1,14 +1,12 @@
 //! Run-private volumes and immutable recovery copies (ADR 0288).
 //!
-//! The storage adapter saves checkpoint manifests beside the archives. It presents only
-//! committed manifests, with digests measured again on read. No checkpoint publishes files.
+//! The [ledger](super::ledger) names the verified checkpoints. No checkpoint publishes files.
 
 pub mod observation;
-pub mod pod;
 
-use crate::ids::{ExecutionGeneration, RunId, TaskId, WorkspaceId};
+use crate::Result;
+use crate::ids::{RunId, TaskId, WorkspaceId};
 use crate::task::{RunAuthority, TaskRun};
-use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -19,21 +17,6 @@ pub struct ScratchSpace {
 	pub workspace_id: WorkspaceId,
 	pub task_id: TaskId,
 	pub run_id: RunId,
-}
-
-/// Metadata of a copy taken while the Run held a lease.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScratchCheckpoint {
-	pub id: Uuid,
-	pub space: ScratchSpace,
-	pub execution_generation: ExecutionGeneration,
-	pub through_step: u64,
-	pub sha256: String,
-	pub saved_at: DateTime<Utc>,
-}
-
-fn hex(digest: &str) -> &str {
-	digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 
 impl TaskRun {
@@ -55,84 +38,60 @@ impl TaskRun {
 		Ok(self.scratch_key())
 	}
 
+	/// Authorize accessing this Run's volume under bounded settling authority verified by
+	/// the application layer (`admit_settling`, ADR 0295 CK15).
+	pub fn scratch_space_for_settling(&self, authority: &RunAuthority) -> Result<ScratchSpace> {
+		if *authority != self.authority() {
+			return Err(crate::task::run::RunRefusal::Superseded.into());
+		}
+		Ok(self.scratch_key())
+	}
+
 	/// On termination, reclaim the whole namespace, including every checkpoint.
 	/// A pause or an expired lease must preserve it.
 	pub fn scratch_to_delete(&self) -> Option<ScratchSpace> {
 		self.phase.has_ended().then(|| self.scratch_key())
 	}
 
-	/// Commit the archive with the digest the host measured while saving it.
+	/// Name the checkpoint that the current lease has committed.
 	pub fn checkpoint_scratch(
 		&mut self,
 		authority: &RunAuthority,
 		id: Uuid,
-		through_step: u64,
-		sha256: &str,
 		now: DateTime<Utc>,
-	) -> Result<ScratchCheckpoint> {
-		let space = self.scratch_space(authority, now)?;
-		if !crate::registry::valid_digest(sha256) {
-			return Err(Error::Invalid("invalid archive digest".into()));
-		}
+	) -> Result<()> {
+		self.admits(authority, now)?;
 		self.scratch_checkpoint_id = Some(id);
-		Ok(ScratchCheckpoint {
-			id,
-			space,
-			execution_generation: authority.generation,
-			through_step,
-			sha256: hex(sha256).to_owned(),
-			saved_at: now,
-		})
+		Ok(())
 	}
 
-	/// After volume loss, select the most advanced intact copy of this Run. A missing
-	/// archive has no measured digest and is omitted. An empty result starts a new volume.
-	/// A digest comes from the read of the archive itself, never from its manifest.
-	pub fn restore_scratch<'a>(
+	/// Name the final checkpoint committed while bounded settling authority holds (ADR 0295 CK15).
+	pub fn checkpoint_scratch_settling(
 		&mut self,
 		authority: &RunAuthority,
-		last_step: u64,
-		copies: impl IntoIterator<Item = (&'a ScratchCheckpoint, &'a str)>,
-		now: DateTime<Utc>,
-	) -> Result<Option<Uuid>> {
-		let space = self.scratch_space(authority, now)?;
-		let newest = copies
-			.into_iter()
-			.filter_map(|(copy, measured)| {
-				(copy.space == space
-					&& copy.execution_generation > ExecutionGeneration::FIRST
-					&& copy.execution_generation <= authority.generation
-					&& copy.through_step <= last_step
-					&& crate::registry::valid_digest(measured)
-					&& hex(&copy.sha256) == hex(measured))
-				.then_some(copy)
-			})
-			.max_by_key(|copy| (copy.through_step, copy.execution_generation, copy.saved_at));
-		self.scratch_checkpoint_id = newest.map(|copy| copy.id);
-		self.scratch_gap_detected = last_step > newest.map_or(0, |copy| copy.through_step);
-		Ok(self.scratch_checkpoint_id)
+		id: Uuid,
+	) -> Result<()> {
+		if *authority != self.authority() {
+			return Err(crate::task::run::RunRefusal::Superseded.into());
+		}
+		self.scratch_checkpoint_id = Some(id);
+		Ok(())
 	}
-}
 
-/// What the host must do after persisting a Pod transition.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Command {
-	StopPod {
-		pod_generation: std::num::NonZeroU64,
-	},
-	DeletePod {
-		pod_generation: std::num::NonZeroU64,
-	},
-	ForgetPod,
-}
-
-/// Why a Runner observation did not advance a Pod.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ignored {
-	Stale,
-	Duplicate,
-	Unrelated,
-	Unexpected,
+	/// After volume loss, go on from `checkpoint`, or from an empty volume. `has_gap` says whether
+	/// files of completed steps can be missing.
+	pub fn restore_scratch(
+		&mut self,
+		authority: &RunAuthority,
+		checkpoint: Option<Uuid>,
+		has_gap: bool,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		self.admits(authority, now)?;
+		self.scratch_checkpoint_id = checkpoint;
+		self.scratch_gap_detected = has_gap;
+		Ok(())
+	}
 }
 
 #[cfg(test)]

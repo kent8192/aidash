@@ -35,6 +35,9 @@ async fn route(
 	if path.starts_with(crate::acp::ROUTES) {
 		return Ok(crate::acp::respond(store, &head, body).await);
 	}
+	if path.starts_with(crate::egress::ROUTES) {
+		return Ok(crate::egress::respond(store, &head, body).await);
+	}
 	let query = reqwest::Url::parse(&format!(
 		"http://localhost{}",
 		head.uri.path_and_query().map_or("/", |s| s.as_str())

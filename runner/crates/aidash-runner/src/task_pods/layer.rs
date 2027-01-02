@@ -84,7 +84,7 @@ impl Controller {
 		let placement = live::effective(&pod, &p)?;
 		let pod_name = name(&p);
 		let pod_uid = pod.metadata.uid.as_deref().ok_or_else(unavailable)?;
-		let scope = self.execution_scope(&json!({"placement": placement}))?;
+		let mut scope = self.execution_scope(&json!({"placement": placement}))?;
 		if is_final {
 			// Freeze new command admission and stop any active guest writers
 			// while retaining the owning Pod so the final checkpoint captures a
@@ -101,8 +101,7 @@ impl Controller {
 				.await?;
 			still_granted(&p, lease)?;
 		}
-		self.renew_lease(&p, lease.unsigned_abs()).await?;
-
+		scope.read_deadline = Some(lease.unsigned_abs());
 		let (to, mut chunks) = mpsc::channel(4);
 		let (settled, outcome) = oneshot::channel();
 		tokio::spawn(
@@ -138,6 +137,8 @@ impl Controller {
 	/// Runs in the scope of the Pod, whose guest refuses an older placement or
 	/// an ended lease.
 	async fn copy_running(&self, p: &V, to: mpsc::Sender<Bytes>) -> Reply<()> {
+		let lock = self.session_lock(format!("checkpoint:{}", name(p)))?;
+		let _copy = lock.lock().await;
 		let request = Exec {
 			pod: name(p),
 			container: "execution".into(),
@@ -163,10 +164,13 @@ impl Controller {
 		self.require_admission()?;
 		let (pod, _) = self.held(&p).await?;
 		if pod.is_some_and(|pod| !live::ended(&pod)) {
-			let (at, request) = self.bind(task, call, Gate::Admission).await?;
+			let (at, request) = self.bind(task, call, Gate::Read).await?;
 			return at.files("usage", &request).await;
 		}
-		Ok(Usage { bytes: 0 })
+		Ok(Usage {
+			bytes: 0,
+			root_bytes: 0,
+		})
 	}
 
 	/// The claim is bound to a volume that names it back.
@@ -256,7 +260,8 @@ impl Controller {
 		named: Option<&str>,
 		lease: i64,
 	) -> Reply<(bool, Option<String>)> {
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
+		let _layer = self.layer_lock(p)?.lock_owned().await;
 		still_granted(p, lease)?;
 		// A later generation may have started while this request waited.
 		self.refuse_replaced(p).await?;
@@ -357,8 +362,6 @@ impl Controller {
 		if claim.metadata.deletion_timestamp.is_none() {
 			// Removing the reader can outlast the lease.
 			still_granted(p, lease)?;
-			// `execution_lock` is held, so an API that does not answer must not
-			// keep every other Pod waiting.
 			tokio::time::timeout(CLAIM_WAIT, self.kube.delete_claim(claim_name, &uid))
 				.await
 				.map_err(|_| deletion_pending())?
@@ -378,7 +381,8 @@ impl Controller {
 			(None, true) => None,
 			_ => return Err(bad()),
 		};
-		let _lock = self.execution_lock.lock().await;
+		let _lock = self.pod_lock(id(&p["pod_id"])?)?.lock_owned().await;
+		let _layer = self.layer_lock(&p)?.lock_owned().await;
 		still_granted(&p, request.lease_expires_at)?;
 		// A later generation may have started while this request waited.
 		self.refuse_replaced(&p).await?;
@@ -407,6 +411,7 @@ impl Controller {
 				"This Pod did not mount the Task Layer volume",
 			));
 		}
+		self.require_running(&p)?;
 		let staged = base_transfer::staging(&self.root, id(&p["scratch_space_id"])?)?;
 		let input = fs::read(staged.join(base_transfer::digest(&digest)?)).map_err(|_| bad())?;
 		self.renew_lease(&p, request.lease_expires_at.unsigned_abs())
@@ -441,6 +446,7 @@ impl Controller {
 		let p = accept(task, &request)?;
 		self.refuse_retired(&p)?;
 		let _lock = self.task_lock.lock().await;
+		self.require_running(&p)?;
 		let staged = base_transfer::staging(&self.root, id(&p["scratch_space_id"])?)?;
 		base_transfer::chunk(&staged, &request.request)
 	}

@@ -91,6 +91,7 @@ refusals! {
 			"Another execution of this Run has taken over, or its lease has run out."
 		),
 		Held => ("run_held", MaySucceed, "A Worker executes this Run already."),
+		Paused => ("run_paused", MaySucceed, "The Run is paused."),
 		NotReady => ("run_not_ready", MaySucceed, "The Run waits and has no step to take."),
 		NotWaiting => ("run_not_waiting", FailsAgain, "The Run does not wait."),
 		NotAParticipant => (
@@ -141,6 +142,9 @@ pub struct TaskRun {
 	pub stall_warned_at: Option<DateTime<Utc>>,
 	#[serde(default)]
 	pub stall_paused_at: Option<DateTime<Utc>>,
+	/// Set when a person explicitly pauses the Run; cleared on resume or terminal phase.
+	#[serde(default)]
+	pub paused_at: Option<DateTime<Utc>>,
 	#[serde(default)]
 	pub peer_wait: Option<crate::peer_wait::PeerWaitRegistration>,
 	#[serde(default)]
@@ -149,6 +153,9 @@ pub struct TaskRun {
 	pub scratch_checkpoint_id: Option<Uuid>,
 	/// Whether it took steps after that copy, whose files are gone.
 	pub scratch_gap_detected: bool,
+	/// Pinned OCI image digest (`sha256:<64 hex>`) for revocation, retention, and audit (ADR 0295).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub image_digest: Option<String>,
 }
 
 /// What the host does about a Run that makes no progress.
@@ -157,6 +164,11 @@ pub enum Stall {
 	None,
 	Warn,
 	Reclaim,
+	/// A person explicitly paused this Run; the holder should checkpoint, yield, and release its Pod.
+	Pause,
+	/// A person explicitly stopped this Run or Task; the holder has bounded settling authority
+	/// to quiesce the Pod, capture a final release checkpoint, and discard the Pod immediately.
+	Stop,
 }
 
 impl TaskRun {
@@ -185,10 +197,12 @@ impl TaskRun {
 			last_progress_at: now,
 			stall_warned_at: None,
 			stall_paused_at: None,
+			paused_at: None,
 			peer_wait: None,
 			peer_wait_history: Default::default(),
 			scratch_checkpoint_id: None,
 			scratch_gap_detected: false,
+			image_digest: None,
 		}
 	}
 
@@ -226,14 +240,15 @@ impl TaskRun {
 			));
 		}
 		match self.phase {
+			RunPhase::Retired | RunPhase::Completed | RunPhase::Stopped | RunPhase::Failed => {
+				return Err(RunRefusal::Ended.into());
+			}
+			_ if self.paused_at.is_some() => return Err(RunRefusal::Paused.into()),
 			RunPhase::Ready => {}
 			RunPhase::Running if self.lease_has_expired(now) => {}
 			RunPhase::Running => return Err(RunRefusal::Held.into()),
 			RunPhase::WaitingForHuman | RunPhase::WaitingForOperation => {
 				return Err(RunRefusal::NotReady.into());
-			}
-			RunPhase::Retired | RunPhase::Completed | RunPhase::Stopped | RunPhase::Failed => {
-				return Err(RunRefusal::Ended.into());
 			}
 		}
 		self.execution_generation = self.execution_generation.next()?;
@@ -363,11 +378,61 @@ impl TaskRun {
 		}
 	}
 
-	/// End it from outside, whoever executes it: a person stopped the Task, or access is
-	/// gone. Its authority ends in the same write, before any Agent reads why.
+	/// Explicitly pause this Run: no Worker may acquire it until unpaused.
+	/// Returns `true` when newly paused, `false` when already paused.
+	pub fn pause(&mut self, now: DateTime<Utc>) -> std::result::Result<bool, RunRefusal> {
+		if self.phase.has_ended() {
+			return Err(RunRefusal::Ended);
+		}
+		if self.paused_at.is_some() {
+			return Ok(false);
+		}
+		self.paused_at = Some(now);
+		Ok(true)
+	}
+
+	/// Clear an explicit pause so the Run may take a Slot again when ready.
+	/// Returns `true` when newly unpaused, `false` when not paused.
+	pub fn unpause(&mut self, now: DateTime<Utc>) -> std::result::Result<bool, RunRefusal> {
+		if self.phase.has_ended() {
+			return Err(RunRefusal::Ended);
+		}
+		if self.paused_at.is_none() {
+			return Ok(false);
+		}
+		self.paused_at = None;
+		if self.phase == RunPhase::Ready {
+			self.last_progress_at = now;
+			self.stall_warned_at = None;
+		}
+		Ok(true)
+	}
+
+	/// End it from outside, whoever executes it: access is gone, or an image was revoked.
+	/// Its authority ends in the same write and no checkpoint is retained.
 	pub fn stop(&mut self) {
 		if !self.phase.has_ended() {
 			self.settle_in(RunPhase::Stopped);
+		}
+	}
+
+	/// Hold a Ready or Running Run without a lease so the system can wait for an external
+	/// condition such as image revocation, malware quarantine, or dormant image re-evaluation.
+	pub fn hold(&mut self, now: DateTime<Utc>) {
+		if matches!(self.phase, RunPhase::Ready | RunPhase::Running) {
+			self.settle_in(RunPhase::WaitingForOperation);
+			self.wait_reason = Some(WaitReason::ExternalOperation);
+			self.last_progress_at = now;
+		}
+	}
+
+	/// Explicitly stop this Run (person stopped the Run or Task) while preserving its
+	/// committed `scratch_checkpoint_id` until the Task's outcome is delivered (ADR 0295 CK15).
+	pub fn stop_preserving_checkpoint(&mut self) {
+		if !self.phase.has_ended() {
+			let kept = self.scratch_checkpoint_id;
+			self.settle_in(RunPhase::Stopped);
+			self.scratch_checkpoint_id = kept;
 		}
 	}
 
@@ -395,7 +460,7 @@ impl TaskRun {
 	pub fn act_on_stall(&mut self, now: DateTime<Utc>) -> Stall {
 		let stall = self.stall(now);
 		match stall {
-			Stall::None => {}
+			Stall::None | Stall::Pause | Stall::Stop => {}
 			Stall::Warn => self.stall_warned_at = Some(now),
 			Stall::Reclaim => self.settle_in(RunPhase::Retired),
 		}
@@ -408,6 +473,7 @@ impl TaskRun {
 		if phase.has_ended() {
 			self.peer_wait = None;
 			self.stall_paused_at = None;
+			self.paused_at = None;
 			// The host reclaims the private volume and every archive under this Run's key.
 			self.scratch_checkpoint_id = None;
 		}

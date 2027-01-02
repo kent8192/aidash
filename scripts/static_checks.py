@@ -645,6 +645,7 @@ FORBIDDEN = {
 RUNNER_SHARED_DEPENDENCIES = {
     "aidash-runner-protocol": {"serde", "serde_json", "uuid", "thiserror"},
     "aidash-runner-proof": {"aidash-runner-protocol", "sha2", "hmac", "serde_json"},
+    "aidash-scratch-archive": {"flate2", "ignore", "rustix", "sha2", "tar", "tempfile", "thiserror"},
 }
 
 
@@ -1212,6 +1213,8 @@ def _rust_function(text, name):
 
 RUNNER_PROTOCOL = "crates/aidash-runner-protocol"
 RUNNER_PROOF = "crates/aidash-runner-proof"
+RUNNER_SCRATCH_ARCHIVE = "crates/aidash-scratch-archive"
+RUNNER_SHARED_CRATES = (RUNNER_PROTOCOL, RUNNER_PROOF, RUNNER_SCRATCH_ARCHIVE)
 
 
 def check_runner_identity(root):
@@ -1270,7 +1273,7 @@ def check_runner_proof_boundary(root):
 def check_shared_manifests(root):
     """Crates that several workspaces and images build by path cannot inherit from one of them (#2117)."""
     errors = []
-    for crate in (RUNNER_PROTOCOL, RUNNER_PROOF):
+    for crate in RUNNER_SHARED_CRATES:
         name = f"{crate}/Cargo.toml"
         stack = [((), tomllib.loads((root / name).read_text()))]
         while stack:
@@ -1284,7 +1287,12 @@ def check_shared_manifests(root):
     return errors
 
 
-RUNNER_DOCKERFILES = ("runner/Dockerfile", "runner/control.Dockerfile", "runner/acp.Dockerfile")
+RUNNER_DOCKERFILES = (
+    "runner/Dockerfile",
+    "runner/control.Dockerfile",
+    "runner/acp.Dockerfile",
+    "runner/inspector.Dockerfile",
+)
 
 
 def _docker_stages(text):
@@ -1330,7 +1338,7 @@ def check_runner_docker_manifests(root):
                 any("runner/Cargo.toml" in run for run in runs)
                 or not {"runner", "runner/Cargo.toml"}.isdisjoint(sources)
             ):
-                for crate in (RUNNER_PROTOCOL, RUNNER_PROOF):
+                for crate in RUNNER_SHARED_CRATES:
                     if crate not in sources:
                         errors.append(f"{name}: stage {number} builds runner/Cargo.toml and must copy {crate}/")
     return errors
@@ -1361,7 +1369,7 @@ def check_runner_image_sources(root):
                 if instruction not in ("COPY", "ADD"):
                     continue
                 for source in _context_sources(arguments):
-                    if source not in (RUNNER_PROTOCOL, RUNNER_PROOF) and source.split("/")[0] != "runner":
+                    if source not in RUNNER_SHARED_CRATES and source.split("/")[0] != "runner":
                         errors.append(f"{name}: do not copy {source}; use runner/ or a shared Runner crate")
                     found = {path.name for path in root.glob(source)}
                     if not found:
@@ -1917,7 +1925,7 @@ RUST_STRUCT_FIELDS = re.compile(
     r"(?:\{([^{}]*)\}|\(([^;{}]*)\)\s*;)"
 )
 LOCK_TAKE_CALLS = re.compile(
-    r"\bLocked\s*::|\.\s*select_for_update\b|\.\s*lock\s*\(\s*(?:\w+::)*LockType::|(?i:\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b)|\bpg_advisory_xact_lock\b"
+    r"\bLocked\s*::|\.\s*select_for_update\b|\.\s*lock\s*\(\s*(?:\w+::)*LockType::|(?i:\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b)|\bpg_advisory_xact_lock\b|\.\s*(?:try_)?(?:session_)?advisory_lock(?:_timeout)?\s*\("
 )
 LOCK_PARAM_TYPES = re.compile(r"\b(?:Access|AccessTransaction|Locked|Transaction|TransactionExecutor)\b")
 RUNNER_CALL_TOKENS = re.compile(
@@ -2995,7 +3003,7 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
 OUTSIDE_TX_RUN_ROOT_SITES = {
     ("enterprise/server/src/provider_credentials/provider.rs", "check_run"): 1,
     ("enterprise/server/src/provider_credentials/provider.rs", "get"): 1,
-    ("server/src/acp.rs", "route"): 4,
+    ("server/src/acp.rs", "route"): 3,
     ("server/src/apps/execution/repositories/scope_egress.rs", "account"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_connection"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_external"): 1,
@@ -5598,7 +5606,7 @@ ORM_WRITE = (
 LOCK_SITE = re.compile(
     r"\bLockType\s*::\s*(?:\w+|\{[^}]*\}|\*)|\bFOR\s+(?:NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b"
     r"|\b(?:public\s*\.\s*)?aidash_lock_(?!refusals_total\b)\w+|\bpg_(?:try_)?advisory_xact_lock\w*"
-    r"|\.(?:select_for_update|lock_exclusive|lock_shared|for_update|for_share)\s*\("
+    r"|\.(?:select_for_update|lock_exclusive|lock_shared|for_update|for_share|(?:try_)?(?:session_)?advisory_lock(?:_timeout)?)\s*\("
     rf'|\b(?:UPDATE|DELETE\s+FROM|INSERT\s+INTO)\s+(?:"?\w+"?\s*\.\s*)?"?(?:{CORE_TABLES})\b'
     rf'|\.(?:table|into_table|from_table)\s*\(\s*(?:Alias::new\s*\(\s*)?"?(?:{CORE_TABLES}|{CORE_MODELS})\b'
     rf'|\bQuery::delete\s*\(\s*\)\s*\.from(?:_table)?\s*\(\s*(?:Alias::new\s*\(\s*)?"?(?:{CORE_TABLES}|{CORE_MODELS})\b'
@@ -5614,7 +5622,7 @@ SELF_WRITE = re.compile(r"Self" + ORM_WRITE + r"|\.(?:table|into_table|from_tabl
 # is rejected. Add an entry only for pure SQL builders, non-Remembering
 # connections, deliberate test-only DDL/upgrade simulations, or string assertions.
 LOCK_ORDER_ALLOWLIST = {
-    "server/src/bootstrap/migrations.rs run pg_advisory_xact_lock": 1,
+    "server/src/bootstrap/migrations.rs run .advisory_lock(": 1,
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORSHARE": 1,
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORUPDATE": 1,
     "server/src/database/contention/tests.rs row_lock FORUPDATE": 1,
@@ -7454,6 +7462,78 @@ def check_browser_evidence_mapping(root):
     return errors
 
 
+def check_acp_isolation(root):
+    """ACP adapter pins match Harness::verified_adapter() and jobs expose no profile archive (ADR 0295 OA7)."""
+    errors = []
+    domain_rel = "crates/aidash-domain/src/external_agent.rs"
+    domain_text = (root / domain_rel).read_text()
+    fn_match = re.search(
+        r"pub\s+const\s+fn\s+verified_adapter\s*\([^)]*\)[^{]*\{(.*?)\n\t\}",
+        domain_text,
+        re.S,
+    )
+    if not fn_match:
+        return [f"{domain_rel}: missing Harness::verified_adapter()"]
+    body = fn_match.group(1)
+    pins = dict(
+        re.findall(r"Self::(ClaudeCode|Codex|Antigravity)\s*=>\s*\"([^\"]+)\"", body)
+    )
+    pkg_rel = "runner/acp/package.json"
+    pkg_deps = json.loads((root / pkg_rel).read_text()).get("dependencies", {})
+    dockerfile_rel = "runner/acp.Dockerfile"
+    dockerfile = (root / dockerfile_rel).read_text()
+    agy_match = re.search(r"^\s*ARG\s+AGY_RELEASE=(\S+)", dockerfile, re.M)
+    expected = {
+        "ClaudeCode": (pkg_deps.get("@agentclientprotocol/claude-agent-acp"), pkg_rel),
+        "Codex": (pkg_deps.get("@agentclientprotocol/codex-acp"), pkg_rel),
+        "Antigravity": (agy_match.group(1) if agy_match else None, dockerfile_rel),
+    }
+    for variant, (wanted, source) in expected.items():
+        if not wanted:
+            errors.append(f"{source}: missing pinned adapter version for {variant}")
+            continue
+        got = pins.get(variant)
+        if got != wanted:
+            errors.append(
+                f"{domain_rel}: Harness::{variant}.verified_adapter() is {got!r}, "
+                f"must equal {wanted!r} from {source} (ADR 0295 OA7)"
+            )
+    acp_rel = "server/src/acp.rs"
+    acp_code = _without_test_module(strip_rust_comments((root / acp_rel).read_text()))
+    turn_match = re.search(r"impl\s+Turn\s*\{(.*)", acp_code, re.S)
+    if not turn_match:
+        errors.append(f"{acp_rel}: missing impl Turn route block")
+    elif re.search(r'"profile"', turn_match.group(1)):
+        errors.append(
+            f'{acp_rel}: Turn::route must not expose any "profile" archive route (ADR 0295 OA1)'
+        )
+    archives_rel = "server/src/acp/archives.rs"
+    archives_code = _without_test_module(
+        strip_rust_comments((root / archives_rel).read_text())
+    )
+    kind_match = re.search(r"enum\s+Kind\s*\{([^}]*)\}", archives_code, re.S)
+    if not kind_match:
+        errors.append(f"{archives_rel}: missing enum Kind")
+    else:
+        variants = set(re.findall(r"\b([A-Z][A-Za-z0-9_]*)\b", kind_match.group(1)))
+        if "Profile" in variants or not variants.issubset({"Session", "Work"}):
+            errors.append(
+                f"{archives_rel}: Kind must allow only Session/Work archives (found {sorted(variants)}, ADR 0295 OA1)"
+            )
+    parse_match = re.search(
+        r"pub\s+fn\s+parse\s*\([^)]*\)[^{]*\{(.*?)\n\t\}", archives_code, re.S
+    )
+    if not parse_match:
+        errors.append(f"{archives_rel}: missing Kind::parse()")
+    else:
+        parsed_names = set(re.findall(r'"([^"]+)"', parse_match.group(1)))
+        if "profile" in parsed_names or not parsed_names.issubset({"session", "work"}):
+            errors.append(
+                f"{archives_rel}: Kind::parse must allow only session/work archives (found {sorted(parsed_names)}, ADR 0295 OA1)"
+            )
+    return errors
+
+
 CHECKS = {
     "workspace-rls": check_workspace_rls,
     "retired-subsystems": check_retired_subsystems,
@@ -7493,6 +7573,7 @@ CHECKS = {
     "run-input-writes": check_run_input_writes,
     "old-visibility-calls": check_old_visibility_calls,
     "external-agent-tokens": check_external_agent_tokens,
+    "acp-isolation": check_acp_isolation,
     "runner-codes": check_runner_codes,
     "runner-refusals": check_runner_refusals,
     "observation-kinds": check_observation_kinds,

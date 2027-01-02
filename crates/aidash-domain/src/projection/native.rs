@@ -1432,7 +1432,7 @@ pub(crate) fn media_part(part: Value) -> Value {
 }
 
 impl NativeMessage {
-	pub(crate) fn anchored_media(&self) -> &[crate::media::AnchoredMedia] {
+	pub fn anchored_media(&self) -> &[crate::media::AnchoredMedia] {
 		self.media()
 	}
 

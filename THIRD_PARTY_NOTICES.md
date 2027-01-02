@@ -118,3 +118,46 @@ Files that contain upstream material:
 
 The `README.md` and `provenance.json` in that directory describe the vendored
 files and are Aidash material under `enterprise/LICENSE`.
+
+## Bundled Image Inspector Tools
+
+The optional bundled inspection image built from [runner/inspector.Dockerfile](runner/inspector.Dockerfile)
+packages the unmodified upstream tools below alongside `aidash-inspector`.
+
+### Syft
+
+- Source: <https://github.com/anchore/syft>
+- Revision: `v1.58.0` (release tarballs verified by SHA-256 in `runner/inspector.Dockerfile`)
+- License: Apache-2.0, in [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
+
+Invoked as an unmodified subprocess by `aidash-inspector` to generate SPDX/Syft
+SBOM inventories for container images and package archives (copy).
+
+### Grype
+
+- Source: <https://github.com/anchore/grype>
+- Revision: `v0.124.0` (release tarballs verified by SHA-256 in `runner/inspector.Dockerfile`)
+- License: Apache-2.0, in [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
+
+Invoked as an unmodified subprocess by `aidash-inspector` to match stored SBOMs
+against mirrored vulnerability databases (copy).
+
+### ClamAV
+
+- Source: <https://github.com/Cisco-Talos/clamav>
+- Revision: `1.5.5` (from `docker.io/clamav/clamav:1.5.5_base-debian13-slim@sha256:53d701019bb7f2da04fa01ec31b9752cb3a04b13d14ee43a342b4bc2da81d781`)
+- License: GPL-2.0-only, in [LICENSES/GPL-2.0-only.txt](LICENSES/GPL-2.0-only.txt)
+
+ClamAV (`clamd` and `freshclam`) runs unmodified as separate processes in the
+inspector container image. `aidash-inspector` communicates exclusively over the
+`clamd` Unix socket protocol and never links `libclamav` (copy).
+
+**Written offer for corresponding source code (GPL-2.0 Section 3(b)):**
+For at least three years following any distribution of the bundled inspector
+container image, anyone who receives that image may obtain a complete
+machine-readable copy of the corresponding source code for ClamAV `1.5.5` and
+any other GPL-licensed components in the Debian 13 slim base image at no more
+than the cost of physical distribution, or download it directly from the
+upstream source repository at <https://github.com/Cisco-Talos/clamav/tree/clamav-1.5.5>
+and the Debian source archive matching the pinned base image digest, or request
+a copy via <https://github.com/kent8192/aidash/issues>.

@@ -171,7 +171,8 @@ async fn owners(pool: &Pool, table: &Table, scope: &DatabaseScope) -> crate::Res
 #[case::worker(
 	"aidash_worker",
 	&[
-		"tenant_invitations", "configurator_sessions", "configurator_messages", "configurator_models"
+		"tenant_invitations", "configurator_sessions", "configurator_messages", "configurator_models",
+		"tenant_inspection_usage", "tenant_audit_events"
 	]
 )]
 #[case::owner("aidash_owner", &[])]

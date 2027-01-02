@@ -6,8 +6,13 @@ use crate::{
 	script_tools::ScriptVersion,
 };
 use aidash_domain::{
-	TenantMembership, TenantPlugin, Workspace, agent_plugin::PluginFile, registry::Localized,
+	TenantMembership, TenantPlugin, Workspace,
+	agent_plugin::PluginFile,
+	custom_image::{ImageApproval, TenantImage},
+	dependency_policy::{DependencyPolicy, PolicyException},
+	registry::Localized,
 };
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 /// How much text of a Plugin's files one item shows.
@@ -109,6 +114,7 @@ pub(super) fn agent(row: &TenantAgent, registry: &Registry) -> Value {
 		"description": row.description,
 		"instructions": row.definition.instructions,
 		"engine": row.definition.engine,
+		"base_image": row.definition.uses.base_image,
 		"skill_ids": skills,
 		"plugin_ids": row.definition.uses.plugins,
 		"removed_default_tools": row.removed_default_tools,
@@ -185,5 +191,64 @@ pub(super) fn member(row: &TenantMembership, person: Option<&Person>) -> Value {
 		"email": person.and_then(|person| person.email.as_deref()),
 		"role": row.role,
 		"joined_at": row.joined_at,
+	})
+}
+
+pub(super) fn image(row: &TenantImage) -> Value {
+	json!({
+		"id": row.id,
+		"name": row.name,
+		"reference": row.source.sanitized_reference(),
+		"digest": row.digest,
+		"state": row.status.kind_name(),
+		"platforms": row.platforms,
+		"size_bytes": row.size_bytes,
+		"is_public": row.is_public,
+		"decision": row.decision,
+		"withdrawal": row.withdrawal,
+		"removed_at": row.removed_at,
+		"created_at": row.created_at,
+	})
+}
+
+pub(super) fn image_approval(row: &ImageApproval) -> Value {
+	json!({
+		"workspace_id": row.workspace_id,
+		"image_id": row.image_id,
+		"digest": row.digest,
+		"approved_by": row.approved_by,
+		"acknowledged": row.acknowledged,
+		"approved_at": row.approved_at,
+		"withdrawn_at": row.withdrawn_at,
+	})
+}
+
+pub(super) fn dependency_policy(policy: &DependencyPolicy, now: DateTime<Utc>) -> Value {
+	let live_exceptions: Vec<_> = policy
+		.exceptions
+		.values()
+		.filter(|ex| ex.is_live(now))
+		.collect();
+	json!({
+		"name": "Dependency policy",
+		"state": format!("revision {}, {} live exceptions", policy.revision, live_exceptions.len()),
+		"revision": policy.revision,
+		"deployment": policy.deployment,
+		"tenant": policy.tenant,
+		"effective": policy.effective(),
+		"exceptions": live_exceptions,
+	})
+}
+
+pub(super) fn dependency_exception(row: &PolicyException) -> Value {
+	json!({
+		"id": row.id,
+		"rule": row.rule,
+		"scope": row.scope,
+		"reason": row.reason,
+		"approved_by": row.approved_by,
+		"approved_at": row.approved_at,
+		"expires_at": row.expires_at,
+		"revoked_at": row.revoked_at,
 	})
 }

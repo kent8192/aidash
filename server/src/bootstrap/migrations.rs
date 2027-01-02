@@ -2,12 +2,8 @@
 use crate::{Error, Result};
 use reinhardt::commands::{BaseCommand, CommandContext, MigrateCommand};
 use reinhardt::db::{
-	backends::DatabaseConnection,
+	backends::{AdvisoryKey, AdvisoryLockExt, AdvisoryLockMode, DatabaseConnection},
 	migrations::{DatabaseMigrationRecorder, FilesystemSource, MigrationSource},
-	orm::execution::convert_values,
-};
-use reinhardt::query::{
-	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use std::{collections::HashSet, path::PathBuf};
 
@@ -66,13 +62,13 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 			})?
 	};
 	let mut schema_lock = connection.begin().await?;
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![Expr::value(71003203_i64).into()],
-		))
-		.build(PostgresQueryBuilder);
-	schema_lock.execute(&sql, convert_values(values)).await?;
+	schema_lock
+		.as_mut()
+		.advisory_lock(
+			&AdvisoryKey::from_i64(71_003_203),
+			AdvisoryLockMode::Exclusive,
+		)
+		.await?;
 
 	let directory = context
 		.option("migrations-dir")

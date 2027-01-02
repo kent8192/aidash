@@ -760,18 +760,15 @@ is used only for local verification; it does not establish a GKE ARM profile.
 
 Build the ACP worker from `runner/acp.Dockerfile` and set
 `execution.runner.externalAgentJobs.image` to its registry digest.
-Enable the job manager with `execution.runner.externalAgentJobs.enabled`.
-It needs the address of a dedicated CONNECT proxy for the permitted vendor
-hosts, which sign-in jobs and Goal judges use. With the Egress gateway enabled,
-all other jobs go through that and reach the hosts their Workspace allows. Its Pods mount no persistent volume (ADR 0279). Enable
-`preview.enabled` to let the Run's requester sign in through Browser Handover.
-The Preview gateway can reach the authentication desktop on
-`preview.handoverPort`. Each person's profile is scoped to the selected harness.
+Enable External Agent support with `execution.runner.externalAgentJobs.enabled`.
+An Egress gateway (`execution.egress.enabled` or an explicit gateway address) is
+required whenever External Agents are enabled: every External Agent turn runs
+inside the Run's shared Execution Pod and sends model traffic through the
+gateway without OAuth tokens or API keys ever entering the Pod (ADR 0295).
 
-Profiles and ACP sessions live encrypted in external storage, and each job
-unpacks its own copy. Jobs of one profile run one at a time, because a token
-refresh can invalidate the other copies. Jobs that use an API key through the
-Egress gateway run at the same time, and so do the jobs of a harness named in
-`snapshotHarnesses`. Name a harness there only after a recorded test showed that
-a refresh from a copy does not invalidate the stored profile. Sign-in jobs always
-run one at a time.
+Set `execution.runner.externalAgentJobs.proxyIP` to a dedicated CONNECT proxy
+restricted to approved vendor hosts for short-lived sign-in and OAuth token
+renewal Pods. Those auth Pods mount no Workspace volume and run only the pinned
+`externalAgentJobs.image`. Turn Pods never unpack OAuth profiles, so concurrent
+Runs of one person can execute at the same time while sharing the Run's
+Execution Pod platform, Scratch checkpoints, and Workspace Egress policy.

@@ -27,7 +27,7 @@ use aidash_domain::{
 };
 use aidash_harness::{Binding, Invocation, Runtime, Settings, ToolOutcome, Worker, acp};
 use aidash_integrations::runner::{RunnerHttp, fixture::Fixture};
-use aidash_runner_protocol::job::JobRequest;
+use aidash_runner_protocol::task::{AcpStart, TaskRequest};
 use async_trait::async_trait;
 use chrono::Duration as Span;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
@@ -74,6 +74,9 @@ struct Team {
 impl Team {
 	async fn start(internal: u16, external: &[Harness]) -> Self {
 		let (db, mut store, _, _) = workspace().await;
+		if !external.is_empty() {
+			store.runner = Some(Runner::with_gateway_only());
+		}
 		let people = People::start().await;
 		let (owner, headers) =
 			test_root(async |outside| people.sign_in(&mut store, outside, "requester").await).await;
@@ -100,6 +103,26 @@ impl Team {
 				};
 				let connection = Uuid::new_v4().into();
 				connect(&store, outside, ws, connection, host, INFERENCE).await;
+				let tenant_id = crate::testing::tenant_of(&store, outside, ws).await;
+				let actor = crate::http::Actor {
+					person: owner,
+					subject: "requester".into(),
+					email: None,
+					run: None,
+					script: None,
+				};
+				let secret_req = crate::http::Request {
+					method: "POST".into(),
+					path: String::new(),
+					headers: Default::default(),
+					body: json!({"credential": "test-vendor-key"}).to_string().into(),
+					query: Default::default(),
+				};
+				let id_str = connection.to_string();
+				let path = ["connections", id_str.as_str(), "secret"];
+				crate::identity::handle(&store, outside, &actor, tenant_id, &path, &secret_req)
+					.await
+					.unwrap();
 				let agent = in_tenant(&store, outside, ws, |tenant, now| {
 					tenant.register_agent(
 						owner,
@@ -540,7 +563,15 @@ impl Slot {
 			steps_per_slot: NonZeroU16::new(16).unwrap(),
 		};
 		let worker = Arc::new(
-			Worker::new(store.clone(), Arc::new(driver), store, settings, draining).unwrap(),
+			Worker::new(
+				store.clone(),
+				Arc::new(driver),
+				store,
+				Arc::new(aidash_harness::NoopExecutionPods),
+				settings,
+				draining,
+			)
+			.unwrap(),
 		);
 		let execution = tokio::spawn(async move {
 			let (_stop, signal) = watch::channel(None);
@@ -862,7 +893,7 @@ async fn ninety_second_inference_survives_alternating_peers_but_not_an_approved_
 }
 
 struct FakeRunner {
-	jobs: mpsc::UnboundedReceiver<JobRequest>,
+	jobs: mpsc::UnboundedReceiver<AcpStart>,
 	cancels: mpsc::UnboundedReceiver<Uuid>,
 	status: Arc<Mutex<BTreeMap<Uuid, &'static str>>>,
 	_front: Fixture,
@@ -875,38 +906,118 @@ impl FakeRunner {
 		let status = Arc::new(Mutex::new(BTreeMap::new()));
 		let (submitted, jobs) = mpsc::unbounded_channel();
 		let (cancel, cancels) = mpsc::unbounded_channel();
-		let route =
-			|tail: &str| regex::Regex::new(&format!("/v3/external-agent-jobs{tail}$")).unwrap();
+		let live_pods: Arc<Mutex<BTreeMap<String, u64>>> = Arc::default();
+		let pods = live_pods.clone();
+		server.handle(
+			rest::post(regex::Regex::new("/pods/ensure$").unwrap()).respond_with(move |req| {
+				let ask: Value = req.body_json().unwrap();
+				let space = ask["placement"]["scratch_space_id"]
+					.as_str()
+					.unwrap_or("space")
+					.to_owned();
+				let pod_gen = ask["placement"]["pod_generation"].as_u64().unwrap_or(1);
+				let mut map = pods.lock().unwrap();
+				let reused = map.get(&space).copied() == Some(pod_gen);
+				map.insert(space, pod_gen);
+				MockResponse::json(json!({
+					"protocol": "aidash-runner/3",
+					"pod": "pod",
+					"claim": "claim",
+					"pod_uid": format!("uid-{pod_gen}"),
+					"node": "node-1",
+					"reused": reused,
+				}))
+			}),
+		);
+		server.handle(
+			rest::post(regex::Regex::new("/pods/suspend$").unwrap()).respond_with(|_| {
+				MockResponse::json(json!({
+					"outcome": "suspended",
+					"terminated": 0,
+					"reason": null,
+				}))
+			}),
+		);
+		server.handle(
+			rest::post(regex::Regex::new("/pods/renew$").unwrap()).respond_with(|req| {
+				let ask: Value = req.body_json().unwrap();
+				MockResponse::json(json!({"lease_expires_at": ask["lease_expires_at"]}))
+			}),
+		);
+		server.handle(
+			rest::post(regex::Regex::new("/pods/stop$").unwrap()).respond_with(|_| {
+				MockResponse::json(json!({"gone": false, "stopped": true, "deleted": false}))
+			}),
+		);
+		server.handle(
+			rest::post(regex::Regex::new("/pods/delete$").unwrap()).respond_with(|_| {
+				MockResponse::json(json!({"gone": false, "stopped": false, "deleted": true}))
+			}),
+		);
+		server.handle(
+			rest::post(regex::Regex::new("/pods/retire$").unwrap())
+				.respond_with(|_| MockResponse::json(json!({"stopped": [1]}))),
+		);
+		server.handle(
+			rest::post(regex::Regex::new("/files/manifest$").unwrap()).respond_with(|_| {
+				MockResponse::json(json!({
+					"files": [],
+					"skipped_symlinks": [],
+					"truncated": false,
+				}))
+			}),
+		);
+		server.handle(
+			rest::post(regex::Regex::new("/files/usage$").unwrap())
+				.respond_with(|_| MockResponse::json(json!({"bytes": 0, "root_bytes": 0}))),
+		);
+		for unsupported in [
+			"/packages$",
+			"/scratch/fingerprint$",
+			"/scratch/archive$",
+			"/scratch/restore$",
+		] {
+			server.handle(
+				rest::post(regex::Regex::new(unsupported).unwrap()).respond_with(|_| {
+					MockResponse::json(json!({
+						"code": "route_not_found",
+						"message": "not implemented in mock",
+					}))
+					.with_status(404)
+				}),
+			);
+		}
 		let submitted_jobs = status.clone();
-		server.handle(rest::post(route("")).respond_with(move |request| {
-			let job: JobRequest = request.body_json().unwrap();
-			let id = job.operation_id;
-			if submitted_jobs
-				.lock()
-				.unwrap()
-				.insert(id, "running")
-				.is_none()
-			{
-				submitted.send(job).unwrap();
-			}
-			MockResponse::json(json!({"operation_id":id,"status":"running"}))
-		}));
+		server.handle(
+			rest::post(regex::Regex::new("/acp/start$").unwrap()).respond_with(move |request| {
+				let envelope: TaskRequest<AcpStart> = request.body_json().unwrap();
+				let start = envelope.request;
+				let id = start.operation_id;
+				if submitted_jobs
+					.lock()
+					.unwrap()
+					.insert(id, "running")
+					.is_none()
+				{
+					submitted.send(start).unwrap();
+				}
+				MockResponse::json(json!({"operation_id":id,"status":"running"}))
+			}),
+		);
 		let known = status.clone();
 		server.handle(
-			rest::get(route("/[0-9a-f-]+")).respond_with(move |request| {
-				let id: Uuid = request.url.rsplit('/').next().unwrap().parse().unwrap();
+			rest::post(regex::Regex::new("/acp/status$").unwrap()).respond_with(move |request| {
+				let ask: Value = request.body_json().unwrap();
+				let id: Uuid = ask["operation_id"].as_str().unwrap().parse().unwrap();
 				let state = known.lock().unwrap().get(&id).copied().unwrap_or("absent");
 				MockResponse::json(json!({"operation_id":id,"status":state}))
 			}),
 		);
 		server.handle(
-			rest::post(route("/[0-9a-f-]+/(cancel|ack)")).respond_with(move |request| {
-				let mut parts = request.url.rsplit('/');
-				let cancelling = parts.next() == Some("cancel");
-				let id: Uuid = parts.next().unwrap().parse().unwrap();
-				if cancelling {
-					let _ = cancel.send(id);
-				}
+			rest::post(regex::Regex::new("/acp/cancel$").unwrap()).respond_with(move |request| {
+				let ask: Value = request.body_json().unwrap();
+				let id: Uuid = ask["operation_id"].as_str().unwrap().parse().unwrap();
+				let _ = cancel.send(id);
 				MockResponse::json(json!({"operation_id":id,"status":"cancelled"}))
 			}),
 		);
@@ -926,16 +1037,17 @@ impl FakeRunner {
 	}
 
 	async fn next(&mut self, team: &Team, harness: Harness) -> Pod {
-		let job = timeout(PATIENCE, self.jobs.recv())
+		let start = timeout(PATIENCE, self.jobs.recv())
 			.await
 			.expect("Runner job")
 			.unwrap();
-		assert_eq!(job.job.harness, harness.to_string());
-		let op = job.operation_id.into();
-		let control = job.control.unwrap();
+		assert_eq!(start.harness, harness.to_string());
+		let op = start.operation_id.into();
+		let control = start.control;
 		let mut pod = Pod {
 			store: team.store.clone(),
 			op,
+			harness,
 			token: control.token,
 			status: self.status.clone(),
 			manifest: Value::Null,
@@ -951,6 +1063,7 @@ impl FakeRunner {
 struct Pod {
 	store: Store,
 	op: OperationId,
+	harness: Harness,
 	token: String,
 	status: Arc<Mutex<BTreeMap<Uuid, &'static str>>>,
 	manifest: Value,
@@ -973,10 +1086,16 @@ impl Pod {
 		body: impl Into<Bytes>,
 		expected: StatusCode,
 	) -> Bytes {
+		let adapter = format!(
+			"{}@{}",
+			self.harness.as_str(),
+			self.harness.verified_adapter()
+		);
 		let request = http::Request::builder()
 			.method(method)
 			.uri(format!("{ROUTES}jobs/{}/{path}", self.op))
 			.header("authorization", format!("Bearer {}", self.token))
+			.header(aidash_runner_protocol::job::ACP_ADAPTER_HEADER, adapter)
 			.body(body.into())
 			.unwrap();
 		send(&self.store, request, expected).await

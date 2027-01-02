@@ -22,6 +22,24 @@ impl Failure {
 		});
 		Self { status, body }
 	}
+	pub(crate) fn scratch(detail: aidash_runner_protocol::task::ScratchArchiveErrorDetail) -> Self {
+		use aidash_runner_protocol::task::ScratchArchiveErrorDetail as Detail;
+		let code = match detail {
+			Detail::InvalidRules { .. } => Code::ScratchArchiveInvalidRules,
+			Detail::QuotaExceeded { .. } => Code::ScratchArchiveQuotaExceeded,
+			Detail::TooManyFiles { .. } => Code::ScratchArchiveTooManyFiles,
+			Detail::UnsupportedFile { .. } => Code::ScratchArchiveUnsupportedFile,
+			Detail::Unstable => Code::ScratchArchiveUnstable,
+		};
+		let status = if code == Code::ScratchArchiveUnstable {
+			StatusCode::CONFLICT
+		} else {
+			StatusCode::UNPROCESSABLE_ENTITY
+		};
+		let mut failure = Self::new(status, code, "Scratch archive refused");
+		failure.body.detail = Some(serde_json::json!(detail));
+		failure
+	}
 	pub fn code(&self) -> &Code {
 		&self.body.code
 	}

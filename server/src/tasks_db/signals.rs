@@ -102,6 +102,44 @@ impl Changes {
 				.collect::<std::collections::BTreeSet<_>>();
 			for (rid, run) in &old.runs {
 				let next = current.and_then(|t| t.runs.get(rid));
+				let newly_paused = !stopped
+					&& !lost && run.phase.is_executing()
+					&& run.paused_at.is_none()
+					&& next.is_some_and(|next| {
+						next.paused_at.is_some()
+							&& !next.phase.has_ended()
+							&& next.execution_generation == run.execution_generation
+					});
+				if newly_paused {
+					changes.revoked.push((*rid, run.execution_generation));
+					changes.signals.push(Enforcement {
+						workspace_id,
+						task_id: *id,
+						run_id: *rid,
+						execution_generation: run.execution_generation,
+						cause: Interrupt::Paused,
+					});
+					continue;
+				}
+				let newly_image_malware = current.is_some_and(|t| t.is_image_malware_wait(*rid))
+					&& !old.is_image_malware_wait(*rid);
+				let newly_image_revoked = current.is_some_and(|t| t.is_image_revoked_wait(*rid))
+					&& !old.is_image_revoked_wait(*rid);
+				if newly_image_malware || newly_image_revoked {
+					changes.revoked.push((*rid, run.execution_generation));
+					changes.signals.push(Enforcement {
+						workspace_id,
+						task_id: *id,
+						run_id: *rid,
+						execution_generation: run.execution_generation,
+						cause: if newly_image_malware {
+							Interrupt::ImageMalware
+						} else {
+							Interrupt::ImageRevoked
+						},
+					});
+					continue;
+				}
 				if stopped
 					|| lost || revoked_grants.contains(&(*rid, run.execution_generation))
 					|| next.is_none_or(|next| {
@@ -164,8 +202,10 @@ impl Changes {
 			for (&run_id, run) in &task.runs {
 				let previous = old.and_then(|o| o.runs.get(&run_id));
 				ready |= run.phase == RunPhase::Ready
-					&& previous.is_none_or(|r| r.phase != RunPhase::Ready);
+					&& run.paused_at.is_none()
+					&& previous.is_none_or(|r| r.phase != RunPhase::Ready || r.paused_at.is_some());
 				ready |= run.phase.is_executing()
+					&& run.paused_at.is_none()
 					&& previous.is_some_and(|r| {
 						matches!(
 							r.phase,
@@ -174,6 +214,7 @@ impl Changes {
 					});
 				demand |= previous.is_none_or(|r| {
 					r.phase != run.phase
+						|| r.paused_at != run.paused_at
 						|| r.peer_wait != run.peer_wait
 						|| r.execution_generation != run.execution_generation
 						|| (r.lease_expires_at != run.lease_expires_at

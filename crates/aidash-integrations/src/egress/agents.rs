@@ -25,6 +25,8 @@ use usage::UsageReader;
 pub(super) const SILENCE: Duration = Duration::from_secs(300);
 /// Where a Google client puts its API key.
 const GOOGLE_KEY: &str = "x-goog-api-key";
+/// Beta flag required by Anthropic for OAuth Bearer subscription inference.
+const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 
 pub(super) const FORBIDDEN: Refusal = Refusal {
 	status: StatusCode::FORBIDDEN,
@@ -181,6 +183,7 @@ impl ModelApi {
 		text(headers, GATEWAY_HEADER)
 			.or_else(|| match self.attach() {
 				Attach::Bearer => text(headers, "authorization")?.strip_prefix("Bearer "),
+				Attach::Basic { .. } => text(headers, "authorization")?.strip_prefix("Basic "),
 				Attach::Header { name } => text(headers, &name),
 			})
 			.map(str::trim)
@@ -209,6 +212,10 @@ pub struct ExternalAgentGatewayAdmission {
 	pub credential: Option<secrecy::SecretString>,
 	pub attach: Attach,
 	pub route: Option<aidash_application::workspace_secrets::SecretRoute>,
+	pub is_subscription: bool,
+	/// Server-held subscription credential generation injected for this request, when applicable
+	/// (ADR 0295 M-R2-07).
+	pub subscription_generation: Option<i64>,
 }
 
 #[async_trait::async_trait]
@@ -236,6 +243,16 @@ pub trait ExternalAgentAuthority: Send + Sync {
 		attempt: AttemptId,
 		outcome: &UsageOutcome,
 	) -> crate::Result<()>;
+	/// Report that upstream returned HTTP 401 for the specific subscription credential
+	/// `generation` injected on this request (ADR 0295 M-R2-07).
+	async fn report_subscription_auth_rejected(
+		&self,
+		_operation_id: OperationId,
+		_authority: &RunAuthority,
+		_generation: i64,
+	) -> crate::Result<()> {
+		Ok(())
+	}
 }
 
 enum Usage {
@@ -252,6 +269,8 @@ pub(super) struct ModelUsage {
 	operation: OperationId,
 	run: RunAuthority,
 	call: ModelCall,
+	subscription_generation: Option<i64>,
+	reported_rejection: std::sync::atomic::AtomicBool,
 	usage: Mutex<Usage>,
 }
 
@@ -263,6 +282,41 @@ impl ModelUsage {
 
 	pub(super) fn set(&self, outcome: UsageOutcome) {
 		*self.usage.lock().unwrap() = Usage::Known(outcome);
+	}
+
+	/// Persist the rejected subscription credential generation BEFORE forwarding HTTP 401 to the
+	/// harness so `/complete` can never race ahead of rejection tracking (ADR 0295 M-R3-04).
+	pub(super) async fn record_auth_rejected(&self) -> crate::Result<()> {
+		let Some(generation) = self.subscription_generation else {
+			return Ok(());
+		};
+		if self
+			.reported_rejection
+			.load(std::sync::atomic::Ordering::Acquire)
+		{
+			return Ok(());
+		}
+		let mut last_err = None;
+		for attempt in 0..3 {
+			match self
+				.authority
+				.report_subscription_auth_rejected(self.operation, &self.run, generation)
+				.await
+			{
+				Ok(()) => {
+					self.reported_rejection
+						.store(true, std::sync::atomic::Ordering::Release);
+					return Ok(());
+				}
+				Err(error) => {
+					last_err = Some(error);
+					if attempt < 2 {
+						tokio::time::sleep(Duration::from_millis(25)).await;
+					}
+				}
+			}
+		}
+		Err(last_err.expect("loop ran"))
 	}
 
 	/// Takes the head of the provider's answer.
@@ -299,7 +353,17 @@ impl Meter for ModelUsage {
 		Ok(())
 	}
 
-	async fn finish(&self, _: u16, _: RequestTimes, _: Option<&str>) -> crate::Result<()> {
+	async fn finish(&self, status: u16, _: RequestTimes, _: Option<&str>) -> crate::Result<()> {
+		if status == StatusCode::UNAUTHORIZED.as_u16()
+			&& let Err(error) = self.record_auth_rejected().await
+		{
+			tracing::warn!(
+				operation = %self.operation,
+				generation = ?self.subscription_generation,
+				%error,
+				"Could not record rejected subscription credential generation"
+			);
+		}
 		let ModelCall::Inference(attempt) = self.call else {
 			return Ok(());
 		};
@@ -364,6 +428,8 @@ pub(super) async fn admit(
 		operation,
 		run: admission.authority,
 		call,
+		subscription_generation: admission.subscription_generation,
+		reported_rejection: std::sync::atomic::AtomicBool::new(false),
 		usage: Mutex::new(Usage::Known(UsageOutcome::not_dispatched())),
 	};
 	Ok(Admitted {
@@ -426,7 +492,7 @@ pub(super) async fn outgoing(
 	{
 		return Err(FORBIDDEN);
 	}
-	if !settings.accepts(workspace) {
+	if !settings.accepts_tenant(&admission.tenant_id, workspace) {
 		return Err(Refusal {
 			status: StatusCode::FORBIDDEN,
 			code: "egress_wrong_ip_group",
@@ -435,8 +501,33 @@ pub(super) async fn outgoing(
 	let client = clients.reaching(admission.destination).ok_or(FORBIDDEN)?;
 	let mut headers = attachment::filtered(&head.headers, admission.attach.header());
 	// The usage is read from the answer, so the provider must not compress it.
-	for name in [GOOGLE_KEY, "accept-encoding"] {
+	// Always strip every client-supplied auth/gateway header before attaching the real credential.
+	for name in [
+		GOOGLE_KEY,
+		"accept-encoding",
+		"x-api-key",
+		"authorization",
+		GATEWAY_HEADER,
+	] {
 		headers.remove(name);
+	}
+	if usage.api == ModelApi::Anthropic && admission.is_subscription {
+		let mut betas: Vec<String> = headers
+			.get_all("anthropic-beta")
+			.iter()
+			.filter_map(|v| v.to_str().ok())
+			.flat_map(|v| v.split(','))
+			.map(str::trim)
+			.filter(|v| !v.is_empty())
+			.map(str::to_owned)
+			.collect();
+		if !betas.iter().any(|b| b == ANTHROPIC_OAUTH_BETA) {
+			betas.push(ANTHROPIC_OAUTH_BETA.to_owned());
+		}
+		headers.remove("anthropic-beta");
+		if let Ok(value) = hyper::header::HeaderValue::from_str(&betas.join(",")) {
+			headers.insert("anthropic-beta", value);
+		}
 	}
 	let attacher = match (&admission.route, &admission.credential) {
 		(Some(route), _) => attachment::Attacher::Broker(route),
@@ -456,6 +547,9 @@ pub(super) async fn outgoing(
 				.headers(headers);
 			let request = match &admission.attach {
 				Attach::Bearer => request.bearer_auth(key.expose_secret()),
+				Attach::Basic { username } => {
+					request.basic_auth(username, Some(key.expose_secret()))
+				}
 				Attach::Header { name } => {
 					let key = attachment::sensitive(key.expose_secret()).map_err(|_| NO_SECRET)?;
 					request.header(name, key)

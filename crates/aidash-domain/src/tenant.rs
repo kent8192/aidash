@@ -62,6 +62,9 @@ pub struct Tenant {
 	/// Whether members may grant MCP clients access to this Tenant (ADR 0297).
 	#[serde(default = "default_mcp_clients_enabled")]
 	pub mcp_clients_enabled: bool,
+	/// In a Shared Tenant, require an administrator other than the registrant to approve a custom image.
+	#[serde(default)]
+	pub separate_image_approver: bool,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 }
@@ -82,6 +85,7 @@ impl Tenant {
 			kind,
 			owner_identity_id: owner,
 			mcp_clients_enabled: true,
+			separate_image_approver: false,
 			created_at: now,
 			updated_at: now,
 		})
@@ -122,6 +126,20 @@ impl Tenant {
 			self.mcp_clients_enabled = enabled;
 			self.updated_at = now;
 		}
+		Ok(())
+	}
+
+	/// Require a different administrator to approve custom images registered in a Shared Tenant.
+	pub fn set_separate_image_approver(
+		&mut self,
+		by: TenantAccess,
+		enabled: bool,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		by.require_owner(self.id)?;
+		by.require_shared()?;
+		self.separate_image_approver = enabled;
+		self.updated_at = now;
 		Ok(())
 	}
 

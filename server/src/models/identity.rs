@@ -296,10 +296,8 @@ pub struct ExternalAgentProfiles {
 	pub state: String,
 	#[field]
 	pub credential_generation: i64,
-	#[field(field_type = "text", null = true)]
-	pub bundle_blob_key: Option<String>,
-	#[field(field_type = "text", null = true)]
-	pub bundle_sha256: Option<String>,
+	#[field(null = true)]
+	pub access_expires_at: Option<DateTime<Utc>>,
 	#[field(field_type = "text", null = true)]
 	pub account_label: Option<String>,
 	#[field]

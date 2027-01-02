@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 
 pub mod blob_store;
 pub mod cache;
+pub mod inspection;
 pub mod oauth;
 pub mod research;
 pub mod tools;
@@ -90,6 +91,27 @@ pub trait WorkspaceRepository: Send + Sync {
 	) -> Result<T> {
 		self.transact(outside, workspace, |state, now| inspect(state, now))
 			.await
+	}
+
+	/// Return up to `limit` most recent chronological OS package change records for `auth.run_id`
+	/// (`run_package_events`, ADR 0295) together with the count of older omitted rows.
+	async fn package_history(
+		&self,
+		_outside: &mut OutsideTx,
+		_auth: RunAuthority,
+		_limit: usize,
+	) -> Result<(Vec<aidash_domain::OsPackageChange>, u32)> {
+		Ok((Vec::new(), 0))
+	}
+
+	/// Return the current durable Execution Pod row (`execution_pods`) for `auth.run_id`,
+	/// if any, so `recovery_details` and Run Monitoring share the exact same Pod state.
+	async fn execution_pod(
+		&self,
+		_outside: &mut OutsideTx,
+		_auth: RunAuthority,
+	) -> Result<Option<aidash_domain::RunPod>> {
+		Ok(None)
 	}
 }
 

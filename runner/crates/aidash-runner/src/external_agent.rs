@@ -1,12 +1,4 @@
-//! Trusted ACP Pod lifecycle management (ADR 0279).
-//!
-//! The Runner creates, watches, force-stops, and records billing finalizer
-//! receipts for gVisor-isolated ACP Pods. Every ACP Pod mounts five bounded
-//! Pod-local `emptyDir` volumes (`/profile`, `/session`, `/work`, `/context`,
-//! `/tmp`) and runs `aidash-acp control` directly against Aidash's internal ACP
-//! control API using a short-lived, single-Operation bearer token. No PVCs, CSI
-//! VolumeSnapshots, snapshotter Pods, or `kubectl exec` control streams are
-//! used.
+//! Short-lived sign-in and renewal Pods. Turns use the Run’s Execution Pod.
 
 use crate::{
 	Controller, ExternalAgentControl, Reply, absent, allocation, bad, conflict, journal, now,
@@ -17,8 +9,8 @@ use aidash_runner_protocol::{
 	canonical::canonical_json,
 	job::{
 		Acknowledged, AcpControl, AuthCallback, AuthChallenge, Call, Chunk, Delivered, Gateway,
-		InputData, JobCapabilities, JobHealth, JobRequest, JobResponse, PermissionAnswer,
-		ProfileMode, Received, SnapshotStrategy,
+		InputData, Job, JobCapabilities, JobHealth, JobRequest, JobResponse, PermissionAnswer,
+		Received,
 	},
 };
 use axum::http::StatusCode;
@@ -29,15 +21,14 @@ use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-mod snapshot;
-use snapshot::{Barrier, LABEL, OPERATION, Settings};
+mod retirement;
+use retirement::{LABEL, OPERATION};
 
 type ProfileQueue = tokio::sync::mpsc::UnboundedSender<(String, bool)>;
 
 #[derive(Default)]
 pub(crate) struct State {
 	profiles: Mutex<HashMap<String, ProfileQueue>>,
-	gateways: Mutex<HashMap<String, Gateway>>,
 	controls: Mutex<HashMap<String, AcpControl>>,
 }
 
@@ -106,8 +97,6 @@ fn public(r: &Value) -> Reply<JobResponse> {
 		"artifacts_error",
 		"artifacts_state",
 		"exit_code",
-		"effective_profile_mode",
-		"credential_generation",
 		"unknown",
 		"awaiting_control",
 	] {
@@ -126,28 +115,7 @@ fn valid_digest(s: &str) -> bool {
 	s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Advertise ADR 0279 capabilities: externalized profile/session storage,
-/// direct internal ACP control API, and unrestricted concurrency for Gateway
-/// and verified snapshot harnesses.
-fn capabilities(
-	snapshot_strategy: SnapshotStrategy,
-	snapshot_harnesses: Vec<String>,
-) -> JobCapabilities {
-	JobCapabilities {
-		profile_modes: vec![
-			ProfileMode::MasterSerialized,
-			ProfileMode::EphemeralSnapshot,
-		],
-		snapshot_strategy,
-		structured_failures: true,
-		credential_generation: true,
-		gateway_ephemeral_profile: true,
-		direct_control: true,
-		snapshot_harnesses,
-	}
-}
-
-fn validate_control(control: &AcpControl) -> Reply<()> {
+pub(crate) fn validate_control(control: &AcpControl) -> Reply<()> {
 	let uri = control.url.parse::<axum::http::Uri>().map_err(|_| bad())?;
 	if !matches!(uri.scheme_str(), Some("https" | "http"))
 		|| uri.host().is_none()
@@ -156,13 +124,15 @@ fn validate_control(control: &AcpControl) -> Reply<()> {
 		|| control.url.len() > 2048
 		|| control.url.contains('#')
 		|| control.token.is_empty()
+		|| !control.token.is_ascii()
+		|| control.token.contains(char::is_whitespace)
 		|| control.token.len() > 4096
 		|| control.token.chars().any(char::is_control)
 	{
 		return Err(bad());
 	}
-	if let Some(port) = control.egress_port
-		&& port == 0
+	if control.egress_port == Some(0)
+		|| control.egress_ip.is_some() != control.egress_port.is_some()
 	{
 		return Err(bad());
 	}
@@ -172,34 +142,30 @@ fn validate_control(control: &AcpControl) -> Reply<()> {
 	Ok(())
 }
 
-fn needs_control(r: &Value, config: &Value) -> bool {
-	if !r["control_url"].is_null() {
-		return true;
+fn validate_auth_job(job: &Job) -> Reply<()> {
+	if !matches!(
+		job.harness.as_str(),
+		"claude_code" | "codex" | "antigravity"
+	) || !(1..=3600).contains(&job.timeout_seconds)
+		|| job.permission_wait_seconds.is_some()
+		|| job.gateway.is_some()
+		|| match job.request {
+			Call::Prompt { .. } | Call::RecoverHistory { .. } => true,
+			Call::Authenticate {} | Call::Renew {} => job.harness != "claude_code",
+			Call::InspectAuthentication {} => false,
+		} {
+		return Err(bad());
 	}
-	Settings::parse(config)
-		.ok()
-		.is_some_and(|settings| settings.control_endpoint().is_some())
+	Ok(())
 }
 
-/// Check what the types of a job request leave open.
-fn validate(request: &JobRequest, config: &Value) -> Reply<()> {
-	let job = &request.job;
-	let prompt = matches!(job.request, Call::Prompt { .. });
-	let staged = request
-		.files
-		.as_ref()
-		.is_some_and(|files| !files.files().is_empty());
+fn validate(request: &JobRequest) -> Reply<()> {
+	validate_auth_job(&request.job)?;
 	if !valid_digest(&request.profile_id)
-		|| !matches!(
-			job.harness.as_str(),
-			"claude_code" | "codex" | "antigravity"
-		) || !(1..=3600).contains(&job.timeout_seconds)
-		|| job
-			.permission_wait_seconds
-			.is_some_and(|wait| !prompt || !(1..=3600).contains(&wait))
-		|| (staged && !prompt)
-		|| (matches!(job.request, Call::Authenticate {})
-			&& request.profile_mode == Some(ProfileMode::EphemeralSnapshot))
+		|| request
+			.files
+			.as_ref()
+			.is_some_and(|files| !files.files().is_empty())
 	{
 		return Err(bad());
 	}
@@ -208,19 +174,13 @@ fn validate(request: &JobRequest, config: &Value) -> Reply<()> {
 	{
 		return Err(bad());
 	}
-	if serde_json::to_vec(job).map_err(|_| bad())?.len() > 1 << 20 {
-		return Err(refusal(
-			StatusCode::PAYLOAD_TOO_LARGE,
-			Code::RequestTooLarge,
-			"The External Agent job exceeds 1 MiB",
-		));
-	}
 	if let Some(control) = &request.control {
 		validate_control(control)?;
 	}
-	let Some(gateway) = &job.gateway else {
-		return Ok(());
-	};
+	Ok(())
+}
+
+pub(crate) fn validate_gateway(gateway: &Gateway, config: &Value) -> Reply<()> {
 	let url = gateway.base_url.as_str();
 	let uri = url.parse::<axum::http::Uri>().map_err(|_| bad())?;
 	let extra = config["extra_gateways"].as_array().into_iter().flatten();
@@ -230,10 +190,7 @@ fn validate(request: &JobRequest, config: &Value) -> Reply<()> {
 		.chain(extra.filter_map(|entry| entry["origin"].as_str()))
 		.collect::<Vec<_>>();
 	let known = |origin: &&str| url.starts_with(&format!("{}/", origin.trim_end_matches('/')));
-	if !matches!(
-		job.request,
-		Call::Prompt { .. } | Call::RecoverHistory { .. }
-	) || !matches!(uri.scheme_str(), Some("https" | "http"))
+	if !matches!(uri.scheme_str(), Some("https" | "http"))
 		|| uri.host().is_none()
 		|| uri.authority().is_none_or(|a| a.as_str().contains('@'))
 		|| uri.port_u16() == Some(0)
@@ -301,7 +258,6 @@ impl Controller {
 			if !terminal(&r) {
 				if r["status"] == "accepted"
 					&& r["cancel"] == false
-					&& needs_control(&r, &self.config["external_agent_jobs"])
 					&& let Some(id) = r["operation_id"].as_str()
 					&& !self.external_state.controls.lock().await.contains_key(id)
 				{
@@ -327,16 +283,15 @@ impl Controller {
 #[async_trait::async_trait]
 impl ExternalAgentControl for Controller {
 	async fn job_health(&self) -> Reply<JobHealth> {
-		let jobs = self.served_jobs()?;
-		let settings = Settings::parse(&jobs.controller.config["external_agent_jobs"])?;
+		self.served_jobs()?;
 		Ok(JobHealth {
 			protocol: "aidash-external-agent-jobs/1".into(),
 			verified: self.admitted(),
 			sign_in: true,
-			capabilities: Some(capabilities(
-				settings.strategy(),
-				settings.snapshot_harnesses(),
-			)),
+			capabilities: Some(JobCapabilities {
+				structured_failures: true,
+				direct_control: true,
+			}),
 		})
 	}
 
@@ -472,15 +427,10 @@ impl Jobs {
 
 	async fn accept(&self, mut request: JobRequest, admitted: bool) -> Reply<JobResponse> {
 		let config = &self.controller.config["external_agent_jobs"];
-		validate(&request, config)?;
+		validate(&request)?;
 		let id = request.operation_id.to_string();
-		let mode = self.choose_mode(&request)?;
-		// Transient credentials (gateway headers and single-Operation control
-		// bearer tokens) never reach the durable Runner journal.
-		let gateway = request.job.gateway.take();
 		let control = request.control.take();
 		let mut identity = json!(request);
-		identity["requires_gateway"] = json!(gateway.is_some());
 		identity["has_control"] = json!(control.is_some());
 		if let Some(ctrl) = &control {
 			identity["control_url"] = json!(ctrl.url);
@@ -492,18 +442,10 @@ impl Jobs {
 				if !r["digest"].is_null() && r["digest"] != identity {
 					return Err(mismatch());
 				}
-				if matches!(r["status"].as_str(), Some("accepted" | "starting")) {
-					if let Some(g) = gateway {
-						self.state
-							.gateways
-							.lock()
-							.await
-							.entry(id.clone())
-							.or_insert(g);
-					}
-					if let Some(c) = control {
-						self.state.controls.lock().await.entry(id).or_insert(c);
-					}
+				if matches!(r["status"].as_str(), Some("accepted" | "starting"))
+					&& let Some(c) = control
+				{
+					self.state.controls.lock().await.entry(id).or_insert(c);
 				}
 				return public(&r);
 			}
@@ -523,24 +465,14 @@ impl Jobs {
 			"cancel": false,
 			"accepted_at": now(),
 			"status": "accepted",
-			"effective_profile_mode": mode,
 		});
 		if let Some(tenant) = &request.tenant {
 			r["tenant"] = json!(tenant);
 		}
-		if gateway.is_some() {
-			r["requires_gateway"] = json!(true);
-		}
 		if let Some(ctrl) = &control {
 			r["control_url"] = json!(ctrl.url);
 		}
-		if let Some(generation) = request.credential_generation {
-			r["credential_generation"] = json!(generation);
-		}
 		self.write(&r)?;
-		if let Some(g) = gateway {
-			self.state.gateways.lock().await.insert(id.clone(), g);
-		}
 		if let Some(c) = control {
 			self.state.controls.lock().await.insert(id, c);
 		}
@@ -602,7 +534,6 @@ impl Jobs {
 			r["status"] = json!("cancelled");
 			r["finished_at"] = json!(now());
 			r.as_object_mut().ok_or_else(unavailable)?.remove("job");
-			self.state.gateways.lock().await.remove(id);
 			self.state.controls.lock().await.remove(id);
 		}
 		self.write(&r)?;
@@ -658,17 +589,9 @@ impl Jobs {
 							}
 						}
 					};
-					// `MasterSerialized` jobs hold the barrier until they settle;
-					// `EphemeralSnapshot` jobs drop it immediately and run in parallel.
-					let (hold, released) = tokio::sync::oneshot::channel();
-					let jobs = jobs.clone();
-					tokio::spawn(async move {
-						let mut barrier = Some(hold);
-						while jobs.run(&next.0, next.1, &mut barrier).await.is_err() {
-							tokio::time::sleep(Duration::from_secs(5)).await;
-						}
-					});
-					let _ = released.await;
+					while jobs.run(&next.0, next.1).await.is_err() {
+						tokio::time::sleep(Duration::from_secs(5)).await;
+					}
 				}
 			});
 			tx
@@ -676,25 +599,18 @@ impl Jobs {
 		sender.send((id, allowed)).map_err(io)
 	}
 
-	async fn run(&self, id: &str, allowed: bool, barrier: &mut Barrier) -> Reply<()> {
+	async fn run(&self, id: &str, allowed: bool) -> Reply<()> {
 		let mut r = {
 			let guard = self.lock.lock().await;
 			let mut r = self.read(id)?;
 			if terminal(&r) {
-				drop(barrier.take());
 				return Ok(());
 			}
-			if r["effective_profile_mode"] == json!(ProfileMode::EphemeralSnapshot) {
-				drop(barrier.take());
-			}
 			if r["status"] == "accepted" && allowed && r["cancel"] == false {
-				if needs_control(&r, &self.controller.config["external_agent_jobs"])
-					&& !self.state.controls.lock().await.contains_key(id)
-				{
+				if !self.state.controls.lock().await.contains_key(id) {
 					r["awaiting_control"] = json!(true);
 					self.write(&r)?;
 					drop(guard);
-					drop(barrier.take());
 					return Ok(());
 				}
 				r["status"] = json!("starting");
@@ -727,7 +643,6 @@ impl Jobs {
 			}
 			r
 		};
-		self.state.gateways.lock().await.remove(id);
 		self.state.controls.lock().await.remove(id);
 		self.retire(&r).await?;
 		let _guard = self.lock.lock().await;
@@ -739,7 +654,6 @@ impl Jobs {
 		obj.extend(outcome.as_object().ok_or_else(unavailable)?.clone());
 		r["finished_at"] = json!(now());
 		self.write(&r)?;
-		drop(barrier.take());
 		Ok(())
 	}
 
@@ -762,27 +676,17 @@ impl Jobs {
 		let c = &self.controller.config["external_agent_jobs"];
 		let proxy = endpoint(&c["proxy_ip"], &c["proxy_port"])?;
 		let mut rules = vec![rule(proxy)];
-		if c.get("gateway_ip").is_some() || c.get("gateway_port").is_some() {
-			rules.push(rule(endpoint(&c["gateway_ip"], &c["gateway_port"])?));
-		}
-		for entry in c["extra_gateways"].as_array().into_iter().flatten() {
-			rules.push(rule(endpoint(&entry["ip"], &entry["port"])?));
-		}
-		if let Some(addr) = control_egress_addr(control, c)? {
-			rules.push(rule(addr));
-		} else {
-			rules.extend(control_service_egress_rules(
-				control,
-				c,
-				self.controller.config["namespace"].as_str(),
-			)?);
-		}
+		rules.extend(control_rules(
+			control,
+			c,
+			self.controller.config["namespace"].as_str(),
+		)?);
 		let policy = json!({
 			"apiVersion": "networking.k8s.io/v1",
 			"kind": "NetworkPolicy",
 			"metadata": {"name": "aidash-external-agent-egress"},
 			"spec": {
-				"podSelector": {"matchLabels": {"aidash-external-agent": "true"}},
+				"podSelector": {"matchLabels": {LABEL: "sign-in"}},
 				"policyTypes": ["Ingress", "Egress"],
 				"ingress": [],
 				"egress": rules,
@@ -816,35 +720,15 @@ impl Jobs {
 		let deadline = timeout + Self::POD_DEADLINE_MARGIN_SECONDS;
 		let pod_name = name(r)?;
 		let op_id = Uuid::parse_str(r["operation_id"].as_str().ok_or_else(bad)?).map_err(io)?;
-		let settings = Settings::parse(c)?;
-		let control_url = control
-			.map(|ctrl| ctrl.url.clone())
-			.or_else(|| r["control_url"].as_str().map(str::to_owned))
-			.or_else(|| {
-				settings.control_endpoint().map(|base| {
-					format!(
-						"{}/internal/acp/v1/jobs/{op_id}",
-						base.trim_end_matches('/')
-					)
-				})
-			});
-
-		let mut env = vec![
+		let control = control.ok_or_else(unavailable)?;
+		let env = vec![
 			json!({"name": "AIDASH_ACP_HTTPS_PROXY", "value": format!("http://{proxy}")}),
-			json!({"name": "AIDASH_ACP_SESSION_DIR", "value": "/session"}),
+			json!({"name":"AIDASH_ACP_AUTH_JOB","value":"1"}),
+			json!({"name":"AIDASH_ACP_HARNESS","value":r["job"]["harness"]}),
+			json!({"name":"AIDASH_ACP_CONTROL_URL","value":control.url}),
+			json!({"name":"AIDASH_ACP_CONTROL_TOKEN_STDIN","value":"1"}),
 		];
-		if let Some(url) = control_url {
-			env.push(json!({"name": "AIDASH_ACP_CONTROL_URL", "value": url}));
-		}
-		if let Some(ctrl) = control {
-			env.push(json!({"name": "AIDASH_ACP_CONTROL_TOKEN", "value": ctrl.token}));
-		}
 
-		// Five bounded Pod-local emptyDir mounts only; zero PVCs (ADR 0279).
-		// `/profile` holds up to 128 MiB of profile files plus up to 256 MiB
-		// of restored HOME-based session trees and runtime writes. `/context`
-		// holds up to 512 MiB of imported files plus the staged Skills and
-		// Agent Plugins (ADR 0291).
 		let volumes = json!([
 			{"name": "profile", "emptyDir": {"sizeLimit": "512Mi"}},
 			{"name": "session", "emptyDir": {"sizeLimit": "512Mi"}},
@@ -856,7 +740,8 @@ impl Jobs {
 			"name": "acp",
 			"image": image,
 			"imagePullPolicy": "IfNotPresent",
-			"command": [ACP, "control"],
+			// The token crosses the exec stdin stream once, through a FIFO.
+			"command": ["/bin/sh", "-ec", "mkfifo -m 600 /tmp/control && exec \"$0\" control </tmp/control", ACP],
 			"env": env,
 			"resources": {
 				"requests": {"cpu": "250m", "memory": "256Mi"},
@@ -879,10 +764,8 @@ impl Jobs {
 				{"name": "temp", "mountPath": "/tmp"},
 			],
 		});
-		let runtime_class = self.controller.config["runtime_class"]
-			.as_str()
-			.filter(|s| !s.is_empty())
-			.ok_or_else(unavailable)?;
+		let sandbox = crate::runtime::configured(&self.controller.config)?;
+		let runtime_class = sandbox.class(false)?;
 		let pod_json = json!({
 			"apiVersion": "v1",
 			"kind": "Pod",
@@ -891,7 +774,7 @@ impl Jobs {
 				"labels": {
 					"aidash-sandbox": "true",
 					"aidash-external-agent": "true",
-					LABEL: "true",
+					LABEL: "sign-in",
 				},
 				"annotations": {
 					OPERATION: op_id.to_string(),
@@ -936,9 +819,11 @@ impl Jobs {
 	}
 
 	async fn dispatch(&self, r: &Value) -> Reply<Value> {
+		// A restart can recover accepted jobs journaled by an older Runner.
+		validate_auth_job(&serde_json::from_value(r["job"].clone()).map_err(|_| bad())?)?;
 		let id = r["operation_id"].as_str().ok_or_else(bad)?;
 		let control = self.state.controls.lock().await.remove(id);
-		let _gateway = self.state.gateways.lock().await.remove(id);
+		let mut pending = control.as_ref().map(|c| &c.token);
 		self.apply_network_policy(control.as_ref()).await?;
 
 		let pod = self.build_pod(r, control.as_ref())?;
@@ -981,6 +866,31 @@ impl Jobs {
 					let phase = p.status.as_ref().and_then(|s| s.phase.as_deref());
 					let exit = terminated_exit_code(&p);
 					match phase {
+						Some("Running") if pending.is_some() => {
+							let token = pending.take().ok_or_else(unavailable)?;
+							let sent = self
+								.controller
+								.kube
+								.exec(crate::kube_transport::Exec {
+									pod: pod_name.clone(),
+									container: "acp".into(),
+									command: [
+										"/bin/sh",
+										"-ec",
+										"while ! test -p /tmp/control; do sleep 0.1; done; exec head -n 1 >/tmp/control",
+									]
+									.map(str::to_owned)
+									.into(),
+									input: format!("{token}\n").into_bytes(),
+									cap: 0,
+									deadline: Duration::from_secs(15),
+								})
+								.await;
+							if !matches!(sent.outcome, crate::kube_transport::Outcome::Remote(s) if s.status.as_deref()==Some("Success"))
+							{
+								return Err(unavailable());
+							}
+						}
 						Some("Succeeded") => {
 							return Ok(json!({
 								"status": "completed",
@@ -1024,6 +934,159 @@ fn terminated_exit_code(pod: &Pod) -> Option<i64> {
 		.map(|t| i64::from(t.exit_code))
 }
 
+pub(crate) fn control_rules(
+	control: Option<&AcpControl>,
+	config: &Value,
+	namespace: Option<&str>,
+) -> Reply<Vec<Value>> {
+	if let Some(address) = control_egress_addr(control, config)? {
+		Ok(vec![rule(address)])
+	} else {
+		control_service_egress_rules(control, config, namespace)
+	}
+}
+
+pub(crate) fn turn_egress(config: &Value, namespace: Option<&str>) -> Reply<Vec<Value>> {
+	let mut rules = control_rules(None, config, namespace)?;
+	if config.get("gateway_ip").is_some() || config.get("gateway_port").is_some() {
+		rules.push(rule(endpoint(
+			&config["gateway_ip"],
+			&config["gateway_port"],
+		)?));
+	}
+	for entry in config["extra_gateways"].as_array().into_iter().flatten() {
+		rules.push(rule(endpoint(&entry["ip"], &entry["port"])?));
+	}
+	Ok(rules)
+}
+
+/// Resolve the configured vendor CONNECT proxy URL (`external_agent_jobs.proxy_url`,
+/// falling back to `http://<proxy_ip>:<proxy_port>` when configured) for 2-container
+/// `delegated_auth` Pods (ADR 0298).
+pub(crate) fn vendor_proxy_url(config: &Value) -> Reply<Option<String>> {
+	if let Some(raw) = config["proxy_url"].as_str().filter(|s| !s.is_empty()) {
+		let uri = raw.parse::<axum::http::Uri>().map_err(io)?;
+		if !matches!(uri.scheme_str(), Some("https" | "http"))
+			|| uri.host().is_none()
+			|| uri.port_u16() == Some(0)
+			|| raw.len() > 2048
+			|| raw.contains('#')
+			|| raw.chars().any(|c| c.is_control() || c.is_whitespace())
+		{
+			return Err(unavailable());
+		}
+		if let Some(host) = uri.host()
+			&& let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+		{
+			let port = uri.port_u16().unwrap_or_else(|| {
+				if uri.scheme_str() == Some("https") {
+					443
+				} else {
+					80
+				}
+			});
+			let _ = endpoint(&json!(ip.to_string()), &json!(port))?;
+		}
+		return Ok(Some(raw.to_owned()));
+	}
+	if config.get("proxy_ip").is_some() || config.get("proxy_port").is_some() {
+		let addr = endpoint(&config["proxy_ip"], &config["proxy_port"])?;
+		return Ok(Some(format!("http://{addr}")));
+	}
+	Ok(None)
+}
+
+/// NetworkPolicy egress rules permitting the `acp-auth` container of a 2-container
+/// `delegated_auth` Pod to reach the configured vendor CONNECT proxy (ADR 0298).
+pub(crate) fn vendor_proxy_rules(config: &Value, namespace: Option<&str>) -> Reply<Vec<Value>> {
+	if let Some(raw) = config["proxy_url"].as_str().filter(|s| !s.is_empty()) {
+		let _ = vendor_proxy_url(config)?;
+		let uri = raw.parse::<axum::http::Uri>().map_err(io)?;
+		let host = uri.host().ok_or_else(unavailable)?.trim_matches(['[', ']']);
+		let port = uri.port_u16().unwrap_or_else(|| {
+			if uri.scheme_str() == Some("https") {
+				443
+			} else {
+				80
+			}
+		});
+		if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+			let addr = endpoint(&json!(ip.to_string()), &json!(port))?;
+			return Ok(vec![rule(addr)]);
+		}
+		if config.get("proxy_ip").is_some() || config.get("proxy_port").is_some() {
+			return Ok(vec![rule(endpoint(
+				&config["proxy_ip"],
+				&config["proxy_port"],
+			)?)]);
+		}
+		if let Some(selector) = config["proxy_selector"]
+			.as_object()
+			.filter(|m| !m.is_empty())
+		{
+			let proxy_ns = config["proxy_namespace"]
+				.as_str()
+				.filter(|ns| !ns.trim().is_empty())
+				.or_else(|| {
+					let mut parts = host.split('.');
+					let _svc = parts.next()?;
+					let ns = parts.next()?;
+					let svc_kw = parts.next()?;
+					(svc_kw == "svc" && !ns.is_empty()).then_some(ns)
+				})
+				.or_else(|| namespace.filter(|ns| !ns.trim().is_empty()))
+				.ok_or_else(unavailable)?;
+			return Ok(vec![
+				json!({
+					"to": [{
+						"namespaceSelector": {
+							"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}
+						},
+						"podSelector": {
+							"matchLabels": {"k8s-app": "kube-dns"}
+						},
+					}],
+					"ports": [
+						{"protocol": "UDP", "port": 53},
+						{"protocol": "TCP", "port": 53},
+					],
+				}),
+				json!({
+					"to": [{
+						"namespaceSelector": {
+							"matchLabels": {"kubernetes.io/metadata.name": proxy_ns}
+						},
+						"podSelector": {
+							"matchLabels": selector
+						},
+					}],
+					"ports": [{"protocol": "TCP", "port": port}],
+				}),
+			]);
+		}
+		return Err(unavailable());
+	}
+	if config.get("proxy_ip").is_some() || config.get("proxy_port").is_some() {
+		return Ok(vec![rule(endpoint(
+			&config["proxy_ip"],
+			&config["proxy_port"],
+		)?)]);
+	}
+	Ok(Vec::new())
+}
+
+/// Egress rules for a 2-container `delegated_auth` Execution Pod: internal
+/// `control.url` plus the vendor CONNECT proxy (`proxy_url` / `proxy_ip:proxy_port`).
+pub(crate) fn delegated_turn_egress(
+	control: Option<&AcpControl>,
+	config: &Value,
+	namespace: Option<&str>,
+) -> Reply<Vec<Value>> {
+	let mut rules = control_rules(control, config, namespace)?;
+	rules.extend(vendor_proxy_rules(config, namespace)?);
+	Ok(rules)
+}
+
 fn control_egress_addr(
 	control: Option<&AcpControl>,
 	config: &Value,
@@ -1047,6 +1110,12 @@ fn control_egress_addr(
 				return Ok(Some(std::net::SocketAddr::new(ip, port)));
 			}
 		}
+	}
+	if config.get("egress_ip").is_some() || config.get("egress_port").is_some() {
+		return Ok(Some(endpoint(
+			&config["egress_ip"],
+			&config["egress_port"],
+		)?));
 	}
 	if config.get("control_ip").is_some() || config.get("control_port").is_some() {
 		return Ok(Some(endpoint(

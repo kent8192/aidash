@@ -158,10 +158,20 @@ fn runner_responses() {
 				assert!(value["accepted"] == true || value["retired"] == true)
 			}
 			"/v3/external-agent-jobs" => assert_eq!(value["status"], "accepted"),
-			"pods/ensure" => assert_eq!(
-				serde_json::from_str::<PodReceipt>(wire).unwrap().protocol,
-				"aidash-runner/3"
-			),
+			"pods/ensure" => {
+				let receipt = serde_json::from_str::<PodReceipt>(wire).unwrap();
+				assert_eq!(receipt.protocol, "aidash-runner/3");
+				assert!(!receipt.pod_uid.is_empty());
+				assert!(!receipt.node.is_empty());
+			}
+			"pods/renew" => {
+				let renewed = serde_json::from_str::<task::PodRenewed>(wire).unwrap();
+				assert!(renewed.lease_expires_at > 0);
+			}
+			"pods/suspend" => {
+				let suspended = serde_json::from_str::<task::PodSuspended>(wire).unwrap();
+				assert_eq!(suspended.outcome, task::SuspendOutcome::Suspended);
+			}
 			"commands/result" | "commands/submit" | "python/cell" | "previews/stop"
 			| "mcp/stop" => {
 				let result: CommandResult = serde_json::from_str(wire).unwrap();

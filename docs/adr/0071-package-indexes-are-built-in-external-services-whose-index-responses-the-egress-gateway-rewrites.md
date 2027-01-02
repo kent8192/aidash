@@ -17,3 +17,7 @@ Decided on 2026-10-19 while grilling Live previews. Execution Pods carry Node.js
 ## Superseded (2026-11-02, #697)
 
 ADR 0111 supersedes this decision. Package registries are ordinary allowed hosts of a Scratch Space, reached through the Egress gateway's HTTPS proxy, so no index response is rewritten and `core.npm` and `core.pypi` are removed.
+
+## Amendment (2027-01-02, ADR 0295)
+
+[ADR 0295](0295-rebuild-run-environments-from-scratch-checkpoints.md) introduces a Tenant-shared cache of upstream-verified public packages (`package_cache_entries`, default 10 GiB per Tenant and 30-day idle expiry) over the gateway's `http://<origin>.packages.aidash.internal/<path>` route, without reintroducing per-registry Built-in External service approvals: package fetches follow the Workspace's existing network policy and the Tenant's dependency policy. Index response rewriting returns solely for PyPI `/simple/` responses (up to 32 MiB, rewriting `https://files.pythonhosted.org/` to `http://files.pythonhosted.org.packages.aidash.internal/` and stripping `ETag`/`Content-Length`), while npm packuments remain unchanged and `uv` uses `proxy-index` so lockfiles never contain `.aidash.internal`.

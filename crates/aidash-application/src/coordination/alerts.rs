@@ -43,7 +43,7 @@ impl WorkspaceState {
 				for trouble in self.troubles(state, run, &tracker, &calls, now) {
 					*census.alerts.entry(trouble.kind).or_default() += 1;
 				}
-				let is_stalled = stall(run, now).is_some();
+				let is_stalled = stall(state, run, now).is_some();
 				if let Some(condition) = RunCondition::of(run.phase, is_stalled) {
 					let harness = self.harness_kind(run).unwrap_or(HarnessKind::InternalModel);
 					*census.runs.entry((condition, harness)).or_default() += 1;
@@ -77,6 +77,15 @@ impl WorkspaceState {
 			for run in state.runs.values().filter(|run| !run.phase.has_ended()) {
 				let tracker = state.alert_tracker(run.id)?;
 				for trouble in self.troubles(state, run, &tracker, &calls, now) {
+					let summary = if trouble.kind == RunAlertKind::ScratchUnsaved {
+						let last_saved = state
+							.scratch_ledger(run.id)
+							.ok()
+							.and_then(|ledger| ledger.newest().map(|record| record.saved_at));
+						trouble.unsaved_summary(last_saved)
+					} else {
+						trouble.summary()
+					};
 					alerts.push(RunAlert {
 						id: trouble.kind.id(run.id),
 						kind: trouble.kind,
@@ -89,7 +98,7 @@ impl WorkspaceState {
 						engine_kind: self.harness_kind(run).unwrap_or(HarnessKind::InternalModel),
 						started_at: trouble.started_at,
 						detected_at: trouble.detected_at,
-						summary: trouble.summary(),
+						summary,
 						acknowledged: tracker.is_acknowledged(&trouble),
 						subject: trouble.subject,
 						streak_count: trouble.streak_count,
@@ -144,8 +153,10 @@ impl WorkspaceState {
 			.into_iter()
 			.chain(overdue_wait)
 			.chain(blocked)
-			.chain(stall(run, now))
+			.chain(stall(state, run, now))
 			.chain(tracker.streaks())
+			.chain(unsaved(state, run))
+			.chain(image_revoked_trouble(state, run))
 			.collect()
 	}
 
@@ -169,10 +180,14 @@ impl WorkspaceState {
 					run.wait_reason,
 					Some(WaitReason::HumanQuestion | WaitReason::Consent)
 				) || state.retry_waits.contains_key(&run.id)
+					|| state.is_image_revoked_wait(run.id)
+					|| state.is_image_malware_wait(run.id)
 					|| state.operation_needs_a_person(run.id);
 				(!is_excluded).then(|| {
 					if state.is_unbound(run.id) {
-						RunWaitDetail::ModelUnbound.as_str()
+						self.unbound_wait_detail(run).as_str()
+					} else if state.is_image_check_wait(run.id) {
+						RunWaitDetail::ImageCheck.as_str()
 					} else {
 						"external_operation"
 					}
@@ -217,8 +232,14 @@ impl WorkspaceState {
 				RunWaitDetail::ModelReply
 			} else if waits && state.retry_waits.contains_key(&run.id) {
 				RunWaitDetail::RetryBackoff
+			} else if waits && state.is_image_malware_wait(run.id) {
+				RunWaitDetail::ImageMalware
+			} else if waits && state.is_image_revoked_wait(run.id) {
+				RunWaitDetail::ImageRevoked
+			} else if waits && state.is_image_check_wait(run.id) {
+				RunWaitDetail::ImageCheck
 			} else if waits && state.is_unbound(run.id) {
-				RunWaitDetail::ModelUnbound
+				self.unbound_wait_detail(run)
 			} else if run.phase == RunPhase::Ready && state.has_room(run.id, now) {
 				RunWaitDetail::WorkerSlot
 			} else {
@@ -227,6 +248,19 @@ impl WorkspaceState {
 			details.insert(run.id, detail);
 		}
 		Ok(details)
+	}
+
+	/// Distinguishes a Run waiting for a personal subscription sign-in (`AccountSignIn`) from
+	/// one waiting for a Connection or Model setup (`ModelUnbound`) (ADR 0295 OA).
+	fn unbound_wait_detail(&self, run: &TaskRun) -> RunWaitDetail {
+		if let Ok(engine) = self.engine(run)
+			&& matches!(
+				self.registry.payer(&engine),
+				Ok(crate::registry::Payer::Subscription(_))
+			) {
+			return RunWaitDetail::AccountSignIn;
+		}
+		RunWaitDetail::ModelUnbound
 	}
 
 	/// The Requester or an administrator decides about a Run of an open Task.
@@ -243,6 +277,8 @@ impl WorkspaceState {
 	}
 
 	/// Stop one Run. What it published stays, and the Task goes on without it.
+	/// Any active Worker gets bounded `SettlingReason::Stop` authority for a final checkpoint,
+	/// which is retained until the Task's outcome is delivered (ADR 0295 CK15).
 	pub fn stop_run(
 		&mut self,
 		task: TaskId,
@@ -258,7 +294,7 @@ impl WorkspaceState {
 			}
 			_ => {}
 		}
-		self.task_mut(task)?.end_run(run, now)?;
+		self.task_mut(task)?.end_run_explicit_stop(run, now)?;
 		self.advance(task, now)
 	}
 
@@ -280,6 +316,40 @@ impl WorkspaceState {
 		// The Task is not looked at in between: it would end its work, or ask how to go on, for
 		// want of a participant.
 		Ok(state.add_run(RunKind::Participant, agent, now))
+	}
+
+	/// Explicitly pause one Run: stop scheduling new Slots for it and interrupt any active holder
+	/// so it saves a checkpoint, yields, and releases its Execution Pod.
+	pub fn pause_run(
+		&mut self,
+		task: TaskId,
+		run: RunId,
+		person: IdentityId,
+		now: DateTime<Utc>,
+	) -> Result<bool> {
+		self.check_control(task, run, person)?;
+		let state = self.task_mut(task)?;
+		let target = state.runs.get_mut(&run).ok_or_else(|| missing("Run"))?;
+		let changed = target.pause(now).map_err(aidash_domain::Error::from)?;
+		if changed {
+			crate::egress::revoke_stale(&mut state.grants, target, now);
+		}
+		Ok(changed)
+	}
+
+	/// Resume a paused Run so it can take a Slot again when ready.
+	pub fn resume_run(
+		&mut self,
+		task: TaskId,
+		run: RunId,
+		person: IdentityId,
+		now: DateTime<Utc>,
+	) -> Result<bool> {
+		self.check_control(task, run, person)?;
+		let state = self.task_mut(task)?;
+		let target = state.runs.get_mut(&run).ok_or_else(|| missing("Run"))?;
+		let changed = target.unpause(now).map_err(aidash_domain::Error::from)?;
+		Ok(changed)
 	}
 
 	/// The person has seen the trouble that `run` is in. It stays out of the inbox until it begins
@@ -315,8 +385,53 @@ impl WorkspaceState {
 	}
 }
 
+/// A save that failed for a reason that needs somebody, or for which the environment did not wait.
+fn unsaved(state: &TaskState, run: &TaskRun) -> Option<RunTrouble> {
+	// A ledger that cannot be read stops the Run itself, and must not hide the other alerts.
+	let ledger = state.scratch_ledger(run.id).ok()?;
+	let failure = ledger
+		.failure()
+		.filter(|failure| failure.needs_attention())?;
+	let at = failure.attention_at.unwrap_or(failure.last_at);
+	Some(RunTrouble {
+		kind: RunAlertKind::ScratchUnsaved,
+		started_at: at,
+		detected_at: at,
+		subject: Some(failure.kind.code().into()),
+		streak_count: None,
+	})
+}
+
+/// A Run halted due to base image revocation or malware detection (`IM33`-`IM35`, `UI.md`).
+fn image_revoked_trouble(state: &TaskState, run: &TaskRun) -> Option<RunTrouble> {
+	if state.is_image_malware_wait(run.id) {
+		let at = state.phase_since(run);
+		return Some(RunTrouble {
+			kind: RunAlertKind::ImageRevoked,
+			started_at: at,
+			detected_at: at,
+			subject: Some("malware".into()),
+			streak_count: None,
+		});
+	}
+	if state.is_image_revoked_wait(run.id) {
+		let at = state.phase_since(run);
+		return Some(RunTrouble {
+			kind: RunAlertKind::ImageRevoked,
+			started_at: at,
+			detected_at: at,
+			subject: Some("revoked".into()),
+			streak_count: None,
+		});
+	}
+	None
+}
+
 /// Seen here even if no Worker is left that would warn the Run.
-fn stall(run: &TaskRun, now: DateTime<Utc>) -> Option<RunTrouble> {
+fn stall(state: &TaskState, run: &TaskRun, now: DateTime<Utc>) -> Option<RunTrouble> {
+	if state.is_retrying_release_save(run.id, now) {
+		return None;
+	}
 	let due = run.last_progress_at + STALL_WARNING_AFTER;
 	let is_stalled =
 		run.phase == RunPhase::Running && (run.stall_warned_at.is_some() || now >= due);
@@ -332,7 +447,37 @@ fn stall(run: &TaskRun, now: DateTime<Utc>) -> Option<RunTrouble> {
 impl TaskState {
 	fn end_run(&mut self, id: RunId, now: DateTime<Utc>) -> Result<()> {
 		self.runs.get_mut(&id).ok_or_else(|| missing("Run"))?.stop();
+		self.clear_settling(id);
+		let _ = self.set_stop_checkpoint_retained(id, false);
 		self.cleanup(id, now);
+		self.resolve_peer_waits(now)
+	}
+
+	fn end_run_explicit_stop(&mut self, id: RunId, now: DateTime<Utc>) -> Result<()> {
+		if self.is_malware_quarantined(id) {
+			return self.end_run(id, now);
+		}
+		let settling_gen = {
+			let run = self.runs.get(&id).ok_or_else(|| missing("Run"))?;
+			(run.phase == RunPhase::Running && !run.lease_has_expired(now))
+				.then_some(run.execution_generation)
+		};
+		self.runs
+			.get_mut(&id)
+			.ok_or_else(|| missing("Run"))?
+			.stop_preserving_checkpoint();
+		self.cleanup(id, now);
+		self.set_stop_checkpoint_retained(id, true)?;
+		if let Some(generation) = settling_gen {
+			self.set_settling(
+				id,
+				aidash_domain::ScratchSettling {
+					generation,
+					until: super::scratch::default_settling_until(now),
+					reason: aidash_domain::SettlingReason::Stop,
+				},
+			)?;
+		}
 		self.resolve_peer_waits(now)
 	}
 

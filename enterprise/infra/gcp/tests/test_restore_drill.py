@@ -23,7 +23,7 @@ VOLUMES = [{"sourcePvc": {"namespace": "aidash-production", "name": "postgres"},
 
 
 def sealed_release(first="b", second="c"):
-    return {"source_sha":"a" * 40, "images":{kind:f"us-central1-docker.pkg.dev/aidash-production/aidash/{kind}@sha256:" + (second if kind == "control" else first) * 64 for kind in ("app", "sandbox", "nats", "control", "caddy")}}
+    return {"source_sha":"a" * 40, "images":{kind:f"us-central1-docker.pkg.dev/aidash-production/aidash/{kind}@sha256:" + (second if kind == "control" else first) * 64 for kind in drill.IMAGE_KINDS}}
 
 
 class RestoreDrillTests(unittest.TestCase):

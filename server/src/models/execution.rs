@@ -110,6 +110,8 @@ pub struct TaskRuns {
 	pub scratch_checkpoint_id: Option<Uuid>,
 	#[field]
 	pub scratch_gap_detected: bool,
+	#[field(field_type = "text", null = true)]
+	pub image_digest: Option<String>,
 	#[field]
 	#[serde(default)]
 	pub context_state: serde_json::Value,
@@ -123,6 +125,8 @@ pub struct TaskRuns {
 	pub retry_wait_at: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	pub stall_paused_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub paused_at: Option<DateTime<Utc>>,
 }
 write_row!(TaskRuns, id: field_id);
 workspace_rows!(TaskRuns, field_workspace_id);
@@ -758,3 +762,130 @@ pub struct TaskStateEvents {
 }
 write_row!(TaskStateEvents, id: field_id);
 workspace_rows!(TaskStateEvents, field_workspace_id);
+
+#[model(app_label = "execution", table_name = "execution_pods")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionPods {
+	#[field(primary_key = true)]
+	pub run_id: Uuid,
+	#[field]
+	pub workspace_id: Uuid,
+	#[field]
+	pub task_id: Uuid,
+	#[field]
+	pub pod_generation: i64,
+	#[field]
+	pub execution_generation: i64,
+	#[field(null = true)]
+	pub bound_execution_generation: Option<i64>,
+	#[field(null = true)]
+	pub retire_through: Option<i64>,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field(field_type = "text", null = true)]
+	pub pod_uid: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub node: Option<String>,
+	#[field(field_type = "text")]
+	pub image: String,
+	#[field(field_type = "text")]
+	pub runtime: String,
+	#[field(null = true)]
+	pub idle_since: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub release_at: Option<DateTime<Utc>>,
+	#[field]
+	pub replacements: i32,
+	#[field(field_type = "text")]
+	pub reason: String,
+	#[field(field_type = "text", null = true)]
+	pub replaced_reason: Option<String>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}
+write_row!(ExecutionPods, run_id: field_run_id);
+workspace_rows!(ExecutionPods, field_workspace_id);
+
+#[model(app_label = "execution", table_name = "package_cache_entries")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PackageCacheEntries {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub tenant_id: Uuid,
+	#[field(field_type = "text")]
+	pub source_url: String,
+	#[field(field_type = "jsonb")]
+	pub hosts: serde_json::Value,
+	#[field(field_type = "text")]
+	pub ecosystem: String,
+	#[field(field_type = "text")]
+	pub name: String,
+	#[field(field_type = "text")]
+	pub version: String,
+	#[field(field_type = "text")]
+	pub sha256: String,
+	#[field(field_type = "text")]
+	pub upstream_integrity: String,
+	#[field(field_type = "text")]
+	pub verified_by: String,
+	#[field]
+	pub size_bytes: i64,
+	#[field]
+	pub created_at: DateTime<Utc>,
+	#[field]
+	pub last_used_at: DateTime<Utc>,
+}
+write_row!(PackageCacheEntries, id: field_id);
+tenant_rows!(PackageCacheEntries, field_tenant_id);
+
+#[model(app_label = "execution", table_name = "run_package_events")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunPackageEvents {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub workspace_id: Uuid,
+	#[field]
+	pub task_id: Uuid,
+	#[field]
+	pub run_id: Uuid,
+	#[field(field_type = "text")]
+	pub change: String,
+	#[field(field_type = "text")]
+	pub manager: String,
+	#[field(field_type = "text")]
+	pub package_name: String,
+	#[field(field_type = "text", null = true)]
+	pub previous_version: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub version: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub source: Option<String>,
+	#[field]
+	pub recorded_at: DateTime<Utc>,
+	#[field(null = true)]
+	pub execution_generation: Option<i64>,
+	#[field(field_type = "text", null = true)]
+	pub ecosystem: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub source_url: Option<String>,
+	#[field]
+	pub query_dropped: bool,
+	#[field(field_type = "text", null = true)]
+	pub sha256: Option<String>,
+	#[field(null = true)]
+	pub size_bytes: Option<i64>,
+	#[field]
+	pub cache_hit: bool,
+	#[field]
+	pub verified: bool,
+	#[field(field_type = "text", null = true)]
+	pub decision: Option<String>,
+	#[field(field_type = "jsonb")]
+	pub findings: serde_json::Value,
+	#[field(field_type = "text", null = true)]
+	pub operation_id: Option<String>,
+}
+write_row!(RunPackageEvents, id: field_id);
+workspace_rows!(RunPackageEvents, field_workspace_id);

@@ -32,9 +32,11 @@ impl From<BuiltinTool> for ToolKind {
 	fn from(tool: BuiltinTool) -> Self {
 		use BuiltinTool as Tool;
 		match tool {
-			Tool::FileRead | Tool::FileImport | Tool::DocumentRead | Tool::SkillAssetRead => {
-				Self::Read
-			}
+			Tool::RecoveryDetails
+			| Tool::FileRead
+			| Tool::FileImport
+			| Tool::DocumentRead
+			| Tool::SkillAssetRead => Self::Read,
 			Tool::FileSave | Tool::FileCopy | Tool::ApplyPatch | Tool::DocumentCreate => Self::Edit,
 			Tool::FileRemove => Self::Delete,
 			Tool::FileSearch | Tool::MessageSearch | Tool::MemoryLookup | Tool::RecordQuery => {

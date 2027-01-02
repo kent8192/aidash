@@ -51,7 +51,8 @@ export type RegistryKind =
   | "skills"
   | "agents"
   | "plugins"
-  | "scripts";
+  | "scripts"
+  | "images";
 /**
  * Reads the changed parts of a Registry again, also where a Workspace shows
  * what it can use of them.
@@ -133,6 +134,27 @@ export const queries = {
       queryFn: ({ signal }) => api.tenantMembers.list(tenant, { signal }),
       staleTime: LIST_MS,
     }),
+  dependencyPolicy: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "dependency-policy"],
+      queryFn: ({ signal }) => api.dependencyPolicy.get(tenant, { signal }),
+      staleTime: LIST_MS,
+    }),
+  audit: (
+    tenant: string,
+    params: { before?: string; limit?: number; subject_id?: string } = {},
+  ) =>
+    queryOptions({
+      queryKey: [
+        ...tenantKey(tenant),
+        "audit",
+        params.subject_id ?? "",
+        params.before ?? "",
+        params.limit ?? 50,
+      ],
+      queryFn: ({ signal }) => api.audit.page(tenant, { ...params, signal }),
+      staleTime: LIST_MS,
+    }),
   /** The person's own ChatGPT Plan; only a Personal Tenant has one. */
   plan: (tenant: string) =>
     queryOptions({
@@ -211,6 +233,12 @@ export const queries = {
     queryOptions({
       queryKey: [...workspaceKey(ws), "scripts"],
       queryFn: ({ signal }) => api.available.scripts(ws, { signal }),
+    }),
+  images: (ws: string) =>
+    queryOptions({
+      queryKey: [...workspaceKey(ws), "images"],
+      queryFn: ({ signal }) => api.available.images(ws, { signal }),
+      staleTime: LIST_MS,
     }),
   pluginData: (ws: string, agent: string, plugin: string) =>
     queryOptions({
@@ -423,6 +451,23 @@ export const registry = {
     queryOptions({
       queryKey: [...tenantKey(tenant), "scripts"],
       queryFn: ({ signal }) => api.scripts.list(tenant, { signal }),
+      staleTime: LIST_MS,
+    }),
+  images: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "images"],
+      queryFn: ({ signal }) => api.images.list(tenant, { signal }),
+      refetchInterval: ({ state }) =>
+        state.data?.images.some(
+          (img) => img.status === "importing" || img.status === "inspecting",
+        )
+          ? LIVE_MS
+          : LIST_MS,
+    }),
+  imageInspection: (tenant: string, id: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "images", id, "inspection"],
+      queryFn: ({ signal }) => api.images.inspection(tenant, id, { signal }),
       staleTime: LIST_MS,
     }),
 };

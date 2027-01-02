@@ -117,6 +117,8 @@ export const configuratorCopy = localized<{
       script: "Author and test a Script tool",
       connection: "Draft a new external Connection",
       workspace: "Create or update a Workspace",
+      policy: "Review or tighten the Tenant dependency policy",
+      image: "Register or approve a custom OCI base image",
     },
     commandGuide: {
       model: "Specify the model ID and the billing Connection.",
@@ -127,6 +129,10 @@ export const configuratorCopy = localized<{
       script: "Define expected inputs, outputs, and one sample payload.",
       connection:
         "Specify the target service, allowed operations, and Workspace scope.",
+      policy:
+        "Describe the sources, banned licenses, banned packages, or exceptions to configure.",
+      image:
+        "Provide the OCI image name and digest/tag reference, or approve an inspected digest for a Workspace.",
     },
     workspaceGuide: {
       personal: "Provide a name.",
@@ -147,6 +153,12 @@ export const configuratorCopy = localized<{
       workspace_update: "Update Workspace",
       tenant_invite_prepare: "Draft invitation",
       request_human_gate: "Request direct confirmation",
+      dependency_policy_set: "Update dependency policy",
+      dependency_policy_import: "Import dependency policy TOML",
+      dependency_exception_grant: "Grant policy exception",
+      dependency_exception_revoke: "Revoke policy exception",
+      image_register: "Register custom image",
+      image_approve: "Approve custom image",
     },
     tool: "Action",
     took: "Duration",
@@ -170,6 +182,9 @@ export const configuratorCopy = localized<{
       connection: "Connection",
       workspace: "Workspace",
       invitation: "invitation",
+      image: "Custom image",
+      dependency_policy: "Dependency policy",
+      dependency_exception: "Policy exception",
     },
     open: (name) => `Open ${name}`,
     skipped: (count) =>
@@ -243,6 +258,8 @@ export const configuratorCopy = localized<{
       script: "スクリプトツールを作成してテスト",
       connection: "外部サービス接続の下書きを作成",
       workspace: "ワークスペースを作成・更新",
+      policy: "テナントの依存関係ポリシーを確認・強化",
+      image: "カスタム OCI ベースイメージを登録・承認",
     },
     commandGuide: {
       model: "モデル ID と課金元となる接続を指定してください。",
@@ -253,6 +270,10 @@ export const configuratorCopy = localized<{
       script: "入出力の仕様とサンプルデータを 1 件指定してください。",
       connection:
         "対象サービス・許可する操作・利用範囲のワークスペースを指定してください。",
+      policy:
+        "許可ソース・禁止ライセンス・禁止パッケージ・例外の内容を指定してください。",
+      image:
+        "OCI イメージ名と参照（タグ/ダイジェスト）、または承認対象のワークスペースを指定してください。",
     },
     workspaceGuide: {
       personal: "ワークスペース名を指定してください。",
@@ -273,6 +294,12 @@ export const configuratorCopy = localized<{
       workspace_update: "ワークスペースを更新",
       tenant_invite_prepare: "招待リンクを準備",
       request_human_gate: "手動操作をリクエスト",
+      dependency_policy_set: "依存関係ポリシーを更新",
+      dependency_policy_import: "依存関係ポリシー TOML をインポート",
+      dependency_exception_grant: "ポリシーの例外を付与",
+      dependency_exception_revoke: "ポリシーの例外を取り消し",
+      image_register: "カスタムイメージを登録",
+      image_approve: "カスタムイメージを承認",
     },
     tool: "アクション",
     took: "実行時間",
@@ -296,6 +323,9 @@ export const configuratorCopy = localized<{
       connection: "接続",
       workspace: "ワークスペース",
       invitation: "招待",
+      image: "カスタムイメージ",
+      dependency_policy: "依存関係ポリシー",
+      dependency_exception: "ポリシーの例外",
     },
     open: (name) => `${name} を開く`,
     skipped: (count) => `変更のない ${count} 行を省略`,

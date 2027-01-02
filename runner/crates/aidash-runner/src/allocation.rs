@@ -26,7 +26,7 @@ use std::{
 use uuid::Uuid;
 
 /// Keeps a Pod readable until the evidence of its time is saved.
-const RECEIPT_FINALIZER: &str = "aidash.dev/allocation-receipt";
+pub(crate) const RECEIPT_FINALIZER: &str = "aidash.dev/allocation-receipt";
 /// How long a Pod may take to end once its writer is known to be stopped. The
 /// monitor saves a later receipt.
 const STOPPED_WAIT: Duration = Duration::from_secs(10);
@@ -156,7 +156,12 @@ impl State {
 			if path.file_stem().and_then(|s| s.to_str()) != Some(&id.to_string()) {
 				return Err(invalid());
 			}
-			if let Ok(operation) = identity(&v["operation_id"]) {
+			// `unconfirmed` tracks ephemeral isolated Pods (`isolated_stop_pending`),
+			// never long-lived `scratch-*` Execution Pods that survive restarts.
+			let is_execution_pod = v["pod_name"]
+				.as_str()
+				.is_some_and(|name| name.starts_with("scratch-"));
+			if !is_execution_pod && let Ok(operation) = identity(&v["operation_id"]) {
 				let key = (operation, id);
 				if v["writer_stopped"] == true
 					|| v["unused"] == true
@@ -823,11 +828,18 @@ impl Controller {
 			.and_then(|notes| notes.get("aidash/attempt"))
 			.and_then(|s| Uuid::parse_str(s).ok());
 		if !path.try_exists()? {
+			let operation = if name.starts_with("scratch-") {
+				noted("aidash/area")?.as_str()
+			} else {
+				name.strip_prefix("operation-")
+					.or_else(|| name.strip_prefix("acp-job-"))
+					.context("unknown allocation Pod")?
+			};
 			let record = json!({
 				"allocation_id": id,
 				"runner_instance": instance,
 				"pod_name": name,
-				"operation_id": name.strip_prefix("operation-").or_else(|| name.strip_prefix("acp-job-")),
+				"operation_id": operation,
 				"attempt_id": attempt_id,
 				"tenant": noted("aidash/tenant")?,
 				"area_id": noted("aidash/area")?,
@@ -1079,6 +1091,43 @@ impl Controller {
 			.is_ok_and(|record| record["writer_stopped"] == true)
 	}
 
+	/// A forced deletion can remove the finalizer and the provider's times.
+	/// Keep missing billing evidence visible, even after a node proof lets us
+	/// stop watching this UID. Never substitute a locally estimated receipt.
+	pub(crate) async fn reconcile_absent_allocation(
+		&self,
+		name: &str,
+		uid: &str,
+		stopped: bool,
+	) -> Reply<()> {
+		let Ok(id) = Uuid::parse_str(uid) else {
+			return Ok(());
+		};
+		let _lock = self.allocation_lock.lock().await;
+		let path = self.allocation_path(id);
+		let mut record = match read(&path) {
+			Ok(record) => record,
+			Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+			Err(_) => return Err(unavailable()),
+		};
+		if record["pod_name"] != name || record["allocation_id"] != uid {
+			return Err(unavailable());
+		}
+		if record["released"] == true {
+			return Ok(());
+		}
+		confirm(&self.root, self.index()?.instance).map_err(|_| unavailable())?;
+		record["cleanup_ready"] = json!(true);
+		record["stop_requested"] = json!(true);
+		record["writer_stopped"] = json!(stopped || record["writer_stopped"] == true);
+		if record["receipt"].is_null() && record["unused"] != true {
+			record["pending_reason"] = json!("allocation provider identity/evidence lost");
+			record["evidence_lost"] = json!(true);
+		}
+		record["released"] = json!(true);
+		save(&path, &record).map_err(unwritten)
+	}
+
 	/// Delete an isolated Pod. A Pod whose time is charged first gives its
 	/// receipt, so this also works before the monitor runs. `stopped` says that
 	/// its writer has proved to be stopped; the end of the Pod then only matters
@@ -1102,6 +1151,7 @@ impl Controller {
 			.index()
 			.map_err(|_| anyhow::anyhow!("missing instance"))?
 			.instance;
+		let execution = name.starts_with("scratch-");
 		let wait = if stopped { STOPPED_WAIT } else { DELETE_WAIT };
 		let deadline = tokio::time::Instant::now() + wait;
 		// The finalizer keeps the Pod, so this times out after the request was accepted.
@@ -1130,17 +1180,28 @@ impl Controller {
 				continue;
 			}
 			if let Err(error) = self.observe_provider(id, instance).await {
+				if execution {
+					return Err(error);
+				}
 				tracing::warn!(%id, %error, "allocation provider unavailable");
 			}
 			if held.is_none() {
+				if execution {
+					let record = read(&self.allocation_path(id))?;
+					anyhow::ensure!(record["released"] == true, "allocation release unconfirmed");
+				}
 				let confirmed = stopped
-					|| read(&self.allocation_path(id))
-						.is_ok_and(|r| r["writer_stopped"] == true || r["unused"] == true);
+					|| read(&self.allocation_path(id)).is_ok_and(|r| {
+						r["writer_stopped"] == true
+							|| r["unused"] == true
+							|| identity(&r["operation_id"])
+								.is_ok_and(|op| has_verified_terminal_receipt(&r, op))
+					});
 				anyhow::ensure!(confirmed, "isolated Pod disappeared without stop proof");
 				return Ok(());
 			}
 			if tokio::time::Instant::now() >= deadline {
-				anyhow::ensure!(stopped, "the Pod has not ended");
+				anyhow::ensure!(stopped && !execution, "the Pod has not ended");
 				return Ok(());
 			}
 			tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1153,7 +1214,13 @@ impl Controller {
 		let name = previous["pod_name"].as_str().ok_or_else(invalid)?;
 		let operation = identity(&previous["operation_id"])?;
 		anyhow::ensure!(
-			name == format!("operation-{operation}") || name == format!("acp-job-{operation}"),
+			name == format!("operation-{operation}")
+				|| name == format!("acp-job-{operation}")
+				|| (previous["area_id"] == previous["operation_id"]
+					&& crate::execution_pod::pod_name(
+						&json!({"placement":{"pod_id":operation, "pod_generation":previous["epoch"]}})
+					)
+					.is_ok_and(|expected| name == expected)),
 			"allocation pod mismatch"
 		);
 		let pod = serde_json::to_value(self.kube.get(name).await?)?;
@@ -1214,6 +1281,9 @@ impl Controller {
 		}
 		if let Some(receipt) = observed {
 			v["receipt"] = receipt;
+			v.as_object_mut()
+				.ok_or_else(invalid)?
+				.remove("evidence_lost");
 			if over(&pod) {
 				v["writer_stopped"] = json!(true);
 			}
@@ -1244,6 +1314,11 @@ impl Controller {
 		}
 		save(&path, &v)?;
 		drop(lock);
+		if lost && name.starts_with("scratch-") && !node_lost(&pod) {
+			// Keep the finalizer while Kubernetes still owes this Execution
+			// Pod's terminal timestamps. The next observation can retry.
+			anyhow::bail!("Execution Pod allocation evidence is incomplete");
+		}
 		if !(cleanup || lost && v["writer_stopped"] == true) {
 			return Ok(());
 		}

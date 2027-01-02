@@ -28,12 +28,22 @@ crash, a Run then waits longer before another Worker takes it over.
 
 `AIDASH_CHECKPOINT_RETRY_SECONDS` sets the retry window for transient Scratch
 save failures before an internal Run waits or yields its Slot. The default
-is 300 seconds, including time spent waiting for storage. Zero disables
-retries and allows up to 300 seconds for the single attempt. Retries start after one second and
-double up to 30 seconds. A retry never repeats the Agent's tool call.
-Check Run Monitoring for the last saved time and any unsaved changes.
+is 300 seconds, the maximum is 1800, and the window includes time spent waiting
+for storage. Zero disables retries and allows up to 300 seconds for the single
+attempt. Retries start after one second and double up to 30 seconds. A retry
+never repeats the Agent's tool call. `AIDASH_CHECKPOINT_QUOTA_BYTES` sets the
+maximum uncompressed file bytes in one checkpoint (default 1 GiB, minimum
+1 MiB). Check Run Monitoring for the last saved time and any unsaved changes.
 For a quota or file error, correct the files or the root `.archiveignore`
 before the next save.
+
+`AIDASH_EXECUTION_POD_IDLE_SECONDS` sets how long an idle Execution Pod stays
+warm for the next execution generation of the same Run after a committed
+checkpoint. The default is 300 seconds, and the supported range is 0 to 86400
+(set `execution.pods.idleSeconds` in the Helm chart). Zero releases the Pod
+immediately after each lease ends. The always-on server process drives idle,
+resource-pressure, explicit-pause, and Run-end releases, so Execution Pods
+return to the cluster even when the Worker Deployment is scaled to zero.
 
 The Slots of one Worker process share one look at the database. It comes every
 500 milliseconds, and at once after a signal. Only as many Slots go for a Run

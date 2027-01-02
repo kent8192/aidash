@@ -31,8 +31,12 @@ pub async fn deliver(
 	};
 	reclaim(outside, repo, storage, workspace, task).await?;
 	sink.deliver(outside, outcome).await?;
-	repo.transact_task(outside, workspace, task, move |state, now| {
-		state.task_mut(task)?.mark_delivered(now)
-	})
-	.await
+	let delivered = repo
+		.transact_task(outside, workspace, task, move |state, now| {
+			state.task_mut(task)?.mark_delivered(now)
+		})
+		.await?;
+	// Purge any explicit-stop checkpoints retained until outcome delivery (ADR 0295 CK15).
+	reclaim(outside, repo, storage, workspace, task).await?;
+	Ok(delivered)
 }

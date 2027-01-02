@@ -144,9 +144,98 @@
     "execution": {
       "type": "object",
       "properties": {
+        "externalAgentImage": {
+          "type": "string"
+        },
+        "customImages": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "inspectorEndpoint": { "type": "string" },
+            "inspectorTokenEnv": { "type": "string" },
+            "registryPushUrl": { "type": "string" },
+            "registryPullPrefix": { "type": "string" },
+            "registryUsername": { "type": "string" },
+            "registryPasswordEnv": { "type": "string" },
+            "storageQuotaBytes": { "type": "integer", "minimum": 0 },
+            "maxImageBytes": { "type": "integer", "minimum": 1 },
+            "retirementGraceDays": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 90
+            },
+            "dormantDays": { "type": "integer", "minimum": 1 },
+            "recheckHours": { "type": "integer", "minimum": 1, "maximum": 23 },
+            "registrationsPerMonth": { "type": "integer", "minimum": 1 },
+            "bytesPerMonth": { "type": "integer", "minimum": 1 },
+            "concurrentInspections": { "type": "integer", "minimum": 1 },
+            "allowedArchitectures": {
+              "type": "array",
+              "items": { "enum": ["amd64", "arm64"] }
+            }
+          }
+        },
+        "runtime": {
+          "enum": ["gvisor", "micro_vm"],
+          "default": "gvisor"
+        },
+        "accelerators": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "required": ["resource", "count"],
+            "additionalProperties": false,
+            "properties": {
+              "resource": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        },
+        "checkpoints": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "intervalSeconds": {
+              "description": "Periodic checkpoint check interval in seconds (10..=3600).",
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 3600,
+              "default": 60
+            },
+            "retrySeconds": {
+              "description": "Transient checkpoint retry window in seconds (0..=1800).",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1800,
+              "default": 300
+            },
+            "quotaBytes": {
+              "description": "Maximum uncompressed bytes in one Scratch checkpoint (at least 1 MiB).",
+              "type": "integer",
+              "minimum": 1048576,
+              "default": 1073741824
+            }
+          }
+        },
         "pods": {
           "type": "object",
           "properties": {
+            "idleSeconds": {
+              "description": "Idle Execution Pod grace period in seconds (0..=86400).",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400,
+              "default": 300
+            },
             "storageProfile": {
               "enum": ["auto", "local", "network"],
               "default": "auto"
@@ -262,14 +351,7 @@
                   "maximum": 65535
                 },
                 "gatewayOrigin": { "type": "string" },
-                "controlEndpoint": { "type": "string" },
-                "snapshotHarnesses": {
-                  "type": "array",
-                  "uniqueItems": true,
-                  "items": {
-                    "enum": ["claude_code", "codex", "antigravity"]
-                  }
-                }
+                "controlEndpoint": { "type": "string" }
               }
             },
             "enabled": {
@@ -303,6 +385,14 @@
           "type": "object",
           "properties": {
             "allowAllHosts": { "type": "boolean" },
+            "packageCache": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "bytesPerTenant": { "type": "integer", "minimum": 0 },
+                "idleDays": { "type": "integer", "minimum": 1, "maximum": 3650 }
+              }
+            },
             "ipGroups": {
               "type": "object",
               "additionalProperties": {
@@ -318,6 +408,54 @@
                     "items": { "type": "string", "minLength": 1 }
                   }
                 }
+              }
+            }
+          }
+        },
+        "inspection": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "provider": { "enum": ["bundled", "http"] },
+            "endpoint": { "type": "string" },
+            "tokenSecret": { "type": "string" },
+            "image": { "type": "string" },
+            "replicas": { "type": "integer", "minimum": 1, "maximum": 10 },
+            "slots": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "reservedSlots": { "type": "integer", "minimum": 0, "maximum": 63 },
+            "workspaceSize": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"
+            },
+            "recheckHours": { "type": "integer", "minimum": 1, "maximum": 24 },
+            "dormantDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+            "retirementGraceDays": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 90
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "registrationsPerMonth": { "type": "integer", "minimum": 1 },
+                "bytesPerMonth": { "type": "integer", "minimum": 1 },
+                "concurrent": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "resources": { "type": "object" },
+            "feeds": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "clamavMirror": { "type": "string" },
+                "grypeUrl": { "type": "string", "minLength": 1 },
+                "storageSize": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"
+                },
+                "resources": { "type": "object" }
               }
             }
           }

@@ -758,7 +758,7 @@ pub enum Cover<'a> {
 }
 
 /// One try to send an operation. A receipt is about one try, never about the operation as such.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dispatch {
 	operation_id: OperationId,
 	left_at: DateTime<Utc>,
@@ -766,7 +766,7 @@ pub struct Dispatch {
 
 /// The right to send one call once. It is made by [`ExternalOperation::dispatch`] alone and cannot
 /// be copied; the Egress gateway spends it.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 #[must_use = "the operation is recorded as sent"]
 pub struct DispatchPermit {
 	dispatch: Dispatch,

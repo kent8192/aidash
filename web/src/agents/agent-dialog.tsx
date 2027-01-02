@@ -39,6 +39,14 @@ export const AgentDialog = ({
   const { tenant } = useTenant();
   const skills = useQuery(registry.skills(tenant.id));
   const plugins = useQuery(registry.plugins(tenant.id));
+  const images = useQuery(registry.images(tenant.id));
+  const customImageNames = Array.from(
+    new Set(
+      (images.data?.images ?? [])
+        .filter((img) => img.removed_at === null && img.status === "ready")
+        .map((img) => img.name),
+    ),
+  ).sort();
   const [draft, setDraft] = useState(() => engineDraft(agent?.engine));
   const engine = engineOf(draft.kind, draft);
   // Its own sign-in pays for nothing outside a Personal Tenant.
@@ -49,13 +57,14 @@ export const AgentDialog = ({
   const save = useMutation({
     mutationFn: ({ form, on }: { form: FormData; on: AgentEngine }) => {
       const value = (name: string) => String(form.get(name)).trim();
+      const rawImage = form.has("base_image") ? value("base_image") : undefined;
       const body = {
         name: value("name"),
         description: value("description"),
         instructions: value("instructions"),
         engine: on,
-        ...(form.has("base_image") && {
-          base_image: value("base_image") as BaseImage,
+        ...(rawImage !== undefined && {
+          base_image: rawImage === "" ? null : (rawImage as BaseImage),
         }),
         skill_ids: form.getAll("skills").map(String),
         plugin_ids: form.getAll("plugins").map(String),
@@ -93,9 +102,10 @@ export const AgentDialog = ({
           />
         </Field>
         <EngineFields draft={draft} setDraft={setDraft} />
-        {engine?.kind === "internal_model" && (
-          <BaseImageField value={agent?.base_image} />
-        )}
+        <BaseImageField
+          value={agent?.base_image}
+          customNames={customImageNames}
+        />
         <Field label={copy.description} hint={copy.descriptionHint}>
           <Input
             name="description"

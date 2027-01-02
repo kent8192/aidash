@@ -9,6 +9,7 @@ use aidash_application::{
 		RefusalTally, RequestTimes, ScopeSettings, Transfer,
 	},
 	ports::WorkspaceRepository,
+	tenants::TenantDirectory,
 	workspace_secrets::{SecretCall, endpoint_destination},
 };
 use aidash_capability::workspace_secret::Attach;
@@ -122,8 +123,17 @@ impl DurableScopes {
 		if credential.starts_with("aidash-script-v1.workspace.") {
 			let (auth, services) =
 				crate::registry::script_scope(&self.store, outside, credential).await?;
+			let tenant = self
+				.store
+				.workspace_tenant(outside, auth.workspace_id)
+				.await?
+				.ok_or_else(denied)?;
+			let policy = self.store.effective_dependency_policy(tenant);
 			let mut settings = scope(auth);
+			settings.tenant_id = tenant;
 			settings.services = Some(services);
+			settings.inspect_downloads = policy.inspect_before_install;
+			settings.denied_hosts = super::packages::denied_hosts_from_policy(&policy);
 			// Script credentials can reach declared services through consented
 			// operations. They confer no opaque CONNECT tunnel access.
 			settings.allowed_hosts.allow_all = false;
@@ -141,6 +151,19 @@ impl DurableScopes {
 		service: &str,
 		permit: DispatchPermit,
 	) -> Result<ExternalAdmission> {
+		let (admitted, _, _) = self
+			.admit_for_wire(outside, credential, service, permit)
+			.await?;
+		Ok(admitted)
+	}
+
+	pub(super) async fn admit_for_wire(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		credential: &str,
+		service: &str,
+		permit: DispatchPermit,
+	) -> Result<(ExternalAdmission, Option<Transfer>, ScopeSettings)> {
 		let (auth, settings) = self.settings(outside, credential).await?;
 		let call = permit.call();
 		if !settings.permits_service(service)
@@ -233,6 +256,8 @@ impl DurableScopes {
 				Ok((transfer, now + chrono::Duration::hours(1)))
 			})
 			.await?;
+		let wire_transfer = transfer.clone();
+		let wire_settings = settings.clone();
 		let meter = Arc::new(ScopedMeter {
 			settle_gateway: self.tools.is_none(),
 			store: self.store.clone(),
@@ -242,17 +267,21 @@ impl DurableScopes {
 			dispatch: permit.dispatch(),
 			operation: permit.operation_id(),
 		});
-		Ok(ExternalAdmission::Admitted(Box::new(Admission {
-			permit,
-			destination,
-			request,
-			service: service.into(),
-			definition,
-			expires_at,
-			credential: secret,
-			route,
-			meter,
-		})))
+		Ok((
+			ExternalAdmission::Admitted(Box::new(Admission {
+				permit,
+				destination,
+				request,
+				service: service.into(),
+				definition,
+				expires_at,
+				credential: secret,
+				route,
+				meter,
+			})),
+			Some(wire_transfer),
+			wire_settings,
+		))
 	}
 }
 
@@ -453,6 +482,25 @@ impl EgressScopes for CallerTask {
 		tracing::warn!(workspace=%id.workspace_id,run=%id.run_id,hosts,"Egress host anomaly");
 		Ok(())
 	}
+}
+
+pub(super) fn meter_from_wire(
+	store: Store,
+	settings: ScopeSettings,
+	transfer: Transfer,
+	request: Uuid,
+	operation: OperationId,
+	dispatch: Dispatch,
+) -> Arc<dyn Meter> {
+	Arc::new(ScopedMeter {
+		settle_gateway: true,
+		store,
+		settings,
+		transfer: Arc::new(transfer),
+		request,
+		operation,
+		dispatch,
+	})
 }
 
 #[derive(Clone)]

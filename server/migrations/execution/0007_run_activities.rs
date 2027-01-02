@@ -71,7 +71,8 @@ pub(super) fn migration() -> Migration {
 					name: "run_activities_activity_kind_check".into(),
 					expression: "activity_kind IN ('dispatch_started', 'dispatch_finished', \
 						'acp_turn_started', 'acp_turn_finished', 'tool_call', 'tool_update', \
-						'plan_update', 'coordination_call', 'notice_delivered', 'source_read')"
+						'plan_update', 'coordination_call', 'notice_delivered', 'source_read', \
+						'execution_pod', 'environment')"
 						.into(),
 				},
 				Constraint::Check {

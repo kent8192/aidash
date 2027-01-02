@@ -2,12 +2,17 @@
 //! records, so it needs no telemetry backend.
 use super::*;
 use crate::{
-	models::{RunActivities, RunPhaseTransitions},
+	models::{ExecutionPods, RunActivities, RunPhaseTransitions},
 	telemetry::runs::{deferred, presentation_latency},
 };
 use aidash_domain::{
-	HarnessKind, RunActivityKind, RunAlert, RunCondition, RunPhase, WaitReason,
+	CheckpointPolicy, EnvironmentPodState, HarnessKind, ImageIdentity, RunActivityKind, RunAlert,
+	RunCondition, RunEnvironment, RunPhase, WaitReason,
 	budgets::{Reservation, ReservationState},
+	run_environment::{
+		CheckpointView, PodEnvironmentView, RecoveryStatus, RecoveryView, SaveState, SaveView,
+		StorageUse,
+	},
 };
 use reinhardt::db::{
 	backends::TransactionExecutor,
@@ -42,18 +47,15 @@ struct NoticeDelivery {
 }
 
 #[derive(Serialize)]
-struct ScratchStatus {
-	image: Option<String>,
+struct RunEnvironmentStatus {
 	run: RunLink,
-	saved_at: Option<DateTime<Utc>>,
-	archive_bytes: Option<u64>,
-	failed_at: Option<DateTime<Utc>>,
-	recovery_gap: bool,
+	#[serde(flatten)]
+	environment: RunEnvironment,
 }
 
 #[derive(Serialize)]
 struct Monitoring {
-	scratch: Vec<ScratchStatus>,
+	environments: Vec<RunEnvironmentStatus>,
 	notice_delivery: NoticeDelivery,
 	generated_at: DateTime<Utc>,
 	window_minutes: i64,
@@ -68,7 +70,7 @@ struct Monitoring {
 
 /// What the state of the Workspace itself tells.
 struct Now {
-	scratch: Vec<ScratchStatus>,
+	environments: BTreeMap<RunId, (RunLink, RunEnvironment)>,
 	peer_waiting_runs: u64,
 	deferred: u64,
 	at: DateTime<Utc>,
@@ -89,12 +91,13 @@ impl Now {
 		state: &WorkspaceState,
 		person: IdentityId,
 		minutes: i64,
+		quota_bytes: u64,
 		at: DateTime<Utc>,
 	) -> Result<Self> {
 		// This also checks that the person may look at all.
 		let alerts = state.run_alerts(person, at)?;
 		let window = Window::of(minutes, at);
-		let mut scratch = Vec::new();
+		let mut environments = BTreeMap::new();
 		let mut peer_waiting_runs = 0;
 		let mut deferrals = 0;
 		let (mut runs, mut alive, mut stalled) = (BTreeMap::new(), Vec::new(), Vec::new());
@@ -111,37 +114,103 @@ impl Now {
 					agent_id: run.agent_id.clone(),
 				};
 				if !run.phase.has_ended() {
-					let image = task.kept::<String>(run.id, "execution_image")?;
-					let work = aidash_harness::acp::WorkCheckpoints::load(task, run.id)?;
-					let failed_at = task.scratch_save_failed_at(run.id)?.max(work.failed_at);
-					if image.is_some()
-						|| run.scratch_checkpoint_id.is_some()
-						|| work.latest.is_some()
-						|| failed_at.is_some()
-						|| work.recovery_gap
-						|| run.scratch_gap_detected
-					{
-						let space = aidash_domain::ScratchSpace {
-							workspace_id: run.workspace_id,
-							task_id: run.task_id,
-							run_id: run.id,
-						};
-						scratch.push(ScratchStatus {
-							image,
-							run: link.clone(),
-							saved_at: task
-								.committed_scratch(run.id)?
-								.first()
-								.and_then(|copy| copy.saved_at)
-								.or_else(|| work.latest.as_ref().map(|c| c.saved_at)),
-							archive_bytes: aidash_integrations::scratch::checkpoint_bytes(
-								state, space,
-							)?
-							.or_else(|| work.latest.map(|c| c.size)),
-							failed_at,
-							recovery_gap: run.scratch_gap_detected || work.recovery_gap,
+					let mut env = task.environment(run.id)?;
+					if let Some(pinned) = task.pinned_image(run.id)? {
+						let img = env.base_image.get_or_insert_with(|| {
+							ImageIdentity::from_reference(&pinned.reference)
 						});
+						if let Some(replaced) = &pinned.replaced {
+							img.replaced_reason = Some(replaced.reason.clone());
+						}
+						if let Some(w) = state.registry.withdrawn_digests.get(&pinned.digest) {
+							img.standing = Some(w.kind.as_str().to_owned());
+							img.grace_until = w.grace_until;
+						} else if let Some(img_id) = pinned.image_id
+							&& let Some(ti) = state.registry.images.get(&img_id)
+							&& let Some(w) = &ti.withdrawal
+						{
+							img.standing = Some(w.kind.as_str().to_owned());
+							img.grace_until = w.grace_until;
+						}
+					} else if env.base_image.is_none()
+						&& let Some(image) = task.kept::<String>(run.id, "execution_image")?
+					{
+						env.base_image = Some(ImageIdentity::from_reference(&image));
 					}
+					let ledger = task.scratch_ledger(run.id)?;
+					let work = aidash_harness::acp::WorkCheckpoints::load(task, run.id)?;
+					let has_ledger = ledger.newest().is_some()
+						|| ledger.recovery().is_some()
+						|| ledger.failure().is_some()
+						|| ledger.retained_bytes() > 0;
+					let has_acp_work = work.latest.is_some()
+						|| work.fallback.is_some()
+						|| work.failed_at.is_some()
+						|| work.recovery_gap;
+					if has_ledger {
+						// M4 & R2-L1: Always derive checkpoint, retained bytes, and Deployment
+						// quota authoritatively from the live ledger and current setting.
+						env.checkpoint = ledger.newest().map(|copy| CheckpointView {
+							saved_at: copy.saved_at,
+							bytes: copy.bytes,
+							archive_bytes: copy.archive.size,
+							purpose: copy.purpose,
+						});
+						env.storage = StorageUse {
+							used_bytes: ledger.retained_bytes(),
+							quota_bytes,
+						};
+					} else if has_acp_work {
+						// M6 & R2-L1: Reflect ACP WorkCheckpoints authoritatively, including fallback size.
+						env.checkpoint = work.latest.as_ref().map(|latest| CheckpointView {
+							saved_at: latest.saved_at,
+							bytes: latest.size,
+							archive_bytes: latest.size,
+							purpose: aidash_domain::CheckpointPurpose::Release,
+						});
+						env.storage = StorageUse {
+							used_bytes: work.retained_bytes(),
+							quota_bytes,
+						};
+					} else {
+						env.storage.quota_bytes = quota_bytes;
+					}
+					if let Some(failure) = ledger.failure() {
+						env.save = SaveView::from_failure(Some(failure), env.save.unsaved_since);
+					} else if env.save.state == SaveState::Saved
+						&& let Some(failed_at) = work.failed_at
+					{
+						env.save = SaveView {
+							state: SaveState::Unsaved,
+							since: Some(failed_at),
+							reason: Some("storage".into()),
+							unsaved_since: env.save.unsaved_since.or(Some(failed_at)),
+						};
+					}
+					if let Some(report) = ledger.recovery() {
+						env.recovery = RecoveryView::from_report(Some(report));
+					} else if env.recovery.status == RecoveryStatus::None {
+						if work.recovery_gap {
+							env.recovery = RecoveryView {
+								status: if work.latest.is_some() {
+									RecoveryStatus::Previous
+								} else {
+									RecoveryStatus::Lost
+								},
+								at: None,
+								gap: true,
+								rebuild_needed: false,
+							};
+						} else if run.scratch_gap_detected {
+							env.recovery = RecoveryView {
+								status: RecoveryStatus::Lost,
+								at: None,
+								gap: true,
+								rebuild_needed: false,
+							};
+						}
+					}
+					environments.insert(run.id, (link.clone(), env));
 				}
 				runs.insert(run.id, link);
 				let changed = task.run_phase_changed_at.get(&run.id);
@@ -176,7 +245,7 @@ impl Now {
 			}
 		}
 		Ok(Self {
-			scratch,
+			environments,
 			peer_waiting_runs,
 			deferred: deferrals,
 			at,
@@ -208,10 +277,15 @@ pub(super) async fn read(
 ) -> crate::Result<Reply> {
 	require_person(actor)?;
 	let minutes = Window::clamp(minutes(req).map_err(semantic)?);
+	let quota_bytes = std::env::var("AIDASH_CHECKPOINT_QUOTA_BYTES")
+		.ok()
+		.and_then(|v| v.parse::<u64>().ok())
+		.filter(|b| *b >= CheckpointPolicy::MIN_QUOTA_BYTES)
+		.unwrap_or_else(|| CheckpointPolicy::default().quota_bytes);
 	let person = actor.person;
-	let now = store
+	let mut now = store
 		.read_workspace(outside, ws, move |state, at| {
-			Now::of(state, person, minutes, at)
+			Now::of(state, person, minutes, quota_bytes, at)
 		})
 		.await
 		.map_err(semantic)?;
@@ -224,16 +298,31 @@ pub(super) async fn read(
 		.map_or(window.start, |first| first.min(window.start))
 		- ROUNDING;
 	let alive = &now.alive;
-	let (recorded_from, mut conditions, calls, turns, notice_delivery) = store
+	let (recorded_from, mut conditions, calls, turns, notice_delivery, pods) = store
 		.workspace_tx(outside, ws, async |tx| {
 			let from = recorded_from(tx, ws).await?;
 			let conditions = conditions(tx, ws, alive, window.start).await?;
 			let calls = calls(tx, ws, window.start).await?;
 			let turns = turns(tx, ws, asked_since).await?;
 			let notices = deliveries(tx, ws, window.start, &now).await?;
-			Ok((from, conditions, calls, turns, notices))
+			let pods = execution_pods(tx, ws).await?;
+			Ok((from, conditions, calls, turns, notices, pods))
 		})
 		.await?;
+	for (run_id, (pod_view, pod_image)) in pods {
+		if let Some((_, env)) = now.environments.get_mut(&run_id) {
+			env.pod = pod_view;
+			if env.base_image.is_none() && !pod_image.is_empty() {
+				env.base_image = Some(ImageIdentity::from_reference(&pod_image));
+			}
+		}
+	}
+	let environments: Vec<RunEnvironmentStatus> = now
+		.environments
+		.into_values()
+		.filter(|(_, env)| env.has_data())
+		.map(|(run, environment)| RunEnvironmentStatus { run, environment })
+		.collect();
 	series::add_derived_stalls(&mut conditions, &now.stalled);
 	let whole_turns: BTreeSet<Uuid> = turns.iter().filter_map(|turn| turn.operation).collect();
 	// The gateway already measures each request of a harness that goes through it.
@@ -256,7 +345,7 @@ pub(super) async fn read(
 		})
 	}));
 	Reply::json(Monitoring {
-		scratch: now.scratch,
+		environments,
 		notice_delivery,
 		generated_at: now.at,
 		window_minutes: minutes,
@@ -268,6 +357,37 @@ pub(super) async fn read(
 		usage_series: window.usage(&now.settled, &now.runs),
 		alerts: now.alerts,
 	})
+}
+
+async fn execution_pods(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+) -> crate::Result<BTreeMap<RunId, (PodEnvironmentView, String)>> {
+	let rows = ExecutionPods::objects()
+		.filter(ExecutionPods::field_workspace_id().eq(ws.get()))
+		.all_with_executor(tx)
+		.await?;
+	let mut out = BTreeMap::new();
+	for row in rows {
+		let state: aidash_domain::RunPodState = row.state.parse()?;
+		let reason: aidash_domain::PodReason = row.reason.parse()?;
+		let pod_generation = u64::try_from(row.pod_generation).ok();
+		let replacements = u32::try_from(row.replacements).unwrap_or(0);
+		let env_state: EnvironmentPodState = state.into();
+		let view = PodEnvironmentView {
+			state: env_state,
+			pod_generation,
+			node: row.node,
+			since: Some(row.updated_at),
+			idle_until: row
+				.release_at
+				.filter(|_| state == aidash_domain::RunPodState::Idle),
+			replacements,
+			reason: Some(reason),
+		};
+		out.insert(row.run_id.into(), (view, row.image));
+	}
+	Ok(out)
 }
 
 async fn recorded_from(tx: &mut Tx, ws: WorkspaceId) -> crate::Result<Option<DateTime<Utc>>> {

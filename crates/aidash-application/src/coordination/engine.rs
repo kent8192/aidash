@@ -102,8 +102,13 @@ impl WorkspaceState {
 	}
 
 	fn admit_engine(&self, engine: &AgentEngine) -> Result<Payer<'_>> {
-		self.registry
-			.admit_engine(&self.tenant, self.offering, Some(&self.workspace), engine)
+		self.registry.admit_engine(
+			&self.tenant,
+			self.offering,
+			self.isolation,
+			Some(&self.workspace),
+			engine,
+		)
 	}
 
 	/// An engine for a role that Aidash plays itself. Dreaming needs a Model and may take any of
@@ -179,7 +184,7 @@ impl WorkspaceState {
 	fn check_offer(&self, agent: &TenantAgent) -> Result<()> {
 		let engine = &agent.definition.engine;
 		self.registry
-			.check_engine(&self.tenant, self.offering, engine)?;
+			.check_engine(&self.tenant, self.offering, self.isolation, engine)?;
 		if let Payer::Connection { connection, .. } = self.registry.payer(engine)? {
 			connection.scope.for_workspace(&self.workspace)?;
 		}
