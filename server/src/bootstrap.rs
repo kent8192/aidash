@@ -13,8 +13,8 @@ use crate::{
 	database::{self, runtime::ProcessPools},
 	http,
 };
-use aidash_application::ports::blob_store::BlobStore;
-use aidash_integrations::blob_store::{LocalBlobStore, ObjectBlobStore};
+use aidash_application::{packages::PackageObjects, ports::blob_store::BlobStore};
+use aidash_integrations::blob_store::{LocalBlobStore, ObjectBlobStore, ObjectPackageObjects};
 use aidash_integrations::nats::{SignalBus, SignalDriver, SignalRole, SignalScope, WakeEvent};
 use std::{env, path::PathBuf, sync::Arc};
 use tokio::{
@@ -127,6 +127,48 @@ pub(crate) fn blobs() -> Result<Arc<dyn BlobStore>> {
 	std::fs::create_dir_all(&dir)?;
 	Ok(Arc::new(LocalBlobStore::new(&dir)?))
 }
+
+/// Build the Tenant-scoped package cache object store alongside [`blobs`] for GCS, S3, or local storage.
+pub(crate) fn package_objects() -> Result<Arc<dyn PackageObjects>> {
+	if let Some(path) = env::var_os("AIDASH_CAPABILITY_PROFILE") {
+		let profile: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+		if let Some(config) = profile.get("blob_storage").filter(|value| !value.is_null()) {
+			let bucket = config["bucket"]
+				.as_str()
+				.filter(|b| !b.is_empty() && b.trim() == *b && !b.contains('/'))
+				.ok_or_else(|| Error::Invalid("invalid blob_storage bucket".into()))?;
+			let store = match config["type"].as_str() {
+				Some("gcs") => ObjectPackageObjects::gcs(bucket)?,
+				Some("s3") => ObjectPackageObjects::s3(bucket)?,
+				_ => return Err(Error::Invalid("blob_storage type must be gcs or s3".into())),
+			};
+			return Ok(Arc::new(store));
+		}
+		if let Some(storage) = profile
+			.get("storage")
+			.and_then(serde_json::Value::as_str)
+			.filter(|path| !path.is_empty())
+		{
+			let dir = PathBuf::from(storage);
+			std::fs::create_dir_all(&dir)?;
+			return Ok(Arc::new(ObjectPackageObjects::local(&dir)?));
+		}
+		if profile["admission"] == true {
+			return Err(Error::Invalid("Runner requires shared blob storage".into()));
+		}
+	}
+	if let Ok(bucket) = env::var("AIDASH_BLOB_GCS_BUCKET") {
+		return Ok(Arc::new(ObjectPackageObjects::gcs(&bucket)?));
+	}
+	if let Ok(bucket) = env::var("AIDASH_BLOB_S3_BUCKET") {
+		return Ok(Arc::new(ObjectPackageObjects::s3(&bucket)?));
+	}
+	let dir = env::var_os("AIDASH_BLOB_DIR")
+		.map(PathBuf::from)
+		.unwrap_or_else(|| PathBuf::from("private/workspace-blobs"));
+	std::fs::create_dir_all(&dir)?;
+	Ok(Arc::new(ObjectPackageObjects::local(&dir)?))
+}
 async fn stop(sender: watch::Sender<bool>) {
 	let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
 		.expect("SIGTERM handler");
@@ -218,6 +260,7 @@ async fn execute() -> Result<()> {
 	} else {
 		Store::from_pools(ProcessPools::connect(url).await?, blobs()?)?
 	};
+	store.package_objects = Some(package_objects()?);
 	store.receipt_keys = crate::tasks::ReceiptKeys::from_env()?;
 	if matches!(command.as_str(), "server" | "serve" | "worker") {
 		store.runner = crate::registry::Runner::configured().await?;

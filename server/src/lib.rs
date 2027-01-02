@@ -14,6 +14,7 @@ pub mod error;
 pub mod execution_pods;
 pub mod http;
 pub mod identity;
+pub(crate) mod internal;
 pub mod models;
 mod preview;
 pub mod registry;

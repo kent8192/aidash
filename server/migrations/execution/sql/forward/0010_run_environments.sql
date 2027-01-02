@@ -45,3 +45,24 @@ CREATE TRIGGER task_runs_revoke_egress AFTER UPDATE ON public.task_runs
              OR (OLD.paused_at IS NULL AND NEW.paused_at IS NOT NULL))
     )
     EXECUTE FUNCTION public.aidash_revoke_egress_grants();
+
+CREATE FUNCTION public.aidash_idle_package_tenants(p_before timestamptz, p_max integer)
+RETURNS TABLE (tenant_id uuid)
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $idle$
+#variable_conflict use_column
+DECLARE
+    caller text := coalesce(current_setting('aidash.scope_mode', true), '');
+BEGIN
+    PERFORM set_config('aidash.scope_mode', 'system', true);
+    RETURN QUERY
+        SELECT DISTINCT p.tenant_id
+        FROM public.package_cache_entries p
+        WHERE p.last_used_at < p_before
+        ORDER BY p.tenant_id
+        LIMIT GREATEST(p_max, 0);
+    PERFORM set_config('aidash.scope_mode', caller, true);
+END
+$idle$;
+REVOKE ALL ON FUNCTION public.aidash_idle_package_tenants(timestamptz, integer) FROM PUBLIC;

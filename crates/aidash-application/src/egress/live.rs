@@ -6,7 +6,7 @@ use crate::{
 	coordination::{TaskState, WorkspaceState},
 };
 use aidash_domain::{
-	ExactCall, ExternalOperation, ForbiddenReason, RunAuthority, TaskId,
+	AgentEngine, ExactCall, ExternalOperation, ForbiddenReason, RunAuthority, TaskId,
 	duties::EventOutcome,
 	egress::AllowedHosts,
 	external_operations::{CoveredBy, Dispatch, DispatchPermit, InitiatingEvent, OperationState},
@@ -54,10 +54,27 @@ impl WorkspaceState {
 		self.participant(auth, now)?;
 		Ok(self.workspace.network.clone())
 	}
+
+	/// Vendor hosts permitted only on the ACP harness credential (`aidash-harness-v1`),
+	/// separated from Workspace `allowed_hosts` so sandbox commands cannot reach them (EG27).
+	pub fn vendor_hosts(&self, auth: RunAuthority, now: DateTime<Utc>) -> Result<Vec<String>> {
+		let run = self.participant(auth, now)?;
+		if let Ok(definition) = self.definition(run)
+			&& let AgentEngine::ExternalAcp { harness, .. } = definition.agent.engine
+		{
+			return Ok(harness
+				.vendor_hosts()
+				.iter()
+				.map(|host| (*host).to_owned())
+				.collect());
+		}
+		Ok(Vec::new())
+	}
 }
 
 /// The non-secret identity of an ongoing response. This has no arguments
 /// or credentials and cannot start another request.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Transfer {
 	authority: RunAuthority,
 	operation_id: OperationId,

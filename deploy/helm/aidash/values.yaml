@@ -335,6 +335,10 @@ execution:
     # False limits a Workspace that allows all public hosts to the official
     # package sources and the hosts it lists.
     allowAllHosts: true
+    # Verified Tenant-shared package cache limits (ADR 0295). Set bytesPerTenant to 0 to disable.
+    packageCache:
+      bytesPerTenant: 10737418240
+      idleDays: 30
     limits:
       { sent_bytes: 1073741824, received_bytes: 1073741824, requests: 1000 }
   limits:

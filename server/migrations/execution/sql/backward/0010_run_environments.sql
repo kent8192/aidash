@@ -1,3 +1,5 @@
+DROP FUNCTION public.aidash_idle_package_tenants(timestamptz, integer);
+
 DROP TRIGGER task_runs_revoke_egress ON public.task_runs;
 CREATE OR REPLACE FUNCTION public.aidash_revoke_egress_grants() RETURNS trigger
 LANGUAGE plpgsql

@@ -202,13 +202,13 @@ async fn a_check_decides_alike_before_and_during_a_connection(
 	let settings = settings_allowing_any_host();
 	let mut store = Store::new(&settings);
 	assert_eq!(
-		proxy::still_active(&store, &settings, CREDENTIAL, HOST).await,
+		proxy::still_active(&store, &settings, CREDENTIAL, HOST, true).await,
 		Ok(())
 	);
 	store.check = check;
 	let refusal = (StatusCode::from_u16(status).unwrap(), code);
 	assert_eq!(
-		proxy::still_active(&store, &settings, CREDENTIAL, HOST).await,
+		proxy::still_active(&store, &settings, CREDENTIAL, HOST, true).await,
 		Err(refusal)
 	);
 	assert_eq!(
@@ -444,7 +444,9 @@ async fn forwarded(
 				request,
 				scopes,
 				manager,
-				&Default::default(),
+				Arc::default(),
+				Default::default(),
+				Default::default(),
 				Default::default(),
 				async |_, _| {
 					resolving();

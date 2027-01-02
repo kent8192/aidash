@@ -226,6 +226,13 @@ spec:
             - { name: AIDASH_CHECKPOINT_INTERVAL_SECONDS, value: {{ $checkpointInterval | toString | quote }} }
             - { name: AIDASH_CHECKPOINT_RETRY_SECONDS, value: {{ $checkpointRetry | toString | quote }} }
             - { name: AIDASH_CHECKPOINT_QUOTA_BYTES, value: {{ $checkpointQuota | toString | quote }} }
+            {{- $packageCache := ($.Values.execution.egress | default dict).packageCache | default dict }}
+            {{- $packageCacheBytes := 10737418240 }}
+            {{- if and (hasKey $packageCache "bytesPerTenant") (not (kindIs "invalid" $packageCache.bytesPerTenant)) }}{{- $packageCacheBytes = int64 $packageCache.bytesPerTenant }}{{- end }}
+            {{- $packageCacheIdleDays := 30 }}
+            {{- if and (hasKey $packageCache "idleDays") (not (kindIs "invalid" $packageCache.idleDays)) }}{{- $packageCacheIdleDays = int64 $packageCache.idleDays }}{{- end }}
+            - { name: AIDASH_PACKAGE_CACHE_BYTES_PER_TENANT, value: {{ $packageCacheBytes | toString | quote }} }
+            - { name: AIDASH_PACKAGE_CACHE_IDLE_DAYS, value: {{ $packageCacheIdleDays | toString | quote }} }
             {{- with (include "aidash.memoryRecoveryEnv" $) }}
             {{- . | nindent 12 }}
             {{- end }}

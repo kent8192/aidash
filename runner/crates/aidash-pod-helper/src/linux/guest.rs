@@ -149,6 +149,10 @@ fn environment(root: &Path, cmd: &mut Command) -> Result<()> {
 	}
 	if env::var_os("HTTPS_PROXY").is_some() {
 		cmd.env("NODE_USE_ENV_PROXY", "1");
+		let inspect = env::var("AIDASH_INSPECT_DOWNLOADS").as_deref() == Ok("1");
+		for (k, v) in crate::package_env::proxy_package_vars(inspect) {
+			cmd.env(k, v);
+		}
 	}
 	if env::var_os("AIDASH_POD_PLACEMENT").is_some() {
 		package_environment(cmd);
@@ -272,6 +276,12 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 		] {
 			if let Some(value) = env::var_os(name) {
 				cmd.env(name, value);
+			}
+		}
+		if env::var_os("HTTPS_PROXY").is_some() {
+			let inspect = env::var("AIDASH_INSPECT_DOWNLOADS").as_deref() == Ok("1");
+			for (k, v) in crate::package_env::proxy_package_vars(inspect) {
+				cmd.env(k, v);
 			}
 		}
 	} else {

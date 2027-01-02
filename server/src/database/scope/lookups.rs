@@ -156,3 +156,16 @@ pub async fn tenant_month_spend(
 	.fetch_one(tx)
 	.await
 }
+
+/// Tenants that hold package cache entries unused since before `before`, bounded by `max`.
+pub async fn idle_package_tenants(
+	tx: &mut dyn TransactionExecutor,
+	before: DateTime<Utc>,
+	max: i32,
+) -> Result<Vec<Uuid>> {
+	query_scalar("SELECT tenant_id FROM public.aidash_idle_package_tenants($1, $2)")
+		.bind(before)
+		.bind(max)
+		.scalar_all(tx)
+		.await
+}

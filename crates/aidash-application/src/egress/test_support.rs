@@ -347,6 +347,7 @@ mod tests {
 
 	fn settings() -> ScopeSettings {
 		ScopeSettings {
+			tenant_id: Uuid::new_v4().into(),
 			execution_generation: ExecutionGeneration::FIRST.next().unwrap(),
 			services: None,
 			id: ScopeId {
@@ -361,6 +362,9 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
+			inspect_downloads: false,
+			vendor_hosts: Vec::new(),
+			denied_hosts: Default::default(),
 		}
 	}
 

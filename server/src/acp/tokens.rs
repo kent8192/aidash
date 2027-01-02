@@ -11,8 +11,6 @@ use zeroize::Zeroizing;
 
 const SIGN_IN: &str = "acp-auth.v1.";
 const MAX_TOKEN_LEN: usize = 4096;
-/// How far apart the clocks of the gateway and the server may be, delays included.
-const PROOF_SECONDS: i64 = 60;
 
 #[derive(Clone, Copy)]
 pub(super) enum Purpose {
@@ -22,8 +20,6 @@ pub(super) enum Purpose {
 	Gateway,
 	/// Calls the control routes of a sign-in.
 	SignIn,
-	/// Proves that the gateway itself asks the server.
-	Service,
 }
 
 fn key(store: &Store, purpose: Purpose) -> app::Result<Zeroizing<[u8; 32]>> {
@@ -31,7 +27,6 @@ fn key(store: &Store, purpose: Purpose) -> app::Result<Zeroizing<[u8; 32]>> {
 		Purpose::Control => b"external-agent-control/v1",
 		Purpose::Gateway => b"external-agent-gateway/v1",
 		Purpose::SignIn => b"external-agent-sign-in/v1",
-		Purpose::Service => b"external-agent-gateway-service/v1",
 	};
 	let mut key = Zeroizing::new([0_u8; 32]);
 	Hkdf::<Sha256>::new(None, store.identity.signing_key()?)
@@ -128,10 +123,7 @@ pub(super) fn verify_sign_in(
 
 /// A proof that covers the route and every byte of `body`.
 pub(super) fn service_proof(store: &Store, path: &str, body: &[u8]) -> app::Result<String> {
-	let at = Utc::now().timestamp();
-	let key = key(store, Purpose::Service)?;
-	let tag = mac(&key, &[&at.to_be_bytes(), path.as_bytes(), b"\0", body]).finalize();
-	Ok(format!("{at}.{}", URL_SAFE_NO_PAD.encode(tag.into_bytes())))
+	crate::internal::service_proof(store, path, body)
 }
 
 pub(super) fn verify_service(
@@ -140,15 +132,5 @@ pub(super) fn verify_service(
 	path: &str,
 	body: &[u8],
 ) -> app::Result<()> {
-	let refused = || app::Error::Unauthorized;
-	let (at, tag) = proof.split_once('.').ok_or_else(refused)?;
-	let at: i64 = at.parse().map_err(|_| refused())?;
-	if at.abs_diff(Utc::now().timestamp()) > PROOF_SECONDS.unsigned_abs() {
-		return Err(refused());
-	}
-	let tag = URL_SAFE_NO_PAD.decode(tag).map_err(|_| refused())?;
-	let key = key(store, Purpose::Service)?;
-	mac(&key, &[&at.to_be_bytes(), path.as_bytes(), b"\0", body])
-		.verify_slice(&tag)
-		.map_err(|_| refused())
+	crate::internal::verify_service(store, proof, path, body)
 }

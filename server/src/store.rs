@@ -81,6 +81,13 @@ pub struct Store {
 	pub sign_in: Option<Arc<dyn aidash_application::sign_in::Verifier>>,
 	pub(crate) revocations: aidash_integrations::egress::Revocations,
 	pub blobs: Arc<dyn BlobStore>,
+	/// Tenant-keyed object store for verified package cache entries (`package-cache/{sha256(tenant)}/{id}`).
+	pub package_objects: Option<Arc<dyn app::packages::PackageObjects>>,
+	/// Package content inspector; when `None` and `inspect_downloads` is true, inspection fails closed.
+	pub package_inspector: Option<Arc<dyn app::packages::PackageInspector>>,
+	/// Effective dependency policy provider per Tenant; defaults to `Policy::default()`.
+	pub package_policy:
+		Option<Arc<dyn Fn(TenantId) -> aidash_domain::dependency_policy::Policy + Send + Sync>>,
 	pub(crate) identity: identity::Config,
 	pub(crate) receipt_keys: crate::tasks::ReceiptKeys,
 	/// A Workspace never moves to another Tenant, so an answer stays true.
@@ -153,11 +160,24 @@ impl Store {
 			revocations: Default::default(),
 			pool,
 			blobs,
+			package_objects: None,
+			package_inspector: None,
+			package_policy: None,
 			identity: Default::default(),
 			receipt_keys: Default::default(),
 			tenants: Default::default(),
 			pod_wakeup: Arc::new(tokio::sync::Notify::new()),
 			pod_pressure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+		}
+	}
+
+	pub(crate) fn effective_dependency_policy(
+		&self,
+		tenant: TenantId,
+	) -> aidash_domain::dependency_policy::Policy {
+		match &self.package_policy {
+			Some(provider) => provider(tenant),
+			None => aidash_domain::dependency_policy::Policy::default(),
 		}
 	}
 

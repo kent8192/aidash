@@ -5,11 +5,15 @@
 //! as untrusted: userinfo, query strings, fragments, and control characters are
 //! stripped from every source string.
 
+use rustix::{
+	fs::{Mode, OFlags},
+	io::Errno,
+};
 use std::{
 	collections::BTreeMap,
 	fs,
-	io::{self, Read},
-	path::Path,
+	io::Read,
+	path::{Component, Path},
 };
 
 /// Maximum bytes read from a single dpkg/apk database or apt list file (16 MiB).
@@ -170,18 +174,71 @@ enum ReadOutcome {
 	Incomplete,
 }
 
-fn read_bounded_checked(path: &Path, limit: u64) -> ReadOutcome {
-	let file = match fs::File::open(path) {
-		Ok(file) => file,
-		Err(error) if error.kind() == io::ErrorKind::NotFound => return ReadOutcome::Missing,
-		Err(_) => return ReadOutcome::Incomplete,
+/// Open a regular file relative to `rootfs` without following symlinks on any component
+/// and with `O_NONBLOCK` so a guest-crafted FIFO fails immediately instead of blocking
+/// (ADR 0295 EG19).
+fn open_regular_under(rootfs: &Path, relative: &Path) -> ReadOutcomeOpen {
+	let mut dir = match rustix::fs::open(
+		rootfs,
+		OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+		Mode::empty(),
+	) {
+		Ok(fd) => fs::File::from(fd),
+		Err(Errno::NOENT) => return ReadOutcomeOpen::Missing,
+		Err(_) => return ReadOutcomeOpen::Incomplete,
 	};
-	let Ok(meta) = file.metadata() else {
-		return ReadOutcome::Incomplete;
-	};
-	if !meta.is_file() {
-		return ReadOutcome::Incomplete;
+	let mut components = relative.components().peekable();
+	while let Some(component) = components.next() {
+		let Component::Normal(name) = component else {
+			return ReadOutcomeOpen::Incomplete;
+		};
+		if components.peek().is_some() {
+			match rustix::fs::openat(
+				&dir,
+				name,
+				OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+				Mode::empty(),
+			) {
+				Ok(fd) => dir = fs::File::from(fd),
+				Err(Errno::NOENT) => return ReadOutcomeOpen::Missing,
+				Err(_) => return ReadOutcomeOpen::Incomplete,
+			}
+		} else {
+			let file = match rustix::fs::openat(
+				&dir,
+				name,
+				OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+				Mode::empty(),
+			) {
+				Ok(fd) => fs::File::from(fd),
+				Err(Errno::NOENT) => return ReadOutcomeOpen::Missing,
+				// Symlink (`ELOOP`), FIFO (`ENXIO`), or directory (`EISDIR`) is refused.
+				Err(_) => return ReadOutcomeOpen::Incomplete,
+			};
+			let Ok(meta) = file.metadata() else {
+				return ReadOutcomeOpen::Incomplete;
+			};
+			if !meta.is_file() {
+				return ReadOutcomeOpen::Incomplete;
+			}
+			return ReadOutcomeOpen::File(file);
+		}
 	}
+	ReadOutcomeOpen::Incomplete
+}
+
+enum ReadOutcomeOpen {
+	Missing,
+	File(fs::File),
+	Incomplete,
+}
+
+fn read_bounded_checked(rootfs: &Path, relative: &Path, limit: u64) -> ReadOutcome {
+	let file = match open_regular_under(rootfs, relative) {
+		ReadOutcomeOpen::Missing => return ReadOutcome::Missing,
+		ReadOutcomeOpen::Incomplete => return ReadOutcome::Incomplete,
+		ReadOutcomeOpen::File(file) => file,
+	};
 	let mut buf = Vec::new();
 	if file
 		.take(limit.saturating_add(1))
@@ -196,12 +253,10 @@ fn read_bounded_checked(path: &Path, limit: u64) -> ReadOutcome {
 	ReadOutcome::Complete(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn read_bounded(path: &Path, limit: u64) -> Option<String> {
-	let file = fs::File::open(path).ok()?;
-	let meta = file.metadata().ok()?;
-	if !meta.is_file() {
+fn read_bounded(rootfs: &Path, relative: &Path, limit: u64) -> Option<String> {
+	let ReadOutcomeOpen::File(file) = open_regular_under(rootfs, relative) else {
 		return None;
-	}
+	};
 	let mut buf = Vec::new();
 	file.take(limit).read_to_end(&mut buf).ok()?;
 	Some(String::from_utf8_lossy(&buf).into_owned())
@@ -266,7 +321,7 @@ fn load_apt_sources(rootfs: &Path) -> BTreeMap<(String, String), String> {
 	files.sort_by(|a, b| a.0.cmp(&b.0));
 
 	let mut budget = MAX_APT_LISTS_TOTAL_BYTES;
-	for (file_name, path) in files {
+	for (file_name, _) in files {
 		if budget == 0 {
 			break;
 		}
@@ -274,7 +329,8 @@ fn load_apt_sources(rootfs: &Path) -> BTreeMap<(String, String), String> {
 			continue;
 		};
 		let cap = budget.min(MAX_DB_BYTES);
-		let Some(content) = read_bounded(&path, cap) else {
+		let rel = Path::new("var/lib/apt/lists").join(&file_name);
+		let Some(content) = read_bounded(rootfs, &rel, cap) else {
 			continue;
 		};
 		budget = budget.saturating_sub(content.len() as u64);
@@ -389,7 +445,7 @@ fn parse_dpkg_status(
 }
 
 fn load_apk_default_source(rootfs: &Path) -> Option<String> {
-	let content = read_bounded(&rootfs.join("etc/apk/repositories"), 64 * 1024)?;
+	let content = read_bounded(rootfs, Path::new("etc/apk/repositories"), 64 * 1024)?;
 	let mut active = content
 		.lines()
 		.map(str::trim)
@@ -450,7 +506,7 @@ pub fn inventory(rootfs: &Path) -> PackageInventory {
 	let mut map = BTreeMap::new();
 	let mut complete = true;
 	let mut present_managers = Vec::new();
-	match read_bounded_checked(&rootfs.join("var/lib/dpkg/status"), MAX_DB_BYTES) {
+	match read_bounded_checked(rootfs, Path::new("var/lib/dpkg/status"), MAX_DB_BYTES) {
 		ReadOutcome::Missing => {}
 		ReadOutcome::Incomplete => complete = false,
 		ReadOutcome::Complete(dpkg) => {
@@ -459,7 +515,7 @@ pub fn inventory(rootfs: &Path) -> PackageInventory {
 			complete &= parse_dpkg_status(&dpkg, &apt_sources, &mut map);
 		}
 	}
-	match read_bounded_checked(&rootfs.join("lib/apk/db/installed"), MAX_DB_BYTES) {
+	match read_bounded_checked(rootfs, Path::new("lib/apk/db/installed"), MAX_DB_BYTES) {
 		ReadOutcome::Missing => {}
 		ReadOutcome::Incomplete => complete = false,
 		ReadOutcome::Complete(apk) => {
@@ -578,4 +634,101 @@ pub fn diff(before: &[PackageRecord], after: &[PackageRecord]) -> Vec<PackageDel
 		}
 	}
 	changes
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::os::unix::fs::symlink;
+	use std::process::Command;
+
+	#[test]
+	fn dpkg_status_as_symlink_is_refused_and_marks_incomplete() {
+		let root = tempfile::tempdir().unwrap();
+		let outside = tempfile::tempdir().unwrap();
+		let secret = outside.path().join("status");
+		fs::write(
+			&secret,
+			"Package: curl\nStatus: install ok installed\nVersion: 8.0.0-1\n\n",
+		)
+		.unwrap();
+		let dpkg_dir = root.path().join("var/lib/dpkg");
+		fs::create_dir_all(&dpkg_dir).unwrap();
+		symlink(&secret, dpkg_dir.join("status")).unwrap();
+
+		let inv = inventory(root.path());
+		assert!(!inv.complete, "symlinked dpkg/status must fail closed");
+		assert!(inv.packages.is_empty());
+	}
+
+	#[test]
+	fn dpkg_status_as_fifo_is_refused_without_blocking() {
+		let root = tempfile::tempdir().unwrap();
+		let dpkg_dir = root.path().join("var/lib/dpkg");
+		fs::create_dir_all(&dpkg_dir).unwrap();
+		let fifo = dpkg_dir.join("status");
+		let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+		assert!(status.success(), "mkfifo failed");
+
+		let inv = inventory(root.path());
+		assert!(!inv.complete, "FIFO dpkg/status must fail closed");
+		assert!(inv.packages.is_empty());
+	}
+
+	#[test]
+	fn install_upgrade_and_remove_are_reported_once() {
+		let root = tempfile::tempdir().unwrap();
+		let dpkg_dir = root.path().join("var/lib/dpkg");
+		fs::create_dir_all(&dpkg_dir).unwrap();
+		let status = dpkg_dir.join("status");
+
+		fs::write(
+			&status,
+			"Package: base\nStatus: install ok installed\nVersion: 1.0-1\n\n",
+		)
+		.unwrap();
+		let s0 = inventory(root.path());
+		assert!(s0.complete);
+
+		// Install curl
+		fs::write(
+			&status,
+			"Package: base\nStatus: install ok installed\nVersion: 1.0-1\n\n\
+			 Package: curl\nStatus: install ok installed\nVersion: 7.88.1-1\n\n",
+		)
+		.unwrap();
+		let s1 = inventory(root.path());
+		let d1 = diff(&s0.packages, &s1.packages);
+		assert_eq!(d1.len(), 1);
+		assert_eq!(d1[0].change, PackageChangeKind::Installed);
+		assert_eq!(d1[0].name, "curl");
+		assert!(diff(&s1.packages, &s1.packages).is_empty());
+
+		// Upgrade curl
+		fs::write(
+			&status,
+			"Package: base\nStatus: install ok installed\nVersion: 1.0-1\n\n\
+			 Package: curl\nStatus: install ok installed\nVersion: 7.88.1-2\n\n",
+		)
+		.unwrap();
+		let s2 = inventory(root.path());
+		let d2 = diff(&s1.packages, &s2.packages);
+		assert_eq!(d2.len(), 1);
+		assert_eq!(d2[0].change, PackageChangeKind::Upgraded);
+		assert_eq!(d2[0].previous.as_deref(), Some("7.88.1-1"));
+		assert_eq!(d2[0].version.as_deref(), Some("7.88.1-2"));
+
+		// Remove curl
+		fs::write(
+			&status,
+			"Package: base\nStatus: install ok installed\nVersion: 1.0-1\n\n",
+		)
+		.unwrap();
+		let s3 = inventory(root.path());
+		let d3 = diff(&s2.packages, &s3.packages);
+		assert_eq!(d3.len(), 1);
+		assert_eq!(d3[0].change, PackageChangeKind::Removed);
+		assert_eq!(d3[0].previous.as_deref(), Some("7.88.1-2"));
+		assert_eq!(d3[0].version, None);
+	}
 }

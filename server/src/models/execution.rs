@@ -788,6 +788,39 @@ pub struct ExecutionPods {
 write_row!(ExecutionPods, run_id: field_run_id);
 workspace_rows!(ExecutionPods, field_workspace_id);
 
+#[model(app_label = "execution", table_name = "package_cache_entries")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PackageCacheEntries {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub tenant_id: Uuid,
+	#[field(field_type = "text")]
+	pub source_url: String,
+	#[field(field_type = "jsonb")]
+	pub hosts: serde_json::Value,
+	#[field(field_type = "text")]
+	pub ecosystem: String,
+	#[field(field_type = "text")]
+	pub name: String,
+	#[field(field_type = "text")]
+	pub version: String,
+	#[field(field_type = "text")]
+	pub sha256: String,
+	#[field(field_type = "text")]
+	pub upstream_integrity: String,
+	#[field(field_type = "text")]
+	pub verified_by: String,
+	#[field]
+	pub size_bytes: i64,
+	#[field]
+	pub created_at: DateTime<Utc>,
+	#[field]
+	pub last_used_at: DateTime<Utc>,
+}
+write_row!(PackageCacheEntries, id: field_id);
+tenant_rows!(PackageCacheEntries, field_tenant_id);
+
 #[model(app_label = "execution", table_name = "run_package_events")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunPackageEvents {
@@ -813,6 +846,28 @@ pub struct RunPackageEvents {
 	pub source: Option<String>,
 	#[field]
 	pub recorded_at: DateTime<Utc>,
+	#[field(null = true)]
+	pub execution_generation: Option<i64>,
+	#[field(field_type = "text", null = true)]
+	pub ecosystem: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub source_url: Option<String>,
+	#[field]
+	pub query_dropped: bool,
+	#[field(field_type = "text", null = true)]
+	pub sha256: Option<String>,
+	#[field(null = true)]
+	pub size_bytes: Option<i64>,
+	#[field]
+	pub cache_hit: bool,
+	#[field]
+	pub verified: bool,
+	#[field(field_type = "text", null = true)]
+	pub decision: Option<String>,
+	#[field(field_type = "jsonb")]
+	pub findings: serde_json::Value,
+	#[field(field_type = "text", null = true)]
+	pub operation_id: Option<String>,
 }
 write_row!(RunPackageEvents, id: field_id);
 workspace_rows!(RunPackageEvents, field_workspace_id);

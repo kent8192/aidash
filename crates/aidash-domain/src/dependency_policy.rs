@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
 	pub inspect_before_install: bool,
@@ -15,7 +15,7 @@ pub struct Policy {
 	pub blocked_advisories: BTreeSet<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ban {
 	pub ecosystem: String,
@@ -115,7 +115,7 @@ pub struct Advisory {
 	pub severity: Severity,
 }
 
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
 	Allow,
@@ -131,7 +131,7 @@ pub struct Evaluation {
 	pub findings: Vec<Finding>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
 	pub package_index: Option<usize>,
 	pub reason: String,
@@ -155,6 +155,69 @@ impl Evaluation {
 }
 
 impl Policy {
+	/// Evaluate source allowlist and package ban rules from known coordinates before or
+	/// during full inspection.
+	pub fn prescreen(
+		&self,
+		ecosystem: &str,
+		name: &str,
+		version: Option<&str>,
+		source: &str,
+	) -> Vec<Finding> {
+		use Decision::Block;
+		let mut findings = Vec::new();
+		if self
+			.allowed_sources
+			.as_ref()
+			.is_some_and(|s| !s.contains(source))
+		{
+			findings.push(Finding {
+				package_index: None,
+				reason: "source not allowed".into(),
+				decision: Block,
+			});
+		}
+		for ban in self
+			.banned_packages
+			.iter()
+			.filter(|b| b.ecosystem == ecosystem && b.name == name)
+		{
+			if let Some(range) = &ban.semver {
+				let Some(version) = version else {
+					continue;
+				};
+				match (
+					semver::VersionReq::parse(range),
+					semver::Version::parse(version),
+				) {
+					(Ok(req), Ok(version)) if !req.matches(&version) => continue,
+					(Ok(_), Ok(_)) => (),
+					_ => {
+						findings.push(Finding {
+							package_index: None,
+							reason: "cannot evaluate version".into(),
+							decision: Block,
+						});
+						continue;
+					}
+				}
+			}
+			let matches_version = match (&ban.version, version) {
+				(Some(banned), Some(actual)) => banned == actual,
+				(Some(_), None) => false,
+				(None, _) => true,
+			};
+			if matches_version {
+				findings.push(Finding {
+					package_index: None,
+					reason: "prohibited package version".into(),
+					decision: Block,
+				});
+			}
+		}
+		findings
+	}
+
 	pub fn evaluate(&self, evidence: &Evidence, now: DateTime<Utc>) -> Evaluation {
 		use Decision::*;
 		let mut report = Evaluation {
@@ -186,37 +249,11 @@ impl Policy {
 			{
 				report.record(at, Block, "incomplete inventory");
 			}
-			if self
-				.allowed_sources
-				.as_ref()
-				.is_some_and(|s| !s.contains(&p.source))
-			{
-				report.record(at, Block, "source not allowed");
+			for finding in self.prescreen(&p.ecosystem, &p.name, Some(&p.version), &p.source) {
+				report.record(at, finding.decision, finding.reason);
 			}
 			for license in self.banned_licenses.intersection(&p.licenses) {
 				report.record(at, Block, format!("prohibited license {license}"));
-			}
-			for ban in self
-				.banned_packages
-				.iter()
-				.filter(|b| b.ecosystem == p.ecosystem && b.name == p.name)
-			{
-				if let Some(range) = &ban.semver {
-					match (
-						semver::VersionReq::parse(range),
-						semver::Version::parse(&p.version),
-					) {
-						(Ok(req), Ok(version)) if !req.matches(&version) => continue,
-						(Ok(_), Ok(_)) => (),
-						_ => {
-							report.record(at, Block, "cannot evaluate version");
-							continue;
-						}
-					}
-				}
-				if ban.version.as_ref().is_none_or(|v| *v == p.version) {
-					report.record(at, Block, "prohibited package version");
-				}
 			}
 			for advisory in &p.advisories {
 				let decision = if advisory.id.trim().is_empty()
@@ -314,6 +351,18 @@ semver = "<2.0.0"
 		assert_eq!(
 			policy.evaluate(&evidence, now).decision,
 			Decision::RejectMalware
+		);
+
+		let disallowed = policy.prescreen("npm", "ok", Some("1.0.0"), "https://evil.example");
+		assert_eq!(disallowed.len(), 1);
+		assert_eq!(disallowed[0].reason, "source not allowed");
+		let banned = policy.prescreen("npm", "renderer", Some("1.5.0"), "mirror");
+		assert_eq!(banned.len(), 1);
+		assert_eq!(banned[0].reason, "prohibited package version");
+		assert!(
+			policy
+				.prescreen("npm", "renderer", Some("2.1.0"), "mirror")
+				.is_empty()
 		);
 	}
 }

@@ -63,6 +63,8 @@ mod files;
 mod mcp;
 mod network;
 mod operations;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod package_env;
 mod scratch;
 mod supervise;
 

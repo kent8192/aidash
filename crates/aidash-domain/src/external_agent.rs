@@ -77,6 +77,26 @@ impl Harness {
 			Self::Antigravity => "1.5.25-4542227695927296",
 		}
 	}
+
+	/// Vendor hosts permitted only on the ACP harness credential (`aidash-harness-v1`),
+	/// never on sandbox credentials (`aidash-run-v1`) (ADR 0295 EG27).
+	pub const fn vendor_hosts(self) -> &'static [&'static str] {
+		match self {
+			Self::ClaudeCode => &["api.anthropic.com", "claude.ai", "platform.claude.com"],
+			Self::Codex => &["chatgpt.com", "auth.openai.com", "api.openai.com"],
+			Self::Antigravity => &[
+				"accounts.google.com",
+				"oauth2.googleapis.com",
+				"www.googleapis.com",
+				"antigravity.google",
+				"businessaicode.googleapis.com",
+				"cloudcode-pa.googleapis.com",
+				"daily-cloudcode-pa.googleapis.com",
+				"aicode.googleapis.com",
+				"cloudresourcemanager.googleapis.com",
+			],
+		}
+	}
 }
 
 /// How an External Agent signs in to its vendor.

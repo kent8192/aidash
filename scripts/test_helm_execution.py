@@ -737,13 +737,16 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(env['AIDASH_CHECKPOINT_INTERVAL_SECONDS'], '60')
             self.assertEqual(env['AIDASH_CHECKPOINT_RETRY_SECONDS'], '300')
             self.assertEqual(env['AIDASH_CHECKPOINT_QUOTA_BYTES'], '1073741824')
-        # Zero idle grace, micro_vm runtime, accelerators, and checkpoint settings pass through cleanly.
+            self.assertEqual(env['AIDASH_PACKAGE_CACHE_BYTES_PER_TENANT'], '10737418240')
+            self.assertEqual(env['AIDASH_PACKAGE_CACHE_IDLE_DAYS'], '30')
+        # Zero idle grace, micro_vm runtime, accelerators, checkpoint, and package cache settings pass through cleanly.
         tuned_execution = dict(
             execution,
             runtime='micro_vm',
             accelerators=[{'resource': 'nvidia.com/gpu', 'count': 1}],
             pods={'idleSeconds': 0},
             checkpoints={'intervalSeconds': 120, 'retrySeconds': 600, 'quotaBytes': 2147483648},
+            egress={'packageCache': {'bytesPerTenant': 0, 'idleDays': 14}},
         )
         tuned = render(self.aidash, dict(values, execution=tuned_execution))
         tuned_profile = json.loads(self.mounted(tuned, 'server', 'AIDASH_CAPABILITY_PROFILE'))
@@ -757,6 +760,8 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(env['AIDASH_CHECKPOINT_INTERVAL_SECONDS'], '120')
             self.assertEqual(env['AIDASH_CHECKPOINT_RETRY_SECONDS'], '600')
             self.assertEqual(env['AIDASH_CHECKPOINT_QUOTA_BYTES'], '2147483648')
+            self.assertEqual(env['AIDASH_PACKAGE_CACHE_BYTES_PER_TENANT'], '0')
+            self.assertEqual(env['AIDASH_PACKAGE_CACHE_IDLE_DAYS'], '14')
         for invalid_execution in (
             dict(execution, pods={'idleSeconds': -1}),
             dict(execution, pods={'idleSeconds': 86401}),
@@ -764,6 +769,9 @@ class ChartsTest(unittest.TestCase):
             dict(execution, checkpoints={'intervalSeconds': 3601}),
             dict(execution, checkpoints={'retrySeconds': 1801}),
             dict(execution, checkpoints={'quotaBytes': 1024}),
+            dict(execution, egress={'packageCache': {'bytesPerTenant': -1}}),
+            dict(execution, egress={'packageCache': {'idleDays': 0}}),
+            dict(execution, egress={'packageCache': {'idleDays': 3651}}),
             dict(execution, runtime='kata'),
             dict(execution, accelerators=[{'resource': 'gpu', 'count': 1}]),
         ):

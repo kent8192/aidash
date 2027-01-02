@@ -134,6 +134,79 @@ pub(super) fn migration() -> Migration {
 			operator_class: None,
 		})
 		.add_operation(Operation::CreateTable {
+			name: "package_cache_entries".into(),
+			columns: vec![
+				ColumnDefinition::new("id", FieldType::Uuid)
+					.with_not_null(true)
+					.with_primary_key(true),
+				ColumnDefinition::new("tenant_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("source_url", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("hosts", FieldType::Jsonb)
+					.with_not_null(true)
+					.with_default(Some("'[]'::jsonb".to_owned())),
+				ColumnDefinition::new("ecosystem", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("name", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("version", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("sha256", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("upstream_integrity", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("verified_by", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("size_bytes", FieldType::BigInteger).with_not_null(true),
+				ColumnDefinition::new("created_at", FieldType::TimestampTz)
+					.with_not_null(true)
+					.with_default(Some("now()".to_owned())),
+				ColumnDefinition::new("last_used_at", FieldType::TimestampTz)
+					.with_not_null(true)
+					.with_default(Some("now()".to_owned())),
+			],
+			constraints: vec![
+				Constraint::ForeignKey {
+					name: "package_cache_entries_tenant_fkey".into(),
+					columns: vec!["tenant_id".into()],
+					referenced_table: "tenants".into(),
+					referenced_columns: vec!["id".into()],
+					on_delete: ForeignKeyAction::Cascade,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::Unique {
+					name: "package_cache_entries_tenant_source_key".into(),
+					columns: vec!["tenant_id".into(), "source_url".into()],
+				},
+				Constraint::Check {
+					name: "package_cache_entries_source_url_check".into(),
+					expression: "char_length(source_url) > 0 AND char_length(source_url) <= 2048"
+						.into(),
+				},
+				Constraint::Check {
+					name: "package_cache_entries_ecosystem_check".into(),
+					expression: "ecosystem IN ('npm', 'pypi', 'deb')".into(),
+				},
+				Constraint::Check {
+					name: "package_cache_entries_sha256_check".into(),
+					expression: "sha256 ~ '^[0-9a-f]{64}$'".into(),
+				},
+				Constraint::Check {
+					name: "package_cache_entries_size_check".into(),
+					expression: "size_bytes > 0".into(),
+				},
+			],
+			without_rowid: None,
+			interleave_in_parent: None,
+			partition: None,
+		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "package_cache_entries".into(),
+			name: "package_cache_entries_lru".into(),
+			columns: vec!["tenant_id".into(), "last_used_at".into(), "id".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: None,
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
+		.add_operation(Operation::CreateTable {
 			name: "run_package_events".into(),
 			columns: vec![
 				ColumnDefinition::new("id", FieldType::Uuid)
@@ -151,6 +224,26 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("recorded_at", FieldType::TimestampTz)
 					.with_not_null(true)
 					.with_default(Some("now()".to_owned())),
+				ColumnDefinition::new("execution_generation", FieldType::BigInteger)
+					.with_not_null(false),
+				ColumnDefinition::new("ecosystem", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("source_url", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("query_dropped", FieldType::Boolean)
+					.with_not_null(true)
+					.with_default(Some("false".to_owned())),
+				ColumnDefinition::new("sha256", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("size_bytes", FieldType::BigInteger).with_not_null(false),
+				ColumnDefinition::new("cache_hit", FieldType::Boolean)
+					.with_not_null(true)
+					.with_default(Some("false".to_owned())),
+				ColumnDefinition::new("verified", FieldType::Boolean)
+					.with_not_null(true)
+					.with_default(Some("false".to_owned())),
+				ColumnDefinition::new("decision", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("findings", FieldType::Jsonb)
+					.with_not_null(true)
+					.with_default(Some("'[]'::jsonb".to_owned())),
+				ColumnDefinition::new("operation_id", FieldType::Text).with_not_null(false),
 			],
 			constraints: vec![
 				Constraint::ForeignKey {
@@ -173,11 +266,23 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Check {
 					name: "run_package_events_change_check".into(),
-					expression: "change IN ('installed', 'upgraded', 'removed')".into(),
+					expression: "change IN ('installed', 'upgraded', 'removed', 'downloaded', 'refused')".into(),
 				},
 				Constraint::Check {
 					name: "run_package_events_manager_check".into(),
-					expression: "manager IN ('dpkg', 'apk', 'rpm')".into(),
+					expression: "manager IN ('dpkg', 'apk', 'rpm', 'npm', 'pypi', 'deb', 'file')".into(),
+				},
+				Constraint::Check {
+					name: "run_package_events_ecosystem_check".into(),
+					expression: "ecosystem IS NULL OR ecosystem IN ('npm', 'pypi', 'deb', 'file', 'dpkg', 'apk', 'rpm')".into(),
+				},
+				Constraint::Check {
+					name: "run_package_events_sha256_check".into(),
+					expression: "sha256 IS NULL OR sha256 ~ '^[0-9a-f]{64}$'".into(),
+				},
+				Constraint::Check {
+					name: "run_package_events_size_check".into(),
+					expression: "size_bytes IS NULL OR size_bytes >= 0".into(),
 				},
 			],
 			without_rowid: None,

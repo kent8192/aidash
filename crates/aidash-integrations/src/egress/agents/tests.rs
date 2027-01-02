@@ -449,6 +449,7 @@ impl Gateway {
 		let scopes = MemoryScopes::new(
 			"proxy-credential".into(),
 			ScopeSettings {
+				tenant_id: uuid::Uuid::nil().into(),
 				execution_generation: run.generation,
 				services: None,
 				id: ScopeId {
@@ -462,15 +463,23 @@ impl Gateway {
 				},
 				operator_allows_all: false,
 				tunnel_limits: Default::default(),
+				inspect_downloads: false,
+				vendor_hosts: Vec::new(),
+				denied_hosts: Default::default(),
 			},
 		);
 		let revocations = settings.revocations.clone();
+		let packages = services.clone();
 		tokio::spawn(serve_with_upstreams(
 			listener,
 			Arc::new(scopes),
 			settings,
 			stopping,
-			Upstreams { services, models },
+			Upstreams {
+				services,
+				models,
+				packages,
+			},
 		));
 		Self {
 			origin,

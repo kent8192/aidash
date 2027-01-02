@@ -382,8 +382,9 @@ fn token() -> String {
 }
 /// The credentials the server issues to commands and sessions in a Task Pod, all
 /// written as `KIND.space.tenant.id.random` (its `egress_credentials`).
-const POD_CREDENTIALS: [&str; 5] = [
+const POD_CREDENTIALS: [&str; 6] = [
 	"aidash-run-v1",
+	"aidash-harness-v1",
 	"aidash-preparation-v1",
 	"aidash-browser-v1",
 	"aidash-script-v1",
@@ -1537,6 +1538,9 @@ impl Controller {
 			command.push("proxy-stdin".into());
 			input.push_str(&proxy(&self.config, &c.0)?);
 			input.push('\n')
+		}
+		if req.inspect_downloads {
+			command.push("inspect-downloads".into());
 		}
 		if let Some(folder) = private_files {
 			command.extend(["private-files".into(), folder]);
@@ -2887,6 +2891,12 @@ fn manifest(
 		json!({"name":"AIDASH_DOCKER_ENABLED","value":docker.to_string()}),
 		json!({"name":"AIDASH_IMAGE_ID","value":image}),
 	];
+	if cfg["proxy_endpoint"]
+		.as_str()
+		.is_some_and(|endpoint| !endpoint.is_empty())
+	{
+		env.push(json!({"name":"AIDASH_PROXY_ENABLED","value":"true"}));
+	}
 	let mut volumes = vec![scratch_volume];
 	let mut mounts = vec![json!({"name":"scratch","mountPath":"/scratch-system"})];
 	if let Some(bundle) = acp_image {

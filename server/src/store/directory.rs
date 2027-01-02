@@ -314,6 +314,13 @@ impl TenantDirectory for Store {
 		let registry = registry::files_of(id);
 		outside
 			.exclusive(async || self.blobs.delete_workspace(registry).await)
-			.await
+			.await?;
+		// Tenant-shared package cache objects live under `package-cache/{sha256(tenant)}/`.
+		if let Some(objects) = &self.package_objects {
+			outside
+				.exclusive(async || objects.delete_tenant(id).await)
+				.await?;
+		}
+		Ok(())
 	}
 }

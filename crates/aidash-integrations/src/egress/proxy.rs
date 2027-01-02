@@ -72,7 +72,7 @@ const CLIENT_CLOSED: &str = "egress_client_closed";
 
 /// Failures of each kind since that kind's last log line.
 #[derive(Default)]
-struct FailureLog {
+pub(super) struct FailureLog {
 	kinds: std::sync::Mutex<std::collections::HashMap<&'static str, ThinnedLine>>,
 }
 #[derive(Default)]
@@ -116,7 +116,7 @@ impl FailureLog {
 /// How one connection reports its failures. Under "allow all hosts" a Pod chooses
 /// the host freely, so it stays out of the log; the connection's record has it.
 #[derive(Clone, Default)]
-struct FailureReport {
+pub(super) struct FailureReport {
 	failures: Arc<FailureLog>,
 	connection: uuid::Uuid,
 	host: String,
@@ -281,10 +281,10 @@ pub(super) struct TunnelManager {
 	watched: Watched,
 	tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 	stopping: tokio::sync::watch::Receiver<bool>,
-	failures: Arc<FailureLog>,
+	pub(super) failures: Arc<FailureLog>,
 	/// Hosts that tests send to a loopback stand-in (see
 	/// [`super::serve_with_test_upstreams`]). Absent from production builds.
-	#[cfg(feature = "test-support")]
+	#[cfg(any(test, feature = "test-support"))]
 	routes: std::collections::HashMap<String, std::net::SocketAddr>,
 }
 struct TunnelLease {
@@ -354,14 +354,14 @@ impl TunnelManager {
 			tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
 			stopping,
 			failures: Arc::default(),
-			#[cfg(feature = "test-support")]
+			#[cfg(any(test, feature = "test-support"))]
 			routes: Default::default(),
 		}
 	}
 
 	/// Sends Host connections for each named host to its loopback stand-in
 	/// instead of resolving the name.
-	#[cfg(feature = "test-support")]
+	#[cfg(any(test, feature = "test-support"))]
 	pub(super) fn with_routes(
 		mut self,
 		routes: std::collections::HashMap<String, std::net::SocketAddr>,
@@ -379,7 +379,7 @@ impl TunnelManager {
 		port: u16,
 		resolve: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<std::net::SocketAddr>>,
 	) -> io::Result<Vec<std::net::SocketAddr>> {
-		#[cfg(feature = "test-support")]
+		#[cfg(any(test, feature = "test-support"))]
 		if let Some(address) = self.routes.get(&host.to_ascii_lowercase()) {
 			return Ok(vec![*address]);
 		}
@@ -687,7 +687,7 @@ impl TunnelManager {
 
 /// Reserve before forwarding. A crash can leave unused reservation charged,
 /// but never permits traffic beyond the durable daily budget.
-struct Batch {
+pub(super) struct Batch {
 	scopes: Arc<dyn EgressScopes>,
 	settings: ScopeSettings,
 	direction: Direction,
@@ -720,7 +720,7 @@ fn debit_decided(error: &aidash_application::Error) -> bool {
 		|| matches!(error, aidash_application::Error::Refused(_))
 }
 impl Batch {
-	fn new(
+	pub(super) fn new(
 		scopes: Arc<dyn EgressScopes>,
 		settings: ScopeSettings,
 		direction: Direction,
@@ -739,7 +739,10 @@ impl Batch {
 			unanswered: None,
 		}
 	}
-	async fn charge(&mut self, bytes: usize) -> io::Result<()> {
+	pub(super) fn consume(&mut self, bytes: u64) {
+		self.remaining = self.remaining.saturating_sub(bytes);
+	}
+	pub(super) async fn charge(&mut self, bytes: usize) -> io::Result<()> {
 		let day = chrono::Utc::now().date_naive();
 		if day != self.day {
 			self.report_forwarded().await?;
@@ -819,7 +822,7 @@ impl Batch {
 		}
 		result
 	}
-	async fn report_forwarded(&mut self) -> io::Result<()> {
+	pub(super) async fn report_forwarded(&mut self) -> io::Result<()> {
 		let actual = self
 			.cumulative
 			.saturating_sub(self.unused)
@@ -874,7 +877,7 @@ impl Batch {
 impl Batch {
 	/// Returns the unused reservation. A refund that fails leaves those bytes
 	/// counted for the day; it does not change how the connection ended (#909).
-	async fn settle(&mut self) -> io::Result<()> {
+	pub(super) async fn settle(&mut self) -> io::Result<()> {
 		let remaining = std::mem::take(&mut self.remaining);
 		if remaining != 0 {
 			self.refund(remaining, self.day).await?;
@@ -1103,11 +1106,11 @@ where
 				let cause = match checked {
 					Ok(Ok(current)) => {
 						failures = 0;
-						if !current
-							.allowed_hosts
-							.permits(&host, current.operator_allows_all)
-						{
+						if current.permits_host(&host).is_err() {
 							break io::Error::other("egress_host_revoked");
+						}
+						if current.inspect_downloads && !current.is_vendor_host(&host) {
+							break io::Error::other(aidash_domain::egress::INSPECTION_REQUIRED);
 						}
 						continue;
 					}
@@ -1238,7 +1241,7 @@ pub(super) async fn public_addresses(
 	Ok(addresses)
 }
 
-struct Audit {
+pub(super) struct Audit {
 	execution_generation: aidash_domain::ExecutionGeneration,
 	admission_ms: Option<u64>,
 	settle_ms: Arc<AtomicU64>,
@@ -1250,10 +1253,10 @@ struct Audit {
 	port: u16,
 	started: std::time::Instant,
 	sent: Arc<AtomicU64>,
-	received: Arc<AtomicU64>,
-	outcome: &'static str,
+	pub(super) received: Arc<AtomicU64>,
+	pub(super) outcome: &'static str,
 	/// The code the client received, when the gateway answered with one.
-	error: Option<&'static str>,
+	pub(super) error: Option<&'static str>,
 	/// How long the connection waited for its Host connection limits.
 	wait_ms: u64,
 	finished: bool,
@@ -1330,6 +1333,59 @@ fn is_stopping(stopping: &tokio::sync::watch::Receiver<bool>) -> bool {
 }
 
 impl Audit {
+	pub(super) fn new(
+		scope: &ScopeSettings,
+		host: &str,
+		port: u16,
+		admission_ms: u64,
+		wait_ms: u64,
+		manager: Arc<TunnelManager>,
+		scopes: Arc<dyn EgressScopes>,
+	) -> Self {
+		Self {
+			execution_generation: scope.execution_generation,
+			admission_ms: Some(admission_ms),
+			settle_ms: Arc::new(AtomicU64::new(0)),
+			id: uuid::Uuid::new_v4(),
+			manager,
+			scopes,
+			scope: scope.id,
+			host: host.to_owned(),
+			port,
+			started: std::time::Instant::now(),
+			sent: Arc::new(AtomicU64::new(0)),
+			received: Arc::new(AtomicU64::new(0)),
+			outcome: "refused",
+			error: None,
+			wait_ms,
+			finished: false,
+			started_record: false,
+		}
+	}
+
+	pub(super) fn take_for_stream(&mut self) -> Self {
+		self.finished = true;
+		Self {
+			execution_generation: self.execution_generation,
+			admission_ms: self.admission_ms,
+			settle_ms: self.settle_ms.clone(),
+			id: self.id,
+			manager: self.manager.clone(),
+			scopes: self.scopes.clone(),
+			scope: self.scope,
+			host: self.host.clone(),
+			port: self.port,
+			started: self.started,
+			sent: self.sent.clone(),
+			received: self.received.clone(),
+			outcome: self.outcome,
+			error: self.error,
+			wait_ms: self.wait_ms,
+			finished: false,
+			started_record: self.started_record,
+		}
+	}
+
 	fn record(&self) -> aidash_application::egress::ConnectionRecord {
 		aidash_application::egress::ConnectionRecord {
 			execution_generation: self.execution_generation,
@@ -1348,7 +1404,7 @@ impl Audit {
 		}
 	}
 	/// Answer the client with an error code and keep it in the record.
-	fn fail(
+	pub(super) fn fail(
 		&mut self,
 		status: hyper::StatusCode,
 		code: &'static str,
@@ -1356,14 +1412,14 @@ impl Audit {
 		self.error = Some(code);
 		super::failure(status, code)
 	}
-	fn report(&self) -> FailureReport {
+	pub(super) fn report(&self) -> FailureReport {
 		FailureReport {
 			failures: self.manager.failures.clone(),
 			connection: self.id,
 			host: self.host.clone(),
 		}
 	}
-	async fn start(&mut self) -> bool {
+	pub(super) async fn start(&mut self) -> bool {
 		if self.started_record {
 			return true;
 		}
@@ -1378,7 +1434,7 @@ impl Audit {
 		}
 		self.started_record
 	}
-	async fn finish(&mut self) {
+	pub(super) async fn finish(&mut self) {
 		let mut record = self.record();
 		record.settle_ms = Some(self.settle_ms.load(Ordering::Relaxed));
 		settle_record(
@@ -1447,7 +1503,7 @@ pub(super) fn auth_required() -> hyper::Response<super::Body> {
 /// The Sandbox sees only the code; an unexpected cause stays in the server's log.
 /// Where its text came from is not under this function's control, so the token
 /// is taken back out.
-fn admission_refusal(
+pub(super) fn admission_refusal(
 	error: &aidash_application::Error,
 	token: &str,
 	failures: &FailureLog,
@@ -1491,11 +1547,12 @@ fn millis(duration: std::time::Duration) -> u64 {
 
 /// Admission, capacity waits, auditing and DNS can all outlive the lease.
 /// Recheck the original credential and generation immediately before dialing.
-async fn still_active(
+pub(super) async fn still_active(
 	scopes: &dyn EgressScopes,
 	scope: &ScopeSettings,
 	token: &str,
 	host: &str,
+	connect: bool,
 ) -> Result<(), (hyper::StatusCode, &'static str)> {
 	use aidash_application::Error;
 	use hyper::StatusCode;
@@ -1505,14 +1562,23 @@ async fn still_active(
 	)
 	.await
 	{
-		Ok(Ok(current))
-			if current
-				.allowed_hosts
-				.permits(host, current.operator_allows_all) =>
-		{
+		Ok(Ok(current)) => {
+			if let Err(code) = current.permits_host(host) {
+				let code = if code == "egress_host_forbidden" {
+					"egress_host_revoked"
+				} else {
+					code
+				};
+				return Err((StatusCode::FORBIDDEN, code));
+			}
+			if connect && current.inspect_downloads && !current.is_vendor_host(host) {
+				return Err((
+					StatusCode::FORBIDDEN,
+					aidash_domain::egress::INSPECTION_REQUIRED,
+				));
+			}
 			Ok(())
 		}
-		Ok(Ok(_)) => Err((StatusCode::FORBIDDEN, "egress_host_revoked")),
 		Ok(Err(Error::Refused(code))) if code == "egress_budget_exhausted" => {
 			Err((StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted"))
 		}
@@ -1526,11 +1592,14 @@ async fn still_active(
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn forward(
 	request: hyper::Request<hyper::body::Incoming>,
 	scopes: Arc<dyn EgressScopes>,
 	manager: Arc<TunnelManager>,
-	settings: &super::GatewaySettings,
+	settings: Arc<super::GatewaySettings>,
+	package_clients: super::Clients,
+	deb_indexes: super::packages::DebIndexCache,
 	connection_lease: Arc<std::sync::Mutex<Option<Arc<TunnelPermit>>>>,
 	resolve: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<std::net::SocketAddr>>,
 ) -> hyper::Response<super::Body> {
@@ -1550,7 +1619,7 @@ pub(super) async fn forward(
 			return super::refuse(status, code);
 		}
 	};
-	if !settings.accepts(&scope.id.workspace_id) {
+	if !settings.accepts_tenant(&scope.tenant_id, &scope.id.workspace_id) {
 		return super::refuse(StatusCode::FORBIDDEN, "egress_wrong_ip_group");
 	}
 	if let Err(error) = scopes.admit_connection(&scope).await {
@@ -1560,6 +1629,21 @@ pub(super) async fn forward(
 	metrics::histogram!("aidash_egress_proxy_admission_seconds")
 		.record(admitting.elapsed().as_secs_f64());
 	let connect = request.method() == Method::CONNECT;
+	if !connect && scope.inspect_downloads {
+		return super::packages::forward_plain_http(
+			request,
+			token,
+			scope,
+			admitting,
+			package_clients,
+			scopes,
+			manager,
+			settings,
+			deb_indexes,
+			connection_lease,
+		)
+		.await;
+	}
 	let parsed = if connect {
 		request
 			.uri()
@@ -1585,6 +1669,10 @@ pub(super) async fn forward(
 		return refuse("", StatusCode::BAD_REQUEST, INVALID_TARGET);
 	}
 	let host = host.to_owned();
+	let lower_host = host.to_ascii_lowercase();
+	if lower_host == "aidash.internal" || lower_host.ends_with(".aidash.internal") {
+		return refuse(&host, StatusCode::BAD_REQUEST, INVALID_TARGET);
+	}
 	let valid_target = url.username().is_empty()
 		&& url.password().is_none()
 		&& url.fragment().is_none()
@@ -1593,11 +1681,15 @@ pub(super) async fn forward(
 	let Some(port) = url.port_or_known_default().filter(|_| valid_target) else {
 		return refuse(&host, StatusCode::BAD_REQUEST, INVALID_TARGET);
 	};
-	if !scope
-		.allowed_hosts
-		.permits(&host, scope.operator_allows_all)
-	{
-		return refuse(&host, StatusCode::FORBIDDEN, "egress_host_forbidden");
+	if let Err(code) = scope.permits_host(&host) {
+		return refuse(&host, StatusCode::FORBIDDEN, code);
+	}
+	if connect && scope.inspect_downloads && !scope.is_vendor_host(&host) {
+		return refuse(
+			&host,
+			StatusCode::FORBIDDEN,
+			aidash_domain::egress::INSPECTION_REQUIRED,
+		);
 	}
 	if scope.allowed_hosts.allow_all
 		&& scope.operator_allows_all
@@ -1668,7 +1760,7 @@ pub(super) async fn forward(
 			return audit.fail(StatusCode::BAD_GATEWAY, "egress_dns_failed");
 		}
 	};
-	if let Err((status, code)) = still_active(&*scopes, &scope, &token, &host).await {
+	if let Err((status, code)) = still_active(&*scopes, &scope, &token, &host, connect).await {
 		return audit.fail(status, code);
 	}
 	if permit.revocation.revoked() {
@@ -1736,6 +1828,8 @@ fn tunnel_outcome(result: &io::Result<()>) -> &'static str {
 		"egress_shutdown",
 		"egress_credential_revoked",
 		"egress_host_revoked",
+		aidash_domain::egress::INSPECTION_REQUIRED,
+		aidash_domain::egress::SOURCE_FORBIDDEN,
 		"egress_authority_unavailable",
 		BUDGET_WAIT_TIMEOUT,
 		"egress_refund_failed",
@@ -2048,6 +2142,7 @@ mod tests {
 
 	fn test_settings() -> ScopeSettings {
 		ScopeSettings {
+			tenant_id: uuid::Uuid::nil().into(),
 			execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 			id: ScopeId {
 				workspace_id: uuid::Uuid::new_v4().into(),
@@ -2059,6 +2154,9 @@ mod tests {
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
 			services: None,
+			inspect_downloads: false,
+			vendor_hosts: Vec::new(),
+			denied_hosts: Default::default(),
 		}
 	}
 
@@ -2797,6 +2895,7 @@ mod tests {
 	#[tokio::test]
 	async fn tunnel_counts_both_directions_and_enforces_budget() {
 		let settings = ScopeSettings {
+			tenant_id: uuid::Uuid::nil().into(),
 			execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 			id: ScopeId {
 				workspace_id: uuid::Uuid::new_v4().into(),
@@ -2811,6 +2910,9 @@ mod tests {
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
 			services: None,
+			inspect_downloads: false,
+			vendor_hosts: Vec::new(),
+			denied_hosts: Default::default(),
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings.clone()));
 		let (mut client, gateway_client) = tokio::io::duplex(32);
@@ -2934,7 +3036,9 @@ mod tests {
 							request,
 							scopes,
 							manager,
-							&settings,
+							settings,
+							Default::default(),
+							Default::default(),
 							lease,
 							super::public_addresses,
 						)
@@ -3018,6 +3122,7 @@ mod tests {
 	#[tokio::test]
 	async fn proxy_requires_scope_credential_and_rejects_private_resolution() {
 		let settings = ScopeSettings {
+			tenant_id: uuid::Uuid::nil().into(),
 			execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 			id: ScopeId {
 				workspace_id: uuid::Uuid::new_v4().into(),
@@ -3032,6 +3137,9 @@ mod tests {
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
 			services: None,
+			inspect_downloads: false,
+			vendor_hosts: Vec::new(),
+			denied_hosts: Default::default(),
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings));
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3404,6 +3512,7 @@ mod tests {
 				.unwrap();
 		});
 		let settings = ScopeSettings {
+			tenant_id: uuid::Uuid::nil().into(),
 			execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 			id: ScopeId {
 				workspace_id: uuid::Uuid::new_v4().into(),
@@ -3418,6 +3527,9 @@ mod tests {
 			operator_allows_all: true,
 			tunnel_limits: Default::default(),
 			services: None,
+			inspect_downloads: false,
+			vendor_hosts: Vec::new(),
+			denied_hosts: Default::default(),
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings));
 		let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3436,7 +3548,9 @@ mod tests {
 						request,
 						scopes,
 						manager,
-						&Default::default(),
+						Arc::default(),
+						Default::default(),
+						Default::default(),
 						Default::default(),
 						async |host, port| {
 							assert_eq!((host, port), (HOST, 80));
@@ -3909,6 +4023,7 @@ mod tests {
 			socket.shutdown().await.unwrap();
 		});
 		let settings = ScopeSettings {
+			tenant_id: uuid::Uuid::nil().into(),
 			execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 			id: ScopeId {
 				workspace_id: uuid::Uuid::new_v4().into(),
@@ -3920,6 +4035,9 @@ mod tests {
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
 			services: None,
+			inspect_downloads: false,
+			vendor_hosts: Vec::new(),
+			denied_hosts: Default::default(),
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings.clone()));
 		let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

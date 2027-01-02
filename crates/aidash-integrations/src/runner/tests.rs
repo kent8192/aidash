@@ -519,6 +519,7 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 		background: true,
 		notify_on_exit: false,
 		proxy_credential: None,
+		inspect_downloads: false,
 	};
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},

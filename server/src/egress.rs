@@ -6,6 +6,7 @@ use aidash_application::{
 	coordination::WorkspaceState,
 	egress::{EgressScopes, ExternalAdmission, ScopeAuthority, ScopeSettings},
 	external_operations::DispatchDecision,
+	packages::PackageAuthority,
 	ports::WorkspaceRepository,
 	tenants::TenantDirectory,
 };
@@ -27,6 +28,9 @@ use sha2::Sha256;
 use std::{ffi::OsStr, sync::Arc};
 use tokio::{net::TcpListener, sync::watch};
 
+pub(crate) mod packages;
+pub(crate) mod remote;
+pub(crate) use remote::{ROUTES, respond};
 #[path = "apps/execution/repositories/scope_egress.rs"]
 mod scopes;
 use scopes::DurableScopes;
@@ -75,8 +79,9 @@ pub fn issue(store: &Store, auth: RunAuthority) -> Result<SecretString> {
 	sign(store, &format!("run.v1.{payload}"))
 }
 
-/// What a process in a Pod shows the Egress gateway, and nobody else: the server's own routes
-/// refuse it. The Runner reads the Tenant in it to find the gateway with the Tenant's IP address.
+/// What a sandbox process in an Execution Pod shows the Egress gateway: Workspace allowed hosts
+/// only (never harness vendor hosts). The Runner reads the Tenant in it to find the gateway with
+/// the Tenant's IP address.
 pub(crate) fn issue_for_pod(
 	store: &Store,
 	tenant: TenantId,
@@ -87,12 +92,45 @@ pub(crate) fn issue_for_pod(
 	sign(store, &format!("aidash-run-v1.egress.{tenant}.{payload}"))
 }
 
+/// What an ACP harness process shows the Egress gateway: Workspace allowed hosts plus the
+/// harness's own `vendor_hosts` (ADR 0295 EG27). Sandbox commands must never receive this token.
+pub(crate) fn issue_for_harness(
+	store: &Store,
+	tenant: TenantId,
+	auth: RunAuthority,
+) -> Result<SecretString> {
+	let tenant = URL_SAFE_NO_PAD.encode(tenant.to_string());
+	let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&auth)?);
+	sign(
+		store,
+		&format!("aidash-harness-v1.egress.{tenant}.{payload}"),
+	)
+}
+
 /// The way out for a process that a Run starts in its Execution Pod. `None` if this Deployment has
 /// no Egress gateway: the Runner refuses a credential then, and the process has no network.
 pub(crate) async fn pod_credential(
 	store: &Store,
 	outside: &mut OutsideTx,
 	auth: RunAuthority,
+) -> Result<Option<EgressCredential>> {
+	credential_if_gateway(store, outside, auth, CredentialKind::Run).await
+}
+
+/// The way out for an ACP harness turn running inside a Run's Execution Pod (`aidash-harness-v1`).
+pub(crate) async fn harness_credential(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+) -> Result<Option<EgressCredential>> {
+	credential_if_gateway(store, outside, auth, CredentialKind::Harness).await
+}
+
+async fn credential_if_gateway(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+	kind: CredentialKind,
 ) -> Result<Option<EgressCredential>> {
 	let Some(path) = std::env::var_os("AIDASH_CAPABILITY_PROFILE") else {
 		return Ok(None);
@@ -107,7 +145,10 @@ pub(crate) async fn pod_credential(
 		.workspace_tenant(outside, auth.workspace_id)
 		.await?
 		.ok_or_else(denied)?;
-	let credential = issue_for_pod(store, tenant, auth)?;
+	let credential = match kind {
+		CredentialKind::Run => issue_for_pod(store, tenant, auth)?,
+		CredentialKind::Harness => issue_for_harness(store, tenant, auth)?,
+	};
 	Ok(Some(EgressCredential(
 		credential.expose_secret().to_owned(),
 	)))
@@ -119,13 +160,22 @@ fn has_gateway(profile: &serde_json::Value) -> bool {
 		.is_some_and(|endpoint| !endpoint.is_empty())
 }
 
-fn verify(store: &Store, token: &str) -> Result<RunAuthority> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialKind {
+	Run,
+	Harness,
+}
+
+fn verify_with_kind(store: &Store, token: &str) -> Result<(RunAuthority, CredentialKind)> {
 	let (signed, signature) = token
 		.rsplit_once('.')
 		.filter(|_| token.len() <= 512)
 		.ok_or(Error::Unauthorized)?;
-	let payload = match signed.split('.').collect::<Vec<_>>()[..] {
-		["run", "v1", payload] | ["aidash-run-v1", "egress", _, payload] => payload,
+	let (kind, payload) = match signed.split('.').collect::<Vec<_>>()[..] {
+		["run", "v1", payload] | ["aidash-run-v1", "egress", _, payload] => {
+			(CredentialKind::Run, payload)
+		}
+		["aidash-harness-v1", "egress", _, payload] => (CredentialKind::Harness, payload),
 		_ => return Err(Error::Unauthorized),
 	};
 	mac(store, signed)?
@@ -135,12 +185,13 @@ fn verify(store: &Store, token: &str) -> Result<RunAuthority> {
 				.map_err(|_| Error::Unauthorized)?,
 		)
 		.map_err(|_| Error::Unauthorized)?;
-	serde_json::from_slice(
+	let auth = serde_json::from_slice(
 		&URL_SAFE_NO_PAD
 			.decode(payload)
 			.map_err(|_| Error::Unauthorized)?,
 	)
-	.map_err(|_| Error::Unauthorized)
+	.map_err(|_| Error::Unauthorized)?;
+	Ok((auth, kind))
 }
 
 /// Whether the operator lets a Workspace connect to every public host. They do unless they say
@@ -156,6 +207,7 @@ fn operator_allows_all(set: Option<&OsStr>) -> bool {
 /// What a credential of the Run reaches at least: no host at all.
 pub(crate) fn scope(auth: RunAuthority) -> ScopeSettings {
 	ScopeSettings {
+		tenant_id: TenantId::from(uuid::Uuid::nil()),
 		id: ScopeId {
 			workspace_id: auth.workspace_id,
 			run_id: auth.run_id,
@@ -167,6 +219,9 @@ pub(crate) fn scope(auth: RunAuthority) -> ScopeSettings {
 		anomaly: Default::default(),
 		operator_allows_all: false,
 		tunnel_limits: Default::default(),
+		inspect_downloads: false,
+		vendor_hosts: Vec::new(),
+		denied_hosts: Default::default(),
 	}
 }
 
@@ -209,10 +264,10 @@ async fn resolve(
 	outside: &mut OutsideTx,
 	credential: &str,
 ) -> Result<(RunAuthority, ScopeSettings)> {
-	let auth = verify(store, credential)?;
+	let (auth, kind) = verify_with_kind(store, credential)?;
 	let set = std::env::var_os("AIDASH_EGRESS_ALLOW_ALL");
 	let operator_allows_all = operator_allows_all(set.as_deref());
-	store
+	let (auth, mut scope) = store
 		.read_task(
 			outside,
 			auth.workspace_id,
@@ -220,12 +275,20 @@ async fn resolve(
 			move |state, now| {
 				let mut scope = scope(auth);
 				state.check_egress(&scope, auth.task_id, now)?;
+				scope.tenant_id = state.tenant.id;
 				scope.allowed_hosts = state.allowed_hosts(auth, now)?;
 				scope.operator_allows_all = operator_allows_all;
+				if kind == CredentialKind::Harness {
+					scope.vendor_hosts = state.vendor_hosts(auth, now)?;
+				}
 				Ok((auth, scope))
 			},
 		)
-		.await
+		.await?;
+	let policy = store.effective_dependency_policy(scope.tenant_id);
+	scope.inspect_downloads = policy.inspect_before_install;
+	scope.denied_hosts = packages::denied_hosts_from_policy(&policy);
+	Ok((auth, scope))
 }
 
 /// Only a reservation with the right upload manifest can be dispatched.
@@ -283,14 +346,39 @@ impl ServiceDispatch for DurableScopes {
 	}
 }
 
-async fn gateway(store: Store) -> Result<(Arc<DurableScopes>, GatewaySettings)> {
+async fn gateway(store: Store) -> Result<(Arc<dyn EgressScopes>, GatewaySettings)> {
 	let agents = crate::acp::authority(store.clone()).await?;
 	let tenant_groups = crate::registry::Runner::egress_tenant_groups(&store);
 	let revocations = store.revocations.clone();
-	let scopes = Arc::new(DurableScopes { store, tools: None });
+	let package_objects = store.package_objects.clone();
+	let endpoint = std::env::var("AIDASH_ENDPOINT")
+		.ok()
+		.map(|value| value.trim().to_owned())
+		.filter(|value| !value.is_empty());
+	let (scopes, services, packages): (
+		Arc<dyn EgressScopes>,
+		Arc<dyn ServiceDispatch>,
+		Arc<dyn PackageAuthority>,
+	) = match endpoint {
+		Some(endpoint) => {
+			let remote = Arc::new(remote::RemoteScopes::new(store, endpoint)?);
+			(remote.clone(), remote.clone(), remote)
+		}
+		None => {
+			let limits = packages::cache_policy()?;
+			let local = Arc::new(DurableScopes {
+				store: store.clone(),
+				tools: None,
+			});
+			let pkg = Arc::new(packages::LocalPackages { store, limits });
+			(local.clone(), local, pkg)
+		}
+	};
 	let settings = GatewaySettings {
-		services: Some(scopes.clone()),
+		services: Some(services),
 		agents,
+		packages: Some(packages),
+		package_objects,
 		revocations,
 		group: std::env::var("AIDASH_EGRESS_IP_GROUP").ok(),
 		tenant_groups,

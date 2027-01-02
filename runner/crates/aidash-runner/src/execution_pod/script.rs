@@ -478,6 +478,7 @@ impl Bound {
 			background: false,
 			notify_on_exit: false,
 			proxy_credential: credential,
+			inspect_downloads: false,
 		};
 		let start = Start {
 			kind: KIND,

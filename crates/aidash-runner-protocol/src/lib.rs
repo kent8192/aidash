@@ -84,6 +84,8 @@ pub struct CommandRequest {
 	pub notify_on_exit: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub proxy_credential: Option<EgressCredential>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub inspect_downloads: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CommandResult {

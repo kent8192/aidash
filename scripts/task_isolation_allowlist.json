@@ -187,6 +187,70 @@
       "reason": "Waits for gateway stop signal or scope revocation watch with no DB transaction (ADR 0234)."
     },
     {
+      "path": "crates/aidash-integrations/src/egress/packages.rs",
+      "site": "deliver_inspected",
+      "kind": "mux",
+      "count": 2,
+      "stage": "permanent",
+      "reason": "Pure egress package inspection staging and post-verdict delivery stream racing Run-generation revocation watch; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress/packages.rs",
+      "site": "deliver_inspected",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure egress package staging upload task bounded by download stream with no DB tx or OutsideTx (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress/packages.rs",
+      "site": "deliver_streaming",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure egress package tee stream racing Run-generation revocation watch; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress/packages.rs",
+      "site": "deliver_streaming",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure egress package concurrent staging upload task bounded by download stream with no DB tx or OutsideTx (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress/packages.rs",
+      "site": "handle_index",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure egress package index download stream racing Run-generation revocation watch; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress/packages.rs",
+      "site": "impl Drop for StagedCleanup::drop",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure egress package Drop task deleting abandoned staged object; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress/packages.rs",
+      "site": "try_serve_cache_hit",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure egress verified cache-hit delivery stream racing Run-generation revocation watch; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress/packages.rs",
+      "site": "verify_reader_sha256",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure egress pre-byte-0 SHA-256 verification read racing Run-generation revocation watch; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "connect_tunnel",
       "kind": "raw-spawn",
@@ -833,6 +897,14 @@
       "count": 1,
       "stage": "permanent",
       "reason": "Dispatch generation-specific revocations or stop. Neither branch uses OutsideTx (ADR 0234)."
+    },
+    {
+      "path": "server/src/egress/remote.rs",
+      "site": "serve",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Runs internal egress gateway RPC to completion across client disconnects; each callee opens its own isolated task root (ADR 0234)."
     },
     {
       "path": "server/src/http/configurator.rs",

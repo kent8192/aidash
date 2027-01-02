@@ -27,6 +27,7 @@ struct Request<'a> {
 	limit: u64,
 	proof: Option<String>,
 	proxy: Option<String>,
+	inspect_downloads: bool,
 	/// The one folder of a command that sees and leaves no other files.
 	private_files: Option<&'a str>,
 }
@@ -314,6 +315,11 @@ impl Request<'_> {
 			if let Some(p) = &self.proxy {
 				cmd.env(k, p);
 			}
+		}
+		if self.inspect_downloads {
+			cmd.env("AIDASH_INSPECT_DOWNLOADS", "1");
+		} else {
+			cmd.env_remove("AIDASH_INSPECT_DOWNLOADS");
 		}
 		cmd.env_remove("NODE_USE_ENV_PROXY")
 			.stdin(Stdio::null())
@@ -615,6 +621,10 @@ pub fn run(args: &[&str]) -> Result<()> {
 		[rest @ .., "private-files", stage] => (Some(*stage), rest),
 		_ => (None, options),
 	};
+	let (inspect_downloads, options) = match options {
+		[rest @ .., "inspect-downloads"] => (true, rest),
+		_ => (false, options),
+	};
 	if *mode == "investigation" {
 		ensure!(
 			private_files.is_none()
@@ -680,6 +690,7 @@ pub fn run(args: &[&str]) -> Result<()> {
 		limit: cap.parse()?,
 		proof,
 		proxy,
+		inspect_downloads,
 		private_files,
 	};
 	ensure!(

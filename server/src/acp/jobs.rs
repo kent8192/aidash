@@ -255,7 +255,7 @@ pub(crate) async fn take_turn(
 	let judge = turn.role == RunKind::GoalJudge;
 	let mut session =
 		AcpPodSession::prepare(store, outside, &runner, auth, judge, turn.operation.get()).await?;
-	let proxy_credential = session.egress(outside).await?;
+	let proxy_credential = session.harness_egress(outside).await?;
 	let request = acp_start_request(store, &runner, tenant, &turn, proxy_credential)?;
 	let pod_generation = session.pod_generation();
 	let mut waiting = Waiting {

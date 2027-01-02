@@ -11,6 +11,7 @@ pub mod memory;
 pub mod model_calls;
 pub mod oauth_connections;
 pub mod outside_tx;
+pub mod packages;
 pub mod plan_connections;
 pub mod plugin_stdio;
 pub mod plugin_tools;

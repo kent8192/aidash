@@ -36,8 +36,8 @@ use uuid::Uuid;
 
 mod lookups;
 pub use lookups::{
-	IdentityTenant, TenantWorkspace, identity_tenants, invitation_tenant, tenant_month_spend,
-	tenant_workspaces, workspace_tenant,
+	IdentityTenant, TenantWorkspace, identity_tenants, idle_package_tenants, invitation_tenant,
+	tenant_month_spend, tenant_workspaces, workspace_tenant,
 };
 
 /// The setting that names the kind of scope.

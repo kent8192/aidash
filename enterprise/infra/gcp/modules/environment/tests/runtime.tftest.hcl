@@ -170,6 +170,16 @@ run "running_pool_and_workload_identities" {
     condition     = output.gcip.runtime_service_account == output.server_service_account && output.runtime_secret == "aidash-test-aaaaaaaaaaaa-runtime"
     error_message = "GCIP tenant reads belong to the server identity."
   }
+  assert {
+    condition = (
+      google_storage_bucket_iam_member.capabilities_egress_package_cache.bucket == google_storage_bucket.capabilities.name &&
+      google_storage_bucket_iam_member.capabilities_egress_package_cache.role == "roles/storage.objectAdmin" &&
+      google_storage_bucket_iam_member.capabilities_egress_package_cache.member == "serviceAccount:${google_service_account.egress.email}" &&
+      length(google_storage_bucket_iam_member.capabilities_egress_package_cache.condition) == 1 &&
+      google_storage_bucket_iam_member.capabilities_egress_package_cache.condition[0].expression == "resource.name.startsWith(\"projects/_/buckets/${google_storage_bucket.capabilities.name}/objects/package-cache/\")"
+    )
+    error_message = "Egress gateway bucket access must be restricted strictly to the package-cache/ prefix."
+  }
 }
 
 run "stopped_pool_scales_to_zero" {

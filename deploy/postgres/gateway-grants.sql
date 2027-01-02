@@ -69,7 +69,8 @@ BEGIN
     ('aidash_identity_tenants(uuid)', 'aidash_server'),
     ('aidash_tenant_workspaces(uuid)', 'aidash_server'),
     ('aidash_invitation_tenant(bytea)', 'aidash_server'),
-    ('aidash_tenant_month_spend(timestamptz, timestamptz)', 'aidash_server')
+    ('aidash_tenant_month_spend(timestamptz, timestamptz)', 'aidash_server'),
+    ('aidash_idle_package_tenants(timestamptz, integer)', 'aidash_server, aidash_worker')
   ) AS lookup(signature, roles) WHERE to_regprocedure('public.' || signature) IS NOT NULL
   LOOP
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.%s TO %s', g.signature, g.roles);

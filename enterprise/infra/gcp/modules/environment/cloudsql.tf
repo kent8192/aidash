@@ -62,6 +62,17 @@ resource "google_storage_bucket_iam_member" "capabilities_preview_reader" {
   member = "serviceAccount:${google_service_account.preview.email}"
 }
 
+resource "google_storage_bucket_iam_member" "capabilities_egress_package_cache" {
+  bucket = google_storage_bucket.capabilities.name
+  role   = "roles/storage.objectAdmin"
+  member = "serviceAccount:${google_service_account.egress.email}"
+  condition {
+    title       = "package-cache-prefix"
+    description = "Restrict egress-gateway object access strictly to the package-cache/ prefix (ADR 0295)."
+    expression  = "resource.name.startsWith(\"projects/_/buckets/${google_storage_bucket.capabilities.name}/objects/package-cache/\")"
+  }
+}
+
 resource "google_storage_bucket_iam_member" "memory_ledger_writers" {
   for_each = merge(google_service_account.workload, {
     migration = google_service_account.migration

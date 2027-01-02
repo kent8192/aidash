@@ -10,6 +10,7 @@ use aidash_application::{
 		WorkspaceRepository,
 		tools::{PluginServer, SessionScope, StdioPluginHost, StdioPluginSessions},
 	},
+	tenants::TenantDirectory,
 	worker_budget::{SpoolFile, WorkerSpool},
 };
 use aidash_domain::{
@@ -345,6 +346,18 @@ trait PodHost: Send + Sync {
 		None
 	}
 	async fn egress(&self, outside: &mut OutsideTx) -> Result<Option<EgressCredential>>;
+	/// Whether the Tenant requires download inspection before installation.
+	async fn inspect_downloads(&self, _outside: &mut OutsideTx) -> Result<bool> {
+		Ok(false)
+	}
+	/// Map `(package_name, version_without_epoch)` -> newest `.deb` download URL recorded
+	/// for this Run, used to enrich dpkg `Installed`/`Upgraded` events (EG19).
+	async fn deb_download_sources(
+		&self,
+		_outside: &mut OutsideTx,
+	) -> Result<BTreeMap<(String, String), String>> {
+		Ok(BTreeMap::new())
+	}
 	/// The Pod incarnation `operation` was sent to.
 	async fn sent_to(&self, outside: &mut OutsideTx, operation: Uuid)
 	-> Result<Option<NonZeroU64>>;
@@ -650,6 +663,28 @@ impl PodHost for RunHost<'_> {
 			return Ok(None);
 		}
 		crate::egress::pod_credential(self.store, outside, self.auth).await
+	}
+
+	async fn inspect_downloads(&self, outside: &mut OutsideTx) -> Result<bool> {
+		if self.judge {
+			return Ok(false);
+		}
+		let tenant = self
+			.store
+			.workspace_tenant(outside, self.auth.workspace_id)
+			.await?;
+		Ok(tenant.is_some_and(|t| {
+			self.store
+				.effective_dependency_policy(t)
+				.inspect_before_install
+		}))
+	}
+
+	async fn deb_download_sources(
+		&self,
+		outside: &mut OutsideTx,
+	) -> Result<BTreeMap<(String, String), String>> {
+		self.store.deb_download_sources(outside, self.auth).await
 	}
 
 	async fn sent_to(
@@ -1179,6 +1214,35 @@ fn to_domain_changes(
 		.collect()
 }
 
+/// Join recorded `.deb` download URLs onto dpkg `Installed`/`Upgraded` changes by comparing
+/// `(name, version)` without epoch (EG19). Unmatched changes keep `source: None` (never guessed).
+pub(crate) fn enrich_deb_sources(
+	changes: &mut [OsPackageChange],
+	sources: &BTreeMap<(String, String), String>,
+) {
+	if sources.is_empty() {
+		return;
+	}
+	for change in changes {
+		if change.manager != OsPackageManager::Dpkg
+			|| !matches!(
+				change.change,
+				DomainPackageChangeKind::Installed | DomainPackageChangeKind::Upgraded
+			) {
+			continue;
+		}
+		if let Some(version) = change.version.as_deref() {
+			let key = (
+				change.name.clone(),
+				aidash_domain::package_download::deb_version_without_epoch(version).to_owned(),
+			);
+			if let Some(url) = sources.get(&key) {
+				change.source = Some(url.clone());
+			}
+		}
+	}
+}
+
 enum PackageFetch {
 	Observed(ObservedPackages),
 	Unsupported,
@@ -1309,7 +1373,10 @@ async fn observe_package_baseline(
 			// (such as `apt remove`) never erases uncommitted package history!
 			let pending = diff_packages(&saved.records, &live.packages);
 			if !pending.is_empty() {
-				let changes = to_domain_changes(pending, Utc::now());
+				let mut changes = to_domain_changes(pending, Utc::now());
+				if let Ok(sources) = host.deb_download_sources(outside).await {
+					enrich_deb_sources(&mut changes, &sources);
+				}
 				let rev = commit_host_packages_with_retry(
 					host,
 					outside,
@@ -1399,7 +1466,10 @@ async fn capture_package_diff(
 			.await;
 		return;
 	}
-	let changes = to_domain_changes(deltas, Utc::now());
+	let mut changes = to_domain_changes(deltas, Utc::now());
+	if let Ok(sources) = host.deb_download_sources(outside).await {
+		enrich_deb_sources(&mut changes, &sources);
+	}
 	// M1, R2-M5, R3-M4 & R4-M2: Baseline and events commit together with stable observation_id;
 	// if commit still fails, mark reconciliation pending so the next command must reconcile
 	// from a complete observation before executing.
@@ -1462,7 +1532,10 @@ pub(super) async fn sync_packages_if_tracked(
 			.await;
 		return;
 	}
-	let changes = to_domain_changes(deltas, Utc::now());
+	let mut changes = to_domain_changes(deltas, Utc::now());
+	if let Ok(sources) = store.deb_download_sources(outside, auth).await {
+		enrich_deb_sources(&mut changes, &sources);
+	}
 	let observation_id = Uuid::new_v4();
 	for delay in [
 		Duration::ZERO,
@@ -2278,6 +2351,7 @@ async fn run_command(
 		background: false,
 		notify_on_exit: false,
 		proxy_credential: host.egress(outside).await?,
+		inspect_downloads: host.inspect_downloads(outside).await?,
 	};
 	let synced = match sync_to_pod(host, outside, runner, &ensured).await {
 		Ok(synced) => synced,
@@ -2670,8 +2744,16 @@ impl<'a> AcpPodSession<'a> {
 		self.host.lease(outside, self.pod_generation).await
 	}
 
-	pub(crate) async fn egress(&self, outside: &mut OutsideTx) -> Result<Option<EgressCredential>> {
-		self.host.egress(outside).await
+	/// Egress credential for the ACP harness process (`aidash-harness-v1`: Workspace allowed hosts
+	/// plus the harness's own `vendor_hosts`, ADR 0295 EG27).
+	pub(crate) async fn harness_egress(
+		&self,
+		outside: &mut OutsideTx,
+	) -> Result<Option<EgressCredential>> {
+		if self.host.judge {
+			return Ok(None);
+		}
+		crate::egress::harness_credential(self.host.store, outside, self.host.auth).await
 	}
 
 	pub(crate) async fn tick_periodic(

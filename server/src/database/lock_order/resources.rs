@@ -54,6 +54,7 @@ resources! {
 	TenantSkills = 285 => "tenant_skills",
 	TenantScriptTools = 290 => "tenant_script_tools",
 	ConfiguratorModels = 295 => "configurator_models",
+	PackageCacheEntries = 296 => "package_cache_entries",
 	// A Duty and its events start Tasks.
 	Duties = 300 => "duties",
 	DutyAdvanceConsents = 310 => "duty_advance_consents",

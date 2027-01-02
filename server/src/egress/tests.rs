@@ -32,6 +32,8 @@ use tokio::{
 use tokio_rustls::rustls;
 use uuid::Uuid;
 
+mod s5_egress;
+
 const TLS_HOST: &str = "pypi.org";
 const SERVICE_HOST: &str = "service.test";
 const SECRET: &str = "upstream-credential-3192";

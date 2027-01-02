@@ -47,9 +47,9 @@ pub(super) fn address(
 	Ok((url, token))
 }
 
-/// The proxy through which the harness of a Run and the commands it starts reach the hosts that
-/// their Workspace allows. `None` if this Deployment has no gateway: a Pod then only has the way to
-/// the vendors that its operator set up.
+/// The proxy through which an ACP harness reaches the hosts that its Workspace allows plus its
+/// own `vendor_hosts` (`aidash-harness-v1`). `None` if this Deployment has no gateway: a Pod then
+/// only has the way to the vendors that its operator set up.
 pub(super) fn proxy(
 	store: &Store,
 	runner: &Runner,
@@ -59,7 +59,7 @@ pub(super) fn proxy(
 	let Ok(origin) = runner.external_agents()?.gateway(tenant, auth.workspace_id) else {
 		return Ok(None);
 	};
-	let credential = crate::egress::issue_for_pod(store, tenant, auth)?;
+	let credential = crate::egress::issue_for_harness(store, tenant, auth)?;
 	let invalid = || app::Error::Internal("invalid address of the Egress gateway".into());
 	let mut url = reqwest::Url::parse(origin).map_err(|_| invalid())?;
 	url.set_username("aidash").map_err(|()| invalid())?;

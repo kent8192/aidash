@@ -118,15 +118,9 @@ fn mount(source: &str, target: &Path, options: Option<String>) -> Result<()> {
 }
 pub fn runtime(root: &Path) -> Result<()> {
 	directory(root)?;
-	let apt = root.join("etc/apt/apt.conf.d");
-	if apt.try_exists()? {
-		directory(&apt)?;
-		atomic(
-			&apt.join("99-aidash-sandbox"),
-			0o644,
-			&b"APT::Sandbox::User \"root\";\n"[..],
-		)?
-	}
+	let proxy_enabled = env::var("AIDASH_PROXY_ENABLED").as_deref() == Ok("true")
+		|| env::var_os("HTTPS_PROXY").is_some();
+	crate::package_env::configure_root(root, proxy_enabled)?;
 	let run = dirs(root, "run/aidash")?;
 	fs::set_permissions(run, fs::Permissions::from_mode(0o700))?;
 	for (src, dst) in [

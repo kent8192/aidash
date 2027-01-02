@@ -42,6 +42,7 @@ pub mod notice;
 pub mod oauth_connections;
 pub mod offering;
 pub mod outages;
+pub mod package_download;
 pub mod peer_wait;
 pub mod plan_connections;
 pub mod preview;
