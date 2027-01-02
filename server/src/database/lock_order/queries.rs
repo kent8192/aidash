@@ -14,8 +14,8 @@ use crate::database::{
 use crate::{Error, Result};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, DeleteStatement, Expr, ExprTrait, InsertStatement, IntoIden, LockBehavior, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement, SimpleExpr,
+	AdvisoryKey, Alias, DeleteStatement, Expr, ExprTrait, Func, InsertStatement, LockBehavior,
+	Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement, SimpleExpr,
 	UpdateStatement,
 };
 use uuid::Uuid;
@@ -172,14 +172,14 @@ pub async fn advisory_xact(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	key: LockKey,
-	args: Vec<SimpleExpr>,
+	advisory: &AdvisoryKey,
 ) -> Result<()> {
 	advisory_mode(
 		tx,
 		resource,
 		key,
 		LockMode::Update,
-		SimpleExpr::FunctionCall("pg_advisory_xact_lock".into_iden(), args),
+		Func::pg_advisory_xact_lock(advisory),
 		false,
 	)
 	.await?;
@@ -191,14 +191,14 @@ pub async fn advisory_xact_shared(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	key: LockKey,
-	args: Vec<SimpleExpr>,
+	advisory: &AdvisoryKey,
 ) -> Result<()> {
 	advisory_mode(
 		tx,
 		resource,
 		key,
 		LockMode::Share,
-		SimpleExpr::FunctionCall("pg_advisory_xact_lock_shared".into_iden(), args),
+		Func::pg_advisory_xact_lock_shared(advisory),
 		false,
 	)
 	.await?;
@@ -211,9 +211,9 @@ pub(crate) async fn advisory_xact_late(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	key: LockKey,
-	args: Vec<SimpleExpr>,
+	advisory: &AdvisoryKey,
 ) -> Result<()> {
-	advisory_late(tx, resource, key, LockMode::Update, args).await
+	advisory_late(tx, resource, key, LockMode::Update, advisory).await
 }
 
 /// [`advisory_xact_shared`] in the manner of [`advisory_xact_late`].
@@ -221,9 +221,9 @@ pub(crate) async fn advisory_xact_shared_late(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	key: LockKey,
-	args: Vec<SimpleExpr>,
+	advisory: &AdvisoryKey,
 ) -> Result<()> {
-	advisory_late(tx, resource, key, LockMode::Share, args).await
+	advisory_late(tx, resource, key, LockMode::Share, advisory).await
 }
 
 async fn advisory_late(
@@ -231,27 +231,18 @@ async fn advisory_late(
 	resource: LockResource,
 	key: LockKey,
 	mode: LockMode,
-	args: Vec<SimpleExpr>,
+	advisory: &AdvisoryKey,
 ) -> Result<()> {
-	let function = match mode {
-		LockMode::Share => "pg_advisory_xact_lock_shared",
-		_ => "pg_advisory_xact_lock",
+	let expr = match mode {
+		LockMode::Share => Func::pg_advisory_xact_lock_shared(advisory),
+		_ => Func::pg_advisory_xact_lock(advisory),
 	};
 	let behavior = super::late_in(tx, resource, std::slice::from_ref(&key)).await?;
 	let previous = match behavior {
 		Some(_) => Some(refuse_waits(tx).await?),
 		None => None,
 	};
-	advisory_as(
-		tx,
-		resource,
-		key,
-		mode,
-		SimpleExpr::FunctionCall(function.into_iden(), args),
-		false,
-		behavior.is_none(),
-	)
-	.await?;
+	advisory_as(tx, resource, key, mode, expr, false, behavior.is_none()).await?;
 	if let Some(previous) = previous {
 		restore_waits(tx, previous).await?;
 	}
@@ -263,14 +254,14 @@ pub async fn try_advisory_xact(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	key: LockKey,
-	args: Vec<SimpleExpr>,
+	advisory: &AdvisoryKey,
 ) -> Result<bool> {
 	advisory_mode(
 		tx,
 		resource,
 		key,
 		LockMode::Update,
-		SimpleExpr::FunctionCall("pg_try_advisory_xact_lock".into_iden(), args),
+		Func::pg_try_advisory_xact_lock(advisory),
 		true,
 	)
 	.await
@@ -281,14 +272,14 @@ pub async fn try_advisory_xact_shared(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	key: LockKey,
-	args: Vec<SimpleExpr>,
+	advisory: &AdvisoryKey,
 ) -> Result<bool> {
 	advisory_mode(
 		tx,
 		resource,
 		key,
 		LockMode::Share,
-		SimpleExpr::FunctionCall("pg_try_advisory_xact_lock_shared".into_iden(), args),
+		Func::pg_try_advisory_xact_lock_shared(advisory),
 		true,
 	)
 	.await

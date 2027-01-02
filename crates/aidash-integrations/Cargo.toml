@@ -162,6 +162,6 @@ axum = "0.8"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 # HTTP fakes for adapter tests come from reinhardt-test's msw (Issue #1127).
-reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
+reinhardt-test = { version = "=0.4.0-alpha.24", default-features = false, features = [
   "msw",
 ] }

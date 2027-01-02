@@ -93,6 +93,11 @@ struct SlowCommit {
 
 #[async_trait]
 impl TransactionExecutor for SlowCommit {
+	fn event_hooks(
+		&self,
+	) -> Option<std::sync::Arc<dyn reinhardt::db::backends::ConnectionEventHooks>> {
+		None
+	}
 	async fn execute(&mut self, _: &str, _: Vec<QueryValue>) -> DriverResult<QueryResult> {
 		unreachable!("no statement is sent")
 	}
@@ -260,6 +265,11 @@ struct HangingTx;
 
 #[async_trait]
 impl TransactionExecutor for HangingTx {
+	fn event_hooks(
+		&self,
+	) -> Option<std::sync::Arc<dyn reinhardt::db::backends::ConnectionEventHooks>> {
+		None
+	}
 	async fn execute(&mut self, _sql: &str, _params: Vec<QueryValue>) -> DriverResult<QueryResult> {
 		std::future::pending().await
 	}

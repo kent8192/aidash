@@ -1925,7 +1925,7 @@ RUST_STRUCT_FIELDS = re.compile(
     r"(?:\{([^{}]*)\}|\(([^;{}]*)\)\s*;)"
 )
 LOCK_TAKE_CALLS = re.compile(
-    r"\bLocked\s*::|\.\s*select_for_update\b|\.\s*lock\s*\(\s*(?:\w+::)*LockType::|(?i:\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b)|\bpg_advisory_xact_lock\b"
+    r"\bLocked\s*::|\.\s*select_for_update\b|\.\s*lock\s*\(\s*(?:\w+::)*LockType::|(?i:\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b)|\bpg_advisory_xact_lock\b|\.\s*(?:try_)?(?:session_)?advisory_lock(?:_timeout)?\s*\("
 )
 LOCK_PARAM_TYPES = re.compile(r"\b(?:Access|AccessTransaction|Locked|Transaction|TransactionExecutor)\b")
 RUNNER_CALL_TOKENS = re.compile(
@@ -5606,7 +5606,7 @@ ORM_WRITE = (
 LOCK_SITE = re.compile(
     r"\bLockType\s*::\s*(?:\w+|\{[^}]*\}|\*)|\bFOR\s+(?:NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b"
     r"|\b(?:public\s*\.\s*)?aidash_lock_(?!refusals_total\b)\w+|\bpg_(?:try_)?advisory_xact_lock\w*"
-    r"|\.(?:select_for_update|lock_exclusive|lock_shared|for_update|for_share)\s*\("
+    r"|\.(?:select_for_update|lock_exclusive|lock_shared|for_update|for_share|(?:try_)?(?:session_)?advisory_lock(?:_timeout)?)\s*\("
     rf'|\b(?:UPDATE|DELETE\s+FROM|INSERT\s+INTO)\s+(?:"?\w+"?\s*\.\s*)?"?(?:{CORE_TABLES})\b'
     rf'|\.(?:table|into_table|from_table)\s*\(\s*(?:Alias::new\s*\(\s*)?"?(?:{CORE_TABLES}|{CORE_MODELS})\b'
     rf'|\bQuery::delete\s*\(\s*\)\s*\.from(?:_table)?\s*\(\s*(?:Alias::new\s*\(\s*)?"?(?:{CORE_TABLES}|{CORE_MODELS})\b'
@@ -5622,7 +5622,7 @@ SELF_WRITE = re.compile(r"Self" + ORM_WRITE + r"|\.(?:table|into_table|from_tabl
 # is rejected. Add an entry only for pure SQL builders, non-Remembering
 # connections, deliberate test-only DDL/upgrade simulations, or string assertions.
 LOCK_ORDER_ALLOWLIST = {
-    "server/src/bootstrap/migrations.rs run pg_advisory_xact_lock": 1,
+    "server/src/bootstrap/migrations.rs run .advisory_lock(": 1,
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORSHARE": 1,
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORUPDATE": 1,
     "server/src/database/contention/tests.rs row_lock FORUPDATE": 1,

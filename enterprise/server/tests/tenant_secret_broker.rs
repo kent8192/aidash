@@ -1095,6 +1095,7 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 			return Err(Error::Unauthorized);
 		}
 		Ok(ScopeSettings {
+			tenant_id: self.lease.tenant(),
 			execution_generation: self.lease.run.generation,
 			services: None,
 			id: aidash_domain::egress::ScopeId {
@@ -1104,6 +1105,7 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 			allowed_hosts: Default::default(),
 			denied_hosts: Default::default(),
 			inspect_downloads: false,
+			vendor_hosts: Default::default(),
 			budget: Default::default(),
 			anomaly: Default::default(),
 			operator_allows_all: false,

@@ -9,8 +9,7 @@ cd auth
 reinhardt-admin startapp authentication --with-pages
 ```
 
-The reference scaffolds use templates from Reinhardt revision
-`4660a68ed59bd790103feca71786b834fe0a762e`. The package remains a named member
+The reference scaffolds use templates from Reinhardt `v0.4.0-alpha.24`. The package remains a named member
 of the Enterprise workspace and retains its service/protocol/migration identity.
 
 ```text

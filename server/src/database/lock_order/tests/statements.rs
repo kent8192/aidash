@@ -12,7 +12,7 @@ use crate::database::{
 };
 use crate::{Error, Result};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, InsertStatement, OnConflict, Order, Query, SelectStatement,
+	AdvisoryKey, Alias, Expr, ExprTrait, InsertStatement, OnConflict, Order, Query, SelectStatement,
 };
 use rstest::rstest;
 use uuid::Uuid;
@@ -20,8 +20,8 @@ use uuid::Uuid;
 const PEOPLE: LockResource = LockResource::Identities;
 const MIGRATION: LockResource = LockResource::AdvisoryMigration;
 
-fn advisory(id: i64) -> Vec<reinhardt::query::SimpleExpr> {
-	vec![Expr::value(id).into()]
+fn advisory(id: i64) -> AdvisoryKey {
+	AdvisoryKey::from_i64(id)
 }
 
 #[rstest]
@@ -33,9 +33,9 @@ async fn a_failed_try_lock_grants_no_rights_and_transaction_end_releases_shared_
 	let mut reader = db.begin_fixture().await;
 	let mut contender = db.begin_fixture().await;
 	let key = LockKey::Int(311);
-	queries::advisory_xact_shared(reader.as_mut(), MIGRATION, key.clone(), advisory(311)).await?;
+	queries::advisory_xact_shared(reader.as_mut(), MIGRATION, key.clone(), &advisory(311)).await?;
 	assert!(
-		!queries::try_advisory_xact(contender.as_mut(), MIGRATION, key.clone(), advisory(311))
+		!queries::try_advisory_xact(contender.as_mut(), MIGRATION, key.clone(), &advisory(311))
 			.await?
 	);
 	assert_eq!(
@@ -53,7 +53,7 @@ async fn a_failed_try_lock_grants_no_rights_and_transaction_end_releases_shared_
 			contender.as_mut(),
 			MIGRATION,
 			key.clone(),
-			advisory(311)
+			&advisory(311)
 		)
 		.await?
 	);
@@ -70,7 +70,7 @@ async fn a_failed_try_lock_grants_no_rights_and_transaction_end_releases_shared_
 	contender.commit().await?;
 	reader.rollback().await?;
 	let mut writer = db.begin_fixture().await;
-	assert!(queries::try_advisory_xact(writer.as_mut(), MIGRATION, key, advisory(311)).await?);
+	assert!(queries::try_advisory_xact(writer.as_mut(), MIGRATION, key, &advisory(311)).await?);
 	writer.rollback().await
 }
 
@@ -81,17 +81,17 @@ async fn late_advisory_locks_restore_the_timeout_and_refuse_a_wait(
 ) -> Result<()> {
 	let db = database.await;
 	let mut writer = db.begin_fixture().await;
-	queries::advisory_xact(writer.as_mut(), MIGRATION, LockKey::Int(1), advisory(1)).await?;
+	queries::advisory_xact(writer.as_mut(), MIGRATION, LockKey::Int(1), &advisory(1)).await?;
 	let mut tx = db.begin_fixture().await;
 	set_local(tx.as_mut(), "lock_timeout", "8s".into()).await?;
-	queries::advisory_xact_late(tx.as_mut(), MIGRATION, LockKey::Int(4), advisory(4)).await?;
-	queries::advisory_xact_shared_late(tx.as_mut(), MIGRATION, LockKey::Int(3), advisory(3))
+	queries::advisory_xact_late(tx.as_mut(), MIGRATION, LockKey::Int(4), &advisory(4)).await?;
+	queries::advisory_xact_shared_late(tx.as_mut(), MIGRATION, LockKey::Int(3), &advisory(3))
 		.await?;
-	queries::advisory_xact_late(tx.as_mut(), MIGRATION, LockKey::Int(2), advisory(2)).await?;
+	queries::advisory_xact_late(tx.as_mut(), MIGRATION, LockKey::Int(2), &advisory(2)).await?;
 	assert_eq!(current_setting(tx.as_mut(), "lock_timeout").await?, "8s");
 	let refused = tokio::time::timeout(
 		std::time::Duration::from_secs(4),
-		queries::advisory_xact_shared_late(tx.as_mut(), MIGRATION, LockKey::Int(1), advisory(1)),
+		queries::advisory_xact_shared_late(tx.as_mut(), MIGRATION, LockKey::Int(1), &advisory(1)),
 	)
 	.await
 	.expect("late reader must not wait for the session timeout");

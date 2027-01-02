@@ -6,7 +6,10 @@
 use super::super::models::Document;
 use crate::{Error, Result};
 use reinhardt::db::{
-	backends::{DatabaseConnection as Backend, PostgresBackend},
+	backends::{
+		AdvisoryKey, AdvisoryLockExt, AdvisoryLockMode, DatabaseConnection as Backend,
+		PostgresBackend,
+	},
 	orm::{
 		AtomicTransaction, DatabaseConnection, DatabaseConnectionLease, Model, OrmExecutor,
 		execution::convert_values,
@@ -199,25 +202,18 @@ pub async fn remove(tx: &mut impl OrmExecutor, key: &str) -> Result<()> {
 /// lock. It protects uniqueness and authorization against concurrent revocation;
 /// it never holds a lock across remote authentication or an HTTP response.
 pub async fn lock(tx: &mut AtomicTransaction) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(reinhardt::query::SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![Expr::value(71003310_i64).into()],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	tx.advisory_lock(
+		&AdvisoryKey::from_i64(71_003_310),
+		AdvisoryLockMode::Exclusive,
+	)
+	.await?;
 	Ok(())
 }
 
 pub async fn lock_key(tx: &mut AtomicTransaction, key: &str) -> Result<()> {
 	let lock_id = u64::from_str_radix(&crate::auth::hash(key)[..16], 16)
 		.map_err(|_| Error::Unavailable)? as i64;
-	let (sql, values) = Query::select()
-		.expr(reinhardt::query::SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![Expr::value(lock_id).into()],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	tx.advisory_lock(&AdvisoryKey::from_i64(lock_id), AdvisoryLockMode::Exclusive)
+		.await?;
 	Ok(())
 }

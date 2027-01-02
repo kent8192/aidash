@@ -41,6 +41,11 @@ impl SavepointProbe {
 
 #[async_trait]
 impl TransactionExecutor for SavepointProbe {
+	fn event_hooks(
+		&self,
+	) -> Option<std::sync::Arc<dyn reinhardt::db::backends::ConnectionEventHooks>> {
+		None
+	}
 	async fn execute(&mut self, _: &str, _: Vec<QueryValue>) -> Result<QueryResult> {
 		Self::refused()
 	}

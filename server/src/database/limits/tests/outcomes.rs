@@ -300,6 +300,11 @@ struct Distributed;
 
 #[async_trait]
 impl TransactionExecutor for Distributed {
+	fn event_hooks(
+		&self,
+	) -> Option<std::sync::Arc<dyn reinhardt::db::backends::ConnectionEventHooks>> {
+		None
+	}
 	fn is_cockroachdb(&self) -> bool {
 		true
 	}

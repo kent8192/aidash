@@ -5,7 +5,7 @@ use crate::database::lock_order::{self, LockKey, LockResource, SortedIds, adviso
 use crate::models::{Identities, OidcExchanges};
 use aidash_application::sign_in::{Binding, Pending, Repository, Revocation, Session};
 use aidash_domain::identity::dashboard::{Account, SignIn, session_revoked};
-use reinhardt::query::Expr;
+use reinhardt::query::AdvisoryKey;
 use sha2::{Digest, Sha256};
 
 // Serialize the first insert as well as updates when no row exists to lock yet.
@@ -18,7 +18,7 @@ pub(super) async fn serialize(
 	// an issuer or external subject as a literal.
 	let digest = Sha256::digest(key.as_bytes());
 	let id = i64::from_be_bytes(digest[..8].try_into().expect("SHA-256 prefix"));
-	advisory_xact(tx, resource, LockKey::Int(id), vec![Expr::value(id).into()]).await
+	advisory_xact(tx, resource, LockKey::Int(id), &AdvisoryKey::from_i64(id)).await
 }
 
 fn account(row: &Identities) -> Account {

@@ -7,11 +7,9 @@
 //! directly without holding the Workspace lock.
 
 use super::*;
-use crate::database::native::Row;
 use aidash_application::packages::{PackageEvent, PackageHistory};
 use aidash_domain::{OsPackageChange, package_download::deb_version_without_epoch};
 use async_trait::async_trait;
-use reinhardt::query::ExprTrait;
 use std::collections::BTreeMap;
 
 const OS_PACKAGE_CHANGES: [&str; 3] = ["installed", "upgraded", "removed"];
@@ -67,19 +65,17 @@ impl Store {
 		let ws = auth.workspace_id;
 		let (rows, omitted) = self
 			.workspace_tx(outside, ws, async |tx| {
-				// orm-query-exception: aggregate COUNT(*) for bounded recovery_details package history.
-				let (sql, args) = Query::select()
-					.expr_as(Expr::cust("COUNT(*)"), Alias::new("total"))
-					.from(Alias::new("run_package_events"))
-					.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(ws.get())))
-					.and_where(Expr::col(Alias::new("task_id")).eq(Expr::value(auth.task_id.get())))
-					.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(auth.run_id.get())))
-					.and_where(Expr::col(Alias::new("change")).is_in(OS_PACKAGE_CHANGES))
-					.build(PostgresQueryBuilder);
-				let count_row = Row::from_backend(
-					TransactionExecutor::fetch_one(tx, &sql, convert_values(args)).await?,
-				);
-				let total = u64::try_from(count_row.try_get::<i64>("total")?).unwrap_or(0);
+				let total = RunPackageEvents::objects()
+					.filter(RunPackageEvents::field_workspace_id().eq(ws.get()))
+					.filter(RunPackageEvents::field_task_id().eq(auth.task_id.get()))
+					.filter(RunPackageEvents::field_run_id().eq(auth.run_id.get()))
+					.filter(
+						RunPackageEvents::field_change()
+							.is_in(OS_PACKAGE_CHANGES.map(str::to_owned)),
+					)
+					.count_with_executor(tx)
+					.await
+					.map_err(Error::from)? as u64;
 				let mut rows = if limit == 0 {
 					Vec::new()
 				} else {

@@ -3,7 +3,9 @@ use crate::database::lock_order::{LockKey, LockResource, try_advisory_xact};
 use reinhardt::{
 	core::exception::{DatabaseError, DatabaseErrorKind},
 	db::{backends::TransactionExecutor, orm::execution::convert_values},
-	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
+	query::{
+		AdvisoryKey, Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	},
 };
 
 const KEY: i64 = 71_003_204;
@@ -13,7 +15,7 @@ pub(super) async fn try_lock(tx: &mut Tx) -> Result<()> {
 		tx,
 		LockResource::AdvisoryStream,
 		LockKey::Int(KEY),
-		vec![Expr::value(KEY).into()],
+		&AdvisoryKey::from_i64(KEY),
 	)
 	.await?
 	{
