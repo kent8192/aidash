@@ -28,6 +28,7 @@ fn record(
 		saved_at: at(name.into()),
 		excluded: Vec::new(),
 		excluded_more: 0,
+		image_digest: None,
 	}
 }
 

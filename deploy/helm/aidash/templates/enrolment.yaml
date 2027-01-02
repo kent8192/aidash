@@ -62,6 +62,9 @@ data:
     {{- range $role, $sa := dict "worker" (printf "%s-worker" $name) "runner" (printf "%s-execution-runner" $.Release.Name) "preview-gateway" (printf "%s-preview-gateway" $name) "egress-gateway" (printf "%s-egress-gateway" $name) }}
     {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s" $.Release.Namespace $sa) (dict "workload" $role "cell" $cell) }}
     {{- end }}
+    {{- if and $.Values.execution.inspection.enabled (eq $.Values.execution.inspection.provider "bundled") }}
+    {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s-inspector" $.Release.Namespace $.Release.Name) (dict "workload" "inspector" "cell" $cell) }}
+    {{- end }}
     {{- $prefix := .Release.Name }}
     {{- with $settings.environmentRelease }}
     {{- $prefix = printf "%s-environment" . }}

@@ -18,12 +18,36 @@
 {{- end -}}
 {{- end -}}
 
+{{- define "aidash.inspectionSettings" -}}
+{{- $i := .Values.execution.inspection -}}
+{{- if $i.enabled -}}
+{{- if ge (int $i.reservedSlots) (int $i.slots) -}}{{ fail "execution.inspection.reservedSlots must be less than execution.inspection.slots" }}{{- end -}}
+{{- $endpoint := printf "https://inspector.%s.workload.aidash.internal:8951" .Values.workloadCertificates.cell -}}
+{{- if eq $i.provider "http" -}}
+{{- if not (regexMatch "^https://[^[:space:]]+$" (toString $i.endpoint)) -}}{{ fail "execution.inspection.endpoint must be an https:// URL when provider is http" }}{{- end -}}
+{{- $endpoint = $i.endpoint -}}
+{{- end -}}
+{{- toJson (dict
+  "provider" $i.provider
+  "endpoint" $endpoint
+  "reserved_slots" (int $i.reservedSlots)
+  "recheck_hours" (int $i.recheckHours)
+  "dormant_days" (int $i.dormantDays)
+  "retirement_grace_days" (int $i.retirementGraceDays)
+  "limits" (dict
+    "registrations_per_month" (int $i.limits.registrationsPerMonth)
+    "bytes_per_month" (int64 $i.limits.bytesPerMonth)
+    "concurrent" (int $i.limits.concurrent))) -}}
+{{- end -}}
+{{- end -}}
+
 {{- /* The application's capability profile (Rust `Profile`, deny_unknown_fields).
 It shares the Runner's guest limits; host_tasks is Runner-only. Operation and
 install limits may not exceed maximum_seconds. */ -}}
 {{- define "aidash.capabilityProfile" -}}
 {{- $e := .Values.execution -}}
 {{- $blobJson := include "aidash.capabilityBlobStorage" . -}}
+{{- $inspectionJson := include "aidash.inspectionSettings" . -}}
 {{- if $e.runner.enabled -}}
 {{- if not $blobJson -}}{{ fail "execution.runner requires capabilities.storage.type (gcs or s3) and capabilities.storage.bucket: Kubernetes deployments store capability objects in Object Storage (ADR 0276)" }}{{- end -}}
 {{- $maximum := int $e.limits.maximum_seconds -}}
@@ -33,6 +57,30 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- if not (regexMatch "^[^@[:space:]]+@sha256:[0-9a-f]{64}$" $ref) -}}{{ fail "execution.sandboxImages must contain digest-pinned references" }}{{- end -}}
 {{- end -}}
 {{- with $e.sandboxImages -}}{{- $_ := set $runner "images" . -}}{{- end -}}
+{{- with $e.externalAgentImage -}}
+{{- if not (regexMatch "^[^@[:space:]]+@sha256:[0-9a-f]{64}$" .) -}}{{ fail "execution.externalAgentImage must be a digest-pinned reference" }}{{- end -}}
+{{- $_ := set $runner "external_agent_image" . -}}
+{{- end -}}
+{{- with $e.customImages -}}
+{{- $ci := dict -}}
+{{- if hasKey . "enabled" -}}{{- $_ := set $ci "enabled" .enabled -}}{{- end -}}
+{{- with .inspectorEndpoint -}}{{- $_ := set $ci "inspector_endpoint" . -}}{{- end -}}
+{{- with .inspectorTokenEnv -}}{{- $_ := set $ci "inspector_token_env" . -}}{{- end -}}
+{{- with .registryPushUrl -}}{{- $_ := set $ci "registry_push_url" . -}}{{- end -}}
+{{- with .registryPullPrefix -}}{{- $_ := set $ci "registry_pull_prefix" . -}}{{- end -}}
+{{- with .registryUsername -}}{{- $_ := set $ci "registry_username" . -}}{{- end -}}
+{{- with .registryPasswordEnv -}}{{- $_ := set $ci "registry_password_env" . -}}{{- end -}}
+{{- if hasKey . "storageQuotaBytes" -}}{{- $_ := set $ci "storage_quota_bytes" (int .storageQuotaBytes) -}}{{- end -}}
+{{- if hasKey . "maxImageBytes" -}}{{- $_ := set $ci "max_image_bytes" (int .maxImageBytes) -}}{{- end -}}
+{{- if hasKey . "retirementGraceDays" -}}{{- $_ := set $ci "retirement_grace_days" (int .retirementGraceDays) -}}{{- end -}}
+{{- if hasKey . "dormantDays" -}}{{- $_ := set $ci "dormant_days" (int .dormantDays) -}}{{- end -}}
+{{- if hasKey . "recheckHours" -}}{{- $_ := set $ci "recheck_hours" (int .recheckHours) -}}{{- end -}}
+{{- if hasKey . "registrationsPerMonth" -}}{{- $_ := set $ci "registrations_per_month" (int .registrationsPerMonth) -}}{{- end -}}
+{{- if hasKey . "bytesPerMonth" -}}{{- $_ := set $ci "bytes_per_month" (int .bytesPerMonth) -}}{{- end -}}
+{{- if hasKey . "concurrentInspections" -}}{{- $_ := set $ci "concurrent_inspections" (int .concurrentInspections) -}}{{- end -}}
+{{- with .allowedArchitectures -}}{{- $_ := set $ci "allowed_architectures" . -}}{{- end -}}
+{{- if $ci -}}{{- $_ := set $runner "custom_images" $ci -}}{{- end -}}
+{{- end -}}
 {{- with $e.runner.externalAgentJobs -}}
 {{- if .enabled -}}
 {{- if not $e.pods.enabled -}}{{ fail "execution.runner.externalAgentJobs.enabled requires execution.pods.enabled because External Agent turns run inside Execution Pods (ADR 0295)" }}{{- end -}}
@@ -41,6 +89,7 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- end -}}
 {{- end -}}
 {{- $profile := dict "admission" true "blob_storage" ($blobJson | fromJson) "operation_seconds" (min 120 $maximum) "runner" $runner -}}
+{{- if $inspectionJson -}}{{- $_ := set $profile "inspection" ($inspectionJson | fromJson) -}}{{- end -}}
 {{- if $e.egress.enabled -}}
 {{- $_ := set $profile "egress" (include "aidash.egressSettings" . | fromJson) -}}
 {{- else if $e.runner.externalAgentJobs.enabled -}}
@@ -49,8 +98,11 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- end -}}
 {{- if .Values.preview.enabled -}}{{- $_ := set $profile "preview_port" (int .Values.preview.podPort) -}}{{- $_ := set $profile "preview_maximum_seconds" (int .Values.preview.limits.absolute_seconds) -}}{{- end -}}
 {{- toJson (mergeOverwrite (omit (deepCopy $e.limits) "host_tasks") $profile) -}}
-{{- else if $blobJson -}}
-{{- toJson (dict "admission" false "blob_storage" ($blobJson | fromJson)) -}}
+{{- else if or $blobJson $inspectionJson -}}
+{{- $profile := dict "admission" false -}}
+{{- if $blobJson -}}{{- $_ := set $profile "blob_storage" ($blobJson | fromJson) -}}{{- end -}}
+{{- if $inspectionJson -}}{{- $_ := set $profile "inspection" ($inspectionJson | fromJson) -}}{{- end -}}
+{{- toJson $profile -}}
 {{- end -}}
 {{- end -}}
 

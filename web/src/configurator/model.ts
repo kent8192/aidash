@@ -23,6 +23,8 @@ const commands = [
   "script",
   "connection",
   "workspace",
+  "policy",
+  "image",
 ] as const;
 export type Command = (typeof commands)[number];
 
@@ -199,8 +201,12 @@ export const registryKindOf = (
       return "scripts";
     case "connection":
       return "connections";
+    case "image":
+      return "images";
     case "workspace":
     case "invitation":
+    case "dependency_policy":
+    case "dependency_exception":
       return null;
   }
 };

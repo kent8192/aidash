@@ -564,6 +564,7 @@ mod tests {
 			peer_wait_history: Default::default(),
 			scratch_checkpoint_id: None,
 			scratch_gap_detected: false,
+			image_digest: None,
 		};
 		let grant = EgressGrant::issue(&run, &run.authority(), now).unwrap();
 		old.check_grant(&grant, &run, now).unwrap();

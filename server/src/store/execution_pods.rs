@@ -1570,6 +1570,7 @@ impl Store {
 						peer_wait_history: Default::default(),
 						scratch_checkpoint_id: row.try_get("r_scratch_checkpoint_id")?,
 						scratch_gap_detected: row.try_get("r_scratch_gap_detected")?,
+						image_digest: None,
 					};
 					if let Some(reason) = pod.is_due(&run, grace, now) {
 						due.push(DuePod {

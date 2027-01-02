@@ -144,6 +144,38 @@
     "execution": {
       "type": "object",
       "properties": {
+        "externalAgentImage": {
+          "type": "string"
+        },
+        "customImages": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "inspectorEndpoint": { "type": "string" },
+            "inspectorTokenEnv": { "type": "string" },
+            "registryPushUrl": { "type": "string" },
+            "registryPullPrefix": { "type": "string" },
+            "registryUsername": { "type": "string" },
+            "registryPasswordEnv": { "type": "string" },
+            "storageQuotaBytes": { "type": "integer", "minimum": 0 },
+            "maxImageBytes": { "type": "integer", "minimum": 1 },
+            "retirementGraceDays": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 90
+            },
+            "dormantDays": { "type": "integer", "minimum": 1 },
+            "recheckHours": { "type": "integer", "minimum": 1, "maximum": 23 },
+            "registrationsPerMonth": { "type": "integer", "minimum": 1 },
+            "bytesPerMonth": { "type": "integer", "minimum": 1 },
+            "concurrentInspections": { "type": "integer", "minimum": 1 },
+            "allowedArchitectures": {
+              "type": "array",
+              "items": { "enum": ["amd64", "arm64"] }
+            }
+          }
+        },
         "runtime": {
           "enum": ["gvisor", "micro_vm"],
           "default": "gvisor"
@@ -376,6 +408,54 @@
                     "items": { "type": "string", "minLength": 1 }
                   }
                 }
+              }
+            }
+          }
+        },
+        "inspection": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "provider": { "enum": ["bundled", "http"] },
+            "endpoint": { "type": "string" },
+            "tokenSecret": { "type": "string" },
+            "image": { "type": "string" },
+            "replicas": { "type": "integer", "minimum": 1, "maximum": 10 },
+            "slots": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "reservedSlots": { "type": "integer", "minimum": 0, "maximum": 63 },
+            "workspaceSize": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"
+            },
+            "recheckHours": { "type": "integer", "minimum": 1, "maximum": 24 },
+            "dormantDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+            "retirementGraceDays": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 90
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "registrationsPerMonth": { "type": "integer", "minimum": 1 },
+                "bytesPerMonth": { "type": "integer", "minimum": 1 },
+                "concurrent": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "resources": { "type": "object" },
+            "feeds": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "clamavMirror": { "type": "string" },
+                "grypeUrl": { "type": "string", "minLength": 1 },
+                "storageSize": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"
+                },
+                "resources": { "type": "object" }
               }
             }
           }

@@ -24,6 +24,7 @@ pub struct IdentityTenant {
 	/// `personal` or `shared`.
 	pub kind: String,
 	pub owner_identity_id: Uuid,
+	pub separate_image_approver: bool,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 	/// `owner`, `admin` or `member`.
@@ -36,6 +37,7 @@ crate::native_record!(IdentityTenant {
 	label,
 	kind,
 	owner_identity_id,
+	separate_image_approver,
 	created_at,
 	updated_at,
 	role,
@@ -49,7 +51,7 @@ pub async fn identity_tenants(
 	person: Uuid,
 ) -> Result<Vec<IdentityTenant>> {
 	query_as(
-		"SELECT id, slug, label, kind, owner_identity_id, \
+		"SELECT id, slug, label, kind, owner_identity_id, separate_image_approver, \
 		 created_at, updated_at, role, joined_at FROM public.aidash_identity_tenants($1)",
 	)
 	.bind(person)

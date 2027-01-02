@@ -123,14 +123,94 @@ pub(super) async fn enabled(
 ) -> Result<TenantScriptTools> {
 	check_caller(tx, call, now).await?;
 	let tenant = tenants::workspace_tenant(tx, call.workspace_id).await?;
-	TenantScriptTools::objects()
+	let row = TenantScriptTools::objects()
 		.filter(TenantScriptTools::field_tenant_id().eq(tenant.get()))
 		.filter(TenantScriptTools::field_id().eq(call.script_tool_id))
 		.all_with_executor(tx)
 		.await?
 		.into_iter()
 		.find(|row| row.id == call.script_tool_id && row.enabled)
-		.ok_or_else(|| absent("Script version"))
+		.ok_or_else(|| absent("Script version"))?;
+	// Enforce current dependency policy on every invocation (`PO.md`).
+	if let Ok(version) = script_version(&row)
+		&& !version.config.dependencies.is_empty()
+	{
+		let tenant_model = tenants::read_tenant(tx, tenant).await?;
+		let reg = crate::store::registry::load(tx, &tenant_model).await?;
+		let stored = crate::models::DependencyEvidence::objects()
+			.filter(crate::models::DependencyEvidence::field_tenant_id().eq(tenant.get()))
+			.filter(
+				crate::models::DependencyEvidence::field_subject().eq("runtime_package".to_owned()),
+			)
+			.filter(crate::models::DependencyEvidence::field_sha256().eq(row.sha256.clone()))
+			.all_with_executor(tx)
+			.await?
+			.pop();
+		let evidence = stored
+			.and_then(|r| {
+				serde_json::from_value::<aidash_domain::dependency_policy::Evidence>(r.evidence)
+					.ok()
+			})
+			.unwrap_or_else(|| script_evidence(&version.config, &row.sha256, now));
+		use aidash_domain::agent_result::Explain as _;
+		reg.dependencies
+			.require(
+				&evidence,
+				aidash_domain::dependency_policy::EvalContext {
+					workspace: Some(call.workspace_id),
+					now,
+				},
+			)
+			.map_err(|refusal| {
+				Error::Application(Box::new(app::Error::Refused(
+					refusal.explain().code().as_str().into(),
+				)))
+			})?;
+	}
+	Ok(row)
+}
+
+fn script_dep_source(ecosystem: &str) -> &'static str {
+	match ecosystem {
+		"pypi" => "https://pypi.org",
+		"npm" => "https://registry.npmjs.org",
+		"jsr" => "https://npm.jsr.io",
+		_ => "https://pypi.org",
+	}
+}
+
+fn script_evidence(
+	config: &ScriptToolConfig,
+	sha256: &str,
+	now: DateTime<Utc>,
+) -> aidash_domain::dependency_policy::Evidence {
+	let components = config
+		.dependencies
+		.iter()
+		.map(|dep| aidash_domain::dependency_policy::Component {
+			ecosystem: dep.ecosystem.clone(),
+			name: dep.name.clone(),
+			version: dep.version.clone(),
+			purl: None,
+			source: Some(script_dep_source(&dep.ecosystem).into()),
+			licenses: std::collections::BTreeSet::from([
+				aidash_domain::dependency_policy::UNKNOWN_LICENSE.into(),
+			]),
+		})
+		.collect();
+	aidash_domain::dependency_policy::Evidence {
+		subject: aidash_domain::dependency_policy::Subject::RuntimePackage,
+		sha256: sha256.to_owned(),
+		inventory: aidash_domain::dependency_policy::Inventory {
+			components,
+			complete: true,
+		},
+		matches: Vec::new(),
+		malware: false,
+		scan: None,
+		evaluated_at: now,
+		recalled: None,
+	}
 }
 
 fn ending(row: &ScriptCalls) -> Result<ScriptOutcome> {
@@ -410,9 +490,37 @@ impl ScriptRepository for Store {
 }
 
 async fn dependencies(
+	store: &Store,
 	outside: &mut OutsideTx,
+	tenant: TenantId,
 	config: &ScriptToolConfig,
 ) -> Result<Vec<ScriptArtifact>> {
+	if !config.dependencies.is_empty() {
+		// Prescreen declared dependencies against Tenant/Deployment policy BEFORE downloading bytes (`PO.md`).
+		let policy = store
+			.read_tenant(outside, tenant, |state, _| {
+				Ok(state.registry.dependencies.clone())
+			})
+			.await?;
+		for dep in &config.dependencies {
+			let findings = policy.prescreen(
+				&dep.ecosystem,
+				&dep.name,
+				Some(&dep.version),
+				script_dep_source(&dep.ecosystem),
+			);
+			if !findings.is_empty() {
+				use aidash_domain::agent_result::Explain as _;
+				return Err(Error::Application(Box::new(app::Error::Refused(
+					aidash_domain::dependency_policy::DependencyRefusal::Blocked
+						.explain()
+						.code()
+						.as_str()
+						.into(),
+				))));
+			}
+		}
+	}
 	let mut remaining = 16usize * 1024 * 1024;
 	let mut artifacts = vec![];
 	for dep in &config.dependencies {
@@ -430,6 +538,62 @@ async fn dependencies(
 					|| name.split('/').any(|part| part == "..")
 			}) {
 			return Err(invalid("unsafe Script dependency"));
+		}
+		if let Some(inspector) = &store.inspector {
+			let sha = raw_hex_sha256(&file.bytes);
+			let scanned = inspector
+				.inspect_file(outside, &sha, file.bytes.clone())
+				.await?;
+			let ev = aidash_domain::dependency_policy::Evidence {
+				subject: aidash_domain::dependency_policy::Subject::RuntimePackage,
+				sha256: sha,
+				inventory: aidash_domain::dependency_policy::Inventory {
+					components: if scanned.components.is_empty() {
+						vec![aidash_domain::dependency_policy::Component {
+							ecosystem: dep.ecosystem.clone(),
+							name: dep.name.clone(),
+							version: dep.version.clone(),
+							purl: None,
+							source: Some(script_dep_source(&dep.ecosystem).into()),
+							licenses: std::collections::BTreeSet::from([
+								aidash_domain::dependency_policy::UNKNOWN_LICENSE.into(),
+							]),
+						}]
+					} else {
+						scanned.components
+					},
+					complete: true,
+				},
+				matches: scanned.matches,
+				malware: matches!(
+					scanned.scan.verdict,
+					aidash_domain::dependency_policy::FileVerdict::Malware { .. }
+				),
+				scan: Some(scanned.scan),
+				evaluated_at: Utc::now(),
+				recalled: None,
+			};
+			let eval =
+				crate::inspection::evaluate_and_record_evidence(store, outside, tenant, None, &ev)
+					.await?;
+			if eval.decision != aidash_domain::dependency_policy::Decision::Allow {
+				use aidash_domain::agent_result::Explain as _;
+				return Err(Error::Application(Box::new(app::Error::Refused(
+					match eval.decision {
+						aidash_domain::dependency_policy::Decision::RejectMalware => {
+							aidash_domain::dependency_policy::DependencyRefusal::Malware
+						}
+						aidash_domain::dependency_policy::Decision::ApprovalRequired => {
+							aidash_domain::dependency_policy::DependencyRefusal::ApprovalRequired
+						}
+						_ => aidash_domain::dependency_policy::DependencyRefusal::Blocked,
+					}
+					.explain()
+					.code()
+					.as_str()
+					.into(),
+				))));
+			}
 		}
 		remaining = remaining
 			.checked_sub(file.bytes.len())
@@ -492,9 +656,29 @@ async fn register(
 		id: Uuid::now_v7(),
 		reference,
 		description,
-		artifacts: dependencies(outside, &config).await?,
+		artifacts: dependencies(store, outside, tenant, &config).await?,
 		config,
 	};
+	if !version.config.dependencies.is_empty() {
+		let ev = script_evidence(
+			&version.config,
+			&raw_hex_sha256(version.config.source.as_bytes()),
+			Utc::now(),
+		);
+		let eval =
+			crate::inspection::evaluate_and_record_evidence(store, outside, tenant, None, &ev)
+				.await?;
+		if eval.decision != aidash_domain::dependency_policy::Decision::Allow {
+			use aidash_domain::agent_result::Explain as _;
+			return Err(Error::Application(Box::new(app::Error::Refused(
+				aidash_domain::dependency_policy::DependencyRefusal::Blocked
+					.explain()
+					.code()
+					.as_str()
+					.into(),
+			))));
+		}
+	}
 	script_tools::register(outside, store, store, by, &version).await?;
 	view(&find(store, outside, by, version.id).await?)
 }

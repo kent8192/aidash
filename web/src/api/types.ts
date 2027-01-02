@@ -37,6 +37,7 @@ export type TenantSummary = {
   /** What the signed-in person is in it. */
   role: TenantRole;
   owner_identity_id: string;
+  separate_image_approver?: boolean;
   created_at: string;
   updated_at: string;
   /** External Agents enabled for this Tenant (or any of its Workspaces). */
@@ -58,6 +59,7 @@ export type Spending = {
 export type TenantUsage = Spending & {
   /** `YYYY-MM` */
   month: string;
+  stored_bytes?: number;
 };
 export type TenantDetail = TenantSummary & { usage_summary: TenantUsage };
 export type NewTenant = {
@@ -68,7 +70,10 @@ export type CreatedTenant = {
   tenant: TenantSummary;
   default_workspace: Workspace;
 };
-export type TenantPatch = { label?: string };
+export type TenantPatch = {
+  label?: string;
+  separate_image_approver?: boolean;
+};
 export type TenantMember = {
   identity_id: string;
   role: TenantRole;
@@ -155,7 +160,9 @@ export type InboxItemKind =
   | "task_proposal"
   | "duty_attention"
   | "connection_reconnect"
-  | "run_alert";
+  | "run_alert"
+  | "image_approval"
+  | "image_attention";
 export type InboxItem = {
   /** The thing that waits, such as the approval, the Duty or the Connection. */
   id: string;
@@ -286,9 +293,10 @@ export type ExternalAgentSignIn = {
 /** The page the browser ended on. Its one-time code belongs to one attempt. */
 export type ExternalAgentCallback = { callback_url: string };
 
-export type BaseImage = "base" | "office" | "browser" | "data-science";
+export type OfficialBaseImage = "base" | "office" | "browser" | "data-science";
+export type BaseImage = string;
 export type Agent = {
-  base_image?: BaseImage;
+  base_image?: BaseImage | null;
   id: string;
   version: string;
   name: string;
@@ -521,7 +529,10 @@ export type RunWaitDetail =
   | "model_unbound"
   | "account_sign_in"
   | "worker_slot"
-  | "peer_wait";
+  | "peer_wait"
+  | "image_revoked"
+  | "image_malware"
+  | "image_check";
 
 export type PeerWaitCondition =
   | { kind: "reply"; message_id: string }
@@ -863,7 +874,8 @@ export type RunAlertKind =
   | "run_stalled"
   | "repeated_call"
   | "consecutive_tool_failures"
-  | "scratch_unsaved";
+  | "scratch_unsaved"
+  | "image_revoked";
 /** A Run that looks stuck, worked out from what it did. */
 export type RunAlert = {
   /** Always the same for one Run and one kind, in the Inbox and here. */
@@ -970,6 +982,9 @@ export type RunEnvironmentStatus = {
   base_image?: {
     name: string;
     digest?: string | null;
+    standing?: string | null;
+    grace_until?: string | null;
+    replaced_reason?: string | null;
   } | null;
   image_replaced_at?: string | null;
   pod: {
@@ -1441,7 +1456,10 @@ export type ConfiguratorDiff = {
     | "script"
     | "connection"
     | "workspace"
-    | "invitation";
+    | "invitation"
+    | "image"
+    | "dependency_policy"
+    | "dependency_exception";
   target_id: string | null;
   label: string;
   fields: ConfiguratorDiffField[];
@@ -1512,4 +1530,353 @@ export type LivePreviewStatus = {
 export type PreviewAvailability = {
   available: boolean;
   preview_domain: string | null;
+};
+
+// Dependency Policy, Audit Log, and Custom Images --------------------------
+
+export type DependencySubject =
+  | "official_image"
+  | "custom_image"
+  | "agent_plugin"
+  | "runtime_package"
+  | "marketplace";
+
+export type DependencySeverity =
+  | "negligible"
+  | "low"
+  | "medium"
+  | "high"
+  | "critical"
+  | "unknown";
+
+export type DependencyDecision =
+  | "allow"
+  | "approval_required"
+  | "block"
+  | "reject_malware";
+
+export type DependencyOrigin = "deployment" | "tenant" | "builtin";
+
+export type PackageBan = {
+  ecosystem: string;
+  name: string;
+  version?: string | null;
+  semver?: string | null;
+};
+
+export type DependencyPolicy = {
+  inspect_before_install: boolean;
+  require_known_licenses: boolean;
+  allowed_sources?: string[] | null;
+  banned_licenses: string[];
+  banned_packages: PackageBan[];
+  blocked_advisories: string[];
+};
+
+export type PolicyRule =
+  | { kind: "inspect_before_install" }
+  | { kind: "require_known_licenses" }
+  | { kind: "sources" }
+  | { kind: "license"; id: string }
+  | {
+      kind: "package";
+      ecosystem: string;
+      name: string;
+      version?: string | null;
+      semver?: string | null;
+    }
+  | { kind: "advisory"; id: string }
+  | { kind: "severity"; severity: DependencySeverity };
+
+export type DeploymentDependencyPolicy = DependencyPolicy & {
+  mandatory: PolicyRule[];
+  custom_images: boolean;
+};
+
+export type ExceptionApprover =
+  | { kind: "person"; identity_id: string }
+  | { kind: "deployment"; name: string };
+
+export type ExceptionTarget =
+  | { kind: "digest"; sha256: string }
+  | {
+      kind: "package";
+      ecosystem: string;
+      name: string;
+      version?: string | null;
+    }
+  | { kind: "source"; url: string };
+
+export type ExceptionScope = {
+  workspaces?: string[] | null;
+  subject: DependencySubject;
+  target: ExceptionTarget;
+};
+
+export type NewPolicyException = {
+  rule: PolicyRule;
+  scope: ExceptionScope;
+  reason: string;
+  expires_at: string;
+};
+
+export type PolicyException = {
+  id: string;
+  rule: PolicyRule;
+  scope: ExceptionScope;
+  reason: string;
+  approved_by: ExceptionApprover;
+  approved_at: string;
+  expires_at: string;
+  revoked_at?: string | null;
+  revoked_by?: ExceptionApprover | null;
+};
+
+export type DependencyPolicyView = {
+  revision: number;
+  deployment: DeploymentDependencyPolicy;
+  tenant: DependencyPolicy;
+  effective: DependencyPolicy;
+  mandatory: string[];
+  exceptions: PolicyException[];
+};
+
+export type UpdateDependencyPolicy = {
+  expected_revision: number;
+  policy: DependencyPolicy;
+};
+
+export type DependencyPolicyToml = {
+  toml: string;
+  revision: number;
+};
+
+export type ImportDependencyPolicyToml = {
+  expected_revision: number;
+  toml: string;
+};
+
+export type DependencyFindingReason =
+  | { kind: "malware"; signatures: string[] }
+  | { kind: "recalled"; reason: string }
+  | { kind: "incomplete_evidence"; detail: string }
+  | { kind: "evidence_stale" }
+  | { kind: "incomplete_inventory"; detail: string }
+  | { kind: "unknown_license" }
+  | { kind: "source_not_allowed"; source: string }
+  | { kind: "prohibited_license"; license: string }
+  | {
+      kind: "prohibited_package";
+      ecosystem: string;
+      name: string;
+      version: string;
+    }
+  | {
+      kind: "unparseable_version";
+      ecosystem: string;
+      name: string;
+      version: string;
+      semver: string;
+    }
+  | { kind: "blocked_advisory"; id: string; severity: DependencySeverity }
+  | { kind: "advisory_severity"; id: string; severity: DependencySeverity };
+
+export type DependencyFinding = {
+  package_index?: number | null;
+  component?: string | null;
+  version?: string | null;
+  id?: string | null;
+  severity?: DependencySeverity | null;
+  rule?: PolicyRule | null;
+  origin: DependencyOrigin;
+  decision: DependencyDecision;
+  reason: DependencyFindingReason;
+  waived_by?: string | null;
+};
+
+export type AuditActor =
+  | { kind: "person"; identity_id: string; name?: string | null }
+  | {
+      kind: "configurator";
+      identity_id: string;
+      session_id: string;
+      name?: string | null;
+    }
+  | { kind: "operator"; name?: string | null }
+  | { kind: "system"; name?: string | null };
+
+export type AuditEvent = {
+  id: string;
+  tenant_id: string;
+  about_workspace_id?: string | null;
+  actor: AuditActor;
+  action: string;
+  target: JsonObject;
+  details: JsonObject;
+  recorded_at: string;
+};
+
+export type AuditPage = {
+  events: AuditEvent[];
+  next: string | null;
+};
+
+export type ImageArchitecture = "amd64" | "arm64";
+
+export type ImagePlatform = {
+  os: string;
+  architecture: ImageArchitecture;
+  digest: string;
+  layer_digests: string[];
+  size_bytes: number;
+  has_python: boolean;
+};
+
+export type ImageWithdrawal = {
+  kind: "retired" | "emergency" | "malware";
+  reason: string;
+  at: string;
+  grace_until?: string | null;
+  successor_digest?: string | null;
+};
+
+export type ImageApproval = {
+  workspace_id: string;
+  image_id: string;
+  digest: string;
+  approved_by: string;
+  acknowledged: string[];
+  approved_at: string;
+};
+
+export type TenantImage = {
+  id: string;
+  name: string;
+  reference: string;
+  connection_id: string | null;
+  username: string | null;
+  digest: string | null;
+  stored_reference: string | null;
+  platforms: ImagePlatform[];
+  size_bytes: number;
+  is_public: boolean;
+  status: string;
+  status_reason: string | null;
+  decision: DependencyDecision | null;
+  high_ids: string[];
+  findings: DependencyFinding[];
+  evaluated_at: string | null;
+  valid_until: string | null;
+  withdrawal: ImageWithdrawal | null;
+  approvals: ImageApproval[];
+  registered_by: string;
+  created_at: string;
+  last_used_at: string | null;
+  removed_at: string | null;
+};
+
+export type OfficialImageSummary = {
+  variant: OfficialBaseImage;
+  reference: string;
+  digest: string;
+};
+
+export type InspectionLimits = {
+  registrations_per_month: number;
+  bytes_per_month: number;
+  concurrent: number;
+};
+
+export type MonthlyInspectionUsage = {
+  registrations: number;
+  bytes: number;
+  concurrent: number;
+};
+
+export type TenantImagesView = {
+  enabled: boolean;
+  disabled_reason: string | null;
+  storage_used_bytes: number;
+  storage_quota_bytes: number;
+  limits: InspectionLimits;
+  monthly_usage: MonthlyInspectionUsage;
+  official: OfficialImageSummary[];
+  images: TenantImage[];
+};
+
+export type NewImage = {
+  name: string;
+  reference: string;
+  connection_id?: string | null;
+  username?: string | null;
+  approve_for?: string[];
+};
+
+export type FeedInfo = {
+  version: string;
+  built_at: string;
+  checked_at: string;
+};
+
+export type FileVerdict =
+  | { status: "not_scanned" }
+  | { status: "clean" }
+  | { status: "malware"; signatures: string[] }
+  | { status: "incomplete"; reason: string };
+
+export type FileScan = {
+  verdict: FileVerdict;
+  rules_version?: string | null;
+  scanned_at?: string | null;
+  files: number;
+  bytes: number;
+};
+
+export type PlatformInspection = {
+  os: string;
+  arch: string;
+  sbom_sha256: string;
+  sbom_bytes: number;
+  component_count: number;
+  match_count: number;
+  scan: FileScan;
+};
+
+export type ImageInspection = {
+  image_id: string;
+  digest: string | null;
+  is_public: boolean;
+  advisories_version: string | null;
+  rules_version: string | null;
+  scan_verdict: string | null;
+  matched_at: string | null;
+  scanned_at: string | null;
+  advisories: FeedInfo | null;
+  rules: FeedInfo | null;
+  platforms: PlatformInspection[];
+  decision: DependencyDecision | null;
+  findings: DependencyFinding[];
+  high_ids: string[];
+  evaluated_at: string | null;
+  valid_until: string | null;
+};
+
+export type SelectableImage = {
+  kind: string;
+  choice: BaseImage;
+  id: string | null;
+  name: string;
+  digest: string;
+  architectures: ImageArchitecture[];
+  has_python: boolean;
+  finding_count: number;
+};
+
+export type SelectableImagesResponse = {
+  images: SelectableImage[];
+};
+
+export type ApproveImage = {
+  digest: string;
+  acknowledge?: string[];
 };

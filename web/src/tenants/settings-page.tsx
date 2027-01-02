@@ -32,6 +32,7 @@ import { NameForm, WorkspaceSettings } from "../workspaces/settings";
 import { useTenant } from "./context";
 import { tenantCopy } from "./copy";
 import { DeleteTenantDialog } from "./delete-dialog";
+import { DependencyPolicySection } from "./dependency-policy-section";
 import { MembersSection } from "./members-section";
 import { assignsRoles, hasOtherPlaces } from "./model";
 import { useTenantUpdate } from "./use-update";
@@ -58,6 +59,7 @@ export const SettingsPage = () => {
         {tenant.kind === "shared" && <MembersSection />}
         <WorkspacesSection alone={!several} />
         {administers && <ConfiguratorModelSection />}
+        {administers && <DependencyPolicySection />}
         {assignsRoles(tenant) && <DeleteSection />}
       </MainColumn>
     </>

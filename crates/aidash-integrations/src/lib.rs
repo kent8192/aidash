@@ -107,6 +107,10 @@ pub mod script_packages;
 pub mod agent_plugin_import;
 
 #[cfg(feature = "cloud-adapters")]
+pub mod image_registry;
+#[cfg(feature = "cloud-adapters")]
+pub mod inspection;
+#[cfg(feature = "cloud-adapters")]
 pub mod runner;
 #[cfg(feature = "cloud-adapters")]
 pub mod scratch;

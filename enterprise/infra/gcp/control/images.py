@@ -38,6 +38,7 @@ SOURCE_BUILDS = {
 TRUSTED_BUILDS = {
     "nats": ("deploy/nats/Dockerfile", ".", []),
     "control": ("runner/control.Dockerfile", ".", []),
+    "inspector": ("runner/inspector.Dockerfile", ".", []),
 }
 
 

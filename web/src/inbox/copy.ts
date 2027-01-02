@@ -21,6 +21,8 @@ export const inboxCopy = localized<{
       duty_attention: "Duty requires review",
       connection_reconnect: "Reconnection required",
       run_alert: "Run alert",
+      image_approval: "Image approval",
+      image_attention: "Image requires attention",
     },
     empty: "You're all caught up",
     emptyBody:
@@ -42,6 +44,8 @@ export const inboxCopy = localized<{
       duty_attention: "定期タスクの要確認",
       connection_reconnect: "再サインインが必要",
       run_alert: "警告",
+      image_approval: "イメージの承認",
+      image_attention: "イメージの確認が必要",
     },
     empty: "未対応の項目はありません",
     emptyBody:

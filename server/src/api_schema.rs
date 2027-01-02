@@ -66,6 +66,17 @@ const TENANT: &[(&str, &str)] = &[
 	("/configurator/sessions", "get post"),
 	("/configurator/sessions/{session_id}", "get"),
 	("/configurator/sessions/{session_id}/messages", "post"),
+	("/dependency-policy", "get put"),
+	("/dependency-policy/toml", "get post"),
+	("/dependency-policy/exceptions", "post"),
+	("/dependency-policy/exceptions/{id}", "delete"),
+	("/audit", "get"),
+	("/images", "get post"),
+	("/images/{id}", "get delete"),
+	("/images/{id}/retry", "post"),
+	("/images/{id}/inspection", "get"),
+	("/images/{id}/sbom", "get"),
+	("/images/{id}/recheck", "post"),
 ];
 const SCOPED: &[(&str, &str)] = &[
 	("", "get patch delete"),
@@ -77,6 +88,8 @@ const SCOPED: &[(&str, &str)] = &[
 	("/agents", "get"),
 	("/skills", "get"),
 	("/plugins", "get"),
+	("/images", "get"),
+	("/images/{id}/approval", "put delete"),
 	("/plugin-data/{agent_id}/{plugin_id}", "get put"),
 	("/uploads", "options post"),
 	("/uploads/{id}", "head patch delete"),
@@ -157,6 +170,20 @@ fn operation(path: &str, method: &str) -> Value {
 	}
 	if method == "get" && path.ends_with("/monitoring") {
 		parameters.push(json!({"in":"query","name":"window_minutes","schema":{"type":"integer","minimum":15,"maximum":10080}}));
+	}
+	if method == "get" && path.ends_with("/audit") {
+		parameters
+			.push(json!({"in":"query","name":"before","schema":{"type":"string","format":"uuid"}}));
+		parameters.push(
+			json!({"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":200}}),
+		);
+		parameters.push(json!({"in":"query","name":"subject_id","schema":{"type":"string"}}));
+	}
+	if method == "get" && path.ends_with("/dependency-policy/toml") {
+		parameters.push(json!({"in":"query","name":"effective","schema":{"type":"boolean"}}));
+	}
+	if method == "get" && path.ends_with("/sbom") {
+		parameters.push(json!({"in":"query","name":"platform","schema":{"type":"string"}}));
 	}
 	let consent = path == "/auth/desktop/authorize";
 	let in_query: &[&str] = match path {
@@ -329,8 +356,9 @@ fn below(path: &str) -> &str {
 		.find_map(|prefix| path.strip_prefix(prefix).filter(|rest| !rest.is_empty()))
 		.unwrap_or(path)
 }
-fn response_schema(path: &str, method: &str) -> Value {
-	let path = below(path);
+fn response_schema(full_path: &str, method: &str) -> Value {
+	let is_workspace = full_path.starts_with(WORKSPACES);
+	let path = below(full_path);
 	let get = method == "get";
 	let name = match path {
 		"/api/session" => "Session",
@@ -425,6 +453,17 @@ fn response_schema(path: &str, method: &str) -> Value {
 		"/configurator/sessions/{session_id}" | "/configurator/sessions/{session_id}/messages" => {
 			"ConfiguratorSessionDetail"
 		}
+		"/dependency-policy" => "DependencyPolicyView",
+		"/dependency-policy/toml" if get => "DependencyPolicyToml",
+		"/dependency-policy/toml" => "DependencyPolicyView",
+		"/dependency-policy/exceptions" => "PolicyException",
+		"/audit" => "AuditPage",
+		"/images" if get && is_workspace => "SelectableImagesResponse",
+		"/images" if get => "TenantImagesView",
+		"/images" | "/images/{id}" | "/images/{id}/retry" | "/images/{id}/recheck" => "TenantImage",
+		"/images/{id}/inspection" => "ImageInspection",
+		"/images/{id}/sbom" => return json!({"type":"object"}),
+		"/images/{id}/approval" => "ImageApproval",
 		"/events" | "/tasks/{task_id}/events" => "Message[]",
 		_ => return json!({"type":"object"}),
 	};
@@ -483,6 +522,11 @@ fn input_schema(path: &str) -> Value {
 		"/duties/{id}/webhook" => "DutyEventInput",
 		"/configurator/sessions" => "NewConfiguratorSession",
 		"/configurator/sessions/{session_id}/messages" => "NewConfiguratorMessage",
+		"/dependency-policy" => "UpdateDependencyPolicy",
+		"/dependency-policy/toml" => "ImportDependencyPolicyToml",
+		"/dependency-policy/exceptions" => "NewPolicyException",
+		"/images" => "NewImage",
+		"/images/{id}/approval" => "ApproveImage",
 		_ => return json!({"type":"object"}),
 	};
 	reference(name)

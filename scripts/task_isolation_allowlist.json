@@ -550,9 +550,9 @@
       "path": "server/src/bootstrap.rs",
       "site": "execute",
       "kind": "raw-spawn",
-      "count": 8,
+      "count": 10,
       "stage": "permanent",
-      "reason": "Top-level process supervises shutdown, probes, extensions, NATS, Egress, the isolated scaler service and the Execution Pod release service (ADR 0234)."
+      "reason": "Top-level process supervises shutdown, probes, extensions, NATS, Egress, the isolated scaler service, Execution Pod release, dependency evidence refresher, and custom image upkeep (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap.rs",
@@ -969,6 +969,22 @@
       "count": 1,
       "stage": "permanent",
       "reason": "The Execution Pod release loop owns one run_service root. Its wake, timer and shutdown select holds no database token (ADR 0234)."
+    },
+    {
+      "path": "server/src/inspection.rs",
+      "site": "serve_image_upkeep",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "The custom image import and upkeep loop owns one run_service root. Its timer and shutdown select holds no database token after settle and require_disposed (ADR 0234)."
+    },
+    {
+      "path": "server/src/inspection.rs",
+      "site": "serve_refresher",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "The dependency evidence refresher loop owns one run_service root. Its timer and shutdown select holds no database token after settle and require_disposed (ADR 0234)."
     },
     {
       "path": "server/src/scaling.rs",

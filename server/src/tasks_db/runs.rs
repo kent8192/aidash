@@ -289,6 +289,7 @@ pub(crate) fn run_from_row(row: &TaskRuns) -> Result<TaskRun> {
 		peer_wait_history: Default::default(),
 		scratch_checkpoint_id: row.scratch_checkpoint_id,
 		scratch_gap_detected: row.scratch_gap_detected,
+		image_digest: row.image_digest.clone(),
 	})
 }
 
@@ -458,7 +459,7 @@ fn same_wait(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
 }
 
 /// Every column but `context_state` and those that find the row. A new column has to be named here.
-fn beside_context(row: &TaskRuns) -> [FieldAssignment; 22] {
+fn beside_context(row: &TaskRuns) -> [FieldAssignment; 23] {
 	let TaskRuns {
 		id: _,
 		workspace_id: _,
@@ -482,6 +483,7 @@ fn beside_context(row: &TaskRuns) -> [FieldAssignment; 22] {
 		paused_at,
 		scratch_checkpoint_id,
 		scratch_gap_detected,
+		image_digest,
 		context_state: _,
 		created_at,
 		updated_at,
@@ -507,6 +509,7 @@ fn beside_context(row: &TaskRuns) -> [FieldAssignment; 22] {
 		TaskRuns::field_paused_at().assign(*paused_at),
 		TaskRuns::field_scratch_checkpoint_id().assign(*scratch_checkpoint_id),
 		TaskRuns::field_scratch_gap_detected().assign(*scratch_gap_detected),
+		TaskRuns::field_image_digest().assign(image_digest.clone()),
 		TaskRuns::field_created_at().assign(*created_at),
 		TaskRuns::field_updated_at().assign(*updated_at),
 	]
@@ -637,6 +640,7 @@ pub(super) async fn save(
 			paused_at: run.paused_at,
 			scratch_checkpoint_id: run.scratch_checkpoint_id,
 			scratch_gap_detected: run.scratch_gap_detected,
+			image_digest: run.image_digest.clone(),
 			// Otherwise this value is not written, or filled in below.
 			context_state: if write == ContextWrite::Whole {
 				to_value(context())?
@@ -956,6 +960,7 @@ mod tests {
 			paused_at: None,
 			scratch_checkpoint_id: None,
 			scratch_gap_detected: false,
+			image_digest: None,
 			context_state: Value::Null,
 			created_at: now,
 			updated_at: now,

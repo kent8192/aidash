@@ -118,7 +118,11 @@ fn tasks(scan: Scan) -> SelectStatement {
 		)));
 	let exceptional = deferred.or(dreaming).or(stale()).or(Expr::exists(related(
 		"task_runs",
-		"item.phase = 'waiting_for_operation' AND item.wait_key = 'model_unbound:' || item.id::text",
+		"item.phase = 'waiting_for_operation' AND (\
+			item.wait_key = 'model_unbound:' || item.id::text \
+			OR item.wait_key = 'image_revoked:' || item.id::text \
+			OR item.wait_key = 'image_check:' || item.id::text\
+		)",
 	)));
 	// orm-query-exception: project just the live Run scheduling fields and preserve Run-ID tie order.
 	let runs = Query::select()

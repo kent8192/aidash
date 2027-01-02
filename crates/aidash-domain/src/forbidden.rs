@@ -38,6 +38,8 @@ pub enum ForbiddenReason {
 	NotGranted,
 	/// The External Agent's login cannot be kept away from arbitrary commands here (ADR 0295 OA1/OA5).
 	CredentialsNotIsolated,
+	/// A Tenant administrator cannot waive a dependency policy rule marked mandatory by the Deployment.
+	MandatoryRule,
 }
 
 /// What an Agent reads for a row that does not exist, and so for one that is hidden from it.
@@ -110,6 +112,13 @@ impl Explain for ForbiddenReason {
 				),
 				SameCall::FailsAgain,
 			),
+			Self::MandatoryRule => (
+				agent_code!("mandatory_rule"),
+				statement!(
+					"A Tenant administrator cannot waive a dependency policy rule that the Deployment marks as mandatory."
+				),
+				SameCall::FailsAgain,
+			),
 		};
 		Explanation::new(code, message, same_call)
 	}
@@ -141,6 +150,7 @@ mod tests {
 	#[case(ForbiddenReason::ReadRecheckFailed, "read_recheck_failed")]
 	#[case(ForbiddenReason::NotGranted, "not_granted")]
 	#[case(ForbiddenReason::CredentialsNotIsolated, "credentials_not_isolated")]
+	#[case(ForbiddenReason::MandatoryRule, "mandatory_rule")]
 	fn a_visible_resource_states_its_reason(#[case] reason: ForbiddenReason, #[case] code: &str) {
 		let explanation = reason.explain();
 

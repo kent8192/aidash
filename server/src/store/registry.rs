@@ -2,16 +2,22 @@
 //! Tenant writes them.
 use super::*;
 use crate::identity::{LOCAL_CREDENTIAL, purge_credential};
-use aidash_application::registry::{
-	ConnectionState, Registry, Subscription, TenantAgent, TenantConnection, TenantModel,
-	TenantSkill,
+use aidash_application::{
+	ports::inspection::{AuditFilter, AuditLog, AuditPage},
+	registry::{
+		ConnectionState, Registry, Subscription, TenantAgent, TenantConnection, TenantModel,
+		TenantSkill,
+	},
 };
 use aidash_domain::{
-	ConnectionScope, Tenant, TenantId, TenantKind,
+	AuditEvent, ConnectionScope, Tenant, TenantId, TenantKind,
+	custom_image::{HoldReason, ImageName, ImageStatus, TenantImage, Withdrawal, WithdrawalKind},
+	dependency_policy::{DeploymentPolicy, PolicyException},
 	ids::ConnectionId,
 	task::{AgentRef, specialist::NewSpecialist},
 };
 use serde_json::{Value, from_value, json, to_value};
+use uuid::Uuid;
 
 /// Where the object store keeps the files of a Tenant's Registry, such as Plugin packages. The
 /// store separates objects by Workspace, and no Workspace has the id of a Tenant.
@@ -69,7 +75,7 @@ fn agent(row: TenantAgents) -> Result<TenantAgent> {
 	})
 }
 
-pub(super) async fn load(tx: &mut Tx, tenant: &Tenant) -> Result<Registry> {
+pub(crate) async fn load(tx: &mut Tx, tenant: &Tenant) -> Result<Registry> {
 	let id = tenant.id.get();
 	let mut registry = Registry::default();
 	for row in TenantConnections::rows(tx, id).await? {
@@ -132,7 +138,302 @@ pub(super) async fn load(tx: &mut Tx, tenant: &Tenant) -> Result<Registry> {
 			}
 		}
 	}
+	// Dependency policy (Deployment singleton + Tenant policy + exceptions).
+	let (deployment_policy, _) = load_deployment_policy(tx).await?;
+	registry.dependencies.deployment = deployment_policy;
+	if let Some(row) = TenantDependencyPolicies::rows(tx, id).await?.pop() {
+		registry.dependencies.tenant = from_value(row.policy)?;
+		registry.dependencies.revision = row.revision;
+	}
+	for row in TenantDependencyExceptions::rows(tx, id).await? {
+		let ex = exception_from_row(row)?;
+		registry.dependencies.exceptions.insert(ex.id, ex);
+	}
+	// Custom OCI images and active Deployment-wide withdrawals.
+	for row in TenantImages::rows(tx, id).await? {
+		let image = image_from_row(row)?;
+		registry.images.insert(image.id, image);
+	}
+	for row in ImageWithdrawals::objects()
+		.all()
+		.all_with_executor(tx)
+		.await?
+	{
+		if row.reinstated_at.is_none() {
+			let withdrawal = withdrawal_from_row(&row)?;
+			registry.withdrawn_digests.insert(row.digest, withdrawal);
+		}
+	}
 	Ok(registry)
+}
+
+pub(crate) async fn load_deployment_policy(tx: &mut Tx) -> Result<(DeploymentPolicy, i64)> {
+	let row = DeploymentDependencyPolicy::objects()
+		.filter(DeploymentDependencyPolicy::field_singleton().eq(1))
+		.all_with_executor(tx)
+		.await?
+		.pop();
+	match row {
+		Some(row) => {
+			let policy: DeploymentPolicy = from_value(row.policy)?;
+			Ok((policy, row.revision))
+		}
+		None => Ok((DeploymentPolicy::default(), 0)),
+	}
+}
+
+pub(crate) async fn save_deployment_policy(
+	tx: &mut Tx,
+	policy: &DeploymentPolicy,
+	now: DateTime<Utc>,
+) -> Result<i64> {
+	policy.validate()?;
+	let existing = DeploymentDependencyPolicy::objects()
+		.filter(DeploymentDependencyPolicy::field_singleton().eq(1))
+		.all_with_executor(tx)
+		.await?
+		.pop();
+	let next_revision = existing.as_ref().map_or(1, |r| r.revision + 1);
+	let row = DeploymentDependencyPolicy {
+		singleton: 1,
+		policy: to_value(policy)?,
+		revision: next_revision,
+		updated_at: now,
+	};
+	if existing.is_some() {
+		row.put(tx).await?;
+	} else {
+		row.add(tx).await?;
+	}
+	Ok(next_revision)
+}
+
+fn exception_from_row(row: TenantDependencyExceptions) -> Result<PolicyException> {
+	Ok(PolicyException {
+		id: row.id,
+		rule: from_value(row.rule)?,
+		scope: from_value(row.scope)?,
+		reason: row.reason,
+		approved_by: from_value(row.approved_by)?,
+		approved_at: row.approved_at,
+		expires_at: row.expires_at,
+		revoked_at: row.revoked_at,
+		revoked_by: row.revoked_by.map(from_value).transpose()?,
+	})
+}
+
+fn exception_to_row(tenant: TenantId, ex: &PolicyException) -> Result<TenantDependencyExceptions> {
+	Ok(TenantDependencyExceptions {
+		id: ex.id,
+		tenant_id: tenant.get(),
+		rule: to_value(&ex.rule)?,
+		scope: to_value(&ex.scope)?,
+		reason: ex.reason.clone(),
+		approved_by: to_value(&ex.approved_by)?,
+		approved_at: ex.approved_at,
+		expires_at: ex.expires_at,
+		revoked_at: ex.revoked_at,
+		revoked_by: ex.revoked_by.as_ref().map(to_value).transpose()?,
+	})
+}
+
+pub(crate) fn withdrawal_from_row(row: &ImageWithdrawals) -> Result<Withdrawal> {
+	let kind = match row.kind.as_str() {
+		"retired" => WithdrawalKind::Retired,
+		"emergency" => WithdrawalKind::Emergency,
+		"malware" => WithdrawalKind::Malware,
+		other => {
+			return Err(Error::Internal(format!(
+				"Unknown withdrawal kind in database: {other}"
+			)));
+		}
+	};
+	Ok(Withdrawal {
+		kind,
+		reason: row.reason.clone(),
+		at: row.withdrawn_at,
+		grace_until: row.grace_until,
+		successor_digest: row.successor_digest.clone(),
+	})
+}
+
+fn status_from_columns(status: &str, detail: Option<String>) -> Result<ImageStatus> {
+	match status {
+		"importing" => Ok(ImageStatus::Importing),
+		"held" => {
+			let reason = match detail.as_deref() {
+				Some("monthly_volume") => HoldReason::MonthlyVolume,
+				Some("new_digests") => HoldReason::NewDigests,
+				Some("concurrent_inspections") => HoldReason::ConcurrentInspections,
+				Some("storage_quota") => HoldReason::StorageQuota,
+				_ => HoldReason::MonthlyVolume,
+			};
+			Ok(ImageStatus::Held { reason })
+		}
+		"inspecting" => Ok(ImageStatus::Inspecting),
+		"ready" => Ok(ImageStatus::Ready),
+		"failed" => Ok(ImageStatus::Failed {
+			reason: detail.unwrap_or_default(),
+		}),
+		"rejected" => Ok(ImageStatus::Rejected {
+			reason: detail.unwrap_or_default(),
+		}),
+		other => Err(Error::Internal(format!("Unknown image status: {other}"))),
+	}
+}
+
+fn status_to_columns(status: &ImageStatus) -> (String, Option<String>) {
+	match status {
+		ImageStatus::Importing => ("importing".into(), None),
+		ImageStatus::Held { reason } => ("held".into(), Some(reason.as_str().to_owned())),
+		ImageStatus::Inspecting => ("inspecting".into(), None),
+		ImageStatus::Ready => ("ready".into(), None),
+		ImageStatus::Failed { reason } => ("failed".into(), Some(reason.clone())),
+		ImageStatus::Rejected { reason } => ("rejected".into(), Some(reason.clone())),
+	}
+}
+
+pub(crate) fn image_from_row(row: TenantImages) -> Result<TenantImage> {
+	Ok(TenantImage {
+		id: row.id,
+		tenant_id: row.tenant_id.into(),
+		name: ImageName::parse(&row.name)?,
+		source: from_value(row.source)?,
+		digest: row.digest,
+		stored_reference: row.stored_reference,
+		platforms: from_value(row.platforms)?,
+		size_bytes: u64::try_from(row.size_bytes).unwrap_or(0),
+		is_public: row.is_public,
+		status: status_from_columns(&row.status, row.status_detail)?,
+		decision: row.decision.map(from_value).transpose()?,
+		evaluated_at: row.evaluated_at,
+		withdrawal: row.withdrawal.map(from_value).transpose()?,
+		approve_for: from_value(row.approve_for)?,
+		registered_by: row.registered_by.into(),
+		created_at: row.created_at,
+		last_used_at: row.last_used_at,
+		removed_at: row.removed_at,
+		bytes_deleted_at: row.bytes_deleted_at,
+	})
+}
+
+fn image_to_row(img: &TenantImage, existing: Option<&TenantImages>) -> Result<TenantImages> {
+	let (status, status_detail) = status_to_columns(&img.status);
+	Ok(TenantImages {
+		id: img.id,
+		tenant_id: img.tenant_id.get(),
+		name: img.name.as_str().to_owned(),
+		source: to_value(&img.source)?,
+		digest: img.digest.clone(),
+		stored_reference: img.stored_reference.clone(),
+		platforms: to_value(&img.platforms)?,
+		size_bytes: i64::try_from(img.size_bytes).unwrap_or(i64::MAX),
+		is_public: img.is_public,
+		status,
+		status_detail,
+		decision: img.decision.as_ref().map(to_value).transpose()?,
+		evaluated_at: img.evaluated_at,
+		withdrawal: img.withdrawal.as_ref().map(to_value).transpose()?,
+		approve_for: to_value(&img.approve_for)?,
+		registered_by: img.registered_by.get(),
+		import_attempts: existing.map_or(0, |r| r.import_attempts),
+		import_lease_until: existing.and_then(|r| r.import_lease_until),
+		import_next_attempt_at: existing.and_then(|r| r.import_next_attempt_at),
+		created_at: img.created_at,
+		last_used_at: img.last_used_at,
+		removed_at: img.removed_at,
+		bytes_deleted_at: img.bytes_deleted_at,
+	})
+}
+
+pub(crate) async fn write_audit_events(
+	tx: &mut Tx,
+	tenant: TenantId,
+	events: &[AuditEvent],
+) -> Result<()> {
+	for event in events {
+		if event.tenant_id != tenant {
+			return Err(Error::Internal(
+				"Audit event belongs to another Tenant".into(),
+			));
+		}
+		TenantAuditEvents {
+			id: event.id,
+			tenant_id: event.tenant_id.get(),
+			about_workspace_id: event.about_workspace_id.map(|w| w.get()),
+			actor: to_value(&event.actor)?,
+			action: event.action.as_str().to_owned(),
+			target: event.target.clone(),
+			details: Value::Object(event.details.clone()),
+			created_at: event.recorded_at,
+		}
+		.add(tx)
+		.await?;
+	}
+	Ok(())
+}
+
+#[async_trait::async_trait]
+impl AuditLog for Store {
+	async fn page(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		filter: AuditFilter,
+	) -> app::Result<AuditPage> {
+		let limit = filter.limit.clamp(1, 200) as usize;
+		let subject = filter.subject_id.clone();
+		let before = filter.before;
+		self.look_at_tenant(outside, tenant, async |tx| {
+			let mut rows = TenantAuditEvents::rows(tx, tenant.get()).await?;
+			rows.sort_by_key(|r| std::cmp::Reverse(r.id));
+			let mut events = Vec::new();
+			let mut next = None;
+			for row in rows {
+				if let Some(cursor) = before
+					&& row.id >= cursor
+				{
+					continue;
+				}
+				if let Some(subj) = &subject {
+					let target_id = row.target.get("id").and_then(Value::as_str);
+					let target_digest = row.target.get("digest").and_then(Value::as_str);
+					let target_name = row.target.get("name").and_then(Value::as_str);
+					let ws_match = row.about_workspace_id.map(|w| w.to_string()).as_deref()
+						== Some(subj.as_str());
+					if target_id != Some(subj.as_str())
+						&& target_digest != Some(subj.as_str())
+						&& target_name != Some(subj.as_str())
+						&& !ws_match
+					{
+						continue;
+					}
+				}
+				if events.len() == limit {
+					next = events.last().map(|e: &AuditEvent| e.id);
+					break;
+				}
+				let action: aidash_domain::audit::AuditAction =
+					from_value(Value::String(row.action))?;
+				let details = match row.details {
+					Value::Object(map) => map,
+					_ => serde_json::Map::new(),
+				};
+				events.push(AuditEvent {
+					id: row.id,
+					tenant_id: row.tenant_id.into(),
+					about_workspace_id: row.about_workspace_id.map(Into::into),
+					actor: from_value(row.actor)?,
+					action,
+					target: row.target,
+					details,
+					recorded_at: row.created_at,
+				});
+			}
+			Ok(AuditPage { events, next })
+		})
+		.await
+	}
 }
 
 fn new_connection(new: &TenantConnection) -> Result<TenantConnections> {
@@ -295,7 +596,14 @@ pub(super) async fn save(
 	tenant: TenantId,
 	before: &Registry,
 	registry: &Registry,
+	now: DateTime<Utc>,
 ) -> Result<()> {
+	// Deployment policy is owned solely by Host Access CLI (`PO.md`).
+	if before.dependencies.deployment != registry.dependencies.deployment {
+		return Err(Error::Internal(
+			"Deployment dependency policy cannot be modified from a Tenant transaction".into(),
+		));
+	}
 	// Each belongs to the Tenant whose rows are locked, whatever the change put there.
 	if registry
 		.connections
@@ -304,6 +612,7 @@ pub(super) async fn save(
 		.chain(registry.models.values().map(|model| model.tenant_id))
 		.chain(registry.skills.values().map(|skill| skill.tenant_id))
 		.chain(registry.agents.values().map(|agent| agent.tenant_id))
+		.chain(registry.images.values().map(|img| img.tenant_id))
 		.any(|id| id != tenant)
 	{
 		return Err(Error::Internal("A Registry entry of another Tenant".into()));
@@ -342,6 +651,61 @@ pub(super) async fn save(
 	for (key, agent) in &registry.agents {
 		if before.agents.get(key).is_none_or(|old| old.id != agent.id) {
 			agent_row(agent)?.add(tx).await?;
+		}
+	}
+	// Tenant dependency policy.
+	if before.dependencies.tenant != registry.dependencies.tenant
+		|| before.dependencies.revision != registry.dependencies.revision
+	{
+		let existing = TenantDependencyPolicies::rows(tx, tenant.get())
+			.await?
+			.pop();
+		let row = TenantDependencyPolicies {
+			tenant_id: tenant.get(),
+			policy: to_value(&registry.dependencies.tenant)?,
+			revision: registry.dependencies.revision,
+			updated_at: now,
+		};
+		if existing.is_some() {
+			row.put(tx).await?;
+		} else {
+			row.add(tx).await?;
+		}
+	}
+	// Tenant dependency policy exceptions.
+	for (id, ex) in &registry.dependencies.exceptions {
+		match before.dependencies.exceptions.get(id) {
+			None => exception_to_row(tenant, ex)?.add(tx).await?,
+			Some(old) if old != ex => exception_to_row(tenant, ex)?.put(tx).await?,
+			_ => {}
+		}
+	}
+	// Custom OCI images.
+	let stored_images: std::collections::HashMap<Uuid, TenantImages> =
+		if before.images != registry.images {
+			TenantImages::rows(tx, tenant.get())
+				.await?
+				.into_iter()
+				.map(|r| (r.id, r))
+				.collect()
+		} else {
+			Default::default()
+		};
+	for (id, img) in &registry.images {
+		match before.images.get(id) {
+			None => image_to_row(img, None)?.add(tx).await?,
+			Some(old) if old != img => {
+				let mut row = image_to_row(img, stored_images.get(id))?;
+				if matches!(img.status, ImageStatus::Importing)
+					&& !matches!(old.status, ImageStatus::Importing)
+				{
+					row.import_attempts = 0;
+					row.import_lease_until = None;
+					row.import_next_attempt_at = None;
+				}
+				row.put(tx).await?;
+			}
+			_ => {}
 		}
 	}
 	Ok(())

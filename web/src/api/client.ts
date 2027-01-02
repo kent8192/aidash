@@ -15,7 +15,9 @@ import type {
   AgentPatch,
   Approval,
   ApprovalResponse,
+  ApproveImage,
   Artifact,
+  AuditPage,
   BoardEntry,
   ClaimRenewal,
   Collection,
@@ -30,6 +32,8 @@ import type {
   ConnectionSecret,
   CreatedConnection,
   CreatedTenant,
+  DependencyPolicyToml,
+  DependencyPolicyView,
   Duty,
   DutyDefinition,
   EnabledDuty,
@@ -39,6 +43,9 @@ import type {
   FoundNotes,
   GoalRevision,
   HistoryDisclosure,
+  ImageApproval,
+  ImageInspection,
+  ImportDependencyPolicyToml,
   InboxResponse,
   InboxItem,
   Revision,
@@ -62,6 +69,7 @@ import type {
   NewConfiguratorSession,
   NewConnection,
   NewGoal,
+  NewImage,
   NewInvitation,
   NewMember,
   NewMemoryNote,
@@ -69,6 +77,7 @@ import type {
   NewModel,
   NewPlugin,
   NewPluginData,
+  NewPolicyException,
   NewRecord,
   NewScript,
   NewSkill,
@@ -80,6 +89,7 @@ import type {
   PluginCheck,
   PluginData,
   PluginTrial,
+  PolicyException,
   PreviewAvailability,
   RecordPatch,
   RunActivityDetail,
@@ -88,6 +98,8 @@ import type {
   Script,
   ScriptInvocation,
   ScriptPatch,
+  SelectableImage,
+  SelectableImagesResponse,
   Session,
   Skill,
   SkillPatch,
@@ -95,10 +107,13 @@ import type {
   TaskDetail,
   TaskTimeline,
   TenantDetail,
+  TenantImage,
+  TenantImagesView,
   TenantMember,
   TenantPatch,
   TenantRole,
   TenantSummary,
+  UpdateDependencyPolicy,
   Usage,
   WorkClaim,
   Workspace,
@@ -210,6 +225,113 @@ export const api = {
     update: (tenant: string, body: TenantPatch) =>
       send<TenantSummary>("PATCH", path`/api/tenants/${tenant}`, body),
     remove: (tenant: string) => remove(path`/api/tenants/${tenant}`),
+  },
+  dependencyPolicy: {
+    get: (tenant: string, options?: Options) =>
+      get<DependencyPolicyView>(
+        path`/api/tenants/${tenant}/dependency-policy`,
+        options,
+      ),
+    update: (tenant: string, body: UpdateDependencyPolicy) =>
+      send<DependencyPolicyView>(
+        "PUT",
+        path`/api/tenants/${tenant}/dependency-policy`,
+        body,
+      ),
+    exportToml: (
+      tenant: string,
+      { effective, ...options }: Options & { effective?: boolean } = {},
+    ) =>
+      get<DependencyPolicyToml>(
+        path`/api/tenants/${tenant}/dependency-policy/toml` +
+          (effective ? "?effective=true" : ""),
+        options,
+      ),
+    importToml: (tenant: string, body: ImportDependencyPolicyToml) =>
+      send<DependencyPolicyView>(
+        "POST",
+        path`/api/tenants/${tenant}/dependency-policy/toml`,
+        body,
+      ),
+    grantException: (tenant: string, body: NewPolicyException) =>
+      send<PolicyException>(
+        "POST",
+        path`/api/tenants/${tenant}/dependency-policy/exceptions`,
+        body,
+      ),
+    revokeException: (tenant: string, id: string) =>
+      remove(path`/api/tenants/${tenant}/dependency-policy/exceptions/${id}`),
+  },
+  audit: {
+    page: (
+      tenant: string,
+      {
+        before,
+        limit,
+        subject_id,
+        ...options
+      }: Options & {
+        before?: string;
+        limit?: number;
+        subject_id?: string;
+      } = {},
+    ) => {
+      const query = new URLSearchParams();
+      if (before) query.set("before", before);
+      if (limit !== undefined) query.set("limit", String(limit));
+      if (subject_id) query.set("subject_id", subject_id);
+      return get<AuditPage>(
+        path`/api/tenants/${tenant}/audit` +
+          (query.size > 0 ? `?${query}` : ""),
+        options,
+      );
+    },
+  },
+  images: {
+    list: (tenant: string, options?: Options) =>
+      get<TenantImagesView>(path`/api/tenants/${tenant}/images`, options),
+    get: (tenant: string, id: string, options?: Options) =>
+      get<TenantImage>(path`/api/tenants/${tenant}/images/${id}`, options),
+    register: (tenant: string, body: NewImage) =>
+      send<TenantImage>("POST", path`/api/tenants/${tenant}/images`, body),
+    remove: (tenant: string, id: string) =>
+      remove(path`/api/tenants/${tenant}/images/${id}`),
+    retry: (tenant: string, id: string) =>
+      send<TenantImage>(
+        "POST",
+        path`/api/tenants/${tenant}/images/${id}/retry`,
+      ),
+    inspection: (tenant: string, id: string, options?: Options) =>
+      get<ImageInspection>(
+        path`/api/tenants/${tenant}/images/${id}/inspection`,
+        options,
+      ),
+    sbom: (
+      tenant: string,
+      id: string,
+      { platform, ...options }: Options & { platform?: string } = {},
+    ) => {
+      const q = platform ? `?platform=${encodeURIComponent(platform)}` : "";
+      return authenticatedFetch(
+        path`/api/tenants/${tenant}/images/${id}/sbom` + q,
+        options,
+      );
+    },
+    recheck: (tenant: string, id: string) =>
+      send<TenantImage>(
+        "POST",
+        path`/api/tenants/${tenant}/images/${id}/recheck`,
+      ),
+  },
+  workspaceImages: {
+    approve: (ws: string, id: string, body: ApproveImage) =>
+      send<ImageApproval>(
+        "PUT",
+        path`/api/workspaces/${ws}/images/${id}/approval`,
+        body,
+      ),
+    withdraw: (ws: string, id: string) =>
+      remove(path`/api/workspaces/${ws}/images/${id}/approval`),
   },
   tenantMembers: {
     list: (tenant: string, options?: Options) =>
@@ -523,6 +645,13 @@ export const api = {
       get<Plugin[]>(path`/api/workspaces/${ws}/plugins`, options),
     scripts: (ws: string, options?: Options) =>
       get<Script[]>(path`/api/workspaces/${ws}/scripts`, options),
+    images: async (ws: string, options?: Options): Promise<SelectableImage[]> =>
+      (
+        await get<SelectableImagesResponse>(
+          path`/api/workspaces/${ws}/images`,
+          options,
+        )
+      ).images,
   },
   files: {
     list: (ws: string, options?: Options) =>

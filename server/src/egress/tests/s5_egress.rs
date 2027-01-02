@@ -36,7 +36,8 @@ use aidash_domain::{
 	AgentEngine, OsPackageChange, OsPackageManager, PackageChangeKind, WorkspaceId,
 	capabilities::Digest,
 	dependency_policy::{
-		Advisory, Ban, Evidence, Package as PolicyPackage, Policy, Severity, Subject,
+		AdvisoryMatch, Ban, Component, Evidence, FileScan, FileVerdict, Inventory, Policy,
+		Severity, Subject,
 	},
 	egress::{AllowedHosts, INSPECTION_UNAVAILABLE, PACKAGE_REFUSED},
 	external_agent::Harness,
@@ -944,17 +945,28 @@ async fn storage_outage_falls_back_to_miss_and_concurrent_settle_publishes_once(
 			Ok(Evidence {
 				subject: Subject::RuntimePackage,
 				sha256: sha.to_string(),
-				evaluated_at: Utc::now(),
-				complete: true,
+				inventory: Inventory {
+					components: vec![Component {
+						ecosystem: "npm".into(),
+						name: "zod".into(),
+						version: "3.24.0".into(),
+						purl: None,
+						source: Some("https://registry.npmjs.org".into()),
+						licenses: BTreeSet::from(["MIT".into()]),
+					}],
+					complete: true,
+				},
+				matches: vec![],
 				malware: false,
-				packages: vec![PolicyPackage {
-					ecosystem: "npm".into(),
-					name: "zod".into(),
-					version: "3.24.0".into(),
-					source: "https://registry.npmjs.org".into(),
-					licenses: BTreeSet::from(["MIT".into()]),
-					advisories: vec![],
-				}],
+				scan: Some(FileScan {
+					verdict: FileVerdict::Clean,
+					rules_version: Some("test-1".into()),
+					scanned_at: Some(Utc::now()),
+					files: 1,
+					bytes: 16,
+				}),
+				evaluated_at: Utc::now(),
+				recalled: None,
 			})
 		}),
 	}));
@@ -1091,23 +1103,39 @@ async fn inspection_mode_fails_closed_without_inspector_and_enforces_policy_find
 	// 3) With inspector reporting a banned license + Critical advisory -> `package_refused` with findings.
 	store.package_inspector = Some(Arc::new(FixedInspector {
 		evidence: Arc::new(|artifact, sha| {
+			let version = artifact.version.clone().unwrap_or_else(|| "1.0.0".into());
 			Ok(Evidence {
 				subject: Subject::RuntimePackage,
 				sha256: sha.to_string(),
-				evaluated_at: Utc::now(),
-				complete: true,
-				malware: false,
-				packages: vec![PolicyPackage {
-					ecosystem: artifact.ecosystem.as_str().into(),
-					name: artifact.name.clone(),
-					version: artifact.version.clone().unwrap_or_else(|| "1.0.0".into()),
-					source: "https://registry.npmjs.org".into(),
-					licenses: BTreeSet::from(["GPL-3.0-only".into()]),
-					advisories: vec![Advisory {
-						id: "GHSA-crit-1".into(),
-						severity: Severity::Critical,
+				inventory: Inventory {
+					components: vec![Component {
+						ecosystem: artifact.ecosystem.as_str().into(),
+						name: artifact.name.clone(),
+						version: version.clone(),
+						purl: None,
+						source: Some("https://registry.npmjs.org".into()),
+						licenses: BTreeSet::from(["GPL-3.0-only".into()]),
 					}],
+					complete: true,
+				},
+				matches: vec![AdvisoryMatch {
+					id: "GHSA-crit-1".into(),
+					severity: Severity::Critical,
+					component_purl: None,
+					component_name: artifact.name.clone(),
+					component_version: version,
+					fixed_in: None,
 				}],
+				malware: false,
+				scan: Some(FileScan {
+					verdict: FileVerdict::Clean,
+					rules_version: Some("test-1".into()),
+					scanned_at: Some(Utc::now()),
+					files: 1,
+					bytes: 16,
+				}),
+				evaluated_at: Utc::now(),
+				recalled: None,
 			})
 		}),
 	}));

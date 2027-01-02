@@ -61,6 +61,10 @@ pub struct Store {
 	pub(crate) keyless: Option<aidash_application::provider_access::KeylessAccess>,
 	/// Deployment images available when issuing a Run lease.
 	pub(crate) runner: Option<crate::registry::Runner>,
+	/// Optional out-of-process inspection client (`aidash-inspection/1`).
+	pub(crate) inspector: Option<Arc<dyn app::ports::inspection::ImageInspector>>,
+	/// Optional OCI custom image importer & stored registry client.
+	pub(crate) image_registry: Option<Arc<dyn app::ports::inspection::ImageRegistry>>,
 	/// How often the volume of a Run was checked, each time against its authority.
 	#[cfg(test)]
 	pub(crate) volume_checks: Arc<std::sync::atomic::AtomicUsize>,
@@ -148,6 +152,8 @@ impl Store {
 			#[cfg(test)]
 			keyless: None,
 			runner: None,
+			inspector: None,
+			image_registry: None,
 			#[cfg(test)]
 			volume_checks: Default::default(),
 			webhook_secrets: None,
@@ -280,6 +286,14 @@ impl Store {
 			.await
 	}
 
+	pub(crate) fn image_settings(&self) -> aidash_application::registry::ImageSettings {
+		let has_inspector = self.inspector.is_some();
+		self.runner
+			.as_ref()
+			.map(|r| r.image_settings_with_inspector(has_inspector))
+			.unwrap_or_default()
+	}
+
 	pub(crate) fn isolation_for(
 		&self,
 		tenant: TenantId,
@@ -308,6 +322,7 @@ impl Store {
 			.look(outside, workspace, async |tx, _| {
 				let left_out = tasks_db::Conversations::LeftOut;
 				let (mut state, _) = Box::pin(load_scope(tx, workspace, task, left_out)).await?;
+				Arc::make_mut(&mut state.registry).image_settings = store.image_settings();
 				state.isolation = store.isolation_for(state.tenant.id, Some(workspace));
 				// Whoever held a lease until the Workspace was read may have lost it since.
 				Ok((state, clock(tx).await?))
@@ -407,6 +422,19 @@ async fn load_scope(
 ) -> Result<(WorkspaceState, Metadata)> {
 	let mut state = access_state(tx, ws, None).await?;
 	state.registry = Arc::new(registry::load(tx, &state.tenant).await?);
+	for row in WorkspaceImageApprovals::rows(tx, ws.get()).await? {
+		let approval = aidash_domain::custom_image::ImageApproval {
+			workspace_id: row.workspace_id.into(),
+			tenant_id: row.tenant_id.into(),
+			image_id: row.image_id,
+			digest: row.digest,
+			approved_by: row.approved_by.into(),
+			acknowledged: serde_json::from_value(row.acknowledged)?,
+			approved_at: row.approved_at,
+			withdrawn_at: row.withdrawn_at,
+		};
+		state.image_approvals.insert(approval.image_id, approval);
+	}
 	let tasks = Box::pin(tasks_db::load(tx, &mut state, task, conversations)).await?;
 	let mut resources = resources::Metadata::default();
 	if task.is_none() {
@@ -445,6 +473,23 @@ pub(crate) async fn save(
 				.await?;
 		}
 	}
+	for (image_id, approval) in &state.image_approvals {
+		let row = WorkspaceImageApprovals {
+			workspace_id: approval.workspace_id.get(),
+			tenant_id: approval.tenant_id.get(),
+			image_id: approval.image_id,
+			digest: approval.digest.clone(),
+			approved_by: approval.approved_by.get(),
+			acknowledged: serde_json::to_value(&approval.acknowledged)?,
+			approved_at: approval.approved_at,
+			withdrawn_at: approval.withdrawn_at,
+		};
+		match before.image_approvals.get(image_id) {
+			None => row.add(tx).await?,
+			Some(old) if old != approval => row.put(tx).await?,
+			_ => {}
+		}
+	}
 	Box::pin(resources::save(tx, before, state, &metadata.resources, now)).await?;
 	metadata.tasks.concurrency = resources::started_limits(before, state, &metadata.resources);
 	Box::pin(tasks_db::save(tx, before, state, metadata.tasks, now)).await?;
@@ -455,6 +500,9 @@ pub(crate) async fn save(
 				.remove(tx)
 				.await?;
 		}
+	}
+	if state.audit.len() > before.audit.len() {
+		registry::write_audit_events(tx, tenant, &state.audit[before.audit.len()..]).await?;
 	}
 	tasks_db::stream::publish(tx, before, state, now).await
 }
@@ -613,6 +661,7 @@ impl Store {
 				let loaded = tasks_db::Conversations::Loaded;
 				let (mut state, mut metadata) =
 					Box::pin(load_scope(tx, workspace, write.task(), loaded)).await?;
+				Arc::make_mut(&mut state.registry).image_settings = self.image_settings();
 				state.isolation = isolation;
 				let now = clock(tx).await?;
 				let mut before = state.clone();
@@ -622,6 +671,8 @@ impl Store {
 				}
 				if let Some(runner) = &self.runner {
 					runner.pin_images(&before, &mut state, now)?;
+				} else {
+					state.pin_images(&before, now)?;
 				}
 				state.note_phase_changes(&before, now);
 				let pod_leave = crate::store::execution_pods::prepare_pod_leaves(

@@ -35,6 +35,9 @@ resources! {
 	Identities = 100 => "identities",
 	OidcExchanges = 110 => "oidc_exchanges",
 	CredentialStoreKeys = 120 => "credential_store_keys",
+	DeploymentDependencyPolicy = 125 => "deployment_dependency_policy",
+	ImageWithdrawals = 126 => "image_withdrawals",
+	PublicImageInspections = 127 => "public_image_inspections",
 	// A Tenant, a Workspace of it, and who belongs to them.
 	Tenants = 200 => "tenants",
 	TenantBilling = 205 => "tenant_billing",
@@ -53,8 +56,12 @@ resources! {
 	TenantModels = 280 => "tenant_models",
 	TenantSkills = 285 => "tenant_skills",
 	TenantScriptTools = 290 => "tenant_script_tools",
+	TenantImages = 292 => "tenant_images",
 	ConfiguratorModels = 295 => "configurator_models",
-	PackageCacheEntries = 296 => "package_cache_entries",
+	TenantDependencyPolicies = 296 => "tenant_dependency_policies",
+	TenantDependencyExceptions = 297 => "tenant_dependency_exceptions",
+	WorkspaceImageApprovals = 298 => "workspace_image_approvals",
+	PackageCacheEntries = 299 => "package_cache_entries",
 	// A Duty and its events start Tasks.
 	Duties = 300 => "duties",
 	DutyAdvanceConsents = 310 => "duty_advance_consents",
@@ -88,6 +95,10 @@ resources! {
 	// What outlives a Task. A Run can save each of these while it holds its Task.
 	TenantAgents = 700 => "tenant_agents",
 	TenantPlugins = 710 => "tenant_plugins",
+	DependencyEvidence = 712 => "dependency_evidence",
+	TenantImageInspections = 714 => "tenant_image_inspections",
+	TenantImageDecisions = 716 => "tenant_image_decisions",
+	TenantInspectionUsage = 718 => "tenant_inspection_usage",
 	PluginData = 720 => "plugin_data",
 	Uploads = 730 => "uploads",
 	WorkspaceFiles = 740 => "workspace_files",
@@ -97,6 +108,8 @@ resources! {
 	CollectionRecords = 780 => "collection_records",
 	CollectionRecordVersions = 790 => "collection_record_versions",
 	CollectionUniqueValues = 800 => "collection_unique_values",
+	// Tenant audit log is append-only and written after Registry/Workspace state changes (contracts.md #2).
+	TenantAuditEvents = 890 => "tenant_audit_events",
 	// The Configurator reports a change after making it.
 	ConfiguratorMessages = 900 => "configurator_messages",
 	AdvisoryStream = 1000 => "@stream 71003204",

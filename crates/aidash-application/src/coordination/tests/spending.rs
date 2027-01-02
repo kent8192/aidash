@@ -178,7 +178,8 @@ async fn a_tenant_sums_up_what_its_workspaces_spent() {
 				"unknown_cost_calls": 1,
 				"included_calls": 0,
 				"input_tokens": 0,
-				"output_tokens": 0
+				"output_tokens": 0,
+				"stored_bytes": 0
 			})
 		);
 	})

@@ -155,6 +155,18 @@ const settingsRoute = createRoute({
     "SettingsPage",
   ),
 });
+const auditRoute = createRoute({
+  getParentRoute: () => tenantRoute,
+  path: "/audit",
+  validateSearch: (search: Search): { subject?: string } => {
+    const subject = text(search.subject);
+    return subject ? { subject } : {};
+  },
+  component: lazyRouteComponent(
+    () => import("./audit/audit-page"),
+    "AuditPage",
+  ),
+});
 
 const workspaceRoute = createRoute({
   getParentRoute: () => signedInRoute,
@@ -233,6 +245,7 @@ export const router = createRouter({
         registryRoute,
         spendingRoute,
         settingsRoute,
+        auditRoute,
       ]),
       workspaceRoute.addChildren([
         workspaceIndexRoute,

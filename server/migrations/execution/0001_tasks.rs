@@ -297,6 +297,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("scratch_gap_detected", FieldType::Boolean)
 					.with_not_null(true)
 					.with_default(Some("false".to_owned())),
+				ColumnDefinition::new("image_digest", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("context_state", FieldType::Jsonb)
 					.with_not_null(true)
 					.with_default(Some("'{}'::jsonb".to_owned())),
@@ -362,6 +363,21 @@ pub(super) fn migration() -> Migration {
 			without_rowid: None,
 			interleave_in_parent: None,
 			partition: None,
+		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "task_runs".into(),
+			name: "task_runs_live_image_digest".into(),
+			columns: vec!["image_digest".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: Some(
+				"phase NOT IN ('retired', 'completed', 'stopped', 'failed') AND image_digest IS NOT NULL"
+					.into(),
+			),
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
 		})
 		.add_operation(Operation::CreateNamedIndex {
 			table: "task_runs".into(),

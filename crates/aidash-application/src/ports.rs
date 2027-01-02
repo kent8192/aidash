@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 
 pub mod blob_store;
 pub mod cache;
+pub mod inspection;
 pub mod oauth;
 pub mod research;
 pub mod tools;

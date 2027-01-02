@@ -17,7 +17,7 @@ use aidash_application::{
 use aidash_domain::{
 	RunAuthority, TenantId,
 	capabilities::Digest,
-	dependency_policy::{Decision, Finding, Policy},
+	dependency_policy::{Decision, DependencyPolicy, EvalContext, Finding, Policy, Subject},
 	egress::{DEFAULT_ALLOWED_HOSTS, INSPECTION_UNAVAILABLE, PACKAGE_REFUSED, SOURCE_FORBIDDEN},
 	package_download::{Artifact, CachePolicy, Ecosystem, Verification, victims},
 };
@@ -225,6 +225,24 @@ pub(crate) struct LocalPackages {
 }
 
 impl LocalPackages {
+	async fn load_policy(
+		&self,
+		outside: &mut OutsideTx,
+		tenant_id: TenantId,
+	) -> (DependencyPolicy, DateTime<Utc>) {
+		let (mut dep_policy, now) = self
+			.store
+			.read_tenant(outside, tenant_id, |state, now| {
+				Ok((state.registry.dependencies.clone(), now))
+			})
+			.await
+			.unwrap_or_else(|_| (DependencyPolicy::default(), Utc::now()));
+		if let Some(provider) = &self.store.package_policy {
+			dep_policy.tenant = dep_policy.tenant.tighten(provider(tenant_id));
+		}
+		(dep_policy, now)
+	}
+
 	pub(crate) async fn open_with_outside(
 		&self,
 		outside: &mut OutsideTx,
@@ -257,12 +275,19 @@ impl LocalPackages {
 			}
 			return Ok(Opened::Refused { code: code.into() });
 		}
-		let policy = self.store.effective_dependency_policy(scope.tenant_id);
-		let prescreen = policy.prescreen(
+		let (policy, policy_now) = self.load_policy(outside, scope.tenant_id).await;
+		let eval_ctx = EvalContext {
+			workspace: Some(auth.workspace_id),
+			now: policy_now,
+		};
+		let prescreen = policy.prescreen_at(
+			Subject::RuntimePackage,
 			ask.artifact.ecosystem.as_str(),
 			&ask.artifact.name,
 			ask.artifact.version.as_deref(),
 			&origin,
+			None,
+			eval_ctx,
 		);
 		if prescreen.iter().any(|f| f.decision != Decision::Allow) {
 			let _ = insert_package_event(
@@ -353,8 +378,19 @@ impl LocalPackages {
 			}
 		}
 
-		let entry_prescreen =
-			policy.prescreen(&entry.ecosystem, &entry.name, Some(&entry.version), &origin);
+		let hit_ctx = EvalContext {
+			workspace: Some(auth.workspace_id),
+			now,
+		};
+		let entry_prescreen = policy.prescreen_at(
+			Subject::RuntimePackage,
+			&entry.ecosystem,
+			&entry.name,
+			Some(&entry.version),
+			&origin,
+			Some(&entry.sha256),
+			hit_ctx,
+		);
 		if entry_prescreen
 			.iter()
 			.any(|f| f.decision != Decision::Allow)
@@ -415,7 +451,7 @@ impl LocalPackages {
 				name: entry.name.clone(),
 				version: Some(entry.version.clone()),
 			};
-			let evidence = match inspector
+			let mut evidence = match inspector
 				.inspect(scope.tenant_id, &artifact, &digest, reader)
 				.await
 			{
@@ -427,7 +463,10 @@ impl LocalPackages {
 					});
 				}
 			};
-			let eval = policy.evaluate(&evidence, now);
+			if evidence.evaluated_at > now {
+				evidence.evaluated_at = now;
+			}
+			let eval = policy.evaluate(&evidence, hit_ctx);
 			if eval.decision != Decision::Allow {
 				let _ = insert_package_event(
 					&self.store,
@@ -576,12 +615,19 @@ impl LocalPackages {
 			}
 		}
 
-		let policy = self.store.effective_dependency_policy(scope.tenant_id);
-		let prescreen = policy.prescreen(
+		let (policy, policy_now) = self.load_policy(outside, scope.tenant_id).await;
+		let eval_ctx = EvalContext {
+			workspace: Some(auth.workspace_id),
+			now: policy_now,
+		};
+		let prescreen = policy.prescreen_at(
+			Subject::RuntimePackage,
 			done.artifact.ecosystem.as_str(),
-			&done.artifact.name,
+			done.artifact.name.as_str(),
 			done.artifact.version.as_deref(),
 			&origin,
+			Some(&done.sha256),
+			eval_ctx,
 		);
 		if prescreen.iter().any(|f| f.decision != Decision::Allow) {
 			let _ = insert_package_event(
@@ -634,7 +680,7 @@ impl LocalPackages {
 					});
 				}
 			};
-			let evidence = match inspector
+			let mut evidence = match inspector
 				.inspect(scope.tenant_id, &done.artifact, &digest, reader)
 				.await
 			{
@@ -647,7 +693,22 @@ impl LocalPackages {
 					});
 				}
 			};
-			let eval = policy.evaluate(&evidence, Utc::now());
+			let settle_now = self
+				.store
+				.pool
+				.atomic_read_only_with(outside, &DatabaseScope::Global, async |tx| clock(tx).await)
+				.await
+				.unwrap_or(policy_now);
+			if evidence.evaluated_at > settle_now {
+				evidence.evaluated_at = settle_now;
+			}
+			let eval = policy.evaluate(
+				&evidence,
+				EvalContext {
+					workspace: Some(auth.workspace_id),
+					now: settle_now,
+				},
+			);
 			if eval.decision != Decision::Allow {
 				let _ = insert_package_event(
 					&self.store,

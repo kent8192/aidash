@@ -216,6 +216,10 @@ execution:
   sandboxImage: ""
   # Optional immutable Run images keyed by base, office, browser and data-science.
   sandboxImages: {}
+  # Optional digest-pinned default Execution Pod image for External Agents (ADR 0295 IM14).
+  externalAgentImage: ""
+  # Tenant custom OCI image registration, import, and inspection settings (ADR 0295 IM1-IM38).
+  customImages: {}
   # Execution Pod sandbox runtime interface (ADR 0295): gvisor or micro_vm.
   runtime: gvisor
   # Optional extended-resource accelerator requests (for example, [{resource: nvidia.com/gpu, count: 1}]).
@@ -341,6 +345,40 @@ execution:
       idleDays: 30
     limits:
       { sent_bytes: 1073741824, received_bytes: 1073741824, requests: 1000 }
+  # Image and package inspection service (ADR 0295).
+  inspection:
+    enabled: false
+    # "bundled" deploys {release}-inspector and {release}-inspection-feeds;
+    # "http" connects to an external provider implementing aidash-inspection/1.
+    provider: bundled
+    # Required HTTPS URL when provider is "http"; ignored when provider is "bundled".
+    endpoint: ""
+    # Optional Secret holding AIDASH_INSPECTOR_TOKEN / AIDASH_INSPECTION_TOKEN when provider is "http".
+    tokenSecret: ""
+    # Digest-pinned image built from runner/inspector.Dockerfile (required when enabled with provider=bundled).
+    image: ""
+    replicas: 1
+    slots: 3
+    reservedSlots: 1
+    workspaceSize: 64Gi
+    recheckHours: 20
+    dormantDays: 30
+    retirementGraceDays: 7
+    limits:
+      registrationsPerMonth: 20
+      bytesPerMonth: 214748364800
+      concurrent: 2
+    resources:
+      requests: { cpu: 500m, memory: 2Gi }
+      limits: { cpu: "4", memory: 6Gi }
+    feeds:
+      # Optional private ClamAV mirror URL for air-gapped deployments.
+      clamavMirror: ""
+      grypeUrl: "https://grype.anchore.io/databases/v6/latest.json"
+      storageSize: 8Gi
+      resources:
+        requests: { cpu: 100m, memory: 256Mi }
+        limits: { cpu: "1", memory: 1Gi }
   limits:
     cpu: 2
     memory_bytes: 2147483648

@@ -255,6 +255,7 @@ impl Key {
 			Some(CallSecret::Value { record, attach, .. }) => {
 				let header = match attach {
 					Attach::Bearer => None,
+					Attach::Basic { username } => Some(format!("basic:{username}")),
 					Attach::Header { name } => Some(name.clone()),
 				};
 				Some(Credential::Secret(

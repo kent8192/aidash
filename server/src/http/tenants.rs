@@ -190,6 +190,8 @@ struct Create {
 struct Patch {
 	#[serde(default, deserialize_with = "present")]
 	label: Option<String>,
+	#[serde(default, deserialize_with = "present")]
+	separate_image_approver: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -284,7 +286,10 @@ pub(super) async fn handle(
 		}
 		("PATCH", []) => {
 			let patch: Patch = serde_json::from_slice(&req.body)?;
-			let settings = TenantSettings { label: patch.label };
+			let settings = TenantSettings {
+				label: patch.label,
+				separate_image_approver: patch.separate_image_approver,
+			};
 			store
 				.transact_tenant(outside, id, move |state, now| {
 					state.change_settings(person, settings, now)
@@ -379,6 +384,13 @@ pub(super) async fn handle(
 		}
 		(_, ["configurator", tail @ ..]) => {
 			Box::pin(configurator::handle(store, outside, person, id, tail, req)).await
+		}
+		(_, ["dependency-policy", ..]) => {
+			Box::pin(dependencies::handle(store, outside, person, id, tail, req)).await
+		}
+		(_, ["audit"]) => Box::pin(audit::handle(store, outside, person, id, tail, req)).await,
+		(_, ["images", ..]) => {
+			Box::pin(images::handle_tenant(store, outside, person, id, tail, req)).await
 		}
 		_ => Err(absent()),
 	}

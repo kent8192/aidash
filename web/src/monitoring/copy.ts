@@ -21,6 +21,7 @@ export const alertKinds = localized<Record<RunAlertKind, string>>(
     repeated_call: "Same call repeated",
     consecutive_tool_failures: "Tool keeps failing",
     scratch_unsaved: "Files not saved",
+    image_revoked: "Base image withdrawn",
   },
   {
     model_reply_overdue: "モデルの返答が遅延",
@@ -30,6 +31,7 @@ export const alertKinds = localized<Record<RunAlertKind, string>>(
     repeated_call: "同じ呼び出しの繰り返し",
     consecutive_tool_failures: "ツールの連続失敗",
     scratch_unsaved: "ファイルが未保存",
+    image_revoked: "ベースイメージが失効",
   },
 );
 
@@ -85,6 +87,10 @@ const alertSentences = localized<
     scratch_unsaved: (reason) =>
       reasonOf(unsavedReasons.en, reason) ??
       "Changed files could not be saved in time. They may be lost.",
+    image_revoked: (reason) =>
+      reason
+        ? `Base image withdrawn (${reason}).`
+        : "The pinned base image was withdrawn.",
   },
   {
     notice_delivery_blocked: () =>
@@ -100,6 +106,10 @@ const alertSentences = localized<
     scratch_unsaved: (reason) =>
       reasonOf(unsavedReasons.ja, reason) ??
       "変更したファイルを時間内に保存できませんでした。失われる可能性があります。",
+    image_revoked: (reason) =>
+      reason
+        ? `ベースイメージが失効しました（${reason}）。`
+        : "固定されたベースイメージが失効しました。",
   },
 );
 const lastSavedCopy = localized<{
@@ -157,6 +167,9 @@ export const monitoringCopy = localized<{
   environmentsBody: string;
   baseImage: string;
   imageReplaced: string;
+  imageStandings: Record<"retired" | "emergency" | "malware", string>;
+  imageGraceUntil: (time: string) => string;
+  imageMalwareScratchNote: string;
   podStates: Record<EnvironmentPodState, string>;
   replacements: (count: number) => string;
   idleUntil: (time: string) => string;
@@ -236,6 +249,14 @@ export const monitoringCopy = localized<{
       "Base image, Execution Pod state, temporary disk, persistent checkpoints, recovery status, and OS package changes for active Runs.",
     baseImage: "Base image",
     imageReplaced: "Replaced",
+    imageStandings: {
+      retired: "Retiring",
+      emergency: "Revoked",
+      malware: "Malware detected",
+    },
+    imageGraceUntil: (time) => `Grace ends ${time}`,
+    imageMalwareScratchNote:
+      "Execution stopped immediately; automatic resume is disabled because the Scratch Space may also be affected.",
     podStates: {
       none: "No Pod",
       starting: "Starting",
@@ -344,6 +365,14 @@ export const monitoringCopy = localized<{
       "稼働中の Run のベースイメージ、実行 Pod の状態、一時ディスク、永続チェックポイント、復旧状況、OS パッケージ変更を表示します。",
     baseImage: "ベースイメージ",
     imageReplaced: "置換済み",
+    imageStandings: {
+      retired: "廃止予定",
+      emergency: "緊急失効",
+      malware: "マルウェア検出",
+    },
+    imageGraceUntil: (time) => `猶予期限 ${time}`,
+    imageMalwareScratchNote:
+      "マルウェア検出により即座に停止しました。Scratch Space も影響を受けている可能性があるため自動再開は無効です。",
     podStates: {
       none: "Pod なし",
       starting: "起動中",

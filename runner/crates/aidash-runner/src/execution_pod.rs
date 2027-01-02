@@ -134,14 +134,18 @@ pub(crate) fn settings_hash(b: &Value, claim_name: &str, tenant: &Value) -> Repl
 		.as_u64()
 		.or_else(|| b["cpu"].as_u64()?.checked_mul(1000))
 		.ok_or_else(bad)?;
-	Ok(request_identity(&json!({
+	let mut key = json!({
 		"image": image,
 		"docker": docker,
 		"memory": memory,
 		"cpu": cpu,
 		"tenant": tenant,
 		"claim": claim_name,
-	})))
+	});
+	if let Some([arch]) = b["architectures"].as_array().map(Vec::as_slice) {
+		key["arch"] = arch.clone();
+	}
+	Ok(request_identity(&key))
 }
 fn field<'a>(b: &'a Value, key: &str) -> Reply<&'a str> {
 	named(b[key].as_str().unwrap_or_default())
@@ -2875,6 +2879,16 @@ fn manifest(
 		"KILL",
 	];
 	let mut selector = cfg.get("node_selector").cloned().unwrap_or(json!({}));
+	if let Some(archs) = b.get("architectures").and_then(Value::as_array) {
+		for arch in archs {
+			if !matches!(arch.as_str(), Some("amd64" | "arm64")) {
+				return Err(bad());
+			}
+		}
+		if let [single] = archs.as_slice() {
+			selector["kubernetes.io/arch"] = single.clone();
+		}
+	}
 	let runtime = sandbox.class(docker)?;
 	if docker {
 		caps.extend(["NET_ADMIN", "NET_RAW"]);
@@ -2975,7 +2989,20 @@ fn manifest(
 	labels["aidash-sandbox"] = json!("true");
 	let hash = settings_hash(b, &claim_name, &b["tenant_id"])?;
 	let metadata = json!({"name":name,"labels":labels,"annotations":{"aidash.run/settings":hash,"aidash.run/task-reservation":reservation.to_string(),"aidash.run/epoch":(now() as u64).to_string(),"aidash.run/task-placement":placement.to_string()}});
-	let spec = json!({"runtimeClassName":runtime,"nodeSelector":selector,"tolerations":cfg["tolerations"],"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,"hostNetwork":false,"hostPID":false,"hostIPC":false,"volumes":volumes,"containers":[execution],"initContainers":[helpers,init],"resources":{"requests":requests,"limits":capacity}});
+	let mut spec = json!({"runtimeClassName":runtime,"nodeSelector":selector,"tolerations":cfg["tolerations"],"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,"hostNetwork":false,"hostPID":false,"hostIPC":false,"volumes":volumes,"containers":[execution],"initContainers":[helpers,init],"resources":{"requests":requests,"limits":capacity}});
+	if let Some(secrets) = cfg
+		.get("image_pull_secrets")
+		.and_then(Value::as_array)
+		.filter(|s| !s.is_empty())
+	{
+		spec["imagePullSecrets"] = json!(secrets);
+	} else if let Some(secret) = cfg
+		.get("image_pull_secret")
+		.and_then(Value::as_str)
+		.filter(|s| !s.is_empty())
+	{
+		spec["imagePullSecrets"] = json!([{"name": secret}]);
+	}
 	Ok(
 		json!({"claim_name":claim_name,"claim_labels":claim_labels,"uses_csi":uses_csi,"pod":{"metadata":metadata,"spec":spec}}),
 	)
@@ -3001,6 +3028,55 @@ mod tests {
 			&json!({"pod_uid":"old","guard":{"pod_uid":"old"}}),
 			&record
 		));
+	}
+
+	#[test]
+	fn single_architecture_custom_image_sets_node_selector_and_deployment_pull_secret() {
+		let cfg = json!({
+			"pod_image": "registry.internal/pod-base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			"image_pull_secret": "deployment-registry-pull",
+			"tolerations": [],
+			"runtime": "gvisor",
+			"gvisor_runtime_class": "aidash-gvisor",
+		});
+		let sandbox = crate::runtime::configured(&cfg).unwrap();
+		let make_req = |img: &str, archs: Value| {
+			json!({
+				"image": img,
+				"architectures": archs,
+				"tenant_id": "00000000-0000-0000-0000-000000000001",
+				"cpu_millis": 1000,
+				"memory_bytes": 1073741824u64,
+				"capacity_bytes": 2147483648u64,
+				"docker_enabled": false,
+				"placement": {
+					"pod_id": "00000000-0000-0000-0000-000000000010",
+					"pod_generation": 1,
+					"layer_id": "00000000-0000-0000-0000-000000000020",
+					"scratch_space_id": "00000000-0000-0000-0000-000000000030"
+				}
+			})
+		};
+		let custom_arm = make_req(
+			"registry.internal/tenants/t1/img1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			json!(["arm64"]),
+		);
+		let built_arm = manifest(&cfg, &custom_arm, "imageVolume", sandbox.as_ref()).unwrap();
+		assert_eq!(
+			built_arm["pod"]["spec"]["nodeSelector"]["kubernetes.io/arch"],
+			json!("arm64")
+		);
+		assert_eq!(
+			built_arm["pod"]["spec"]["imagePullSecrets"],
+			json!([{"name": "deployment-registry-pull"}])
+		);
+
+		let multi_arch = make_req(
+			"registry.internal/tenants/t1/img2@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			json!(["amd64", "arm64"]),
+		);
+		let built_multi = manifest(&cfg, &multi_arch, "imageVolume", sandbox.as_ref()).unwrap();
+		assert!(built_multi["pod"]["spec"]["nodeSelector"]["kubernetes.io/arch"].is_null());
 	}
 
 	#[tokio::test]

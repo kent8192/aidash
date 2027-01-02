@@ -714,6 +714,7 @@ async fn open_if_ready_defers_unbound_and_engine_change_until_checkpoint_commits
 			saved_at: fx.now,
 			excluded: Vec::new(),
 			excluded_more: 0,
+			image_digest: None,
 		};
 		let ended = commit_open_leave(
 			outside,
@@ -1035,6 +1036,7 @@ async fn lost_turn_followed_by_release_checkpoint_preserves_recovery_gap() {
 			saved_at: fx.now,
 			excluded: Vec::new(),
 			excluded_more: 0,
+			image_digest: None,
 		};
 		fx.repo
 			.transact_task(
@@ -1081,6 +1083,7 @@ async fn lost_turn_followed_by_release_checkpoint_preserves_recovery_gap() {
 			saved_at: fx.now,
 			excluded: Vec::new(),
 			excluded_more: 0,
+			image_digest: None,
 		};
 		let ended = commit_wait_with_checkpoint(
 			outside,
@@ -1326,6 +1329,7 @@ async fn concurrent_mutual_peer_wait_refusal_commits_checkpoint_and_yields_clean
 			saved_at: now,
 			excluded: Vec::new(),
 			excluded_more: 0,
+			image_digest: None,
 		};
 		let ended_b = commit_wait_with_checkpoint(
 			outside,
@@ -1493,6 +1497,7 @@ async fn worker_takeover_after_complete_without_checkpoint_preserves_recovery_ga
 			saved_at: now,
 			excluded: Vec::new(),
 			excluded_more: 0,
+			image_digest: None,
 		};
 		repo.transact_task(
 			outside,
@@ -1587,6 +1592,7 @@ async fn worker_takeover_after_complete_without_checkpoint_preserves_recovery_ga
 			saved_at: now,
 			excluded: Vec::new(),
 			excluded_more: 0,
+			image_digest: None,
 		};
 		let ended = commit_wait_with_checkpoint(
 			outside,
@@ -1803,6 +1809,7 @@ async fn late_complete_after_worker_restore_does_not_advance_synced_turns_and_st
 			saved_at: now,
 			excluded: Vec::new(),
 			excluded_more: 0,
+			image_digest: None,
 		};
 		repo.transact_task(
 			outside,
@@ -1893,6 +1900,7 @@ async fn late_complete_after_worker_restore_does_not_advance_synced_turns_and_st
 			saved_at: now,
 			excluded: Vec::new(),
 			excluded_more: 0,
+			image_digest: None,
 		};
 		assert!(
 			!commit_wait_with_checkpoint(

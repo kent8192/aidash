@@ -74,6 +74,9 @@ export const taskWords = localized<TaskWords>(
       model_unbound: "Awaiting model setup",
       account_sign_in: "Account sign-in required",
       worker_slot: "Awaiting a free Worker",
+      image_revoked: "Paused: base image withdrawn",
+      image_malware: "Stopped: malware detected in base image",
+      image_check: "Waiting for image inspection",
     },
     board: {
       announcement: "Announcement",
@@ -145,6 +148,9 @@ export const taskWords = localized<TaskWords>(
       model_unbound: "モデル設定待ち",
       account_sign_in: "アカウントの再サインイン待ち",
       worker_slot: "空き Worker 待ち",
+      image_revoked: "一時停止: ベースイメージ失効",
+      image_malware: "停止: ベースイメージでマルウェア検出",
+      image_check: "ベースイメージの検査待ち",
     },
     board: {
       announcement: "宣言",

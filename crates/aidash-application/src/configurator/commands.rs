@@ -4,7 +4,7 @@ use super::{tools::ListKind, view};
 use serde_json::Value;
 
 /// Each command, what it is about and the tool that changes that.
-const COMMANDS: [(&str, ListKind, &str); 7] = [
+const COMMANDS: [(&str, ListKind, &str); 9] = [
 	("model", ListKind::Models, "`model_upsert`"),
 	("skill", ListKind::Skills, "`skill_upsert`"),
 	("agent", ListKind::Agents, "`agent_upsert`"),
@@ -19,6 +19,16 @@ const COMMANDS: [(&str, ListKind, &str); 7] = [
 		"workspace",
 		ListKind::Workspaces,
 		"`workspace_create` or `workspace_update`",
+	),
+	(
+		"policy",
+		ListKind::DependencyPolicy,
+		"`dependency_policy_set`, `dependency_policy_import`, `dependency_exception_grant` or `dependency_exception_revoke`",
+	),
+	(
+		"image",
+		ListKind::Images,
+		"`image_register` or `image_approve`",
 	),
 ];
 

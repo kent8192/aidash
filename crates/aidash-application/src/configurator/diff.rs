@@ -25,6 +25,9 @@ pub enum TargetKind {
 	Connection,
 	Workspace,
 	Invitation,
+	Image,
+	DependencyPolicy,
+	DependencyException,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

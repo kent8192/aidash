@@ -37,6 +37,7 @@ mod discussion;
 mod engine;
 mod environment;
 mod execution;
+pub mod images;
 pub mod improvements;
 mod judgment;
 mod participants;
@@ -71,6 +72,10 @@ pub struct WorkspaceState {
 	pub discovery_policy: discovery::Policy,
 	pub reservations: BTreeMap<AttemptId, Reservation>,
 	pub inference_usage: BTreeMap<AttemptId, InferenceUsage>,
+	/// Per-Workspace digest approvals for custom images (`workspace_image_approvals`).
+	pub image_approvals: BTreeMap<Uuid, aidash_domain::ImageApproval>,
+	/// Tenant audit events recorded atomically during server-side Workspace actions (image approval/withdrawal).
+	pub audit: Vec<aidash_domain::AuditEvent>,
 }
 
 /// Who a [`Principal`](aidash_domain::identity::Principal) is now, as one transaction read them.
@@ -172,6 +177,8 @@ impl WorkspaceState {
 			discovery_policy: Default::default(),
 			reservations: BTreeMap::new(),
 			inference_usage: BTreeMap::new(),
+			image_approvals: BTreeMap::new(),
+			audit: Vec::new(),
 		}
 	}
 	/// What a person may do in the Tenant around the Workspace, whether or not they are in it.
@@ -193,6 +200,13 @@ impl WorkspaceState {
 	/// A Connection of the Tenant as this Workspace may use it now.
 	pub fn connection(&self, id: ConnectionId) -> Result<WorkspaceConnection<'_>> {
 		let connection = self.registry.connection(id)?;
+		if connection
+			.scope
+			.operations
+			.contains(crate::registry::IMAGE_IMPORT)
+		{
+			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
+		}
 		let here = connection.scope.for_workspace(&self.workspace)?;
 		if !connection.is_active() {
 			return Err(missing("active Connection"));

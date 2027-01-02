@@ -25,6 +25,7 @@ pub(super) fn tenant_row(tenant: &Tenant) -> Tenants {
 		label: tenant.label.clone(),
 		kind: tenant.kind.to_string(),
 		owner_identity_id: tenant.owner_identity_id.get(),
+		separate_image_approver: tenant.separate_image_approver,
 		created_at: tenant.created_at,
 		updated_at: tenant.updated_at,
 	}
@@ -263,6 +264,12 @@ pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, Date
 	let owner = tenant.owner_identity_id;
 	let mut registry = registry::load(tx, &tenant).await?;
 	registry.operator = super::configurator::operator(tx, id).await?;
+	let storage_used_bytes: u64 = registry
+		.images
+		.values()
+		.filter(|img| img.bytes_deleted_at.is_none())
+		.map(|img| img.size_bytes)
+		.sum();
 	let state = TenantState {
 		registry_proposals: from_value(
 			Tenants::rows(tx, id.get())
@@ -285,6 +292,8 @@ pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, Date
 		offering: offering(),
 		isolation: aidash_domain::external_agent::IsolationFacts::default(),
 		spending: scope::tenant_month_spend(tx, month.starts_at(), month.ends_at()).await?,
+		storage_used_bytes,
+		audit: Vec::new(),
 		tenant,
 	};
 	let mut state = state;
@@ -351,18 +360,21 @@ pub(crate) async fn save(
 			_ => {}
 		}
 	}
-	registry::save(tx, tenant, &before.registry, &state.registry).await?;
+	registry::save(tx, tenant, &before.registry, &state.registry, now).await?;
 	let (old, new) = (&before.registry.operator, &state.registry.operator);
 	super::configurator::save_operator(tx, tenant, old, new, now).await?;
+	let mut entered_workspace = false;
 	for (id, workspace) in &state.workspaces {
 		if before.workspaces.contains_key(id) {
 			continue;
 		}
 		enter_workspace(tx, tenant, *id).await?;
+		entered_workspace = true;
 		workspace_row(workspace).add(tx).await?;
 	}
 	for member in &state.joined {
 		enter_workspace(tx, tenant, member.workspace_id).await?;
+		entered_workspace = true;
 		let is_in = WorkspaceMembers::rows(tx, member.workspace_id.get())
 			.await?
 			.iter()
@@ -371,6 +383,12 @@ pub(crate) async fn save(
 		if !is_in {
 			workspace_member_row(tenant, member).add(tx).await?;
 		}
+	}
+	if state.audit.len() > before.audit.len() {
+		if entered_workspace {
+			scope::enter(tx, &DatabaseScope::Tenant(tenant.get()), None).await?;
+		}
+		registry::write_audit_events(tx, tenant, &state.audit[before.audit.len()..]).await?;
 	}
 	Ok(())
 }
@@ -427,6 +445,7 @@ impl Store {
 		let (state, now) = self
 			.look_at_tenant(outside, tenant, async |tx| {
 				let (mut state, now) = Box::pin(load(tx, tenant)).await?;
+				state.registry.image_settings = store.image_settings();
 				state.isolation =
 					store.isolation_for_tenant_workspaces(tenant, state.workspaces.keys().copied());
 				Ok((state, now))
@@ -490,6 +509,7 @@ impl TenantRepository for Store {
 		let store = self.clone();
 		self.in_tenant(outside, tenant, async |tx| {
 			let (mut state, now) = load(tx, tenant).await?;
+			state.registry.image_settings = store.image_settings();
 			state.isolation =
 				store.isolation_for_tenant_workspaces(tenant, state.workspaces.keys().copied());
 			let before = state.clone();

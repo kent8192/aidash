@@ -1,4 +1,10 @@
-import { Play, Puzzle, Sparkles, SquareTerminal } from "lucide-react";
+import {
+  Container,
+  Play,
+  Puzzle,
+  Sparkles,
+  SquareTerminal,
+} from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { AgentDetails } from "../agents/agent-details";
 import { agentCopy } from "../agents/copy";
@@ -26,6 +32,8 @@ import { ModelDetails, usePayer } from "../connections/model-details";
 import { connectionTone } from "../connections/model";
 import { PlanDetails } from "../connections/plan-details";
 import { ProviderMark } from "../connections/provider-mark";
+import { imageCopy } from "../images/copy";
+import { ImageDetails } from "../images/image-details";
 import { pluginCopy } from "../plugins/copy";
 import { verdictOf } from "../plugins/model";
 import { PluginDetails } from "../plugins/plugin-details";
@@ -52,6 +60,7 @@ const useSummary = (
 ): Summary => {
   const agents = useCopy(agentCopy);
   const plugins = useCopy(pluginCopy);
+  const images = useCopy(imageCopy);
   const connections = useCopy(connectionCopy);
   const signIns = useCopy(signInCopy);
   const plans = useCopy(planCopy);
@@ -111,6 +120,48 @@ const useSummary = (
         aside: languageNames[entry.item.language],
         note: entry.item.description,
       };
+    case "images": {
+      const img = entry.item;
+      const shortDigest = img.digest
+        ? `sha256:${img.digest.replace(/^sha256:/, "").slice(0, 12)}`
+        : undefined;
+      return {
+        mark: <Container aria-hidden className={iconClass} />,
+        aside: shortDigest,
+        badges: (
+          <>
+            <StateBadge
+              tone={
+                img.status === "ready"
+                  ? "success"
+                  : img.status === "failed" || img.status === "rejected"
+                    ? "danger"
+                    : "warning"
+              }
+            >
+              {images.statuses[img.status] ?? img.status}
+            </StateBadge>
+            {img.withdrawal && (
+              <StateBadge
+                tone={img.withdrawal.kind === "retired" ? "warning" : "danger"}
+              >
+                {images.withdrawals[img.withdrawal.kind]}
+              </StateBadge>
+            )}
+            {img.decision && img.decision !== "allow" && (
+              <StateBadge
+                tone={
+                  img.decision === "approval_required" ? "warning" : "danger"
+                }
+              >
+                {images.decisions[img.decision]}
+              </StateBadge>
+            )}
+          </>
+        ),
+        note: img.reference,
+      };
+    }
     case "connections": {
       const { provider, account, state, name } = entry.item;
       return {
@@ -169,6 +220,8 @@ const Details = ({ entry }: { entry: RegistryEntry }) => {
       return <PluginDetails plugin={entry.item} />;
     case "scripts":
       return <ScriptDetails script={entry.item} />;
+    case "images":
+      return <ImageDetails image={entry.item} />;
     case "connections":
       return <ConnectionDetails connection={entry.item} />;
     case "models":

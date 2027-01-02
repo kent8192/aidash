@@ -80,6 +80,8 @@ test("a slash offers what can follow, until the command is written out", () => {
     "script",
     "connection",
     "workspace",
+    "policy",
+    "image",
   ]);
   assert.deepEqual(matchingCommands("/s"), ["skill", "script"]);
   assert.deepEqual(matchingCommands("/WOR"), ["workspace"]);

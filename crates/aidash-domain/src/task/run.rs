@@ -153,6 +153,9 @@ pub struct TaskRun {
 	pub scratch_checkpoint_id: Option<Uuid>,
 	/// Whether it took steps after that copy, whose files are gone.
 	pub scratch_gap_detected: bool,
+	/// Pinned OCI image digest (`sha256:<64 hex>`) for revocation, retention, and audit (ADR 0295).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub image_digest: Option<String>,
 }
 
 /// What the host does about a Run that makes no progress.
@@ -196,6 +199,7 @@ impl TaskRun {
 			peer_wait_history: Default::default(),
 			scratch_checkpoint_id: None,
 			scratch_gap_detected: false,
+			image_digest: None,
 		}
 	}
 
@@ -406,6 +410,16 @@ impl TaskRun {
 	pub fn stop(&mut self) {
 		if !self.phase.has_ended() {
 			self.settle_in(RunPhase::Stopped);
+		}
+	}
+
+	/// Hold a Ready or Running Run without a lease so the system can wait for an external
+	/// condition such as image revocation, malware quarantine, or dormant image re-evaluation.
+	pub fn hold(&mut self, now: DateTime<Utc>) {
+		if matches!(self.phase, RunPhase::Ready | RunPhase::Running) {
+			self.settle_in(RunPhase::WaitingForOperation);
+			self.wait_reason = Some(WaitReason::ExternalOperation);
+			self.last_progress_at = now;
 		}
 	}
 

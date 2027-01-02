@@ -311,6 +311,7 @@ impl ScratchStorage for Storage {
 			saved_at: Utc::now(),
 			excluded: vec!["node_modules/".into()],
 			excluded_more: 0,
+			image_digest: None,
 		})
 	}
 	async fn purge(&self, _: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
@@ -3057,6 +3058,7 @@ async fn recovery_details_tool_returns_full_package_history_and_restore_uses_pod
 		saved_at: now,
 		excluded: vec!["node_modules/".into()],
 		excluded_more: 0,
+		image_digest: None,
 	};
 	state.commit_checkpoint(auth, copy.clone(), now).unwrap();
 	state

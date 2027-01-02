@@ -2,7 +2,8 @@
 pub mod build;
 pub use build::{Build, Extension};
 mod configurator_model;
-mod dependency_policy;
+pub(crate) mod dependency_policy;
+pub(crate) mod image;
 pub mod management;
 pub mod migrations;
 mod workload;
@@ -182,9 +183,18 @@ async fn execute() -> Result<()> {
 	let mut args = env::args().skip(1);
 	let command = args.next().unwrap_or_default();
 	let args = args.collect::<Vec<_>>();
-	if command == dependency_policy::NAME {
-		return dependency_policy::execute(&args);
+	let dep_policy_cmd = (command == dependency_policy::NAME)
+		.then(|| dependency_policy::Command::parse(&args))
+		.transpose()?;
+	if let Some(cmd) = &dep_policy_cmd
+		&& cmd.is_offline_export()
+	{
+		println!("{}", dep_policy_cmd.unwrap().run_offline()?);
+		return Ok(());
 	}
+	let image_cmd = (command == image::NAME)
+		.then(|| image::Command::parse(&args))
+		.transpose()?;
 	let settings = settings::load()?;
 	let url = &settings.core.databases["default"];
 	match command.as_str() {
@@ -220,9 +230,9 @@ async fn execute() -> Result<()> {
 			return migrate(url, &args).await;
 		}
 		"server" | "serve" | "worker" | "preview-gateway" | "egress-gateway" | "issuer-only"
-		| configurator_model::NAME => {}
+		| configurator_model::NAME | dependency_policy::NAME | image::NAME => {}
 		_ => return Err(Error::Invalid(
-			"expected server, worker, preview-gateway, egress-gateway, issuer-only, migrate, setup-roles, configurator-model, dependency-policy or openapi"
+			"expected server, worker, preview-gateway, egress-gateway, issuer-only, migrate, setup-roles, configurator-model, dependency-policy, image or openapi"
 				.into(),
 		)),
 	}
@@ -262,9 +272,20 @@ async fn execute() -> Result<()> {
 	};
 	store.package_objects = Some(package_objects()?);
 	store.receipt_keys = crate::tasks::ReceiptKeys::from_env()?;
-	if matches!(command.as_str(), "server" | "serve" | "worker") {
+	if matches!(
+		command.as_str(),
+		"server" | "serve" | "worker" | dependency_policy::NAME | image::NAME
+	) {
 		store.runner = crate::registry::Runner::configured().await?;
 		store.cache_salt = settings::cache_salt()?;
+		store.inspector =
+			crate::registry::Runner::configured_inspector(store.runner.as_ref()).await?;
+		if let Some(inspector) = &store.inspector {
+			store.package_inspector = Some(Arc::new(crate::inspection::HttpPackageInspector {
+				store: store.clone(),
+				inspector: inspector.clone(),
+			}));
+		}
 	}
 	if command == "worker" && store.cache_salt.is_none() {
 		// Every call would pay for its whole prompt again, and nobody would be told.
@@ -275,18 +296,30 @@ async fn execute() -> Result<()> {
 	let extension = build::current().extension;
 	store.sign_in = extension.sign_in()?;
 	extension.install(&mut store)?;
-	let lent = database::run_owner(database::run_root(async |outside| {
+	if let Some(runner) = store.runner.clone() {
+		let creds = Arc::new(crate::inspection::StoreRegistryCredentials {
+			store: store.clone(),
+		});
+		store.image_registry = runner.build_image_registry(creds)?;
+	}
+	let cli_result = database::run_owner(database::run_root(async |outside| {
 		crate::identity::configure(&mut store, outside).await?;
-		match lending {
-			Some(lending) => lending
+		if let Some(lending) = lending {
+			return lending
 				.run(&store, outside, std::io::stdin())
 				.await
-				.map(Some),
-			None => Ok(None),
+				.map(Some);
 		}
+		if let Some(cmd) = dep_policy_cmd {
+			return cmd.run(&store, outside, std::io::stdin()).await.map(Some);
+		}
+		if let Some(cmd) = image_cmd {
+			return cmd.run(&store, outside).await.map(Some);
+		}
+		Ok(None)
 	}))
 	.await?;
-	if let Some(told) = lent {
+	if let Some(told) = cli_result {
 		println!("{told}");
 		return Ok(());
 	}
@@ -342,6 +375,26 @@ async fn execute() -> Result<()> {
 			}
 			result
 		});
+		let refresher_service =
+			crate::inspection::serve_refresher(store.for_recovery(), stop_rx.clone());
+		let refresher_shutdown = sender.clone();
+		background.spawn(async move {
+			let result = refresher_service.await;
+			if result.is_err() {
+				refresher_shutdown.send_replace(true);
+			}
+			result
+		});
+		let upkeep_service =
+			crate::inspection::serve_image_upkeep(store.for_recovery(), stop_rx.clone());
+		let upkeep_shutdown = sender.clone();
+		background.spawn(async move {
+			let result = upkeep_service.await;
+			if result.is_err() {
+				upkeep_shutdown.send_replace(true);
+			}
+			result
+		});
 	}
 	for (name, service) in extension.services(&store, stop_rx.clone()) {
 		let shutdown = sender.clone();
@@ -393,7 +446,7 @@ pub async fn run(distribution: &'static Build) -> Result<()> {
 	let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
 	if matches!(
 		env::args().nth(1).as_deref(),
-		Some("openapi" | dependency_policy::NAME)
+		Some("openapi" | dependency_policy::NAME | image::NAME)
 	) {
 		return execute().await;
 	}

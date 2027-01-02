@@ -21,6 +21,7 @@ fn record(auth: RunAuthority, step: u64, files: char) -> CheckpointRecord {
 		saved_at: NOW,
 		excluded: Vec::new(),
 		excluded_more: 0,
+		image_digest: None,
 	}
 }
 
@@ -337,6 +338,7 @@ fn run_environment_tracks_images_packages_disk_unsaved_and_recovery_details() {
 		excluded: same.excluded.clone(),
 		excluded_more: 0,
 		saved_at: t4,
+		image_digest: None,
 	};
 	ws.commit_checkpoint_with_quota(next, periodic_same, quota, t4)
 		.unwrap();
@@ -368,6 +370,7 @@ fn run_environment_tracks_images_packages_disk_unsaved_and_recovery_details() {
 		excluded: vec!["target/".into()],
 		excluded_more: 0,
 		saved_at: t5,
+		image_digest: None,
 	};
 	ws.commit_checkpoint_with_quota(next, b.clone(), quota, t5)
 		.unwrap();
@@ -413,6 +416,7 @@ fn recovery_rebuilds_checkpoint_and_storage_on_fallback_or_loss_and_carries_unsa
 		saved_at: t0,
 		excluded: Vec::new(),
 		excluded_more: 0,
+		image_digest: None,
 	};
 	let t1 = t0 + Duration::minutes(1);
 	let c2 = CheckpointRecord {
@@ -427,6 +431,7 @@ fn recovery_rebuilds_checkpoint_and_storage_on_fallback_or_loss_and_carries_unsa
 			size: 2_000,
 			generation: 3,
 		},
+		image_digest: None,
 		saved_at: t1,
 		excluded: Vec::new(),
 		excluded_more: 0,

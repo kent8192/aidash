@@ -47,6 +47,10 @@ pub enum InboxItemKind {
 	ConnectionReconnect,
 	/// A Run of an open Task is not going well.
 	RunAlert,
+	/// A custom image finished inspection and awaits Workspace approval (`UI.md`).
+	ImageApproval,
+	/// A custom image has High findings, policy blocks, malware, or revocation (`IN.md`).
+	ImageAttention,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -158,6 +162,78 @@ impl TenantState {
 					alert_kind: None,
 					summary: current.change.target,
 					created_at: p.created_at,
+				});
+			}
+		}
+		for image in self
+			.registry
+			.images
+			.values()
+			.filter(|img| img.removed_at.is_none())
+		{
+			use aidash_domain::custom_image::ImageStatus;
+			use aidash_domain::dependency_policy::Decision;
+			let attention = image.withdrawal.is_some()
+				|| matches!(
+					image.status,
+					ImageStatus::Rejected { .. }
+						| ImageStatus::Failed { .. }
+						| ImageStatus::Held { .. }
+				) || image.decision.as_ref().is_some_and(|d| {
+				matches!(
+					d.decision,
+					Decision::ApprovalRequired | Decision::Block | Decision::RejectMalware
+				)
+			});
+			if attention {
+				let summary = match (&image.withdrawal, &image.status, &image.decision) {
+					(Some(w), _, _) => format!("{}: withdrawn ({})", image.name, w.kind),
+					(_, ImageStatus::Held { reason }, _) => {
+						format!("{}: inspection held ({reason})", image.name)
+					}
+					(_, ImageStatus::Rejected { reason } | ImageStatus::Failed { reason }, _) => {
+						format!("{}: {reason}", image.name)
+					}
+					(_, _, Some(d)) if d.decision == Decision::ApprovalRequired => {
+						format!("{}: High vulnerability requires approval", image.name)
+					}
+					(_, _, Some(d)) if d.decision == Decision::RejectMalware => {
+						format!("{}: malware detected", image.name)
+					}
+					_ => format!("{}: blocked by dependency policy", image.name),
+				};
+				items.push(InboxItem {
+					id: image.id,
+					kind: InboxItemKind::ImageAttention,
+					tenant_id: self.tenant.id,
+					workspace_id: None,
+					workspace_label: None,
+					task_id: None,
+					task_title: None,
+					run_id: None,
+					alert_kind: None,
+					summary,
+					created_at: image.evaluated_at.unwrap_or(image.created_at),
+				});
+			} else if image.status == ImageStatus::Ready
+				&& image
+					.decision
+					.as_ref()
+					.is_some_and(|d| d.decision == Decision::Allow)
+				&& image.last_used_at.is_none()
+			{
+				items.push(InboxItem {
+					id: image.id,
+					kind: InboxItemKind::ImageApproval,
+					tenant_id: self.tenant.id,
+					workspace_id: None,
+					workspace_label: None,
+					task_id: None,
+					task_title: None,
+					run_id: None,
+					alert_kind: None,
+					summary: format!("{}: ready for Workspace approval", image.name),
+					created_at: image.evaluated_at.unwrap_or(image.created_at),
 				});
 			}
 		}

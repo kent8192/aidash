@@ -183,6 +183,7 @@ impl ModelApi {
 		text(headers, GATEWAY_HEADER)
 			.or_else(|| match self.attach() {
 				Attach::Bearer => text(headers, "authorization")?.strip_prefix("Bearer "),
+				Attach::Basic { .. } => text(headers, "authorization")?.strip_prefix("Basic "),
 				Attach::Header { name } => text(headers, &name),
 			})
 			.map(str::trim)
@@ -546,6 +547,9 @@ pub(super) async fn outgoing(
 				.headers(headers);
 			let request = match &admission.attach {
 				Attach::Bearer => request.bearer_auth(key.expose_secret()),
+				Attach::Basic { username } => {
+					request.basic_auth(username, Some(key.expose_secret()))
+				}
 				Attach::Header { name } => {
 					let key = attachment::sensitive(key.expose_secret()).map_err(|_| NO_SECRET)?;
 					request.header(name, key)

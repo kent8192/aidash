@@ -83,9 +83,36 @@ export const EnvironmentRows = ({
                   {digestShort ? ` (${digestShort})` : ""}
                 </code>
               )}
+              {base_image?.standing &&
+                base_image.standing in copy.imageStandings && (
+                  <StateBadge
+                    tone={
+                      base_image.standing === "retired" ? "warning" : "danger"
+                    }
+                  >
+                    {
+                      copy.imageStandings[
+                        base_image.standing as keyof typeof copy.imageStandings
+                      ]
+                    }
+                  </StateBadge>
+                )}
+              {base_image?.grace_until && (
+                <span className="tabular text-[11px] text-warning">
+                  {copy.imageGraceUntil(
+                    formatDateTime(base_image.grace_until, locale),
+                  )}
+                </span>
+              )}
               {image_replaced_at && (
-                <span className="text-[11px] text-warning">
+                <span
+                  className="text-[11px] text-warning"
+                  title={base_image?.replaced_reason ?? undefined}
+                >
                   {copy.imageReplaced}
+                  {base_image?.replaced_reason
+                    ? ` (${base_image.replaced_reason})`
+                    : ""}
                 </span>
               )}
               {pod.state !== "none" && (
@@ -146,6 +173,12 @@ export const EnvironmentRows = ({
                 </span>
               )}
             </Link>
+
+            {base_image?.standing === "malware" && (
+              <div className="px-1 text-destructive">
+                {copy.imageMalwareScratchNote}
+              </div>
+            )}
 
             {showSaveFailure && (
               <div className="px-1 text-destructive">

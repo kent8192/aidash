@@ -78,6 +78,9 @@ pub struct CheckpointRecord {
 	/// The first paths that the rules left out, and how many more there are.
 	pub excluded: Vec<String>,
 	pub excluded_more: u32,
+	/// Pinned OCI image digest (`sha256:<64 hex>`) on which this checkpoint was captured.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub image_digest: Option<String>,
 }
 
 /// Why the files could not be saved.
@@ -439,6 +442,9 @@ pub struct CheckpointLedger {
 	/// checkpoint is committed so later Pod replacements never reuse a stale report (R2-M7).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	recovery_generation: Option<ExecutionGeneration>,
+	/// Set when malware is detected on the Run's base image; permanently bars automatic restore.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	quarantined: Option<String>,
 }
 
 impl CheckpointLedger {
@@ -474,6 +480,34 @@ impl CheckpointLedger {
 
 	pub fn recovery_generation(&self) -> Option<ExecutionGeneration> {
 		self.recovery_generation
+	}
+
+	/// Permanently quarantine this Run's checkpoints (e.g., after malware detection).
+	pub fn quarantine(&mut self, reason: impl Into<String>) {
+		if self.quarantined.is_none() {
+			self.quarantined = Some(reason.into());
+		}
+	}
+
+	pub fn quarantined_reason(&self) -> Option<&str> {
+		self.quarantined.as_deref()
+	}
+
+	pub fn is_quarantined(&self) -> bool {
+		self.quarantined.is_some()
+	}
+
+	/// Whether a verified, non-quarantined recovery point exists for automatic successor resume.
+	pub fn is_recovery_verified(&self) -> bool {
+		!self.is_quarantined() && self.records.first().is_some_and(|r| !r.sha256.is_empty())
+	}
+
+	/// Every image digest referenced by retained checkpoints of this Run.
+	pub fn referenced_image_digests(&self) -> std::collections::BTreeSet<String> {
+		self.records
+			.iter()
+			.filter_map(|r| r.image_digest.clone())
+			.collect()
 	}
 
 	/// Replace the kept recovery report after enriching it with Pod/image/OS-package facts.

@@ -139,6 +139,10 @@ pub enum SystemScan {
 	DuePurges,
 	/// Execution Pods due for idle/end release or eligible for early release under resource pressure.
 	ExecutionPods,
+	/// Dependency evidence and image inspections due for scheduled refresh or rematch.
+	DueInspections,
+	/// Custom images due for import, retirement grace expiry, pod stop, byte deletion, or dormancy.
+	ImageUpkeep,
 }
 
 impl SystemScan {
@@ -154,6 +158,8 @@ impl SystemScan {
 			Self::AbandonedUploads => "abandoned-uploads",
 			Self::DuePurges => "due-purges",
 			Self::ExecutionPods => "execution-pods",
+			Self::DueInspections => "due-inspections",
+			Self::ImageUpkeep => "image-upkeep",
 		}
 	}
 }

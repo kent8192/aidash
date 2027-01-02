@@ -165,6 +165,9 @@ impl Forwarder {
 		upstream = upstream.headers(headers);
 		upstream = match &call.attach {
 			Attach::Bearer => upstream.bearer_auth(call.value.expose_secret()),
+			Attach::Basic { username } => {
+				upstream.basic_auth(username, Some(call.value.expose_secret()))
+			}
 			Attach::Header { name } => {
 				let Ok(value) = sensitive(call.value.expose_secret()) else {
 					return refused(StatusCode::FAILED_DEPENDENCY, "secret_unavailable");

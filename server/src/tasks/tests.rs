@@ -1593,6 +1593,7 @@ async fn monitoring_surfaces_run_environments_and_package_history_persists_in_db
 						saved_at: now,
 						excluded: vec!["node_modules/".into()],
 						excluded_more: 0,
+						image_digest: None,
 					},
 					1 << 30,
 					now,

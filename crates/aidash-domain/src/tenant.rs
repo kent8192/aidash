@@ -55,6 +55,9 @@ pub struct Tenant {
 	pub kind: TenantKind,
 	/// Who made it, or an Owner who took their place. Always one of its Owners.
 	pub owner_identity_id: IdentityId,
+	/// In a Shared Tenant, require an administrator other than the registrant to approve a custom image.
+	#[serde(default)]
+	pub separate_image_approver: bool,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 }
@@ -74,6 +77,7 @@ impl Tenant {
 			label: text::label("Tenant", label)?,
 			kind,
 			owner_identity_id: owner,
+			separate_image_approver: false,
 			created_at: now,
 			updated_at: now,
 		})
@@ -97,6 +101,20 @@ impl Tenant {
 	) -> Result<()> {
 		by.require_administrator(self.id)?;
 		self.label = text::label("Tenant", label)?;
+		self.updated_at = now;
+		Ok(())
+	}
+
+	/// Require a different administrator to approve custom images registered in a Shared Tenant.
+	pub fn set_separate_image_approver(
+		&mut self,
+		by: TenantAccess,
+		enabled: bool,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		by.require_owner(self.id)?;
+		by.require_shared()?;
+		self.separate_image_approver = enabled;
 		self.updated_at = now;
 		Ok(())
 	}

@@ -115,7 +115,24 @@ impl Now {
 				};
 				if !run.phase.has_ended() {
 					let mut env = task.environment(run.id)?;
-					if env.base_image.is_none()
+					if let Some(pinned) = task.pinned_image(run.id)? {
+						let img = env.base_image.get_or_insert_with(|| {
+							ImageIdentity::from_reference(&pinned.reference)
+						});
+						if let Some(replaced) = &pinned.replaced {
+							img.replaced_reason = Some(replaced.reason.clone());
+						}
+						if let Some(w) = state.registry.withdrawn_digests.get(&pinned.digest) {
+							img.standing = Some(w.kind.as_str().to_owned());
+							img.grace_until = w.grace_until;
+						} else if let Some(img_id) = pinned.image_id
+							&& let Some(ti) = state.registry.images.get(&img_id)
+							&& let Some(w) = &ti.withdrawal
+						{
+							img.standing = Some(w.kind.as_str().to_owned());
+							img.grace_until = w.grace_until;
+						}
+					} else if env.base_image.is_none()
 						&& let Some(image) = task.kept::<String>(run.id, "execution_image")?
 					{
 						env.base_image = Some(ImageIdentity::from_reference(&image));

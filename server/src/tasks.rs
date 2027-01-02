@@ -267,7 +267,7 @@ fn show(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
-	base_image: Option<aidash_domain::task::specialist::BaseImage>,
+	base_image: Option<aidash_domain::custom_image::ImageChoice>,
 	request: GoalText,
 	title: Option<String>,
 	agents: Option<Vec<AgentRef>>,

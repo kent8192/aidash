@@ -2,10 +2,14 @@
 //! Only the first Start allocates a Pod. Observe and Stop must never create one.
 use super::*;
 use aidash_domain::{
-	AcceleratorRequest, PodNeeds, PodReason, RuntimeKind, scratch::execution_pod::PodCapacity,
+	AcceleratorRequest, PodNeeds, PodReason, RuntimeKind,
+	custom_image::{Architecture, PinnedImage},
+	scratch::execution_pod::PodCapacity,
 	task::specialist::BaseImage,
 };
 use aidash_integrations::{
+	image_registry::{DestinationRegistryConfig, OciImageRegistry, auth::RegistryCredentialSource},
+	inspection::{HttpInspector, InspectorConfig},
 	runner::{PodLease, RunnerHttp, RunnerRefusal},
 	sandbox::{ScriptAccess, ScriptAction, ScriptSandbox},
 };
@@ -41,7 +45,37 @@ struct Profile {
 	working_bytes: Option<u64>,
 	runner: Option<Settings>,
 	#[serde(default)]
+	inspection: Option<InspectionProfile>,
+	#[serde(default)]
 	egress: Egress,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct InspectionLimitsProfile {
+	#[serde(default)]
+	pub registrations_per_month: Option<u32>,
+	#[serde(default)]
+	pub bytes_per_month: Option<u64>,
+	#[serde(default)]
+	pub concurrent: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct InspectionProfile {
+	#[serde(default)]
+	pub provider: String,
+	#[serde(default)]
+	pub endpoint: String,
+	#[serde(default)]
+	pub reserved_slots: Option<u32>,
+	#[serde(default)]
+	pub recheck_hours: Option<u32>,
+	#[serde(default)]
+	pub dormant_days: Option<u32>,
+	#[serde(default)]
+	pub retirement_grace_days: Option<u32>,
+	#[serde(default)]
+	pub limits: Option<InspectionLimitsProfile>,
 }
 
 #[derive(Deserialize)]
@@ -51,12 +85,52 @@ struct Settings {
 	endpoint: String,
 	image: String,
 	#[serde(default)]
+	external_agent_image: Option<String>,
+	#[serde(default)]
+	custom_images: Option<CustomImagesProfile>,
+	#[serde(default)]
 	runtime: RuntimeKind,
 	#[serde(default)]
 	accelerators: Vec<AcceleratorRequest>,
 	#[serde(default)]
 	external_agent_jobs: bool,
 	acp_control_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct CustomImagesProfile {
+	#[serde(default)]
+	pub enabled: bool,
+	#[serde(default)]
+	pub registry_push_url: Option<String>,
+	#[serde(default)]
+	pub registry_pull_prefix: Option<String>,
+	#[serde(default)]
+	pub registry_username: Option<String>,
+	#[serde(default)]
+	pub registry_password_env: Option<String>,
+	#[serde(default)]
+	pub inspector_endpoint: Option<String>,
+	#[serde(default)]
+	pub inspector_token_env: Option<String>,
+	#[serde(default)]
+	pub max_image_bytes: Option<u64>,
+	#[serde(default)]
+	pub storage_quota_bytes: Option<u64>,
+	#[serde(default)]
+	pub retirement_grace_days: Option<u32>,
+	#[serde(default)]
+	pub dormant_days: Option<u32>,
+	#[serde(default)]
+	pub allowed_architectures: Vec<Architecture>,
+	#[serde(default)]
+	pub recheck_hours: Option<u32>,
+	#[serde(default)]
+	pub registrations_per_month: Option<u32>,
+	#[serde(default)]
+	pub bytes_per_month: Option<u64>,
+	#[serde(default)]
+	pub concurrent_inspections: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -169,6 +243,9 @@ pub(crate) struct Runner {
 	images: BTreeMap<BaseImage, String>,
 	pub http: Arc<RunnerHttp>,
 	pub image: String,
+	pub external_agent_image: Option<String>,
+	pub custom_images: CustomImagesProfile,
+	pub inspection: Option<InspectionProfile>,
 	needs: PodNeeds,
 	/// Or why this Deployment runs none.
 	external_agents: std::result::Result<ExternalAgents, &'static str>,
@@ -195,6 +272,9 @@ impl Runner {
 		Self {
 			http: Arc::new(http),
 			image: "runner".into(),
+			external_agent_image: None,
+			custom_images: CustomImagesProfile::default(),
+			inspection: None,
 			images: Default::default(),
 			needs: PodNeeds::default(),
 			external_agents: Ok(ExternalAgents {
@@ -450,6 +530,9 @@ impl Runner {
 				tls: Default::default(),
 			}),
 			image: settings.image,
+			external_agent_image: settings.external_agent_image,
+			custom_images: settings.custom_images.unwrap_or_default(),
+			inspection: profile.inspection,
 			images: settings.images,
 			needs: PodNeeds {
 				runtime: settings.runtime,
@@ -460,6 +543,247 @@ impl Runner {
 		})
 	}
 
+	/// Image settings exposed into `Registry.image_settings` for domain/application pinning.
+	pub(crate) fn image_settings(&self) -> aidash_application::registry::ImageSettings {
+		self.image_settings_with_inspector(false)
+	}
+
+	pub(crate) fn image_settings_with_inspector(
+		&self,
+		has_store_inspector: bool,
+	) -> aidash_application::registry::ImageSettings {
+		let cfg = &self.custom_images;
+		let insp = self.inspection.as_ref();
+		let has_inspector = has_store_inspector
+			|| insp.is_some_and(|i| !i.endpoint.trim().is_empty())
+			|| cfg
+				.inspector_endpoint
+				.as_deref()
+				.is_some_and(|s| !s.trim().is_empty())
+			|| std::env::var("AIDASH_INSPECTOR_ENDPOINT")
+				.ok()
+				.is_some_and(|s| !s.trim().is_empty());
+		let enabled = if !cfg.enabled {
+			Err("runner.custom_images.enabled is false in the capability profile".into())
+		} else if !has_inspector {
+			Err("custom images require an inspection provider to be configured".into())
+		} else {
+			Ok(())
+		};
+		let grace_days = cfg
+			.retirement_grace_days
+			.or_else(|| insp.and_then(|i| i.retirement_grace_days))
+			.unwrap_or(7)
+			.min(90);
+		let dormant_days = cfg
+			.dormant_days
+			.or_else(|| insp.and_then(|i| i.dormant_days))
+			.unwrap_or(30);
+		aidash_application::registry::ImageSettings {
+			official: self.images.clone(),
+			default_official: Some(self.image.clone()),
+			external_agent_image: self.external_agent_image.clone(),
+			enabled,
+			storage_quota_bytes: cfg.storage_quota_bytes.unwrap_or(0),
+			max_image_bytes: cfg.max_image_bytes.unwrap_or(20 * 1024 * 1024 * 1024),
+			grace: chrono::Duration::days(i64::from(grace_days)),
+			dormant_days: i64::from(dormant_days),
+		}
+	}
+
+	pub(crate) fn allowed_architectures(&self) -> Vec<Architecture> {
+		if self.custom_images.allowed_architectures.is_empty() {
+			vec![Architecture::Amd64, Architecture::Arm64]
+		} else {
+			self.custom_images.allowed_architectures.clone()
+		}
+	}
+
+	pub(crate) fn inspection_limits(&self) -> aidash_application::images::InspectionLimits {
+		let defaults = aidash_application::images::InspectionLimits::default();
+		let cfg = &self.custom_images;
+		let insp_limits = self.inspection.as_ref().and_then(|i| i.limits.as_ref());
+		aidash_application::images::InspectionLimits {
+			registrations_per_month: cfg
+				.registrations_per_month
+				.or_else(|| insp_limits.and_then(|l| l.registrations_per_month))
+				.unwrap_or(defaults.registrations_per_month),
+			bytes_per_month: cfg
+				.bytes_per_month
+				.or_else(|| insp_limits.and_then(|l| l.bytes_per_month))
+				.unwrap_or(defaults.bytes_per_month),
+			concurrent: cfg
+				.concurrent_inspections
+				.or_else(|| insp_limits.and_then(|l| l.concurrent))
+				.unwrap_or(defaults.concurrent),
+		}
+	}
+
+	pub(crate) fn recheck_hours(&self) -> i64 {
+		let hours = self
+			.custom_images
+			.recheck_hours
+			.or_else(|| self.inspection.as_ref().and_then(|i| i.recheck_hours))
+			.unwrap_or(20)
+			.clamp(1, 23);
+		i64::from(hours)
+	}
+
+	pub(crate) fn reserved_slots(&self) -> u32 {
+		self.inspection
+			.as_ref()
+			.and_then(|i| i.reserved_slots)
+			.unwrap_or(1)
+	}
+
+	pub(crate) async fn configured_inspector(
+		runner: Option<&Self>,
+	) -> app::Result<Option<Arc<dyn app::ports::inspection::ImageInspector>>> {
+		if let Some(runner) = runner {
+			return runner.build_inspector().await;
+		}
+		if let Some(path) = std::env::var_os("AIDASH_CAPABILITY_PROFILE") {
+			let raw = tokio::fs::read(path)
+				.await
+				.map_err(|_| app::Error::Unavailable("Runner profile".into()))?;
+			let profile: Profile = serde_json::from_slice(&raw)?;
+			if let Some(insp) = profile.inspection
+				&& !insp.endpoint.trim().is_empty()
+			{
+				let endpoint = insp.endpoint.trim().to_owned();
+				let mut cfg = InspectorConfig::new(endpoint.clone());
+				if insp.provider == "bundled" {
+					let client = aidash_integrations::runner::RunnerTls::for_inspector()
+						.client_for(aidash_domain::workload::Workload::Inspector, &endpoint)
+						.await?;
+					return Ok(Some(Arc::new(HttpInspector::with_client(cfg, client)?)));
+				}
+				for env_name in ["AIDASH_INSPECTION_TOKEN", "AIDASH_INSPECTOR_TOKEN"] {
+					if let Ok(tok) = std::env::var(env_name)
+						&& !tok.trim().is_empty()
+					{
+						cfg.bearer_token = Some(secrecy::SecretString::from(tok));
+						break;
+					}
+				}
+				return Ok(Some(Arc::new(HttpInspector::new(cfg)?)));
+			}
+		}
+		if let Ok(endpoint) = std::env::var("AIDASH_INSPECTOR_ENDPOINT")
+			&& !endpoint.trim().is_empty()
+		{
+			let mut cfg = InspectorConfig::new(endpoint);
+			for env_name in ["AIDASH_INSPECTOR_TOKEN", "AIDASH_INSPECTION_TOKEN"] {
+				if let Ok(tok) = std::env::var(env_name)
+					&& !tok.trim().is_empty()
+				{
+					cfg.bearer_token = Some(secrecy::SecretString::from(tok));
+					break;
+				}
+			}
+			return Ok(Some(Arc::new(HttpInspector::new(cfg)?)));
+		}
+		Ok(None)
+	}
+
+	pub(crate) async fn build_inspector(
+		&self,
+	) -> app::Result<Option<Arc<dyn app::ports::inspection::ImageInspector>>> {
+		if let Some(insp) = &self.inspection
+			&& !insp.endpoint.trim().is_empty()
+		{
+			let endpoint = insp.endpoint.trim().to_owned();
+			let mut cfg = InspectorConfig::new(endpoint.clone());
+			if insp.provider == "bundled" {
+				let client = aidash_integrations::runner::RunnerTls::for_inspector()
+					.client_for(aidash_domain::workload::Workload::Inspector, &endpoint)
+					.await?;
+				return Ok(Some(Arc::new(HttpInspector::with_client(cfg, client)?)));
+			}
+			for env_name in ["AIDASH_INSPECTION_TOKEN", "AIDASH_INSPECTOR_TOKEN"] {
+				if let Ok(tok) = std::env::var(env_name)
+					&& !tok.trim().is_empty()
+				{
+					cfg.bearer_token = Some(secrecy::SecretString::from(tok));
+					break;
+				}
+			}
+			return Ok(Some(Arc::new(HttpInspector::new(cfg)?)));
+		}
+		let endpoint = self
+			.custom_images
+			.inspector_endpoint
+			.clone()
+			.or_else(|| std::env::var("AIDASH_INSPECTOR_ENDPOINT").ok())
+			.filter(|s| !s.trim().is_empty());
+		let Some(endpoint) = endpoint else {
+			return Ok(None);
+		};
+		let mut cfg = InspectorConfig::new(endpoint);
+		let token_env = self
+			.custom_images
+			.inspector_token_env
+			.as_deref()
+			.unwrap_or("AIDASH_INSPECTOR_TOKEN");
+		if let Ok(tok) = std::env::var(token_env)
+			&& !tok.trim().is_empty()
+		{
+			cfg.bearer_token = Some(secrecy::SecretString::from(tok));
+		} else if let Ok(tok) = std::env::var("AIDASH_INSPECTION_TOKEN")
+			&& !tok.trim().is_empty()
+		{
+			cfg.bearer_token = Some(secrecy::SecretString::from(tok));
+		}
+		Ok(Some(Arc::new(HttpInspector::new(cfg)?)))
+	}
+
+	pub(crate) fn build_image_registry(
+		&self,
+		credentials: Arc<dyn RegistryCredentialSource>,
+	) -> app::Result<Option<Arc<dyn app::ports::inspection::ImageRegistry>>> {
+		let push_url = self
+			.custom_images
+			.registry_push_url
+			.clone()
+			.or_else(|| std::env::var("AIDASH_CUSTOM_IMAGES_PUSH_URL").ok())
+			.filter(|s| !s.trim().is_empty());
+		let Some(push_url) = push_url else {
+			return Ok(None);
+		};
+		let pull_prefix = self
+			.custom_images
+			.registry_pull_prefix
+			.clone()
+			.or_else(|| std::env::var("AIDASH_CUSTOM_IMAGES_PULL_PREFIX").ok())
+			.filter(|s| !s.trim().is_empty())
+			.unwrap_or_else(|| {
+				push_url
+					.trim_start_matches("https://")
+					.trim_start_matches("http://")
+					.trim_end_matches('/')
+					.to_owned()
+			});
+		let pass_env = self
+			.custom_images
+			.registry_password_env
+			.as_deref()
+			.unwrap_or("AIDASH_CUSTOM_IMAGES_REGISTRY_PASSWORD");
+		let password = std::env::var(pass_env)
+			.ok()
+			.filter(|s| !s.is_empty())
+			.map(secrecy::SecretString::from);
+		let cfg = DestinationRegistryConfig {
+			push_url,
+			pull_prefix,
+			username: self.custom_images.registry_username.clone(),
+			password,
+		};
+		Ok(Some(Arc::new(OciImageRegistry::new(
+			cfg,
+			Some(credentials),
+		)?)))
+	}
+
 	/// What jobs of External Agents need. An error if this Deployment runs none.
 	pub fn external_agents(&self) -> app::Result<&ExternalAgents> {
 		self.external_agents.as_ref().map_err(|reason| {
@@ -467,69 +791,15 @@ impl Runner {
 		})
 	}
 
-	fn image_for(
-		&self,
-		task: &app::coordination::TaskState,
-		agent: Option<BaseImage>,
-	) -> app::Result<&str> {
-		let variant = task.available.base_image.or(agent).unwrap_or_default();
-		let image = match self.images.get(&variant) {
-			Some(image) => image,
-			None if variant == BaseImage::Base => &self.image,
-			None => {
-				return Err(app::Error::Invalid(format!(
-					"The {variant:?} image is not configured"
-				)));
-			}
-		};
-		Ok(image)
-	}
-
-	/// Record the resolved digest with the first lease. Pod creation must never
-	/// take a Tenant or Workspace write lock to decide which image to use.
+	/// Record the resolved digest with the first lease across all engines (internal & ACP).
 	pub(crate) fn pin_images(
 		&self,
 		before: &WorkspaceState,
 		state: &mut WorkspaceState,
 		now: DateTime<Utc>,
 	) -> app::Result<()> {
-		let mut pins = Vec::new();
-		for (&id, task) in &state.tasks {
-			// Reject an unavailable selection while the Requester can still fix it.
-			if !before.tasks.contains_key(&id) {
-				for pin in &task.agents {
-					if let Some(agent) = state.registry.agents.get(pin) {
-						self.image_for(task, agent.definition.uses.base_image)?;
-					}
-				}
-			}
-			for run in task.runs.values() {
-				if run.phase != aidash_domain::RunPhase::Running
-					|| before
-						.tasks
-						.get(&id)
-						.and_then(|old| old.runs.get(&run.id))
-						.is_some_and(|old| old.execution_generation == run.execution_generation)
-					|| task.kept::<String>(run.id, "execution_image")?.is_some()
-				{
-					continue;
-				}
-				let Ok(definition) = state.definition(run) else {
-					continue;
-				};
-				let image = self.image_for(task, definition.agent.uses.base_image)?;
-				pins.push((id, run.id, image));
-			}
-		}
-		let pins: Vec<(aidash_domain::TaskId, aidash_domain::RunId, String)> = pins
-			.into_iter()
-			.map(|(id, run, image)| (id, run, image.to_owned()))
-			.collect();
-		for (id, run, image) in pins {
-			state.task_mut(id)?.keep(run, "execution_image", &image)?;
-			state.pin_run_image(id, run, &image, now)?;
-		}
-		Ok(())
+		Arc::make_mut(&mut state.registry).image_settings = self.image_settings();
+		state.pin_images(before, now)
 	}
 
 	pub async fn ensure_pod(
@@ -563,6 +833,39 @@ impl Runner {
 					.map(|id| id.to_string())
 					.ok_or_else(|| app::Error::NotFound("Tenant".into()))?,
 			};
+			// Retention never overrides withdrawal (`IM38`), including for Trial Pods.
+			let trial_digest = self
+				.image
+				.split_once("@sha256:")
+				.map(|(_, hex)| format!("sha256:{hex}"));
+			if let Some(digest) = trial_digest {
+				let withdrawn = store
+					.pool
+					.atomic_read_only_with(
+						outside,
+						&crate::database::scope::DatabaseScope::Global,
+						async |tx| {
+							use reinhardt::db::orm::Model;
+							let row = crate::models::ImageWithdrawals::objects()
+								.filter(
+									crate::models::ImageWithdrawals::field_digest()
+										.eq(digest.clone()),
+								)
+								.all_with_executor(tx)
+								.await?
+								.pop();
+							Ok::<_, Error>(
+								row.filter(|r| r.reinstated_at.is_none()).map(|r| r.reason),
+							)
+						},
+					)
+					.await?;
+				if let Some(reason) = withdrawn {
+					return Err(app::Error::Refused(format!(
+						"image_withdrawn: trial image withdrawn ({reason})"
+					)));
+				}
+			}
 			let receipt = self
 				.http
 				.pod(lease)
@@ -577,22 +880,51 @@ impl Runner {
 				},
 			));
 		};
-		let image = {
-			let pin = store
+		let (image, architectures, custom_image_id) = {
+			let pin: Option<(String, Vec<String>, Option<Uuid>)> = store
 				.read_task(
 					outside,
 					auth.workspace_id,
 					auth.task_id,
 					move |state, now| {
 						state.admit(auth, now)?;
-						state
-							.task(auth.task_id)?
-							.kept::<String>(auth.run_id, "execution_image")
+						let task = state.task(auth.task_id)?;
+						if let Some(pinned) = task.pinned_image(auth.run_id)? {
+							// Retention never overrides withdrawal (`IM38`).
+							if let Some(w) = state.registry.withdrawn_digests.get(&pinned.digest)
+								&& w.stops_runs(now)
+							{
+								return Err(app::Error::Refused(format!(
+									"image_withdrawn:{}: {}",
+									w.kind, w.reason
+								)));
+							}
+							if let Some(img_id) = pinned.image_id
+								&& let Some(img) = state.registry.images.get(&img_id)
+								&& let Some(w) = &img.withdrawal
+								&& w.stops_runs(now)
+							{
+								return Err(app::Error::Refused(format!(
+									"image_withdrawn:{}: {}",
+									w.kind, w.reason
+								)));
+							}
+							let arches = pinned
+								.architectures
+								.iter()
+								.map(|a| a.as_str().to_owned())
+								.collect();
+							return Ok(Some((pinned.reference, arches, pinned.image_id)));
+						}
+						if let Some(legacy) = task.kept::<String>(auth.run_id, "execution_image")? {
+							return Ok(Some((legacy, Vec::new(), None)));
+						}
+						Ok(None)
 					},
 				)
 				.await?;
-			if let Some(image) = pin {
-				image
+			if let Some(found) = pin {
+				found
 			} else {
 				// A Deployment can enable its Runner after this lease started.
 				let runner = self.clone();
@@ -602,29 +934,66 @@ impl Runner {
 						auth.workspace_id,
 						auth.task_id,
 						move |state, now| {
-							let run = state.admit(auth, now)?;
-							let task = state.task(auth.task_id)?;
-							if let Some(pin) =
-								task.kept::<String>(auth.run_id, "execution_image")?
-							{
-								return Ok(pin);
-							}
-							let definition = state.definition(run)?;
-							let image = runner
-								.image_for(task, definition.agent.uses.base_image)?
-								.to_owned();
-							state.task_mut(auth.task_id)?.keep(
-								auth.run_id,
-								"execution_image",
-								&image,
-							)?;
-							state.pin_run_image(auth.task_id, auth.run_id, &image, now)?;
-							Ok(image)
+							let choice = {
+								let run = state.admit(auth, now)?;
+								let task = state.task(auth.task_id)?;
+								if let Some(pinned) = task.pinned_image(auth.run_id)? {
+									let arches = pinned
+										.architectures
+										.iter()
+										.map(|a| a.as_str().to_owned())
+										.collect();
+									return Ok((pinned.reference, arches, pinned.image_id));
+								}
+								let definition = state.definition(run)?;
+								WorkspaceState::image_choice(
+									task,
+									definition.agent.uses.base_image.as_ref(),
+								)
+							};
+							Arc::make_mut(&mut state.registry).image_settings =
+								runner.image_settings();
+							let pinned: PinnedImage = state.resolve_image(&choice, now)?;
+							let reference = pinned.reference.clone();
+							let arches = pinned
+								.architectures
+								.iter()
+								.map(|a| a.as_str().to_owned())
+								.collect();
+							let image_id = pinned.image_id;
+							state
+								.task_mut(auth.task_id)?
+								.keep_pinned_image(auth.run_id, &pinned)?;
+							state.pin_run_image(auth.task_id, auth.run_id, &reference, now)?;
+							Ok((reference, arches, image_id))
 						},
 					)
 					.await?
 			}
 		};
+		if let Some(img_id) = custom_image_id {
+			// Best-effort dormancy clock refresh when a custom image starts a Pod (`IM40`).
+			if let Ok(scope) = store.scope(outside, auth.workspace_id).await
+				&& let Some(tid) = scope.tenant()
+			{
+				let _ = store
+					.tenant_tx(outside, tid.into(), async |tx| {
+						use reinhardt::db::orm::Model;
+						if let Some(mut row) = crate::models::TenantImages::objects()
+							.filter(crate::models::TenantImages::field_tenant_id().eq(tid))
+							.filter(crate::models::TenantImages::field_id().eq(img_id))
+							.all_with_executor(tx)
+							.await?
+							.pop()
+						{
+							row.last_used_at = Some(crate::store::clock(tx).await?);
+							row.put(tx).await?;
+						}
+						Ok(())
+					})
+					.await;
+			}
+		}
 		let (mut row, _attach) = store
 			.attach_pod(outside, auth, &image, self.needs.runtime)
 			.await?;
@@ -663,7 +1032,15 @@ impl Runner {
 			match self
 				.http
 				.pod(&current)
-				.ensure_with_needs(outside, &image, slots, None, &self.needs, &tenant_id)
+				.ensure_with_architectures(
+					outside,
+					&image,
+					slots,
+					None,
+					&self.needs,
+					architectures.clone(),
+					&tenant_id,
+				)
 				.await
 			{
 				Ok(receipt) => {
@@ -1371,7 +1748,7 @@ mod tests {
 		store: &Store,
 		ws: WorkspaceId,
 		person: IdentityId,
-		image: Option<BaseImage>,
+		image: Option<aidash_domain::custom_image::ImageChoice>,
 	) -> RunAuthority {
 		test_root(async |outside| {
 			let agent = hire(store, outside, ws, "writer", "Tidy the files.").await;
@@ -1413,7 +1790,15 @@ mod tests {
 			.unwrap()
 			.images
 			.insert(BaseImage::Office, first.clone());
-		let auth = late_run(&store, ws, person, Some(BaseImage::Office)).await;
+		let auth = late_run(
+			&store,
+			ws,
+			person,
+			Some(aidash_domain::custom_image::ImageChoice::Official(
+				BaseImage::Office,
+			)),
+		)
+		.await;
 		let mut runner = store.runner.clone().unwrap();
 		let lease = lease(SessionScope::Run(auth));
 		test_root(async |outside| {

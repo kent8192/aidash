@@ -10,6 +10,7 @@ import type {
   Plugin,
   Script,
   Skill,
+  TenantImage,
 } from "../api/types.ts";
 import type { PlanConnectionStatus } from "../plan-connection-api.ts";
 import {
@@ -25,6 +26,7 @@ export const registryKinds = [
   "skills",
   "plugins",
   "scripts",
+  "images",
   "connections",
   "models",
 ] as const satisfies readonly RegistryKind[];
@@ -37,6 +39,7 @@ export type RegistryEntry =
   | { kind: "skills"; id: string; item: Skill }
   | { kind: "plugins"; id: string; item: Plugin }
   | { kind: "scripts"; id: string; item: Script }
+  | { kind: "images"; id: string; item: TenantImage }
   | { kind: "connections"; id: string; item: Connection }
   | { kind: "models"; id: string; item: Model }
   /** The person's own sign-in to a harness, also while they have none. */
@@ -53,6 +56,7 @@ export const nameOf = (entry: RegistryEntry): string => {
     case "agents":
     case "skills":
     case "connections":
+    case "images":
       return entry.item.name;
     case "plugins":
       return entry.item.package.name;
@@ -83,6 +87,8 @@ const wordsOf = (entry: RegistryEntry): (string | null)[] => {
     }
     case "scripts":
       return [entry.item.description, languageNames[entry.item.language]];
+    case "images":
+      return [entry.item.reference, entry.item.digest];
     case "connections":
       return [entry.item.provider, entry.item.account];
     case "models":
@@ -143,6 +149,17 @@ export const needsAttention = (
       );
     case "plugins":
       return verdictOf(entry.item) === "failed";
+    case "images":
+      return (
+        entry.item.withdrawal !== null ||
+        entry.item.status === "failed" ||
+        entry.item.status === "rejected" ||
+        entry.item.status === "held" ||
+        entry.item.decision === "approval_required" ||
+        entry.item.decision === "block" ||
+        entry.item.decision === "reject_malware" ||
+        (entry.item.status === "ready" && entry.item.approvals.length === 0)
+      );
     case "sign_in":
       return entry.item?.state === "needs_reconnection";
     case "plan":
@@ -161,6 +178,7 @@ const order: RegistryEntry["kind"][] = [
   "skills",
   "plugins",
   "scripts",
+  "images",
   "sign_in",
   "plan",
   "connections",

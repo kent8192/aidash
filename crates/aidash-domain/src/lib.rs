@@ -6,6 +6,7 @@ pub mod agent_engine;
 pub mod agent_plugin;
 pub mod agent_result;
 pub mod artifact;
+pub mod audit;
 pub mod browser;
 pub mod budgets;
 pub mod candidate;
@@ -15,6 +16,7 @@ pub mod collections;
 pub mod configuration;
 pub mod consent;
 pub mod context;
+pub mod custom_image;
 pub mod data_protection;
 pub mod dependency_policy;
 pub mod deployment;
@@ -120,10 +122,16 @@ impl From<serde_json::Error> for Error {
 }
 pub use agent_engine::AgentEngine;
 pub use artifact::{Artifact, ArtifactVersionRef};
+pub use audit::{AuditAction, AuditActor, AuditEvent};
 pub use candidate::{CandidateStatus, CompletionCandidate};
 pub use consent::{
 	AdvanceConsent, ConnectionScope, ConnectionWorkspaceScope, Consent, ExactCall,
 	WorkspaceConnection,
+};
+pub use custom_image::{
+	Architecture, HoldReason, ImageApproval, ImageChoice, ImageDecisionSummary, ImageDigest,
+	ImageName, ImagePlatform, ImageSource, ImageStanding, ImageStatus, ImageUse, PinnedImage,
+	ReplacedImage, TenantImage, Withdrawal, WithdrawalKind,
 };
 pub use duties::Duty;
 pub use execution_pod::{

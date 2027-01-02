@@ -326,6 +326,29 @@ impl ExecutionPod<'_> {
 		needs: &PodNeeds,
 		tenant_id: &str,
 	) -> Result<PodReceipt> {
+		self.ensure_with_architectures(
+			outside,
+			image,
+			slots,
+			claim_uid,
+			needs,
+			Vec::new(),
+			tenant_id,
+		)
+		.await
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub async fn ensure_with_architectures(
+		&self,
+		outside: &mut OutsideTx,
+		image: &str,
+		slots: u32,
+		claim_uid: Option<String>,
+		needs: &PodNeeds,
+		architectures: Vec<String>,
+		tenant_id: &str,
+	) -> Result<PodReceipt> {
 		let tenant_id = tenant_id.trim();
 		if tenant_id.is_empty() {
 			return Err(Error::Invalid("missing tenant_id for Execution Pod".into()));
@@ -354,6 +377,7 @@ impl ExecutionPod<'_> {
 			docker_enabled: false,
 			runtime,
 			accelerators,
+			architectures,
 			tenant_id: Some(tenant_id.to_owned()),
 			task_reservation: None,
 			incarnation: Some(task::Incarnation {
@@ -1275,6 +1299,27 @@ impl ExecutionPod<'_> {
 		through: NonZeroU64,
 		reason: Option<&str>,
 	) -> Result<()> {
+		self.retire_with_options(outside, through, reason, false)
+			.await
+	}
+
+	pub async fn retire_discard(
+		&self,
+		outside: &mut OutsideTx,
+		through: NonZeroU64,
+		reason: Option<&str>,
+	) -> Result<()> {
+		self.retire_with_options(outside, through, reason, true)
+			.await
+	}
+
+	async fn retire_with_options(
+		&self,
+		outside: &mut OutsideTx,
+		through: NonZeroU64,
+		reason: Option<&str>,
+		discard: bool,
+	) -> Result<()> {
 		let reason = reason
 			.map(str::trim)
 			.filter(|r| !r.is_empty())
@@ -1288,10 +1333,11 @@ impl ExecutionPod<'_> {
 					scratch_space_id: self.run_id(),
 					through_generation: through.get(),
 					reason,
+					discard,
 				},
 			)
 			.await?;
-		tracing::debug!(run_id = %self.run_id(), stopped = ?retired.stopped, "retired Pods");
+		tracing::debug!(run_id = %self.run_id(), stopped = ?retired.stopped, discard, "retired Pods");
 		Ok(())
 	}
 	pub async fn delete(&self, outside: &mut OutsideTx, scratch_space_id: &str) -> Result<()> {

@@ -70,6 +70,22 @@ impl WorkspaceState {
 		}
 		Ok(Vec::new())
 	}
+
+	/// Dependency-policy egress restrictions for this Workspace: package hosts forbidden by
+	/// effective `allowed_sources` and whether `inspect_before_install` is enabled (`PO7`, `PO9`).
+	pub fn egress_dependency_policy(&self) -> (std::collections::BTreeSet<String>, bool) {
+		let denied = aidash_domain::dependency_policy::PACKAGE_HOSTS
+			.iter()
+			.filter(|host| self.registry.dependencies.package_host_denied(host))
+			.map(|host| (*host).to_owned())
+			.collect();
+		let inspect = self
+			.registry
+			.dependencies
+			.effective()
+			.inspect_before_install;
+		(denied, inspect)
+	}
 }
 
 /// The non-secret identity of an ongoing response. This has no arguments

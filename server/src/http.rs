@@ -54,9 +54,12 @@ impl Reply {
 	}
 }
 
+mod audit;
 mod configurator;
 mod definitions;
+mod dependencies;
 mod events;
+mod images;
 mod tenants;
 mod transport;
 mod workspaces;
@@ -240,6 +243,9 @@ pub(crate) async fn dispatch(
 				Some("models" | "agents" | "skills" | "connections") => {
 					erased(definitions::mirror(store, outside, &by, ws, tail, req)).await
 				}
+				Some("images") => {
+					erased(images::handle_workspace(store, outside, &by, ws, tail, req)).await
+				}
 				None | Some("members" | "join") => {
 					erased(workspaces::handle(store, outside, &by, ws, tail, req)).await
 				}
@@ -251,4 +257,4 @@ pub(crate) async fn dispatch(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -44,13 +44,15 @@ pub struct Destination {
 pub enum Attach {
 	/// `Authorization: Bearer <value>`.
 	Bearer,
+	/// `Authorization: Basic base64(<username>:<value>)`.
+	Basic { username: String },
 	/// `<name>: <value>`; the name follows the External service header rules.
 	Header { name: String },
 }
 impl Attach {
 	pub fn header(&self) -> &str {
 		match self {
-			Self::Bearer => "authorization",
+			Self::Bearer | Self::Basic { .. } => "authorization",
 			Self::Header { name } => name,
 		}
 	}
@@ -140,10 +142,21 @@ impl SecretClaims {
 		if !methods_valid(&self.methods) {
 			return Err(Failure::Method);
 		}
-		if let Attach::Header { name } = &self.attach
-			&& !header_valid(name)
-		{
-			return Err(Failure::ClaimViolation);
+		match &self.attach {
+			Attach::Bearer => {}
+			Attach::Basic { username } => {
+				if username.is_empty()
+					|| username.len() > 256
+					|| username.contains(':')
+					|| username.chars().any(char::is_control)
+				{
+					return Err(Failure::ClaimViolation);
+				}
+			}
+			Attach::Header { name } if !header_valid(name) => {
+				return Err(Failure::ClaimViolation);
+			}
+			Attach::Header { .. } => {}
 		}
 		Ok(())
 	}

@@ -89,7 +89,7 @@ class LifecycleTests(unittest.TestCase):
         }
         release = {"source_sha": "a" * 40, "trusted_sha": TRUSTED, "images": images}
         self.assertTrue(attach_release(state, "test", 1, release, TRUSTED)[1])
-        for name in ("nats", "control", "caddy"):
+        for name in ("nats", "control", "caddy", "inspector"):
             for invalid in (None, f"{name}:latest"):
                 with self.subTest(name=name, image=invalid):
                     candidate = dict(images)

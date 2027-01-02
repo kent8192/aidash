@@ -4,6 +4,7 @@
 //! own, and it is gone with the Task unless an Administrator saves it in the Tenant Registry.
 use super::{AgentRef, RunAuthority, Task, TaskRun};
 use crate::agent_engine::AgentEngine;
+use crate::custom_image::ImageChoice;
 use crate::ids::{ConnectionId, RunId, TaskId, WorkspaceId};
 use crate::text::refusals;
 use crate::workspace::Access;
@@ -38,9 +39,21 @@ refusals! {
 	}
 }
 
-/// Only the Deployment resolves a name to a trusted image digest.
+/// Official base image variants offered by the Deployment. Custom images are selected
+/// via [`ImageChoice::Custom`] and verified through Workspace digest approvals (ADR 0295).
 #[derive(
-	Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+	Debug,
+	Clone,
+	Copy,
+	Default,
+	PartialEq,
+	Eq,
+	PartialOrd,
+	Ord,
+	Hash,
+	Serialize,
+	Deserialize,
+	JsonSchema,
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum BaseImage {
@@ -56,7 +69,7 @@ pub enum BaseImage {
 #[serde(default, deny_unknown_fields)]
 pub struct WorkingSet {
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub base_image: Option<BaseImage>,
+	pub base_image: Option<ImageChoice>,
 	pub skills: BTreeSet<String>,
 	pub plugins: BTreeSet<String>,
 	pub connections: BTreeSet<ConnectionId>,
@@ -67,7 +80,7 @@ pub struct WorkingSet {
 #[serde(default, deny_unknown_fields)]
 pub struct TaskResources {
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub base_image: Option<BaseImage>,
+	pub base_image: Option<ImageChoice>,
 	pub engines: BTreeSet<AgentEngine>,
 	pub uses: WorkingSet,
 }

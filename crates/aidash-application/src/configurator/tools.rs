@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
 	Error, OutsideTx, Result,
+	images::NewImage,
 	plugins::{self, Caller, Needs},
 	ports::{TenantRepository, WorkspaceRepository},
 	registry::{AgentDraft, ConnectionDraft, ModelDraft, SkillDraft},
@@ -15,6 +16,8 @@ use crate::{
 use aidash_domain::{
 	PluginSource, TenantId, TenantPlugin, WorkspaceAccessMode, WorkspaceId, WorkspaceSlug,
 	agent_plugin::{CheckReport, check::TrialCall},
+	audit::AuditActor,
+	dependency_policy::{NewPolicyException, Policy},
 	egress::AllowedHosts,
 	ids::{DutyId, IdentityId, PluginId},
 	provider::ToolSpec,
@@ -87,6 +90,16 @@ tools! {
 			"Check whether an invitation can be made. This invites nobody. The link lets in whoever has it, so the person makes it themselves in the settings of the Tenant.",
 		"request_human_gate" => Gate(GateArguments):
 			"Ask the person to do what no tool can do: see the signing secret of a Duty's webhook, or delete a Workspace or the Tenant with all that is in it.",
+		"dependency_policy_set" => DependencyPolicySet(DependencyPolicySetArguments):
+			"Replace the Tenant's dependency policy. Send the current `expected_revision` from `registry_list` (`dependency_policy`). Rules marked mandatory by the Deployment still stand.",
+		"dependency_policy_import" => DependencyPolicyImport(DependencyPolicyImportArguments):
+			"Replace the Tenant's dependency policy by parsing a TOML document. Send the current `expected_revision`.",
+		"dependency_exception_grant" => DependencyExceptionGrant(NewPolicyException):
+			"Grant a scoped, expiring exception (at most 90 days) for one dependency policy rule. Mandatory Deployment rules, malware, recalls, and stale evidence cannot be waived.",
+		"dependency_exception_revoke" => DependencyExceptionRevoke(DependencyExceptionRevokeArguments):
+			"Revoke an active Tenant dependency policy exception by id.",
+		"image_register" => ImageRegister(NewImage):
+			"Register a custom OCI image by reference so Aidash imports and inspects it in the Tenant Registry. For a private registry, name a Connection whose sole operation is `image_import`.",
 	}
 	/// Read other tables, run something in isolation or change a Workspace.
 	OutsideCall {
@@ -102,6 +115,8 @@ tools! {
 			"Let Agents use a Plugin of the Registry, or stop that.",
 		"workspace_update" => WorkspaceUpdate(WorkspaceChange):
 			"Change the settings of a Workspace, or let people of the Tenant into a restricted one. What you leave out stays as it is.",
+		"image_approve" => ImageApprove(ImageApproveArguments):
+			"Approve an inspected custom image digest for a Workspace. When the decision requires approval, list every High finding id in `acknowledge`.",
 	}
 }
 
@@ -116,6 +131,8 @@ pub(super) enum ListKind {
 	Connections,
 	Workspaces,
 	Members,
+	Images,
+	DependencyPolicy,
 }
 
 impl ListKind {
@@ -129,6 +146,8 @@ impl ListKind {
 			Self::Connections => "connections",
 			Self::Workspaces => "workspaces",
 			Self::Members => "members",
+			Self::Images => "images",
+			Self::DependencyPolicy => "dependency_policy",
 		}
 	}
 }
@@ -263,6 +282,36 @@ pub(super) struct PluginSwitch {
 	enabled: bool,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DependencyPolicySetArguments {
+	expected_revision: i64,
+	policy: Policy,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DependencyPolicyImportArguments {
+	expected_revision: i64,
+	toml: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DependencyExceptionRevokeArguments {
+	exception_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ImageApproveArguments {
+	workspace_id: WorkspaceId,
+	image_id: Uuid,
+	digest: String,
+	#[serde(default)]
+	acknowledge: BTreeSet<String>,
+}
+
 /// The JSON schema of `T`, without room for a field that `T` does not have.
 fn parameters<T: JsonSchema>() -> Value {
 	let mut schema = schemars::schema_for!(T).to_value();
@@ -345,9 +394,15 @@ impl TenantCall {
 		before: &TenantState,
 		state: &mut TenantState,
 		person: IdentityId,
+		session: Uuid,
 		now: DateTime<Utc>,
 	) -> Result<Effect> {
 		let known = &before.registry;
+		let actor = AuditActor::Configurator {
+			identity_id: person,
+			session_id: session,
+			name: None,
+		};
 		Ok(match self {
 			Self::Connection(draft) => {
 				let (id, suggested) = state.draft_connection(person, draft, now)?;
@@ -465,6 +520,87 @@ impl TenantCall {
 					)
 				}
 			}
+			Self::DependencyPolicySet(args) => {
+				let before_view = view::dependency_policy(&before.registry.dependencies, now);
+				let revision = state.set_dependency_policy(
+					person,
+					args.expected_revision,
+					args.policy,
+					actor,
+					now,
+				)?;
+				let after_view = view::dependency_policy(&state.registry.dependencies, now);
+				let mut effect = Effect::changed(
+					TargetKind::DependencyPolicy,
+					state.tenant.id.to_string(),
+					"Dependency policy",
+					Some(&before_view),
+					&after_view,
+				);
+				effect.result["revision"] = json!(revision);
+				effect
+			}
+			Self::DependencyPolicyImport(args) => {
+				let before_view = view::dependency_policy(&before.registry.dependencies, now);
+				let revision = state.import_dependency_policy_toml(
+					person,
+					args.expected_revision,
+					&args.toml,
+					actor,
+					now,
+				)?;
+				let after_view = view::dependency_policy(&state.registry.dependencies, now);
+				let mut effect = Effect::changed(
+					TargetKind::DependencyPolicy,
+					state.tenant.id.to_string(),
+					"Dependency policy",
+					Some(&before_view),
+					&after_view,
+				);
+				effect.result["revision"] = json!(revision);
+				effect
+			}
+			Self::DependencyExceptionGrant(new) => {
+				let id = state.grant_dependency_exception(person, new, actor, now)?;
+				let row = &state.registry.dependencies.exceptions[&id];
+				let label = row.rule.stable_id();
+				Effect::changed(
+					TargetKind::DependencyException,
+					id.to_string(),
+					&label,
+					None,
+					&view::dependency_exception(row),
+				)
+			}
+			Self::DependencyExceptionRevoke(args) => {
+				let former = before
+					.registry
+					.dependencies
+					.exceptions
+					.get(&args.exception_id)
+					.map(view::dependency_exception);
+				state.revoke_dependency_exception(person, args.exception_id, actor, now)?;
+				let row = &state.registry.dependencies.exceptions[&args.exception_id];
+				let label = row.rule.stable_id();
+				Effect::changed(
+					TargetKind::DependencyException,
+					args.exception_id.to_string(),
+					&label,
+					former.as_ref(),
+					&view::dependency_exception(row),
+				)
+			}
+			Self::ImageRegister(new) => {
+				let id = state.register_image(person, new, actor, now)?;
+				let row = &state.registry.images[&id];
+				Effect::changed(
+					TargetKind::Image,
+					id.to_string(),
+					row.name.as_str(),
+					None,
+					&view::image(row),
+				)
+			}
 		})
 	}
 }
@@ -565,6 +701,10 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 			OutsideCall::WorkspaceUpdate(change) => {
 				self.update_workspace(outside, tenant, person, change).await
 			}
+			OutsideCall::ImageApprove(args) => {
+				self.approve_image(outside, tenant, person, session, args)
+					.await
+			}
 		}
 	}
 
@@ -606,7 +746,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 					Default::default()
 				};
 				self.repository
-					.read_tenant(outside, tenant, move |state, _| {
+					.read_tenant(outside, tenant, move |state, now| {
 						administrator(state, person)?;
 						let registry = &state.registry;
 						Ok(match kind {
@@ -634,6 +774,15 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 								.values()
 								.map(|row| view::member(row, people.get(&row.identity_id)))
 								.collect(),
+							ListKind::Images => registry
+								.images
+								.values()
+								.filter(|img| img.removed_at.is_none())
+								.map(view::image)
+								.collect(),
+							ListKind::DependencyPolicy => {
+								vec![view::dependency_policy(&registry.dependencies, now)]
+							}
 							ListKind::Plugins | ListKind::Scripts => Vec::new(),
 						})
 					})
@@ -825,6 +974,57 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 					Some(before),
 					view::workspace(&state.workspace),
 					&members,
+				))
+			})
+			.await
+	}
+
+	async fn approve_image(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		person: IdentityId,
+		session: Uuid,
+		args: ImageApproveArguments,
+	) -> Result<Effect> {
+		self.repository
+			.read_tenant(outside, tenant, |state, _| {
+				administrator(state, person)?;
+				state.workspace(args.workspace_id)?;
+				Ok(())
+			})
+			.await?;
+		let actor = AuditActor::Configurator {
+			identity_id: person,
+			session_id: session,
+			name: None,
+		};
+		self.repository
+			.transact(outside, args.workspace_id, |state, now| {
+				let former = state
+					.image_approvals
+					.get(&args.image_id)
+					.map(view::image_approval);
+				let label = state
+					.registry
+					.images
+					.get(&args.image_id)
+					.map(|img| img.name.as_str().to_owned())
+					.unwrap_or_else(|| args.image_id.to_string());
+				let approval = state.approve_image(
+					person,
+					args.image_id,
+					&args.digest,
+					args.acknowledge,
+					actor,
+					now,
+				)?;
+				Ok(Effect::changed(
+					TargetKind::Image,
+					args.image_id.to_string(),
+					&label,
+					former.as_ref(),
+					&view::image_approval(&approval),
 				))
 			})
 			.await

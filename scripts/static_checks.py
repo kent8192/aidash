@@ -1287,7 +1287,12 @@ def check_shared_manifests(root):
     return errors
 
 
-RUNNER_DOCKERFILES = ("runner/Dockerfile", "runner/control.Dockerfile", "runner/acp.Dockerfile")
+RUNNER_DOCKERFILES = (
+    "runner/Dockerfile",
+    "runner/control.Dockerfile",
+    "runner/acp.Dockerfile",
+    "runner/inspector.Dockerfile",
+)
 
 
 def _docker_stages(text):

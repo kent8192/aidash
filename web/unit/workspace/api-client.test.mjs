@@ -123,6 +123,70 @@ const calls = [
   ["tenants.get", ["t"], `GET ${t}`],
   ["tenants.update", ["t", { label: "Lab" }], `PATCH ${t}`],
   ["tenants.remove", ["t"], `DELETE ${t}`],
+  ["dependencyPolicy.get", ["t"], `GET ${t}/dependency-policy`],
+  [
+    "dependencyPolicy.update",
+    [
+      "t",
+      {
+        expected_revision: 0,
+        policy: {
+          inspect_before_install: false,
+          require_known_licenses: false,
+          banned_licenses: [],
+          banned_packages: [],
+          blocked_advisories: [],
+        },
+      },
+    ],
+    `PUT ${t}/dependency-policy`,
+  ],
+  ["dependencyPolicy.exportToml", ["t"], `GET ${t}/dependency-policy/toml`],
+  [
+    "dependencyPolicy.importToml",
+    ["t", { expected_revision: 0, toml: "" }],
+    `POST ${t}/dependency-policy/toml`,
+  ],
+  [
+    "dependencyPolicy.grantException",
+    [
+      "t",
+      {
+        rule: { kind: "sources" },
+        scope: {
+          subject: "agent_plugin",
+          target: { kind: "source", url: "https://pypi.org" },
+        },
+        reason: "ok",
+        expires_at: "2026-06-01T00:00:00Z",
+      },
+    ],
+    `POST ${t}/dependency-policy/exceptions`,
+  ],
+  [
+    "dependencyPolicy.revokeException",
+    ["t", "e"],
+    `DELETE ${t}/dependency-policy/exceptions/e`,
+  ],
+  ["audit.page", ["t"], `GET ${t}/audit`],
+  ["images.list", ["t"], `GET ${t}/images`],
+  ["images.get", ["t", "i"], `GET ${t}/images/i`],
+  [
+    "images.register",
+    ["t", { name: "py", reference: "ghcr.io/org/py:1" }],
+    `POST ${t}/images`,
+  ],
+  ["images.remove", ["t", "i"], `DELETE ${t}/images/i`],
+  ["images.retry", ["t", "i"], `POST ${t}/images/i/retry`],
+  ["images.inspection", ["t", "i"], `GET ${t}/images/i/inspection`],
+  ["images.sbom", ["t", "i"], `GET ${t}/images/i/sbom`],
+  ["images.recheck", ["t", "i"], `POST ${t}/images/i/recheck`],
+  [
+    "workspaceImages.approve",
+    ["w", "i", { digest: "sha256:a", acknowledge: [] }],
+    `PUT ${w}/images/i/approval`,
+  ],
+  ["workspaceImages.withdraw", ["w", "i"], `DELETE ${w}/images/i/approval`],
   ["tenantMembers.list", ["t"], `GET ${t}/members`],
   [
     "tenantMembers.setRole",
@@ -245,6 +309,7 @@ const calls = [
   ["available.agents", ["w"], `GET ${w}/agents`],
   ["available.plugins", ["w"], `GET ${w}/plugins`],
   ["available.scripts", ["w"], `GET ${w}/scripts`],
+  ["available.images", ["w"], `GET ${w}/images`],
   ["files.list", ["w"], `GET ${w}/files`],
   ["files.create", ["w", { upload_id: "u", path: "a.md" }], `POST ${w}/files`],
   ["files.content", ["w", "f", 2], `GET ${w}/files/f/versions/2/content`],

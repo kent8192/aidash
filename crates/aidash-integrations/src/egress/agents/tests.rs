@@ -457,15 +457,15 @@ impl Gateway {
 					run_id: run.run_id,
 				},
 				allowed_hosts: AllowedHosts::default(),
+				denied_hosts: Default::default(),
+				inspect_downloads: false,
 				budget: DailyBudget::default(),
 				anomaly: AnomalyRule {
 					distinct_hosts_per_minute: 0,
 				},
 				operator_allows_all: false,
 				tunnel_limits: Default::default(),
-				inspect_downloads: false,
 				vendor_hosts: Vec::new(),
-				denied_hosts: Default::default(),
 			},
 		);
 		let revocations = settings.revocations.clone();
@@ -549,6 +549,7 @@ async fn each_provider_gets_the_workspace_key_and_its_usage_is_settled(
 			format!("Bearer {TOKEN}"),
 		),
 		Attach::Header { name } => (name, KEY.to_owned(), TOKEN.to_owned()),
+		Attach::Basic { .. } => unreachable!("model APIs do not use Basic auth"),
 	};
 	let path = model_path(api);
 	let request = gateway

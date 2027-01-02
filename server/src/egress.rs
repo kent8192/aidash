@@ -277,6 +277,9 @@ async fn resolve(
 				state.check_egress(&scope, auth.task_id, now)?;
 				scope.tenant_id = state.tenant.id;
 				scope.allowed_hosts = state.allowed_hosts(auth, now)?;
+				let (denied_hosts, inspect_downloads) = state.egress_dependency_policy();
+				scope.denied_hosts = denied_hosts;
+				scope.inspect_downloads = inspect_downloads;
 				scope.operator_allows_all = operator_allows_all;
 				if kind == CredentialKind::Harness {
 					scope.vendor_hosts = state.vendor_hosts(auth, now)?;
@@ -285,9 +288,13 @@ async fn resolve(
 			},
 		)
 		.await?;
-	let policy = store.effective_dependency_policy(scope.tenant_id);
-	scope.inspect_downloads = policy.inspect_before_install;
-	scope.denied_hosts = packages::denied_hosts_from_policy(&policy);
+	if let Some(provider) = &store.package_policy {
+		let override_policy = provider(scope.tenant_id);
+		scope.inspect_downloads |= override_policy.inspect_before_install;
+		scope
+			.denied_hosts
+			.extend(packages::denied_hosts_from_policy(&override_policy));
+	}
 	Ok((auth, scope))
 }
 

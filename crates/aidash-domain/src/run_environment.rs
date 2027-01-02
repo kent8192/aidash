@@ -123,12 +123,63 @@ pub fn strip_reference_credentials(raw: &str) -> String {
 	}
 }
 
+/// Canonical package source origin with userinfo, query, and fragment stripped (`UI25`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(with = "String")]
+pub struct PackageSource(String);
+
+impl PackageSource {
+	/// Parse and strip userinfo, query, and fragment from a package source URL.
+	pub fn parse(raw: &str) -> crate::Result<Self> {
+		let stripped = strip_reference_credentials(raw);
+		if stripped.is_empty() {
+			return Err(crate::Error::Invalid(
+				"Package source must not be empty".into(),
+			));
+		}
+		if let Ok(mut parsed) = url::Url::parse(&stripped) {
+			let _ = parsed.set_username("");
+			let _ = parsed.set_password(None);
+			parsed.set_query(None);
+			parsed.set_fragment(None);
+			let host = parsed
+				.host_str()
+				.filter(|h| !h.is_empty())
+				.ok_or_else(|| crate::Error::Invalid("Package source requires a host".into()))?
+				.to_ascii_lowercase();
+			let scheme = parsed.scheme().to_ascii_lowercase();
+			if !matches!(scheme.as_str(), "https" | "http") {
+				return Err(crate::Error::Invalid(
+					"Package source must use http or https".into(),
+				));
+			}
+			let port = match (scheme.as_str(), parsed.port()) {
+				("https", Some(443)) | ("http", Some(80)) | (_, None) => String::new(),
+				(_, Some(p)) => format!(":{p}"),
+			};
+			let path = parsed.path().trim_end_matches('/');
+			return Ok(Self(format!("{scheme}://{host}{port}{path}")));
+		}
+		Ok(Self(stripped))
+	}
+
+	pub fn as_str(&self) -> &str {
+		&self.0
+	}
+}
+
 /// Pinned base image identity (`name` and resolved `sha256:<64 hex>` digest when present).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ImageIdentity {
 	pub name: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub digest: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub standing: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub grace_until: Option<DateTime<Utc>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub replaced_reason: Option<String>,
 }
 
 impl ImageIdentity {
@@ -138,11 +189,17 @@ impl ImageIdentity {
 			Self {
 				name: name.to_owned(),
 				digest: Some(format!("sha256:{digest}")),
+				standing: None,
+				grace_until: None,
+				replaced_reason: None,
 			}
 		} else {
 			Self {
 				name: clean,
 				digest: None,
+				standing: None,
+				grace_until: None,
+				replaced_reason: None,
 			}
 		}
 	}
@@ -373,6 +430,33 @@ pub enum EnvironmentEvent {
 		changes: Vec<OsPackageChange>,
 		omitted: u32,
 	},
+	PackageDownloaded {
+		ecosystem: String,
+		source: String,
+		name: String,
+		version: String,
+		sha256: String,
+		cached: bool,
+	},
+	PackageRefused {
+		ecosystem: String,
+		source: String,
+		name: String,
+		version: Option<String>,
+		rule: String,
+	},
+	PodStarted {
+		pod: String,
+		replaces: Option<String>,
+	},
+	PodReused {
+		pod: String,
+		generation: u64,
+	},
+	PodDisposed {
+		pod: String,
+		reason: PodReason,
+	},
 	CheckpointSaved {
 		id: Uuid,
 		purpose: CheckpointPurpose,
@@ -399,6 +483,11 @@ impl EnvironmentEvent {
 			Self::ImagePinned { .. } => "image_pinned",
 			Self::ImageReplaced { .. } => "image_replaced",
 			Self::PackagesChanged { .. } => "packages_changed",
+			Self::PackageDownloaded { .. } => "package_downloaded",
+			Self::PackageRefused { .. } => "package_refused",
+			Self::PodStarted { .. } => "pod_started",
+			Self::PodReused { .. } => "pod_reused",
+			Self::PodDisposed { .. } => "pod_disposed",
 			Self::CheckpointSaved { .. } => "checkpoint_saved",
 			Self::CheckpointFailed { .. } => "checkpoint_failed",
 			Self::ScratchRestored { .. } => "scratch_restored",
@@ -418,6 +507,35 @@ impl EnvironmentEvent {
 			} => {
 				let total = changes.len() + *omitted as usize;
 				format!("OS packages changed ({manager}: {total})")
+			}
+			Self::PackageDownloaded {
+				ecosystem,
+				name,
+				version,
+				cached,
+				..
+			} => {
+				if *cached {
+					format!("Package reused from cache ({ecosystem}: {name} {version})")
+				} else {
+					format!("Package downloaded ({ecosystem}: {name} {version})")
+				}
+			}
+			Self::PackageRefused {
+				ecosystem,
+				name,
+				rule,
+				..
+			} => format!("Package refused by policy ({ecosystem}: {name}, {rule})"),
+			Self::PodStarted { pod, replaces } => match replaces {
+				Some(old) => format!("Execution Pod started ({pod}, replaces {old})"),
+				None => format!("Execution Pod started ({pod})"),
+			},
+			Self::PodReused { pod, generation } => {
+				format!("Execution Pod reused ({pod}, generation {generation})")
+			}
+			Self::PodDisposed { pod, reason } => {
+				format!("Execution Pod disposed ({pod}, {reason})")
 			}
 			Self::CheckpointSaved { purpose, bytes, .. } => {
 				format!("Checkpoint saved ({purpose}, {bytes} bytes)")

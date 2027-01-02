@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { harnessNames, type EngineSupply } from "../agents/engine";
@@ -111,6 +111,7 @@ export const NewTaskForm = ({ cancel }: { cancel?: () => void }) => {
   const navigate = useNavigate();
   const { tenant, administers } = useTenant();
   const { workspace } = useWorkspace();
+  const selectableImages = useQuery(queries.images(workspace.id));
   const { draft, setDraft, clear } = useTaskDraft();
   const { agents, supply, read } = useWorkforce();
   const form = useRef<HTMLFormElement>(null);
@@ -238,7 +239,7 @@ export const NewTaskForm = ({ cancel }: { cancel?: () => void }) => {
             />
             <ScaleFields />
             <Disclosure summary={copy.more}>
-              <BaseImageField override />
+              <BaseImageField override images={selectableImages.data} />
               <div className={pairClass}>
                 <Field label={copy.caseKeys}>
                   <Input name="case_keys" placeholder="issuer:invoice-123" />

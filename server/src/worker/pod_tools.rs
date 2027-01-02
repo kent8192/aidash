@@ -3039,11 +3039,37 @@ async fn settle_same_pod(
 	Ok(without_files(&result))
 }
 
+struct MissingPython;
+
+impl aidash_domain::agent_result::Explain for MissingPython {
+	fn explain(&self) -> aidash_domain::agent_result::Explanation {
+		aidash_domain::agent_result::Explanation::new(
+			aidash_domain::agent_code!("python_missing"),
+			aidash_domain::statement!(
+				"This image has no python3. Install it or choose another image."
+			),
+			aidash_domain::agent_result::SameCall::FailsAgain,
+		)
+	}
+}
+
 pub(super) async fn execute_python(
 	store: &Store,
 	outside: &mut OutsideTx,
 	mut call: PodExecution,
 ) -> Result<AgentResult> {
+	let auth = call.auth;
+	let has_python = store
+		.read_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
+			Ok(state
+				.task(auth.task_id)?
+				.pinned_image(auth.run_id)?
+				.is_none_or(|pinned| pinned.has_python))
+		})
+		.await?;
+	if !has_python {
+		return Ok(AgentResult::failed(&MissingPython, false));
+	}
 	let encoded = STANDARD.encode(call.code.as_bytes());
 	call.code = format!(
 		"python3 -c \"import base64; exec(compile(base64.b64decode('{encoded}'), '<code_interpreter>', 'exec'), {{'__name__': '__main__'}}) \""

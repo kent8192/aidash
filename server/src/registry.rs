@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 mod collections;
 mod gateway;
-mod plugins;
+pub(crate) mod plugins;
 mod runner;
 mod scripts;
 mod sdk;

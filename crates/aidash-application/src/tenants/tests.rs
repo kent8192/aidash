@@ -236,6 +236,7 @@ fn a_role_settles_what_somebody_may_do_in_the_tenant(
 	let none = BTreeSet::new();
 	let renamed = TenantSettings {
 		label: Some("Ours".into()),
+		separate_image_approver: None,
 	};
 	let everyday = [
 		state.clone().change_settings(person, renamed, NOW).is_ok(),

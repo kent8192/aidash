@@ -78,6 +78,7 @@ class AppImageTests(unittest.TestCase):
 
     def test_privileged_kinds_build_only_from_the_trusted_checkout(self):
         for kind, dockerfile in [("control", "runner/control.Dockerfile"),
+                                 ("inspector", "runner/inspector.Dockerfile"),
                                  ("nats", "deploy/nats/Dockerfile")]:
             with self.subTest(kind=kind):
                 self.docker.reset_mock()

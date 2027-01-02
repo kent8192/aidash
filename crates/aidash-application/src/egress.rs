@@ -195,14 +195,14 @@ pub struct ScopeSettings {
 	pub anomaly: aidash_domain::egress::AnomalyRule,
 	pub operator_allows_all: bool,
 	pub tunnel_limits: TunnelLimits,
-	/// True when the Tenant requires download inspection before installation (ADR 0295 EG6).
+	/// True when the Tenant requires download inspection before installation (ADR 0295 EG6, PO9).
 	#[serde(default)]
 	pub inspect_downloads: bool,
 	/// Vendor hosts permitted only on ACP harness credentials (`aidash-harness-v1`),
 	/// empty on sandbox credentials (`aidash-run-v1`) (ADR 0295 EG27).
 	#[serde(default)]
 	pub vendor_hosts: Vec<String>,
-	/// Package hosts disallowed by the Tenant's effective dependency policy `allowed_sources`.
+	/// Package registry hosts blocked by the Tenant's effective `allowed_sources` (ADR 0295 PO7).
 	#[serde(default)]
 	pub denied_hosts: BTreeSet<String>,
 }
@@ -250,21 +250,23 @@ impl ScopeSettings {
 	/// Whether `host` is one of this harness credential's own vendor hosts.
 	/// Always false for sandbox credentials (`vendor_hosts` is empty).
 	pub fn is_vendor_host(&self, host: &str) -> bool {
-		if host.is_empty() || !host.is_ascii() {
+		let trimmed = host.trim();
+		if trimmed.is_empty() || !trimmed.is_ascii() {
 			return false;
 		}
 		self.vendor_hosts
 			.iter()
-			.any(|vendor| vendor.eq_ignore_ascii_case(host))
+			.any(|vendor| vendor.eq_ignore_ascii_case(trimmed))
 	}
 
 	/// Check whether this credential may reach `host` under Workspace policy,
 	/// dependency policy source denials, and harness vendor-host separation.
 	pub fn permits_host(&self, host: &str) -> std::result::Result<(), &'static str> {
-		if host.is_empty() || !host.is_ascii() {
+		let trimmed = host.trim();
+		if trimmed.is_empty() || !trimmed.is_ascii() {
 			return Err("egress_host_forbidden");
 		}
-		let lower = host.to_ascii_lowercase();
+		let lower = trimmed.to_ascii_lowercase();
 		if self.is_vendor_host(&lower) {
 			return Ok(());
 		}
@@ -280,6 +282,23 @@ impl ScopeSettings {
 		} else {
 			Err("egress_host_forbidden")
 		}
+	}
+
+	/// Authorize a host for an opaque `CONNECT` tunnel (`EG7`, `PO9`, `PO10`): enforces
+	/// [`Self::permits_host`] and refuses general tunnels with `egress_inspection_required`
+	/// when `inspect_downloads` is enabled (exempting only harness `vendor_hosts` and
+	/// Aidash internal service hosts).
+	pub fn permits_tunnel(&self, host: &str) -> std::result::Result<(), &'static str> {
+		self.permits_host(host)?;
+		let lower = host.trim().to_ascii_lowercase();
+		if self.inspect_downloads
+			&& !self.is_vendor_host(&lower)
+			&& lower != aidash_domain::egress::SERVICES_HOST
+			&& !lower.ends_with(".aidash.internal")
+		{
+			return Err(aidash_domain::egress::INSPECTION_REQUIRED);
+		}
+		Ok(())
 	}
 }
 

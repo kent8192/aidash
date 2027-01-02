@@ -139,6 +139,9 @@ impl WorkspaceState {
 		if let Some(&due) = state.retry_waits.get(&run.id) {
 			return (due <= now).then_some(due);
 		}
+		if let Some(at) = self.image_wait_is_over(state, run, now) {
+			return Some(at);
+		}
 		let is_over =
 			state.is_unbound(run.id) && (self.agent_is_gone(run) || self.payer(run).is_ok());
 		is_over.then_some(run.last_progress_at)

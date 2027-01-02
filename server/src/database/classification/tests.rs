@@ -26,7 +26,7 @@ fn tables_are_listed_once_under_an_app_that_has_migrations() {
 	}
 }
 
-/// The global tables are exactly the ones ADR 0284 names. A new table that no
+/// The global tables are exactly the ones ADR 0284 and ADR 0295 name. A new table that no
 /// Tenant owns is a decision, not a default.
 #[test]
 fn only_the_named_tables_belong_to_no_tenant() {
@@ -42,6 +42,10 @@ fn only_the_named_tables_belong_to_no_tenant() {
 			"oidc_exchanges",
 			"credential_store_keys",
 			"reinhardt_migrations",
+			// ADR 0295 Deployment-wide policy, withdrawals, and shared public-image evidence:
+			"deployment_dependency_policy",
+			"image_withdrawals",
+			"public_image_inspections",
 		])
 	);
 }

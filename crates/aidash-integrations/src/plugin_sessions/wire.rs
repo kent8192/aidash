@@ -160,6 +160,17 @@ fn secret_header(
 			reqwest::header::AUTHORIZATION,
 			format!("Bearer {}", value.expose_secret()),
 		),
+		Attach::Basic { username } => {
+			use base64::Engine as _;
+			let raw = format!("{username}:{}", value.expose_secret());
+			(
+				reqwest::header::AUTHORIZATION,
+				format!(
+					"Basic {}",
+					base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
+				),
+			)
+		}
 		Attach::Header { name } => (
 			HeaderName::from_bytes(name.as_bytes()).map_err(|_| unavailable())?,
 			value.expose_secret().to_owned(),

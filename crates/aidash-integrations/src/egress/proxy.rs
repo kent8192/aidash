@@ -1106,11 +1106,13 @@ where
 				let cause = match checked {
 					Ok(Ok(current)) => {
 						failures = 0;
-						if current.permits_host(&host).is_err() {
-							break io::Error::other("egress_host_revoked");
-						}
-						if current.inspect_downloads && !current.is_vendor_host(&host) {
-							break io::Error::other(aidash_domain::egress::INSPECTION_REQUIRED);
+						if let Err(code) = current.permits_tunnel(&host) {
+							let reason = if code == "egress_host_forbidden" {
+								"egress_host_revoked"
+							} else {
+								code
+							};
+							break io::Error::other(reason);
 						}
 						continue;
 					}
@@ -1563,21 +1565,16 @@ pub(super) async fn still_active(
 	.await
 	{
 		Ok(Ok(current)) => {
-			if let Err(code) = current.permits_host(host) {
-				let code = if code == "egress_host_forbidden" {
-					"egress_host_revoked"
-				} else {
-					code
-				};
-				return Err((StatusCode::FORBIDDEN, code));
+			let res = if connect {
+				current.permits_tunnel(host)
+			} else {
+				current.permits_host(host)
+			};
+			match res {
+				Ok(()) => Ok(()),
+				Err("egress_host_forbidden") => Err((StatusCode::FORBIDDEN, "egress_host_revoked")),
+				Err(code) => Err((StatusCode::FORBIDDEN, code)),
 			}
-			if connect && current.inspect_downloads && !current.is_vendor_host(host) {
-				return Err((
-					StatusCode::FORBIDDEN,
-					aidash_domain::egress::INSPECTION_REQUIRED,
-				));
-			}
-			Ok(())
 		}
 		Ok(Err(Error::Refused(code))) if code == "egress_budget_exhausted" => {
 			Err((StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted"))
@@ -1681,15 +1678,13 @@ pub(super) async fn forward(
 	let Some(port) = url.port_or_known_default().filter(|_| valid_target) else {
 		return refuse(&host, StatusCode::BAD_REQUEST, INVALID_TARGET);
 	};
-	if let Err(code) = scope.permits_host(&host) {
+	let host_check = if connect {
+		scope.permits_tunnel(&host)
+	} else {
+		scope.permits_host(&host)
+	};
+	if let Err(code) = host_check {
 		return refuse(&host, StatusCode::FORBIDDEN, code);
-	}
-	if connect && scope.inspect_downloads && !scope.is_vendor_host(&host) {
-		return refuse(
-			&host,
-			StatusCode::FORBIDDEN,
-			aidash_domain::egress::INSPECTION_REQUIRED,
-		);
 	}
 	if scope.allowed_hosts.allow_all
 		&& scope.operator_allows_all
@@ -2902,6 +2897,8 @@ mod tests {
 				run_id: uuid::Uuid::new_v4().into(),
 			},
 			allowed_hosts: AllowedHosts::default(),
+			denied_hosts: Default::default(),
+			inspect_downloads: false,
 			budget: DailyBudget {
 				sent_bytes: 3,
 				received_bytes: 3,
@@ -2910,9 +2907,7 @@ mod tests {
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
 			services: None,
-			inspect_downloads: false,
 			vendor_hosts: Vec::new(),
-			denied_hosts: Default::default(),
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings.clone()));
 		let (mut client, gateway_client) = tokio::io::duplex(32);
@@ -3132,14 +3127,14 @@ mod tests {
 				hosts: vec!["127.0.0.1".into()],
 				allow_all: false,
 			},
+			denied_hosts: Default::default(),
+			inspect_downloads: false,
 			budget: DailyBudget::default(),
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
 			services: None,
-			inspect_downloads: false,
 			vendor_hosts: Vec::new(),
-			denied_hosts: Default::default(),
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings));
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3522,14 +3517,14 @@ mod tests {
 				hosts: if allow_all { vec![] } else { vec![HOST.into()] },
 				allow_all,
 			},
+			denied_hosts: Default::default(),
+			inspect_downloads: false,
 			budget: DailyBudget::default(),
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: true,
 			tunnel_limits: Default::default(),
 			services: None,
-			inspect_downloads: false,
 			vendor_hosts: Vec::new(),
-			denied_hosts: Default::default(),
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings));
 		let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4030,14 +4025,14 @@ mod tests {
 				run_id: uuid::Uuid::new_v4().into(),
 			},
 			allowed_hosts: AllowedHosts::default(),
+			denied_hosts: Default::default(),
+			inspect_downloads: false,
 			budget: DailyBudget::default(),
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
 			services: None,
-			inspect_downloads: false,
 			vendor_hosts: Vec::new(),
-			denied_hosts: Default::default(),
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings.clone()));
 		let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5336,5 +5331,56 @@ mod tests {
 		stop.send(true).unwrap();
 		manager.drain().await;
 		assert_eq!(memory.records()[0].outcome, "unsettled");
+	}
+
+	#[tokio::test]
+	async fn dependency_policy_blocks_denied_package_hosts_and_tunnel_when_inspect_downloads_set() {
+		let (_stop, manager) = manager();
+
+		// Denied package host returns egress_source_forbidden.
+		let mut denied_settings = settings_allowing_any_host();
+		denied_settings.denied_hosts.insert("pypi.org".into());
+		let scopes = Arc::new(MemoryScopes::new("token".into(), denied_settings));
+		assert_eq!(
+			scopes
+				.resolve("token")
+				.await
+				.unwrap()
+				.permits_host("pypi.org"),
+			Err("egress_source_forbidden")
+		);
+
+		// inspect_downloads blocks direct opaque CONNECT tunnels for non-vendor hosts so installs cannot bypass inspection (`PO.md`, `EG7`, `EG27`), while still permitting the inspecting package route (`permits_host`).
+		let mut inspect_settings = settings_allowing_any_host();
+		inspect_settings.inspect_downloads = true;
+		assert_eq!(inspect_settings.permits_host("pypi.org"), Ok(()));
+		assert_eq!(
+			inspect_settings.permits_tunnel("pypi.org"),
+			Err("egress_inspection_required")
+		);
+		assert_eq!(
+			inspect_settings.permits_tunnel("api.example.com"),
+			Err("egress_inspection_required")
+		);
+		assert_eq!(
+			inspect_settings.permits_tunnel("api.anthropic.com"),
+			Err("egress_inspection_required")
+		);
+		inspect_settings.vendor_hosts = vec!["api.anthropic.com".into()];
+		assert_eq!(inspect_settings.permits_tunnel("api.anthropic.com"), Ok(()));
+
+		// Mid-tunnel live recheck closes an active tunnel when policy denies the host.
+		let mut live_settings = settings_allowing_any_host();
+		live_settings.denied_hosts.insert(HOST.into());
+		let scopes = Arc::new(MemoryScopes::new("token".into(), live_settings.clone()));
+		let err = super::still_active(&*scopes, &live_settings, "token", HOST, true)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			err,
+			(hyper::StatusCode::FORBIDDEN, "egress_source_forbidden")
+		);
+
+		let _ = manager;
 	}
 }

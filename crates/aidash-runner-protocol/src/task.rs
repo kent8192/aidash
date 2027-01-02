@@ -101,6 +101,9 @@ pub struct EnsurePod {
 	pub runtime: RuntimeKind,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub accelerators: Vec<AcceleratorRequest>,
+	/// Target CPU architectures supported by the pinned image (`amd64`, `arm64`).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub architectures: Vec<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub tenant_id: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -767,6 +770,9 @@ pub struct RetirePods {
 	pub scratch_space_id: Uuid,
 	pub through_generation: u64,
 	pub reason: String,
+	/// Stop and discard immediately without capturing a final checkpoint (e.g., image withdrawal).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub discard: bool,
 }
 
 /// The generations that still had a Pod, newest first.

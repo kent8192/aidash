@@ -156,6 +156,7 @@ impl WorkspaceState {
 			.chain(stall(state, run, now))
 			.chain(tracker.streaks())
 			.chain(unsaved(state, run))
+			.chain(image_revoked_trouble(state, run))
 			.collect()
 	}
 
@@ -179,10 +180,14 @@ impl WorkspaceState {
 					run.wait_reason,
 					Some(WaitReason::HumanQuestion | WaitReason::Consent)
 				) || state.retry_waits.contains_key(&run.id)
+					|| state.is_image_revoked_wait(run.id)
+					|| state.is_image_malware_wait(run.id)
 					|| state.operation_needs_a_person(run.id);
 				(!is_excluded).then(|| {
 					if state.is_unbound(run.id) {
 						self.unbound_wait_detail(run).as_str()
+					} else if state.is_image_check_wait(run.id) {
+						RunWaitDetail::ImageCheck.as_str()
 					} else {
 						"external_operation"
 					}
@@ -227,6 +232,12 @@ impl WorkspaceState {
 				RunWaitDetail::ModelReply
 			} else if waits && state.retry_waits.contains_key(&run.id) {
 				RunWaitDetail::RetryBackoff
+			} else if waits && state.is_image_malware_wait(run.id) {
+				RunWaitDetail::ImageMalware
+			} else if waits && state.is_image_revoked_wait(run.id) {
+				RunWaitDetail::ImageRevoked
+			} else if waits && state.is_image_check_wait(run.id) {
+				RunWaitDetail::ImageCheck
 			} else if waits && state.is_unbound(run.id) {
 				self.unbound_wait_detail(run)
 			} else if run.phase == RunPhase::Ready && state.has_room(run.id, now) {
@@ -387,6 +398,31 @@ fn unsaved(state: &TaskState, run: &TaskRun) -> Option<RunTrouble> {
 		subject: Some(failure.kind.code().into()),
 		streak_count: None,
 	})
+}
+
+/// A Run halted due to base image revocation or malware detection (`IM33`-`IM35`, `UI.md`).
+fn image_revoked_trouble(state: &TaskState, run: &TaskRun) -> Option<RunTrouble> {
+	if state.is_image_malware_wait(run.id) {
+		let at = state.phase_since(run);
+		return Some(RunTrouble {
+			kind: RunAlertKind::ImageRevoked,
+			started_at: at,
+			detected_at: at,
+			subject: Some("malware".into()),
+			streak_count: None,
+		});
+	}
+	if state.is_image_revoked_wait(run.id) {
+		let at = state.phase_since(run);
+		return Some(RunTrouble {
+			kind: RunAlertKind::ImageRevoked,
+			started_at: at,
+			detected_at: at,
+			subject: Some("revoked".into()),
+			streak_count: None,
+		});
+	}
+	None
 }
 
 /// Seen here even if no Worker is left that would warn the Run.

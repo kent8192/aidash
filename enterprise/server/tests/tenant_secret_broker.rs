@@ -1102,6 +1102,8 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 				run_id: self.lease.run.run_id,
 			},
 			allowed_hosts: Default::default(),
+			denied_hosts: Default::default(),
+			inspect_downloads: false,
 			budget: Default::default(),
 			anomaly: Default::default(),
 			operator_allows_all: false,

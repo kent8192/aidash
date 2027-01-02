@@ -410,6 +410,7 @@ pub struct CommandRefusal {
 pub mod app_pod;
 pub mod canonical;
 pub mod control;
+pub mod inspection;
 pub mod isolated;
 pub mod job;
 pub use isolated::*;

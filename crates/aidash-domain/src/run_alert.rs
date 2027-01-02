@@ -39,6 +39,8 @@ text_enum! {
 		ConsecutiveToolFailures => "consecutive_tool_failures",
 		/// Changes to the files of the Run are in no checkpoint, and waiting does not cure it.
 		ScratchUnsaved => "scratch_unsaved",
+		/// The Run's base image digest was revoked or flagged for malware (ADR 0295).
+		ImageRevoked => "image_revoked",
 	}
 
 	/// What a Run waits for right now, where its phase does not tell.
@@ -53,6 +55,12 @@ text_enum! {
 		/// The Task has room for it, and no Worker has.
 		WorkerSlot => "worker_slot",
 		PeerWait => "peer_wait",
+		/// The Run's base image was revoked and awaits an approved successor.
+		ImageRevoked => "image_revoked",
+		/// Malware was detected in the Run's base image; automatic recovery is forbidden.
+		ImageMalware => "image_malware",
+		/// The Run's dormant or stale base image is being re-evaluated before execution.
+		ImageCheck => "image_check",
 	}
 
 	/// How a Run that goes on is doing.
@@ -131,6 +139,9 @@ impl RunTrouble {
 				Some("model_unbound") => {
 					"The Run has waited 5 minutes for its Model to be connected.".into()
 				}
+				Some("image_check") => {
+					"The Run is waiting for its base image inspection to complete.".into()
+				}
 				_ => "The Run has waited 5 minutes for an external operation.".into(),
 			},
 			RunAlertKind::RunStalled => "The Run has made no progress for 15 minutes.".into(),
@@ -154,6 +165,12 @@ impl RunTrouble {
 					"Changed files are not saved: one of them cannot be saved.".into()
 				}
 				_ => "Changed files could not be saved in time and may be lost.".into(),
+			},
+			RunAlertKind::ImageRevoked => match subject {
+				Some("malware") => {
+					"Malware was detected in this Run's base image. Execution stopped; its Scratch Space may be affected and will not be restored automatically.".into()
+				}
+				_ => "This Run's base image was revoked and awaits an approved successor.".into(),
 			},
 		}
 	}

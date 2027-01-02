@@ -353,14 +353,14 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 			auth.generation
 		},
 		allowed_hosts: Default::default(),
+		denied_hosts: Default::default(),
+		inspect_downloads: false,
 		budget: Default::default(),
 		anomaly: Default::default(),
 		services: Some(["mail".into()].into()),
 		operator_allows_all: false,
 		tunnel_limits: Default::default(),
-		inspect_downloads: false,
 		vendor_hosts: Vec::new(),
-		denied_hosts: Default::default(),
 	};
 	let replay = Replay::Idempotent;
 	let configuration = if mcp {

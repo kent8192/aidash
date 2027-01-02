@@ -69,7 +69,7 @@ fn agent(a: &TenantAgent, skills: &BTreeMap<String, TenantSkill>) -> Value {
 		"model_id": model_id,
 		"skill_ids": skill_ids,
 		"plugin_ids": d.uses.plugins,
-		"base_image":d.uses.base_image.unwrap_or_default(),
+		"base_image": d.uses.base_image,
 		"removed_default_tools": a.removed_default_tools,
 		"created_at": a.created_at,
 	})
@@ -83,10 +83,19 @@ struct SkillPatch {
 	instructions: Option<String>,
 }
 
+fn deserialize_some<'de, T, D>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+	T: Deserialize<'de>,
+	D: serde::Deserializer<'de>,
+{
+	Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentPatch {
-	base_image: Option<aidash_domain::task::specialist::BaseImage>,
+	#[serde(default, deserialize_with = "deserialize_some")]
+	base_image: Option<Option<aidash_domain::custom_image::ImageChoice>>,
 	name: Option<String>,
 	description: Option<String>,
 	instructions: Option<String>,
@@ -191,7 +200,7 @@ fn change_agent(
 	let change = |state: &mut TenantState| {
 		let mut uses: WorkingSet = former.definition.uses.clone();
 		if let Some(image) = patch.base_image {
-			uses.base_image = Some(image);
+			uses.base_image = image;
 		}
 		if let Some(skills) = patch.skill_ids {
 			uses.skills = skills

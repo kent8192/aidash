@@ -37,6 +37,7 @@ export const registryCopy = localized<{
       skills: "Skills",
       plugins: "Plugins",
       scripts: "Script tools",
+      images: "Images",
       connections: "Connections",
       models: "Models",
     },
@@ -50,6 +51,8 @@ export const registryCopy = localized<{
         "Version-pinned Agent Plugins 1.0.0 packages containing Skills and MCP servers for both internal Models and External Agents. Passing an isolated test never enables a Plugin automatically.",
       scripts:
         "Deterministic programs that execute without calling an LLM. Trigger them manually, expose them as Agent tools, or use them in Duties.",
+      images:
+        "Prebuilt OCI base images imported and digest-pinned by Aidash. Each digest is scanned for malware and vulnerabilities and requires explicit Workspace approval before Runs can use it.",
       connections:
         "Scoped credentials and host policies for external APIs. Actions that mutate state or disclose private data still require explicit approval.",
       models:
@@ -72,6 +75,7 @@ export const registryCopy = localized<{
       skills: "Create Skill",
       plugins: "Import Plugin",
       scripts: "Create Script tool",
+      images: "Register custom image",
       connections: "Add Connection",
       models: "Add Model",
     },
@@ -96,6 +100,7 @@ export const registryCopy = localized<{
       skills: "スキル",
       plugins: "プラグイン",
       scripts: "スクリプトツール",
+      images: "イメージ",
       connections: "接続",
       models: "モデル",
     },
@@ -109,6 +114,8 @@ export const registryCopy = localized<{
         "スキルと MCP サーバーをバージョン固定した Agent Plugins 1.0.0 パッケージです。隔離テストに合格しても自動では有効にならず、管理者の明示的な有効化が必要です。",
       scripts:
         "モデルを呼び出さずに決定論的に動作するプログラムです。手動実行、エージェント用ツール、定期タスクのイベント監視・フィルタに利用できます。",
+      images:
+        "Aidash 外でビルドしダイジェスト固定で取り込んだカスタム OCI ベースイメージです。マルウェア・脆弱性検査とワークスペースごとの承認を経て利用可能になります。",
       connections:
         "外部サービスの認証情報と許可範囲を管理します。データの変更や外部送信を伴う操作には、範囲内でも実行時の承認が必要です。",
       models:
@@ -131,6 +138,7 @@ export const registryCopy = localized<{
       skills: "スキルを作成",
       plugins: "プラグインを取り込む",
       scripts: "スクリプトツールを作成",
+      images: "カスタムイメージを登録",
       connections: "接続を追加",
       models: "モデルを追加",
     },

@@ -2,9 +2,11 @@
 pub mod collections;
 pub mod configurator;
 pub mod coordination;
+pub mod dependencies;
 pub mod duties;
 pub mod egress;
 pub mod external_operations;
+pub mod images;
 pub mod inbox;
 pub mod mcp_listing;
 pub mod memory;

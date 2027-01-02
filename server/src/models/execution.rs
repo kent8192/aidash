@@ -106,6 +106,8 @@ pub struct TaskRuns {
 	pub scratch_checkpoint_id: Option<Uuid>,
 	#[field]
 	pub scratch_gap_detected: bool,
+	#[field(field_type = "text", null = true)]
+	pub image_digest: Option<String>,
 	#[field]
 	#[serde(default)]
 	pub context_state: serde_json::Value,

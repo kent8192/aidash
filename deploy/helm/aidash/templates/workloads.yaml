@@ -276,6 +276,17 @@ spec:
             {{- if $runner.enabled }}
             - { name: AIDASH_RUNNER_CONNECT_HOST, value: {{ $.Release.Name }}-execution-runner }
             {{- end }}
+            {{- if and (eq $role "server") $.Values.execution.inspection.enabled }}
+            {{- if eq $.Values.execution.inspection.provider "bundled" }}
+            - { name: AIDASH_INSPECTOR_CONNECT_HOST, value: {{ printf "%s-inspector" $.Release.Name | quote }} }
+            {{- else if $.Values.execution.inspection.tokenSecret }}
+            - name: AIDASH_INSPECTION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.execution.inspection.tokenSecret | quote }}
+                  key: AIDASH_INSPECTION_TOKEN
+            {{- end }}
+            {{- end }}
             {{- end }}
             {{- if $providerCredentials }}
             - { name: AIDASH_PROVIDER_CREDENTIAL_SETTINGS, value: /etc/aidash/provider-credentials/settings.json }

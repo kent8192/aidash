@@ -366,6 +366,7 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 			saved_at: access.now,
 			excluded: captured.excluded,
 			excluded_more: captured.excluded_more,
+			image_digest: None,
 		})
 	}
 
@@ -428,6 +429,7 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 			saved_at: access.now,
 			excluded: captured.excluded,
 			excluded_more: captured.excluded_more,
+			image_digest: None,
 		})
 	}
 
@@ -1472,6 +1474,7 @@ impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 			saved_at: access.now,
 			excluded: captured.excluded,
 			excluded_more: captured.excluded_more,
+			image_digest: None,
 		})
 	}
 

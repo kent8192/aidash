@@ -121,6 +121,25 @@ impl Changes {
 					});
 					continue;
 				}
+				let newly_image_malware = current.is_some_and(|t| t.is_image_malware_wait(*rid))
+					&& !old.is_image_malware_wait(*rid);
+				let newly_image_revoked = current.is_some_and(|t| t.is_image_revoked_wait(*rid))
+					&& !old.is_image_revoked_wait(*rid);
+				if newly_image_malware || newly_image_revoked {
+					changes.revoked.push((*rid, run.execution_generation));
+					changes.signals.push(Enforcement {
+						workspace_id,
+						task_id: *id,
+						run_id: *rid,
+						execution_generation: run.execution_generation,
+						cause: if newly_image_malware {
+							Interrupt::ImageMalware
+						} else {
+							Interrupt::ImageRevoked
+						},
+					});
+					continue;
+				}
 				if stopped
 					|| lost || revoked_grants.contains(&(*rid, run.execution_generation))
 					|| next.is_none_or(|next| {
