@@ -167,7 +167,8 @@ const ExternalFields = ({
   const connections = useQuery(registry.connections(tenant.id));
   const profiles = useQuery({
     ...queries.profiles(tenant.id),
-    enabled: personal && harness === "claude_code",
+    enabled:
+      personal && (harness === "claude_code" || harness === "antigravity"),
   });
   const plan = useQuery({
     ...queries.plan(tenant.id),

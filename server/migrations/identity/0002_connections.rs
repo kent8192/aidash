@@ -290,7 +290,7 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Check {
 					name: "external_agent_profiles_harness_check".into(),
-					expression: "harness = 'claude_code'".into(),
+					expression: "harness IN ('claude_code', 'antigravity')".into(),
 				},
 				Constraint::Check {
 					name: "external_agent_profiles_state_check".into(),

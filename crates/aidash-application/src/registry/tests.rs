@@ -109,7 +109,10 @@ fn a_connection_pays_only_for_what_it_is_for(
 	#[case] pays: bool,
 ) {
 	let (mut state, owner) = of_kind(TenantKind::Shared);
-	state.isolation = IsolationFacts { has_gateway: true };
+	state.isolation = IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let draft = ConnectionDraft {
 		destinations: Some(hosts(destinations)),
 		operations: Some(hosts(operations)),
@@ -145,7 +148,10 @@ fn a_model_is_called_at_the_service_of_its_connection(
 	#[case] direct: bool,
 ) {
 	let (mut state, owner) = of_kind(TenantKind::Shared);
-	state.isolation = IsolationFacts { has_gateway: true };
+	state.isolation = IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let draft = ConnectionDraft {
 		name: "Models".into(),
 		provider: provider.into(),
@@ -173,7 +179,10 @@ fn a_model_is_called_at_the_service_of_its_connection(
 #[test]
 fn a_service_without_models_pays_for_none() {
 	let (mut state, owner) = of_kind(TenantKind::Shared);
-	state.isolation = IsolationFacts { has_gateway: true };
+	state.isolation = IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let draft = ConnectionDraft {
 		name: "Code".into(),
 		provider: "github".into(),
@@ -199,7 +208,10 @@ fn a_service_without_models_pays_for_none() {
 #[test]
 fn a_model_call_asks_its_connection_again_each_time() {
 	let (mut state, owner) = of_kind(TenantKind::Shared);
-	state.isolation = IsolationFacts { has_gateway: true };
+	state.isolation = IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let (here, there) = (
 		open_workspace(&state.tenant, "here", NOW),
 		open_workspace(&state.tenant, "there", NOW),
@@ -284,7 +296,10 @@ fn a_model_call_asks_its_connection_again_each_time() {
 #[case::personal(TenantKind::Personal)]
 fn only_a_personal_tenant_uses_the_account_of_its_person(#[case] kind: TenantKind) {
 	let (mut state, owner) = of_kind(kind);
-	state.isolation = IsolationFacts { has_gateway: true };
+	state.isolation = IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let is_personal = kind == TenantKind::Personal;
 	let plan = ModelDraft {
 		slug: "gpt-5.2".into(),
@@ -522,9 +537,12 @@ fn external_agent_isolation_refuses_antigravity_subscription_and_missing_gateway
 		);
 	}
 
-	// With a gateway, Antigravity + subscription is still refused, while Antigravity + Connection
-	// and Codex + ChatGPT plan subscription are accepted.
-	state.isolation = IsolationFacts { has_gateway: true };
+	// With gateway only (no delegated sandbox), Antigravity + subscription is refused, while
+	// Antigravity + Connection and Codex + ChatGPT plan subscription are accepted.
+	state.isolation = IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: false,
+	};
 	let err = state
 		.register_agent(owner, agent(antigravity_sub.clone()), NOW)
 		.unwrap_err();
@@ -537,6 +555,11 @@ fn external_agent_isolation_refuses_antigravity_subscription_and_missing_gateway
 			.register_agent(owner, agent(antigravity_key.clone()), NOW)
 			.is_ok()
 	);
+	// With delegated sandbox enabled, Antigravity + subscription is accepted on SelfHosted Personal.
+	state.isolation.has_delegated_sandbox = true;
+	let mut agy_sub_agent = agent(antigravity_sub.clone());
+	agy_sub_agent.agent.agent_id = "agy-sub".into();
+	assert!(state.register_agent(owner, agy_sub_agent, NOW).is_ok());
 	let mut codex_agent = agent(codex_sub.clone());
 	codex_agent.agent.agent_id = "codex-reader".into();
 	assert!(state.register_agent(owner, codex_agent, NOW).is_ok());
@@ -578,7 +601,10 @@ fn external_agent_isolation_refuses_antigravity_subscription_and_missing_gateway
 #[test]
 fn offered_agents_drops_preexisting_agents_that_fail_isolation() {
 	let (mut state, owner) = of_kind(TenantKind::Personal);
-	state.isolation = IsolationFacts { has_gateway: true };
+	state.isolation = IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let claude_pin = state
 		.register_agent(owner, agent(external(None)), NOW)
 		.unwrap();
@@ -612,7 +638,10 @@ fn offered_agents_drops_preexisting_agents_that_fail_isolation() {
 	let workspace = open_workspace(&state.tenant, "main", NOW);
 	let mut ws = crate::coordination::WorkspaceState::new(state.tenant.clone(), workspace);
 	ws.registry = std::sync::Arc::new(state.registry.clone());
-	ws.isolation = IsolationFacts { has_gateway: true };
+	ws.isolation = IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: false,
+	};
 
 	let offered: Vec<_> = ws
 		.offered_agents()
@@ -627,7 +656,11 @@ fn offered_agents_drops_preexisting_agents_that_fail_isolation() {
 		))
 	));
 
-	// Turning off the gateway drops all External Agents from offers.
-	ws.isolation = IsolationFacts { has_gateway: false };
+	// Enabling delegated sandbox admits Antigravity subscription Agents as offered.
+	ws.isolation.has_delegated_sandbox = true;
+	assert!(ws.offered_agent(&legacy_pin).is_ok());
+
+	// Turning off both isolation paths drops all External Agents from offers.
+	ws.isolation = IsolationFacts::default();
 	assert!(ws.offered_agents().is_empty());
 }

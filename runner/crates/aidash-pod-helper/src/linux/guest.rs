@@ -228,6 +228,14 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 	} else {
 		None
 	};
+	let mut extra_env: Vec<(&str, &str)> = Vec::new();
+	while let ["--env", kv, rest @ ..] = args {
+		let (k, v) = kv.split_once('=').context("invalid --env")?;
+		if !crate::delegated::is_blocked_delegated_env(k) && !v.contains('\0') {
+			extra_env.push((k, v));
+		}
+		args = rest;
+	}
 	let [
 		mode @ ("docker" | "normal" | "investigation"),
 		root,
@@ -286,9 +294,19 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 		}
 	} else {
 		environment(root, &mut cmd)?;
+		for (k, v) in extra_env {
+			cmd.env(k, v);
+		}
 	}
+	let (allowed_base, is_absolute_allowed) = if *cwd == "/work" || cwd.starts_with("/work/") {
+		("/work", true)
+	} else if *cwd == "/context" || cwd.starts_with("/context/") {
+		("/context", true)
+	} else {
+		("/work", false)
+	};
 	ensure!(
-		!cwd.starts_with('/') && !cwd.split('/').any(|p| p == ".."),
+		(is_absolute_allowed || !cwd.starts_with('/')) && !cwd.split('/').any(|p| p == ".."),
 		"invalid cwd"
 	);
 	let fds = fs::read_dir("/proc/self/fd")?
@@ -296,19 +314,24 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 		.collect::<Result<Vec<_>>>()?;
 	std::os::unix::fs::chroot(root)?;
 	env::set_current_dir("/")?;
-	let work = Path::new("/work");
-	directory(work)?;
-	if let Some((kind, id)) = cwd.split_once('/')
+	let base_dir = Path::new(allowed_base);
+	directory(base_dir)?;
+	if !is_absolute_allowed
+		&& let Some((kind, id)) = cwd.split_once('/')
 		&& matches!(kind, "threads" | "duties")
 		&& uuid::Uuid::parse_str(id).is_ok_and(|n| n.to_string() == id)
 	{
-		mkdir(&work.join(kind))?;
-		mkdir(&work.join(cwd))?;
+		mkdir(&base_dir.join(kind))?;
+		mkdir(&base_dir.join(cwd))?;
 	}
-	let target = work.join(cwd).canonicalize()?;
-	ensure!(target.starts_with(work), "cwd escapes work");
+	let target = if is_absolute_allowed {
+		Path::new(cwd).canonicalize()?
+	} else {
+		base_dir.join(cwd).canonicalize()?
+	};
+	ensure!(target.starts_with(base_dir), "cwd escapes allowed root");
 	env::set_current_dir(target)?;
-	ensure!(env::current_dir()?.starts_with(work), "cwd moved");
+	ensure!(env::current_dir()?.starts_with(base_dir), "cwd moved");
 	drop_caps(*mode == "docker", investigation)?;
 	for fd in fds {
 		if fd > 2

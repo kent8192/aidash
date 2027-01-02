@@ -122,7 +122,8 @@ test("an External Agent that the server cannot run is never ready", () => {
 });
 
 test("personal subscriptions check isolation before sign-in and Codex uses ChatGPT Plan", () => {
-  // Antigravity subscription is never isolated, even when runnable with a Connection.
+  // Antigravity subscription works when delegated sandbox is isolated (`subscriptionHarnesses`
+  // includes `antigravity`) and requires sign-in until an active Antigravity profile exists.
   const google = connection({
     id: uuid(43),
     name: "google",
@@ -136,6 +137,22 @@ test("personal subscriptions check isolation before sign-in and Codex uses ChatG
   assert.equal(engineObstacle(antigravity(google.id), base), null);
   assert.deepEqual(workingEngine(base), antigravity(google.id));
   assert.equal(repairOf([agent({ engine: antigravity() })], base), null);
+
+  const withAgySub = supply("personal", {
+    subscriptionHarnesses: ["claude_code", "codex", "antigravity"],
+    profiles: [],
+  });
+  assert.equal(engineObstacle(antigravity(), withAgySub), "sign_in");
+  assert.deepEqual(repairOf([agent({ engine: antigravity() })], withAgySub), {
+    kind: "sign_in",
+    harness: "antigravity",
+  });
+  const withAgyActive = supply("personal", {
+    subscriptionHarnesses: ["claude_code", "codex", "antigravity"],
+    profiles: [profile({ harness: "antigravity", state: "active" })],
+  });
+  assert.equal(engineObstacle(antigravity(), withAgyActive), null);
+  assert.deepEqual(workingEngine(withAgyActive), antigravity());
 
   // Codex subscription checks ChatGPT Plan status rather than external_agent_profiles.
   assert.equal(
@@ -390,8 +407,14 @@ test("the Registry is one list that finds things by what they are", () => {
     "GitHub",
   ]);
   assert.equal(kindOf(entries.at(-1)), "connections");
-  // Only Claude Code has a personal OAuth profile entry; Codex uses ChatGPT Plan.
+  // Claude Code and Antigravity have personal OAuth profile entries when offered; Codex uses ChatGPT Plan.
   assert.equal(personalEntries([], subscriptionHarnesses, undefined).length, 1);
+  assert.deepEqual(
+    personalEntries([], ["claude_code", "codex", "antigravity"], undefined).map(
+      nameOf,
+    ),
+    ["Claude Code", "Antigravity"],
+  );
   // One that cannot run is offered to nobody, but a stored Claude Code sign-in stays.
   const shown = personalEntries([profile()], ["codex"], undefined);
   assert.deepEqual(shown.map(nameOf), ["Claude Code"]);

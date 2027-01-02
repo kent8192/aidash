@@ -495,10 +495,16 @@ async fn two_concurrent_turns_near_expiry_coalesce_into_one_renewal_and_refresh_
 
 	let (s1, s2, t) = (store.clone(), store.clone(), owner.tenant);
 	let caller_a = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s1, outside, t).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s1, outside, t, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let caller_b = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s2, outside, t).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s2, outside, t, Harness::ClaudeCode).await
+		})
+		.await
 	});
 
 	let renew = runner.next_auth(&store, &[sign_in_op]).await;
@@ -570,7 +576,10 @@ async fn lost_renewal_with_taken_refresh_never_reuses_token_and_serves_old_acces
 
 	let (s1, t) = (store.clone(), owner.tenant);
 	let ready = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s1, outside, t).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s1, outside, t, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew = runner.next_auth(&store, &[sign_in_op]).await;
 	assert_eq!(renew.get("auth/refresh").await.0, StatusCode::OK);
@@ -583,9 +592,11 @@ async fn lost_renewal_with_taken_refresh_never_reuses_token_and_serves_old_acces
 	assert_eq!(owner.account().await, json!(["active", 2]));
 
 	// Calling `ready()` again while unexpired still refuses to spawn a second renewal.
-	test_root(async |outside| crate::acp::accounts::ready(&store, outside, owner.tenant).await)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		crate::acp::accounts::ready(&store, outside, owner.tenant, Harness::ClaudeCode).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(runner.jobs.lock().unwrap().len(), 2);
 
 	// Once the old access token expires, `ready()` transitions to `needs_reconnection` without
@@ -605,10 +616,11 @@ async fn lost_renewal_with_taken_refresh_never_reuses_token_and_serves_old_acces
 			.unwrap();
 	})
 	.await;
-	let err =
-		test_root(async |outside| crate::acp::accounts::ready(&store, outside, owner.tenant).await)
-			.await
-			.unwrap_err();
+	let err = test_root(async |outside| {
+		crate::acp::accounts::ready(&store, outside, owner.tenant, Harness::ClaudeCode).await
+	})
+	.await
+	.unwrap_err();
 	assert!(matches!(err, app::Error::ProviderUnbound { .. }), "{err:?}");
 	assert_eq!(runner.jobs.lock().unwrap().len(), 2);
 	assert_eq!(owner.account().await, json!(["needs_reconnection", 2]));
@@ -663,7 +675,8 @@ async fn antigravity_subscription_is_refused_and_codex_uses_chatgpt_plan_gateway
 	store.runner = Some(runner.runner.clone());
 	let owner = Owner::of(&store, person).await;
 
-	// Antigravity without a Connection is refused.
+	// Antigravity without a Connection is refused when external-agent delegated sandbox is off.
+	store.runner = Some(Runner::without_external_agents());
 	let err = test_root(async |outside| {
 		store
 			.transact_tenant(outside, owner.tenant, |state, now| {
@@ -697,6 +710,7 @@ async fn antigravity_subscription_is_refused_and_codex_uses_chatgpt_plan_gateway
 		),
 		"{err:?}"
 	);
+	store.runner = Some(runner.runner.clone());
 
 	// Connect an active ChatGPT Plan Connection for `owner`, then run a Codex subscription turn.
 	const PLAN_BEARER: &str = "CANARY_CHATGPT_PLAN_BEARER_7733";
@@ -903,7 +917,6 @@ async fn a_sign_in_goes_on_as_long_as_its_job_runs_and_begins_anew_after_that() 
 	for (method, tail) in [
 		("POST", &["gemini", "sign-in"][..]),
 		("POST", &["codex", "sign-in"][..]),
-		("POST", &["antigravity", "sign-in"][..]),
 		("PATCH", &[HARNESS][..]),
 		// Nobody has begun to sign in.
 		("DELETE", &[HARNESS][..]),
@@ -1033,7 +1046,10 @@ async fn renewal_upload_survives_lost_complete_and_expired_claim() {
 	// Case 1: Pod uploads credential then crashes before `/complete`.
 	let (s1, t) = (store.clone(), owner.tenant);
 	let ready = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s1, outside, t).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s1, outside, t, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew = runner.next_auth(&store, &[sign_in_op]).await;
 	assert_eq!(renew.get("auth/refresh").await.0, StatusCode::OK);
@@ -1076,7 +1092,10 @@ async fn renewal_upload_survives_lost_complete_and_expired_claim() {
 	.await;
 	let (s2, t2) = (store.clone(), owner.tenant);
 	let owner_task = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s2, outside, t2).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s2, outside, t2, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew2 = runner
 		.next_auth(&store, &[sign_in_op, renew.operation])
@@ -1145,7 +1164,10 @@ async fn failed_relogin_is_not_mistaken_for_concurrent_renewal_success() {
 	// Start a renewal in the background.
 	let (s1, t) = (store.clone(), owner.tenant);
 	let renew_waiter = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s1, outside, t).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s1, outside, t, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew = runner.next_auth(&store, &[first_op]).await;
 	assert_eq!(renew.get("auth/refresh").await.0, StatusCode::OK);
@@ -1206,7 +1228,10 @@ async fn exhausted_renewal_retries_leave_no_orphan_claim() {
 
 	let (s1, t) = (store.clone(), owner.tenant);
 	let waiter = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s1, outside, t).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s1, outside, t, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	// Both renewal attempts fail before fetching `auth/refresh` (`was_taken == false`).
 	let mut seen = vec![first_op];
@@ -1263,7 +1288,10 @@ async fn rejected_post_renewal_generation_marks_needs_reconnection_while_newer_l
 	let turn_started_at = Utc::now() - chrono::Duration::seconds(5);
 	let (s1, t) = (store.clone(), owner.tenant);
 	let ready = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s1, outside, t).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s1, outside, t, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew = runner.next_auth(&store, &[first_op]).await;
 	assert_eq!(renew.get("auth/refresh").await.0, StatusCode::OK);
@@ -1295,6 +1323,7 @@ async fn rejected_post_renewal_generation_marks_needs_reconnection_while_newer_l
 			&store,
 			outside,
 			owner.tenant,
+			Harness::ClaudeCode,
 			Some(renewed_gen),
 			turn_started_at,
 		)
@@ -1321,6 +1350,7 @@ async fn rejected_post_renewal_generation_marks_needs_reconnection_while_newer_l
 			&store,
 			outside,
 			owner.tenant,
+			Harness::ClaudeCode,
 			Some(renewed_gen),
 			turn_started_at,
 		)
@@ -1388,7 +1418,10 @@ async fn old_generation_rejection_and_expiry_promote_uploaded_renewal_instead_of
 	// Start a renewal and upload new credentials (do NOT send `/complete` yet; lease still live).
 	let (s1, t) = (store.clone(), owner.tenant);
 	let ready_task = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s1, outside, t).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s1, outside, t, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew = runner.next_auth(&store, &[first_op]).await;
 	assert_eq!(renew.get("auth/refresh").await.0, StatusCode::OK);
@@ -1406,6 +1439,7 @@ async fn old_generation_rejection_and_expiry_promote_uploaded_renewal_instead_of
 			&store,
 			outside,
 			owner.tenant,
+			Harness::ClaudeCode,
 			Some(2),
 			Utc::now() - chrono::Duration::seconds(30),
 		)
@@ -1440,7 +1474,10 @@ async fn old_generation_rejection_and_expiry_promote_uploaded_renewal_instead_of
 		.await;
 	let (s2, t2) = (store.clone(), owner.tenant);
 	let ready2 = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s2, outside, t2).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s2, outside, t2, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew2 = runner
 		.next_auth(&store, &[first_op, renew.operation, expired_op])
@@ -1488,9 +1525,10 @@ async fn failed_renewal_request_build_clears_claim_instead_of_orphaning_it() {
 	// Swap in a Runner whose `external_agents()` returns Err so `renew_job_request` fails
 	// immediately after `claim_renewal` persists `kept.renewal`.
 	store.runner = Some(crate::registry::Runner::without_external_agents());
-	let err =
-		test_root(async |outside| crate::acp::accounts::ready(&store, outside, owner.tenant).await)
-			.await;
+	let err = test_root(async |outside| {
+		crate::acp::accounts::ready(&store, outside, owner.tenant, Harness::ClaudeCode).await
+	})
+	.await;
 	assert!(err.is_err());
 
 	let hold_state: Value = test_root(async |outside| {
@@ -1602,6 +1640,7 @@ async fn same_turn_multiple_generations_only_revokes_rejected_generation() {
 			&store,
 			outside,
 			owner.tenant,
+			Harness::ClaudeCode,
 			reloaded
 				.rejected_subscription_generation
 				.or(reloaded.subscription_credential_generation),
@@ -1637,6 +1676,7 @@ async fn same_turn_multiple_generations_only_revokes_rejected_generation() {
 			&store,
 			outside,
 			owner.tenant,
+			Harness::ClaudeCode,
 			reloaded_bad
 				.rejected_subscription_generation
 				.or(reloaded_bad.subscription_credential_generation),
@@ -1757,7 +1797,10 @@ async fn old_generation_rejection_after_take_refresh_before_upload_preserves_in_
 	// Step 1: Start renewal and consume the single-use refresh token (`was_taken = true`).
 	let (s1, t1) = (store.clone(), owner.tenant);
 	let ready1 = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s1, outside, t1).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s1, outside, t1, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew1 = runner.next_auth(&store, &[first_op]).await;
 	assert_eq!(renew1.get("auth/refresh").await.0, StatusCode::OK);
@@ -1768,6 +1811,7 @@ async fn old_generation_rejection_after_take_refresh_before_upload_preserves_in_
 			&store,
 			outside,
 			owner.tenant,
+			Harness::ClaudeCode,
 			Some(2),
 			Utc::now() - chrono::Duration::seconds(30),
 		)
@@ -1812,7 +1856,10 @@ async fn old_generation_rejection_after_take_refresh_before_upload_preserves_in_
 	assert_eq!(owner.account().await, json!(["active", 4]));
 	let (s2, t2) = (store.clone(), owner.tenant);
 	let ready2 = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s2, outside, t2).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s2, outside, t2, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew2 = runner
 		.next_auth(&store, &[first_op, renew1.operation, op4])
@@ -1823,6 +1870,7 @@ async fn old_generation_rejection_after_take_refresh_before_upload_preserves_in_
 			&store,
 			outside,
 			owner.tenant,
+			Harness::ClaudeCode,
 			Some(4),
 			Utc::now() - chrono::Duration::seconds(30),
 		)
@@ -2039,7 +2087,10 @@ async fn renewal_upload_recovers_waiting_run_without_owner_worker_and_within_upl
 	// enters `AccountSignIn` wait (`WaitingForOperation`) via production Registry.
 	let (s1, t1) = (store.clone(), owner.tenant);
 	let owner_worker = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s1, outside, t1).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s1, outside, t1, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew1 = runner.next_auth(&store, &[first_op]).await;
 	assert_eq!(renew1.get("auth/refresh").await.0, StatusCode::OK);
@@ -2048,6 +2099,7 @@ async fn renewal_upload_recovers_waiting_run_without_owner_worker_and_within_upl
 			&store,
 			outside,
 			owner.tenant,
+			Harness::ClaudeCode,
 			Some(2),
 			Utc::now() - chrono::Duration::seconds(30),
 		)
@@ -2128,7 +2180,10 @@ async fn renewal_upload_recovers_waiting_run_without_owner_worker_and_within_upl
 		.await;
 	let (s2, t2) = (store.clone(), owner.tenant);
 	let owner_worker2 = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s2, outside, t2).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s2, outside, t2, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew2 = runner
 		.next_auth(&store, &[first_op, renew1.operation, turn.operation, op4])
@@ -2163,6 +2218,7 @@ async fn renewal_upload_recovers_waiting_run_without_owner_worker_and_within_upl
 			&store,
 			outside,
 			owner.tenant,
+			Harness::ClaudeCode,
 			Some(4),
 			Utc::now() - chrono::Duration::seconds(30),
 		)
@@ -2218,7 +2274,10 @@ async fn renewal_put_retry_is_idempotent_and_completes_pending_settle() {
 
 	let (s1, t1) = (store.clone(), owner.tenant);
 	let ready_task = tokio::spawn(async move {
-		test_root(async |outside| crate::acp::accounts::ready(&s1, outside, t1).await).await
+		test_root(async |outside| {
+			crate::acp::accounts::ready(&s1, outside, t1, Harness::ClaudeCode).await
+		})
+		.await
 	});
 	let renew1 = runner.next_auth(&store, &[first_op]).await;
 	assert_eq!(renew1.get("auth/refresh").await.0, StatusCode::OK);
@@ -2227,6 +2286,7 @@ async fn renewal_put_retry_is_idempotent_and_completes_pending_settle() {
 			&store,
 			outside,
 			owner.tenant,
+			Harness::ClaudeCode,
 			Some(2),
 			Utc::now() - chrono::Duration::seconds(30),
 		)
@@ -2383,9 +2443,16 @@ async fn renewal_put_retry_is_idempotent_and_completes_pending_settle() {
 			})
 			.await
 			.unwrap();
-		crate::acp::accounts::finish_renewal(&store, outside, owner.tenant, renew1.operation, true)
-			.await
-			.unwrap();
+		crate::acp::accounts::finish_renewal(
+			&store,
+			outside,
+			owner.tenant,
+			Harness::ClaudeCode,
+			renew1.operation,
+			true,
+		)
+		.await
+		.unwrap();
 	})
 	.await;
 	assert_eq!(
@@ -2394,4 +2461,309 @@ async fn renewal_put_retry_is_idempotent_and_completes_pending_settle() {
 	);
 	assert!(!settle_pending(store.clone(), owner.tenant).await);
 	runner.end(&renew1);
+}
+
+fn sample_agy_bundle_b64(
+	access: &str,
+	refresh: &str,
+	expiry: DateTime<Utc>,
+	email: &str,
+) -> String {
+	let raw = json!({
+		"auth_method": "consumer",
+		"id_token_email": email,
+		"token": {
+			"access_token": access,
+			"refresh_token": refresh,
+			"token_type": "Bearer",
+			"expiry": expiry.to_rfc3339(),
+		}
+	})
+	.to_string();
+	STANDARD.encode(raw.as_bytes())
+}
+
+/// ADR 0298 end-to-end server test: Antigravity personal-subscription sign-in, out-of-band
+/// `auth/bundle` renewal, 2-container `EnsurePod.delegated_auth` + `AcpStart.delegated_auth`,
+/// manifest `delegated_sandbox` & `allow_search_web` gating by Workspace `AllowedHosts`,
+/// turn `GET/PUT auth/bundle` monotonic CAS (`204` vs `409 Conflict`), and unified usage recording.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_delegated_sandbox_sign_in_cas_manifest_and_usage() {
+	let (_db, mut store, _, person) = workspace().await;
+	let runner = FakeRunner::start().await;
+	store.runner = Some(runner.runner.clone());
+	let owner = Owner::of(&store, person).await;
+
+	// 1. Interactive Google OAuth sign-in via `/api/tenants/{tenant}/external-agent-profiles/antigravity/...`
+	let begun = owner.ask("POST", &["antigravity", "sign-in"], json!({}));
+	let auth_pod = runner.next_auth(&store, &[]).await;
+	assert_eq!(auth_pod.harness, Harness::Antigravity);
+	assert_eq!(
+		auth_pod.manifest().await["request"]["operation"],
+		"authenticate"
+	);
+	let listener = "http://localhost:38331/auth/callback";
+	let auth_url = reqwest::Url::parse_with_params(
+		"https://accounts.google.com/o/oauth2/auth",
+		[
+			("response_type", "code"),
+			("redirect_uri", listener),
+			("state", "agy-state"),
+		],
+	)
+	.unwrap();
+	let (status, body) = auth_pod
+		.post(
+			"auth/challenge",
+			json!({
+				"flow": "loopback_redirect",
+				"harness": "antigravity",
+				"authorization_url": auth_url.as_str(),
+				"callback_host": "localhost",
+				"callback_port": 38331,
+				"callback_path": "/auth/callback",
+			}),
+		)
+		.await;
+	assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+	let (status, shown) = told(begun).await;
+	assert_eq!(status, StatusCode::OK, "{shown}");
+	assert_eq!(shown["authorization_url"], auth_url.as_str());
+
+	let brought = owner.ask(
+		"POST",
+		&["antigravity", "callback"],
+		json!({"callback_url": format!("{listener}?code=google-code&state=agy-state")}),
+	);
+	is_answered(&auth_pod).await;
+	let exp_v1 = Utc::now() + chrono::Duration::minutes(10); // expiring soon -> triggers renewal
+	let bundle_v1 = sample_agy_bundle_b64("ya29.v1", "1//refresh-v1", exp_v1, "agy@example.test");
+	auth_pod
+		.put(
+			"auth/bundle",
+			json!({
+				"bundle_b64": bundle_v1,
+				"expires_at_ms": exp_v1.timestamp_millis(),
+				"account_label": "agy@example.test",
+			})
+			.to_string(),
+		)
+		.await;
+	let (status, body) = auth_pod
+		.post(
+			"complete",
+			json!({"reply": {"status": "authenticated"}, "write_back_failed": []}),
+		)
+		.await;
+	assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+	runner.end(&auth_pod);
+	let (status, profile) = told(brought).await;
+	assert_eq!(status, StatusCode::OK, "{profile}");
+	assert_eq!(profile["harness"], "antigravity");
+	assert_eq!(profile["state"], "active");
+	assert_eq!(profile["credential_generation"], 2);
+	assert_eq!(profile["account_label"], "agy@example.test");
+
+	// GET [] lists the active Antigravity profile.
+	let (status, profiles_list) = told(owner.ask("GET", &[], Value::Null)).await;
+	assert_eq!(status, StatusCode::OK);
+	assert_eq!(profiles_list.as_array().unwrap().len(), 1);
+	assert_eq!(profiles_list[0]["harness"], "antigravity");
+
+	// 2. Start an Antigravity subscription Task. Because `exp_v1` is within 45 min,
+	// `take_turn` first runs an out-of-band `Call::Renew` auth job with `GET/PUT auth/bundle`.
+	let task_id = owner.visited_harness(Harness::Antigravity).await;
+	let worker = work(&store, owner.ws);
+	let renew_pod = runner.next_auth(&store, &[auth_pod.operation]).await;
+	assert_eq!(renew_pod.harness, Harness::Antigravity);
+	assert_eq!(renew_pod.manifest().await["request"]["operation"], "renew");
+	let (status, grant_bytes) = renew_pod.get("auth/bundle").await;
+	assert_eq!(status, StatusCode::OK);
+	let grant: aidash_runner_protocol::job::LocalAuthBundleGrant =
+		serde_json::from_slice(&grant_bytes).unwrap();
+	assert_eq!(grant.bundle_b64, bundle_v1);
+	assert_eq!(grant.credential_generation, 2);
+	// Single-lease renewal refuses a second `GET auth/bundle`.
+	assert_eq!(renew_pod.get("auth/bundle").await.0, StatusCode::CONFLICT);
+
+	let exp_v2 = Utc::now() + chrono::Duration::hours(4);
+	let bundle_v2 = sample_agy_bundle_b64("ya29.v2", "1//refresh-v2", exp_v2, "agy@example.test");
+	renew_pod
+		.put(
+			"auth/bundle",
+			json!({
+				"bundle_b64": bundle_v2,
+				"expires_at_ms": exp_v2.timestamp_millis(),
+				"account_label": "agy@example.test",
+				"base_generation": 2,
+			})
+			.to_string(),
+		)
+		.await;
+	let (status, _) = renew_pod
+		.post(
+			"complete",
+			json!({"reply": {"status": "authenticated"}, "write_back_failed": []}),
+		)
+		.await;
+	assert_eq!(status, StatusCode::NO_CONTENT);
+	runner.end(&renew_pod);
+
+	// 3. Turn launches on a 2-container delegated Execution Pod (`EnsurePod.delegated_auth == true`,
+	// `AcpStart.delegated_auth == true`, `AcpStart.gateway == None`).
+	let turn = runner.next_turn(&store, &[]).await;
+	let ensured = runner.ensures.lock().unwrap().clone();
+	assert!(
+		ensured
+			.iter()
+			.any(|req| req["delegated_auth"] == json!(true)),
+		"expected EnsurePod.delegated_auth == true, got {ensured:?}"
+	);
+	let start = turn.start_payload();
+	assert!(start.delegated_auth);
+	assert!(start.gateway.is_none());
+	assert_eq!(start.harness, "antigravity");
+
+	// 4. Manifest reflects `delegated_sandbox: true`, `gateway: null`, and `allow_search_web`
+	// matching Workspace `AllowedHosts`.
+	let manifest_open = turn.manifest().await;
+	assert_eq!(manifest_open["delegated_sandbox"], json!(true));
+	assert_eq!(manifest_open["allow_search_web"], json!(true));
+	assert!(manifest_open["gateway"].is_null());
+
+	// Restrict Workspace network hosts -> `allow_search_web` becomes `false`.
+	state(&store, owner.ws, move |state, _| {
+		state.workspace.network = aidash_domain::egress::AllowedHosts::package_sources();
+		Ok(())
+	})
+	.await;
+	let manifest_restricted = turn.manifest().await;
+	assert_eq!(manifest_restricted["delegated_sandbox"], json!(true));
+	assert_eq!(manifest_restricted["allow_search_web"], json!(false));
+
+	// 5. Turn `GET /internal/acp/v1/jobs/{op}/auth/bundle` returns generation 3 bundle.
+	let (status, turn_grant_bytes) = turn.get("auth/bundle").await;
+	assert_eq!(status, StatusCode::OK);
+	let turn_grant: aidash_runner_protocol::job::LocalAuthBundleGrant =
+		serde_json::from_slice(&turn_grant_bytes).unwrap();
+	assert_eq!(turn_grant.bundle_b64, bundle_v2);
+	assert_eq!(turn_grant.credential_generation, 3);
+
+	// 6. Monotonic CAS writeback (`PUT /internal/acp/v1/jobs/{op}/auth/bundle`):
+	// Stale `base_generation` -> 409 Conflict.
+	let exp_v3 = Utc::now() + chrono::Duration::hours(6);
+	let bundle_v3 = sample_agy_bundle_b64("ya29.v3", "1//refresh-v3", exp_v3, "agy@example.test");
+	let (status, _) = turn
+		.send(
+			"PUT",
+			"auth/bundle",
+			&turn.token,
+			json!({
+				"bundle_b64": bundle_v3,
+				"expires_at_ms": exp_v3.timestamp_millis(),
+				"base_generation": 2,
+			})
+			.to_string(),
+		)
+		.await;
+	assert_eq!(status, StatusCode::CONFLICT);
+
+	// Older `expires_at_ms` with matching `base_generation` -> 409 Conflict.
+	let older_exp = Utc::now() + chrono::Duration::hours(1);
+	let bundle_older =
+		sample_agy_bundle_b64("ya29.old", "1//refresh-old", older_exp, "agy@example.test");
+	let (status, _) = turn
+		.send(
+			"PUT",
+			"auth/bundle",
+			&turn.token,
+			json!({
+				"bundle_b64": bundle_older,
+				"expires_at_ms": older_exp.timestamp_millis(),
+				"base_generation": 3,
+			})
+			.to_string(),
+		)
+		.await;
+	assert_eq!(status, StatusCode::CONFLICT);
+
+	// Matching `base_generation` (3) and newer expiry -> 204 No Content, bumps to generation 4.
+	turn.put(
+		"auth/bundle",
+		json!({
+			"bundle_b64": bundle_v3,
+			"expires_at_ms": exp_v3.timestamp_millis(),
+			"base_generation": 3,
+		})
+		.to_string(),
+	)
+	.await;
+	let (status, after_cas_bytes) = turn.get("auth/bundle").await;
+	assert_eq!(status, StatusCode::OK);
+	let after_cas: aidash_runner_protocol::job::LocalAuthBundleGrant =
+		serde_json::from_slice(&after_cas_bytes).unwrap();
+	assert_eq!(after_cas.credential_generation, 4);
+	assert_eq!(after_cas.bundle_b64, bundle_v3);
+
+	// 7. Complete the turn with usage & prompt-cache metrics -> recorded as Payment::Included.
+	let (status, body) = turn
+		.post(
+			"complete",
+			json!({
+				"reply": {
+					"status": "stopped",
+					"reason": "end_turn",
+					"session": "agy-session-1",
+					"model": "gemini-3.1-pro",
+					"prompt_queued": true,
+					"final_text": "Comparison complete.",
+					"usage": {
+						"input_tokens": 5000,
+						"cache_read_tokens": 3500,
+						"cache_write_tokens": 0,
+						"output_tokens": 420,
+						"thinking_tokens": 90
+					}
+				},
+				"write_back_failed": []
+			}),
+		)
+		.await;
+	assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+	runner.end(&turn);
+	let (_, phase) = finished(worker).await;
+	assert_eq!(phase, RunPhase::Retired);
+
+	let recorded = test_root(async |outside| {
+		store
+			.read_task(outside, owner.ws, task_id, move |state, _| {
+				let id = AttemptId::from(turn.operation.get());
+				let res = &state.reservations[&id];
+				let usage = &state.inference_usage[&id];
+				Ok((
+					res.payment,
+					res.charge(),
+					usage.input_tokens,
+					usage.cache_read_tokens,
+					usage.output_tokens,
+				))
+			})
+			.await
+			.unwrap()
+	})
+	.await;
+	assert_eq!(
+		recorded,
+		(
+			Payment::Included,
+			Charge::Included,
+			Some(5000),
+			Some(3500),
+			Some(420)
+		)
+	);
+
+	// 8. Disconnecting Antigravity revokes the profile cleanly.
+	let (status, _) = told(owner.ask("DELETE", &["antigravity"], Value::Null)).await;
+	assert_eq!(status, StatusCode::NO_CONTENT);
 }

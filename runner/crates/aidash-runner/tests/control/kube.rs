@@ -78,6 +78,7 @@ pub type Ending = fn() -> Execution;
 type Launched = (Pod, Vec<u8>);
 type HeldResult = Arc<Mutex<Option<(String, Arc<Hold>)>>>;
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
+type AcpAuthExecs = Arc<Mutex<Vec<(Vec<String>, String)>>>;
 #[derive(Clone, Default)]
 pub struct Cluster {
 	pub cache_decision: Arc<Mutex<String>>,
@@ -148,6 +149,10 @@ pub struct Cluster {
 	pub printed: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
 	pub acp_inputs: Arc<Mutex<Vec<String>>>,
+	pub acp_auth_execs: AcpAuthExecs,
+	pub acp_auth_termination: Arc<Mutex<Option<Vec<u8>>>>,
+	pub fail_acp_auth_terminate: Arc<AtomicBool>,
+	pub acp_auth_hold: Gate,
 	/// How long each command run by `exec` may take, in the order they ran.
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
@@ -582,7 +587,17 @@ fn ready(mut pod: Pod) -> Pod {
 	pod.metadata.uid = Some("00000000-0000-0000-0000-000000000012".into());
 	pod.metadata.resource_version = Some("1".into());
 	pod.spec.get_or_insert_default().node_name = Some("test".into());
-	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":image,"state":{"running":{}}}]})).unwrap());
+	let mut statuses = vec![
+		json!({"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":image,"state":{"running":{}}}),
+	];
+	if pod
+		.spec
+		.as_ref()
+		.is_some_and(|s| s.containers.iter().any(|c| c.name == "acp-auth"))
+	{
+		statuses.push(json!({"containerID":format!("containerd://{}","c".repeat(64)),"name":"acp-auth","ready":true,"restartCount":0,"image":"acp","imageID":"acp","state":{"running":{}}}));
+	}
+	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":statuses})).unwrap());
 	// Kubernetes reports only the containers a Pod has.
 	if pod.spec.iter().any(|s| s.init_containers.is_some()) {
 		pod.status.get_or_insert_default().init_container_statuses = Some(serde_json::from_value(json!([{"name":"image-root","ready":true,"restartCount":0,"image":"test/image","imageID":format!("docker.io/test/image@{TASK_IMAGE}")}])).unwrap());
@@ -1105,6 +1120,24 @@ impl KubeTransport for Cluster {
 			return failed();
 		}
 		let fenced = unfence(&mut r.command);
+		if r.container == "acp-auth" {
+			let stdin = String::from_utf8_lossy(&r.input).into_owned();
+			self.acp_auth_execs
+				.lock()
+				.unwrap()
+				.push((r.command.clone(), stdin));
+			if r.command == ["/usr/local/bin/aidash-acp", "terminate-all"] {
+				if self.fail_acp_auth_terminate.load(Ordering::SeqCst) {
+					return failed();
+				}
+				if let Some(bytes) = self.acp_auth_termination.lock().unwrap().clone() {
+					return output(bytes);
+				}
+				return output(br#"{"terminated":1,"confirmed":true}"#.to_vec());
+			}
+			pass(&self.acp_auth_hold).await;
+			return output(vec![]);
+		}
 		if r.container == "acp" || r.command.get(3).is_some_and(|s| s == "acp") {
 			self.acp_inputs
 				.lock()
@@ -1240,6 +1273,24 @@ impl KubeTransport for Cluster {
 			proofs.clear();
 			self.port_busy.store(false, Ordering::SeqCst);
 			json!({"terminated":terminated, "confirmed":true})
+		} else if r.command.get(1).is_some_and(|s| s == "delegated-ready") {
+			let id = &r.command[2];
+			let ready = self.proofs.lock().unwrap().contains_key(id);
+			json!({"ready": ready})
+		} else if r.command.get(1).is_some_and(|s| s == "finish-delegated") {
+			let id = &r.command[2];
+			let code: i32 = r.command[4].parse().unwrap();
+			let mut proofs = self.proofs.lock().unwrap();
+			let already_ended = proofs
+				.get_mut(id)
+				.is_some_and(|proof| std::mem::replace(&mut proof.2, true));
+			if !already_ended {
+				self.ends
+					.lock()
+					.unwrap()
+					.insert(id.clone(), json!({"status":"completed","exit_code":code}));
+			}
+			json!({"ok": true})
 		} else if r.command.get(1).is_some_and(|s| s == "supervise") {
 			if r.command[3] == "background" {
 				self.port_busy.store(true, Ordering::SeqCst);

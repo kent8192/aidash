@@ -23,7 +23,10 @@ use aidash_domain::{
 	},
 	ids::IdentityId,
 };
-use aidash_runner_protocol::job::{AcpControl, Call, Job, JobRequest, OAuthCredentialUpload};
+use aidash_runner_protocol::job::{
+	AcpControl, Call, Job, JobRequest, LocalAuthBundleUpload, MAX_AUTH_BUNDLE_BYTES,
+	OAuthCredentialUpload,
+};
 use reinhardt::db::orm::AtomicTransaction as Tx;
 use secrecy::{ExposeSecret, SecretString};
 
@@ -55,11 +58,11 @@ async fn own(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> crate::Result
 	Ok(tenant)
 }
 
-/// Only Claude Code uses `/api/tenants/{tenant}/external-agent-profiles/{harness}/…` (Codex uses
-/// ChatGPT Plan Connections; Antigravity subscription is disabled for lack of isolation).
-fn claude_only(name: &str) -> crate::Result<Harness> {
+/// Claude Code and Antigravity use `/api/tenants/{tenant}/external-agent-profiles/{harness}/…`
+/// (Codex uses ChatGPT Plan Connections, ADR 0295 OA5 / ADR 0298).
+fn profile_harness(name: &str) -> crate::Result<Harness> {
 	match name.parse::<Harness>() {
-		Ok(Harness::ClaudeCode) => Ok(Harness::ClaudeCode),
+		Ok(harness @ (Harness::ClaudeCode | Harness::Antigravity)) => Ok(harness),
 		_ => Err(absent()),
 	}
 }
@@ -83,13 +86,16 @@ pub(crate) async fn handle(
 				.await?;
 			Reply::json(
 				rows.iter()
-					.filter(|row| row.harness == Harness::ClaudeCode.as_str())
+					.filter(|row| {
+						row.harness == Harness::ClaudeCode.as_str()
+							|| row.harness == Harness::Antigravity.as_str()
+					})
 					.map(view)
 					.collect::<Vec<_>>(),
 			)
 		}
 		("POST", [name, "sign-in"]) => {
-			sign_in(store, outside, person, tenant, claude_only(name)?).await
+			sign_in(store, outside, person, tenant, profile_harness(name)?).await
 		}
 		("POST", [name, "callback"]) => {
 			#[derive(Deserialize)]
@@ -103,13 +109,13 @@ pub(crate) async fn handle(
 				outside,
 				person,
 				tenant,
-				claude_only(name)?,
+				profile_harness(name)?,
 				callback_url,
 			)
 			.await
 		}
 		("DELETE", [name]) => {
-			remove(store, outside, person, tenant, claude_only(name)?).await?;
+			remove(store, outside, person, tenant, profile_harness(name)?).await?;
 			Ok(Reply::empty(StatusCode::NO_CONTENT))
 		}
 		_ => Err(absent()),
@@ -494,7 +500,7 @@ pub(super) async fn serve(
 	body: impl Upload,
 ) -> crate::Result<ResponseBody> {
 	let (tenant, harness, operation) = (claims.tenant_id, claims.harness, claims.operation_id);
-	if harness != Harness::ClaudeCode {
+	if !matches!(harness, Harness::ClaudeCode | Harness::Antigravity) {
 		return Err(crate::Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::CredentialsNotIsolated,
 		));
@@ -547,6 +553,9 @@ pub(super) async fn serve(
 			))
 		}
 		("GET", ["auth", "refresh"]) => {
+			if harness != Harness::ClaudeCode {
+				return Err(over());
+			}
 			let grant = detached(move |outside| {
 				Box::pin(
 					async move { accounts::take_refresh(&store, outside, tenant, operation).await },
@@ -556,11 +565,40 @@ pub(super) async fn serve(
 			Ok(reply(StatusCode::OK, &json!(grant)))
 		}
 		("PUT", ["auth", "credential"]) => {
+			if harness != Harness::ClaudeCode {
+				return Err(over());
+			}
 			let upload: OAuthCredentialUpload =
 				read_json(body, MAX_CREDENTIAL_BYTES + 4096).await?;
 			detached(move |outside| {
 				Box::pin(async move {
 					accounts::store_credential(&store, outside, tenant, operation, upload).await
+				})
+			})
+			.await?;
+			Ok(nothing())
+		}
+		("GET", ["auth", "bundle"]) => {
+			if harness != Harness::Antigravity {
+				return Err(over());
+			}
+			let grant = detached(move |outside| {
+				Box::pin(async move {
+					accounts::take_renewal_bundle(&store, outside, tenant, operation).await
+				})
+			})
+			.await?;
+			Ok(reply(StatusCode::OK, &json!(grant)))
+		}
+		("PUT", ["auth", "bundle"]) => {
+			if harness != Harness::Antigravity {
+				return Err(over());
+			}
+			let upload: LocalAuthBundleUpload =
+				read_json(body, MAX_AUTH_BUNDLE_BYTES * 2 + 4096).await?;
+			detached(move |outside| {
+				Box::pin(async move {
+					accounts::store_auth_bundle(&store, outside, tenant, operation, upload).await
 				})
 			})
 			.await?;
@@ -655,7 +693,7 @@ async fn finish(
 		})
 		.await?;
 	if !is_sign_in {
-		return accounts::finish_renewal(store, outside, tenant, operation, is_ok).await;
+		return accounts::finish_renewal(store, outside, tenant, harness, operation, is_ok).await;
 	}
 	if !is_ok {
 		return end_attempt(store, outside, tenant, harness, operation).await;
@@ -675,7 +713,11 @@ async fn finish(
 				kept.last_sign_in_succeeded = false;
 				return Ok(false);
 			};
-			kept.login = Some(sealed);
+			match harness {
+				Harness::ClaudeCode => kept.login = Some(sealed),
+				Harness::Antigravity => kept.bundle = Some(sealed),
+				Harness::Codex => {}
+			}
 			kept.login_updated_at = Some(now);
 			kept.renewal = None;
 			kept.last_sign_in_operation = Some(operation);

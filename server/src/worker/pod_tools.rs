@@ -2756,6 +2756,15 @@ impl<'a> AcpPodSession<'a> {
 		crate::egress::harness_credential(self.host.store, outside, self.host.auth).await
 	}
 
+	/// Egress credential for the Sandbox container in a 2-container delegated turn
+	/// (`aidash-run-v1`: Workspace allowed hosts only, never vendor hosts; ADR 0298).
+	pub(crate) async fn sandbox_egress(
+		&self,
+		outside: &mut OutsideTx,
+	) -> Result<Option<EgressCredential>> {
+		self.host.egress(outside).await
+	}
+
 	pub(crate) async fn tick_periodic(
 		&mut self,
 		outside: &mut OutsideTx,

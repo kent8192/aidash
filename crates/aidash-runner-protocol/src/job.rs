@@ -397,3 +397,198 @@ pub struct AuthChallenge {
 pub struct Delivered {
 	pub delivered: bool,
 }
+
+/// Shared Unix domain socket mounted into both `execution` and `acp-auth` containers
+/// for delegated Sandbox subprocess execution (ADR 0298).
+pub const DELEGATED_EXEC_SOCKET_PATH: &str = "/run/aidash-acp-exec/exec.sock";
+/// Shared per-turn authorization token file (`0o600`) inside `/run/aidash-acp-exec`
+/// authenticating delegated execution requests for the active ACP turn (ADR 0298).
+pub const DELEGATED_EXEC_TOKEN_PATH: &str = "/run/aidash-acp-exec/turn.token";
+/// Maximum decoded byte size of a local-credential harness auth bundle (`64 KiB`, ADR 0298).
+pub const MAX_AUTH_BUNDLE_BYTES: usize = 64 * 1024;
+/// Maximum serialized JSON frame size on [`DELEGATED_EXEC_SOCKET_PATH`] (`1 MiB`).
+pub const MAX_DELEGATED_EXEC_FRAME_BYTES: usize = 1 << 20;
+
+/// Minimal encrypted auth bundle uploaded by a local-credential harness (`Antigravity`)
+/// sign-in Pod, out-of-band renewal Pod, or monotonic CAS in-turn refresh writeback (ADR 0298).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalAuthBundleUpload {
+	pub bundle_b64: String,
+	pub expires_at_ms: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub account_label: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub base_generation: Option<i64>,
+}
+
+impl std::fmt::Debug for LocalAuthBundleUpload {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("LocalAuthBundleUpload")
+			.field("bundle_b64", &"[redacted]")
+			.field("expires_at_ms", &self.expires_at_ms)
+			.field("account_label", &self.account_label)
+			.field("base_generation", &self.base_generation)
+			.finish()
+	}
+}
+
+/// Auth bundle handed to an out-of-band renewal Pod (`Call::Renew`) or delegated turn
+/// startup inside the `acp-auth` Authentication environment container (ADR 0298).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalAuthBundleGrant {
+	pub bundle_b64: String,
+	pub expires_at_ms: i64,
+	pub credential_generation: i64,
+}
+
+impl std::fmt::Debug for LocalAuthBundleGrant {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("LocalAuthBundleGrant")
+			.field("bundle_b64", &"[redacted]")
+			.field("expires_at_ms", &self.expires_at_ms)
+			.field("credential_generation", &self.credential_generation)
+			.finish()
+	}
+}
+
+/// Token and prompt-cache usage reported by an External Agent turn (ADR 0298).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpTurnUsage {
+	pub input_tokens: u64,
+	#[serde(default)]
+	pub cache_read_tokens: u64,
+	#[serde(default)]
+	pub cache_write_tokens: u64,
+	pub output_tokens: u64,
+	#[serde(default)]
+	pub thinking_tokens: u64,
+}
+
+/// Opening handshake sent from `aidash-acp` (`acp-auth` container) to `aidash-pod-helper`
+/// (`execution` Sandbox container) over [`DELEGATED_EXEC_SOCKET_PATH`] (ADR 0298).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatedExecRequest {
+	pub operation_id: String,
+	pub token: String,
+	pub program: String,
+	#[serde(default)]
+	pub args: Vec<String>,
+	#[serde(default)]
+	pub shell: bool,
+	pub cwd: String,
+	#[serde(default)]
+	pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for DelegatedExecRequest {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("DelegatedExecRequest")
+			.field("operation_id", &self.operation_id)
+			.field("token", &"[redacted]")
+			.field("program", &self.program)
+			.field("args", &self.args)
+			.field("shell", &self.shell)
+			.field("cwd", &self.cwd)
+			.field("env", &"[redacted]")
+			.finish()
+	}
+}
+
+/// Bidirectional stream frames exchanged after [`DelegatedExecRequest`] over
+/// [`DELEGATED_EXEC_SOCKET_PATH`] using 4-byte big-endian length-prefixed JSON (ADR 0298).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DelegatedExecFrame {
+	Stdin {
+		data: String,
+	},
+	StdinEof,
+	Signal {
+		signal: i32,
+	},
+	Stdout {
+		data: String,
+	},
+	Stderr {
+		data: String,
+	},
+	Exit {
+		exit_code: i32,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		error: Option<String>,
+	},
+}
+
+/// Encode a JSON payload as a 4-byte big-endian length-prefixed frame bounded by
+/// [`MAX_DELEGATED_EXEC_FRAME_BYTES`].
+pub fn encode_delegated_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, &'static str> {
+	let payload = serde_json::to_vec(value).map_err(|_| "failed to serialize delegated frame")?;
+	if payload.is_empty() || payload.len() > MAX_DELEGATED_EXEC_FRAME_BYTES {
+		return Err("delegated frame exceeds size bound");
+	}
+	let len = u32::try_from(payload.len()).map_err(|_| "delegated frame length overflow")?;
+	let mut out = Vec::with_capacity(4 + payload.len());
+	out.extend_from_slice(&len.to_be_bytes());
+	out.extend_from_slice(&payload);
+	Ok(out)
+}
+
+/// Decode a JSON payload from a bounded frame slice.
+pub fn decode_delegated_frame<T: for<'de> Deserialize<'de>>(
+	bytes: &[u8],
+) -> Result<T, &'static str> {
+	if bytes.is_empty() || bytes.len() > MAX_DELEGATED_EXEC_FRAME_BYTES {
+		return Err("delegated frame exceeds size bound");
+	}
+	serde_json::from_slice(bytes).map_err(|_| "invalid delegated frame JSON")
+}
+
+#[cfg(test)]
+mod delegated_protocol_tests {
+	use super::*;
+
+	#[test]
+	fn delegated_frames_and_bundles_round_trip_and_redact_secrets() {
+		let req = DelegatedExecRequest {
+			operation_id: Uuid::nil().to_string(),
+			token: "secret-turn-token".into(),
+			program: "/bin/sh".into(),
+			args: vec!["-c".into(), "echo hi".into()],
+			shell: true,
+			cwd: "/work".into(),
+			env: std::collections::BTreeMap::from([("FOO".into(), "bar".into())]),
+		};
+		assert!(!format!("{req:?}").contains("secret-turn-token"));
+		let encoded = encode_delegated_frame(&req).expect("frame encodes");
+		let len = u32::from_be_bytes(encoded[..4].try_into().unwrap()) as usize;
+		assert_eq!(len, encoded.len() - 4);
+		let decoded: DelegatedExecRequest =
+			decode_delegated_frame(&encoded[4..]).expect("frame decodes");
+		assert_eq!(decoded, req);
+
+		let exit = DelegatedExecFrame::Exit {
+			exit_code: 0,
+			error: None,
+		};
+		let frame = encode_delegated_frame(&exit).expect("exit encodes");
+		let round: DelegatedExecFrame = decode_delegated_frame(&frame[4..]).expect("exit decodes");
+		assert_eq!(round, exit);
+
+		let upload = LocalAuthBundleUpload {
+			bundle_b64: "c2VjcmV0".into(),
+			expires_at_ms: 1_800_000_000_000,
+			account_label: Some("user@example.com".into()),
+			base_generation: Some(3),
+		};
+		assert!(!format!("{upload:?}").contains("c2VjcmV0"));
+		let json = serde_json::to_string(&upload).unwrap();
+		assert_eq!(
+			serde_json::from_str::<LocalAuthBundleUpload>(&json).unwrap(),
+			upload
+		);
+	}
+}

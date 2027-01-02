@@ -26,7 +26,7 @@ use axum::http::StatusCode;
 pub(crate) use bound::{Bound, Gate};
 pub(crate) use live::{Placed, Volume};
 pub(crate) use observations::{ObservationState, out_of_memory, terminal_reason, unschedulable};
-pub(crate) use reservation::{memory_bytes, reservation};
+pub(crate) use reservation::{base_reservation, memory_bytes, reservation};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{

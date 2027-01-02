@@ -544,6 +544,14 @@ person or an external result does not need a Slot.
 Run. The same Run can reuse it across execution generations or continue
 in a replacement Pod.
 
+**Sandbox** is the isolated environment of an Execution Pod where commands,
+package installers and Plugin servers run on the Scratch Space without
+access to personal OAuth credentials.
+
+**Authentication environment** is a separate environment in an Execution Pod
+that holds an External Agent's local personal OAuth credentials for one turn
+and delegates command and Plugin server execution to the Sandbox.
+
 **Execution generation** identifies a Worker's current lease to execute
 a Run. Acquiring the lease advances the generation, blocking stale writes
 and revoking the previous generation's Egress access.

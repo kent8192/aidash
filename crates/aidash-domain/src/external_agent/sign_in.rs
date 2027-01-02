@@ -45,9 +45,14 @@ struct VendorRule {
 
 fn vendor_rules(harness: Harness) -> &'static [VendorRule] {
 	match harness {
-		// Codex uses the ChatGPT Plan Connection and Antigravity has no verified OAuth isolation
-		// (ADR 0295 OA2/OA5); only Claude Code keeps direct account sign-in.
-		Harness::Codex | Harness::Antigravity => &[],
+		// Codex uses the ChatGPT Plan Connection (ADR 0295 OA5).
+		Harness::Codex => &[],
+		// Antigravity uses Google OAuth loopback sign-in for delegated sandbox turns (ADR 0298).
+		Harness::Antigravity => &[VendorRule {
+			origin: "https://accounts.google.com",
+			paths: &["/o/oauth2/auth", "/o/oauth2/v2/auth"],
+			callback_paths: &["/auth/callback", "/oauth2callback"],
+		}],
 		Harness::ClaudeCode => &[
 			VendorRule {
 				origin: "https://claude.com",
@@ -205,7 +210,7 @@ mod tests {
 	}
 
 	#[test]
-	fn accepts_claude_code_challenge_and_rejects_codex_and_antigravity_sign_in() {
+	fn accepts_claude_code_and_antigravity_challenges_and_rejects_codex_sign_in() {
 		let claude = challenge(Harness::ClaudeCode);
 		assert_eq!(
 			validate_challenge(Harness::ClaudeCode, &claude).unwrap(),
@@ -225,11 +230,48 @@ mod tests {
 			)
 			.is_ok()
 		);
-		// Codex and Antigravity direct account sign-in are disabled (ADR 0295 OA5).
-		assert!(validate_challenge(Harness::Codex, &challenge(Harness::Codex)).is_err());
-		assert!(
-			validate_challenge(Harness::Antigravity, &challenge(Harness::Antigravity)).is_err()
+
+		let agy = challenge(Harness::Antigravity);
+		assert_eq!(
+			validate_challenge(Harness::Antigravity, &agy).unwrap(),
+			"google-state"
 		);
+		assert!(
+			validate_callback_url(
+				&agy,
+				"http://localhost:38331/auth/callback?code=google-code&state=google-state"
+			)
+			.is_ok()
+		);
+		assert!(
+			validate_callback_url(
+				&agy,
+				"http://localhost:38331/auth/callback?error=access_denied&state=google-state"
+			)
+			.is_ok()
+		);
+		let agy_v2 = Challenge {
+			flow: SignInFlow::LoopbackRedirect,
+			harness: Harness::Antigravity,
+			authorization_url: "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A44123%2Foauth2callback&state=google-v2".into(),
+			callback_host: "127.0.0.1".into(),
+			callback_port: 44123,
+			callback_path: "/oauth2callback".into(),
+		};
+		assert_eq!(
+			validate_challenge(Harness::Antigravity, &agy_v2).unwrap(),
+			"google-v2"
+		);
+		assert!(
+			validate_callback_url(
+				&agy_v2,
+				"http://127.0.0.1:44123/oauth2callback?code=v2-code&state=google-v2"
+			)
+			.is_ok()
+		);
+
+		// Codex direct account sign-in remains disabled (ChatGPT Plan Connection, ADR 0295 OA5).
+		assert!(validate_challenge(Harness::Codex, &challenge(Harness::Codex)).is_err());
 	}
 
 	#[test]

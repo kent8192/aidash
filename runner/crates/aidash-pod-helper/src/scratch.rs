@@ -52,6 +52,27 @@ pub fn stage_root_dir() -> PathBuf {
 		.unwrap_or_else(|| operations::base().join("acp-stage"))
 }
 
+pub fn delegated_staged_dir() -> PathBuf {
+	stage_root_dir().join("manifests")
+}
+
+pub fn delegated_staged_manifest_path(operation_id: &str) -> PathBuf {
+	delegated_staged_dir().join(format!("{operation_id}.json"))
+}
+
+fn staged_dirs() -> Vec<PathBuf> {
+	let mut dirs = vec![staged_dir()];
+	let include_delegated = env::var_os("AIDASH_ACP_STAGED_DIR").is_none()
+		|| env::var_os("AIDASH_ACP_STAGE_ROOT").is_some();
+	if include_delegated {
+		let delegated = delegated_staged_dir();
+		if !dirs.contains(&delegated) {
+			dirs.push(delegated);
+		}
+	}
+	dirs
+}
+
 #[cfg(target_os = "linux")]
 pub fn cleanup_stage_root() {
 	let dir = stage_root_dir();
@@ -59,6 +80,11 @@ pub fn cleanup_stage_root() {
 		return;
 	};
 	for entry in entries.flatten() {
+		// Preserve `manifests/` so corrupt or uncleaned delegated staged-skill
+		// exclusion manifests remain on disk and force checkpointing to fail closed.
+		if entry.file_name() == "manifests" {
+			continue;
+		}
 		let path = entry.path();
 		if entry.file_type().is_ok_and(|t| t.is_dir()) {
 			let _ = fs::remove_dir_all(path);
@@ -308,43 +334,44 @@ fn is_owned_staged_skill(
 /// user-owned directories. Fails closed on manifest read/parse errors (ADR 0295 H7,
 /// H-R3-03, M-R3-02, M-R5-02, L-R5-01).
 pub fn load_staged_exclusions(work_root: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-	let dir = staged_dir();
-	let entries = match fs::read_dir(&dir) {
-		Ok(entries) => entries,
-		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
-		Err(e) => return Err(e.into()),
-	};
 	let mut skills = Vec::new();
 	let mut created_dirs = Vec::new();
-	for entry in entries {
-		let path = entry?.path();
-		if path.extension().and_then(|e| e.to_str()) != Some("json") {
-			continue;
-		}
-		let Some(manifest) = read_staged_manifest(&path)? else {
-			continue;
+	for dir in staged_dirs() {
+		let entries = match fs::read_dir(&dir) {
+			Ok(entries) => entries,
+			Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+			Err(e) => return Err(e.into()),
 		};
-		for skill in &manifest.skills {
-			let should_exclude = if skill.removing_empty {
-				is_owned_empty_tombstone(work_root, skill)?
-			} else if skill.dev.is_none() && skill.ino.is_none() && skill.origin.is_some() {
-				// M-R5-02: Displaced user directory awaiting restore — never hide user data.
-				false
-			} else {
-				is_owned_staged_skill(work_root, skill, &manifest.owner)?
-			};
-			if should_exclude
-				&& let Some(p) = valid_staged_rel(&skill.path)
-				&& !skills.contains(&p)
-			{
-				skills.push(p);
+		for entry in entries {
+			let path = entry?.path();
+			if path.extension().and_then(|e| e.to_str()) != Some("json") {
+				continue;
 			}
-		}
-		for rel in manifest.created_dirs {
-			if let Some(p) = valid_staged_rel(&rel)
-				&& !created_dirs.contains(&p)
-			{
-				created_dirs.push(p);
+			let Some(manifest) = read_staged_manifest(&path)? else {
+				continue;
+			};
+			for skill in &manifest.skills {
+				let should_exclude = if skill.removing_empty {
+					is_owned_empty_tombstone(work_root, skill)?
+				} else if skill.dev.is_none() && skill.ino.is_none() && skill.origin.is_some() {
+					// M-R5-02: Displaced user directory awaiting restore — never hide user data.
+					false
+				} else {
+					is_owned_staged_skill(work_root, skill, &manifest.owner)?
+				};
+				if should_exclude
+					&& let Some(p) = valid_staged_rel(&skill.path)
+					&& !skills.contains(&p)
+				{
+					skills.push(p);
+				}
+			}
+			for rel in manifest.created_dirs {
+				if let Some(p) = valid_staged_rel(&rel)
+					&& !created_dirs.contains(&p)
+				{
+					created_dirs.push(p);
+				}
 			}
 		}
 	}
@@ -799,22 +826,28 @@ fn remove_staged_manifest(manifest_path: &Path, work_root: &Path) {
 }
 
 pub fn cleanup_staged_operation(operation_id: &str) {
-	let manifest = staged_manifest_path(operation_id);
-	if manifest.try_exists().unwrap_or(true) {
-		remove_staged_manifest(&manifest, &operations::base().join("scratch"));
+	let work_root = operations::base().join("scratch");
+	for manifest in [
+		staged_manifest_path(operation_id),
+		delegated_staged_manifest_path(operation_id),
+	] {
+		if manifest.try_exists().unwrap_or(true) {
+			remove_staged_manifest(&manifest, &work_root);
+		}
 	}
 }
 
 #[cfg(target_os = "linux")]
 pub fn cleanup_all_staged(work_root: &Path) {
-	let dir = staged_dir();
-	let Ok(entries) = fs::read_dir(&dir) else {
-		return;
-	};
-	for entry in entries.flatten() {
-		let path = entry.path();
-		if path.extension().and_then(|e| e.to_str()) == Some("json") {
-			remove_staged_manifest(&path, work_root);
+	for dir in staged_dirs() {
+		let Ok(entries) = fs::read_dir(&dir) else {
+			continue;
+		};
+		for entry in entries.flatten() {
+			let path = entry.path();
+			if path.extension().and_then(|e| e.to_str()) == Some("json") {
+				remove_staged_manifest(&path, work_root);
+			}
 		}
 	}
 }
@@ -1438,5 +1471,48 @@ mod tests {
 		assert!(!empty_t.exists());
 		assert_eq!(fs::read(nonempty_t.join("keep.txt")).unwrap(), b"user");
 		assert!(!empty_manifest.exists());
+	}
+
+	#[test]
+	fn delegated_staged_manifest_under_stage_root_cleans_up_owned_skills() {
+		let tmp = tempfile::tempdir().unwrap();
+		let work = tmp.path().join("work");
+		let stage_root = tmp.path().join("acp-stage");
+		let manifests = stage_root.join("manifests");
+		fs::create_dir_all(work.join(".agents/skills/demo")).unwrap();
+		fs::create_dir_all(&manifests).unwrap();
+		fs::write(work.join(".agents/skills/demo/SKILL.md"), b"skill").unwrap();
+		fs::write(
+			work.join(".agents/skills/demo/.aidash-staged"),
+			b"owner-deleg",
+		)
+		.unwrap();
+		let meta = fs::metadata(work.join(".agents/skills/demo")).unwrap();
+		let manifest_path = manifests.join("op-deleg.json");
+		write_staged_manifest(
+			&manifest_path,
+			"owner-deleg",
+			&[StagedSkillEntry {
+				path: ".agents/skills/demo".into(),
+				dev: Some(meta.dev()),
+				ino: Some(meta.ino()),
+				origin: None,
+				removing_empty: false,
+			}],
+			&[".agents/skills".into(), ".agents".into()],
+		)
+		.unwrap();
+
+		let entry = StagedSkillEntry {
+			path: ".agents/skills/demo".into(),
+			dev: Some(meta.dev()),
+			ino: Some(meta.ino()),
+			origin: None,
+			removing_empty: false,
+		};
+		assert!(is_owned_staged_skill(&work, &entry, "owner-deleg").unwrap());
+		remove_staged_manifest(&manifest_path, &work);
+		assert!(!work.join(".agents/skills/demo").exists());
+		assert!(!manifest_path.exists());
 	}
 }

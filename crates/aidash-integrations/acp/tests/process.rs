@@ -354,13 +354,11 @@ print(json.dumps({"jsonrpc": "2.0", "id": initial["id"], "result": {
 		fs::read_to_string(root.path().join("profile/signed-in")).unwrap(),
 		"fixture"
 	);
-	for harness in ["codex", "antigravity"] {
-		let result = run_job(root.path(), harness, json!({"operation":"authenticate"}));
-		assert_eq!(result["status"], "failed");
-		assert_eq!(result["reason"], "authentication_unavailable");
-		assert_eq!(result["records"], json!([]));
-		assert_eq!(result["prompt_queued"], false);
-	}
+	let codex = run_job(root.path(), "codex", json!({"operation":"authenticate"}));
+	assert_eq!(codex["status"], "failed");
+	assert_eq!(codex["reason"], "authentication_unavailable");
+	assert_eq!(codex["records"], json!([]));
+	assert_eq!(codex["prompt_queued"], false);
 }
 
 #[test]

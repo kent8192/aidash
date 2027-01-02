@@ -75,8 +75,9 @@ async fn summarize(
 	tenant: Tenant,
 	role: TenantRole,
 ) -> Result<Summary> {
-	let isolation = if store.isolation_for(tenant.id, None).has_gateway {
-		aidash_domain::external_agent::IsolationFacts { has_gateway: true }
+	let base_isolation = store.isolation_for(tenant.id, None);
+	let isolation = if base_isolation.has_gateway {
+		base_isolation
 	} else {
 		let workspaces: Vec<WorkspaceId> = store
 			.tenant_workspaces(outside, tenant.id, person)

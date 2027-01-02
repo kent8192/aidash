@@ -59,6 +59,7 @@ use std::{
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 mod changes;
+mod delegated;
 mod files;
 mod mcp;
 mod network;
@@ -246,6 +247,8 @@ fn prepare(args: &[&str]) -> Result<()> {
 	for name in ["scratch", "image-root"] {
 		mkdir(&v.join(name))?
 	}
+	delegated::ensure_delegated_dir(&v.join("acp-stage"))?;
+	delegated::ensure_delegated_dir(&v.join("acp-stage").join("manifests"))?;
 	if let Err(e) = reserve(&v.join(".space-reserve"))
 		&& !matches!(
 			e.raw_os_error(),
@@ -274,7 +277,8 @@ fn run(args: &[&str]) -> Result<()> {
 		["supervise", a @ ..] => supervise::run(a),
 		[
 			"command-result" | "result" | "results" | "output" | "log" | "running" | "claim"
-			| "forget" | "stop" | "stop-command" | "room" | "python-check",
+			| "forget" | "stop" | "stop-command" | "room" | "python-check" | "delegated-ready"
+			| "finish-delegated",
 			..,
 		] => operations::run(args),
 		["prepare", rest @ ..] => prepare(rest),

@@ -51,11 +51,15 @@ const CANCEL_GRACE: Duration = Duration::from_secs(10);
 const MAX_ADVICE: usize = 10;
 
 #[cfg(feature = "process")]
+pub mod antigravity_auth;
+#[cfg(feature = "process")]
 pub mod beneath;
 #[cfg(any(feature = "history", feature = "process"))]
 mod capture;
 #[cfg(feature = "process")]
 pub mod coordination;
+#[cfg(feature = "process")]
+pub mod delegated;
 mod gateway;
 #[cfg(feature = "process")]
 mod harness;
@@ -69,6 +73,8 @@ mod records;
 pub mod shared_context;
 #[cfg(feature = "process")]
 pub mod stdio_permissions;
+#[cfg(feature = "process")]
+pub mod usage;
 pub use gateway::{GatewayConfig, TOKEN_HEADER};
 use permissions::ToolCalls;
 pub use permissions::{
@@ -90,6 +96,7 @@ pub enum TurnEvent {
 	ModelReported(SessionConfigValueId),
 	PromptQueued,
 	CancellationRequested,
+	Usage(aidash_runner_protocol::job::AcpTurnUsage),
 	Update {
 		source: UpdateSource,
 		update: Observation,
@@ -731,6 +738,12 @@ async fn prompt<F: Fn(TurnEvent) + Sync>(
 			return Err(error);
 		}
 	};
+	#[cfg(feature = "process")]
+	if let Some(meta) = &response.meta
+		&& let Some(usage) = crate::usage::extract_usage_from_meta(meta)
+	{
+		(observations.observe)(TurnEvent::Usage(usage));
+	}
 	answered(json!({"phase": "response", "stopReason": response.stop_reason}));
 	Ok(response.stop_reason)
 }

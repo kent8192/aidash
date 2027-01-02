@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::beneath::Entry;
 
 mod staging;
+pub(crate) use staging::IN_DIRECTORY;
 pub use staging::{
 	BridgeCommand, PackageFile, Plugin, SOCKET_VARIABLE, STAGED_MARKER, Skill, Staged, StagedSkill,
 	StagingError, cleanup_staged, cleanup_staged_checked, cleanup_staged_with_manifest,
@@ -69,6 +70,9 @@ pub struct SharedContext {
 	/// into `work` via `renameat2(NOREPLACE)` (ADR 0295 H-R5-02).
 	stage_root: Option<PathBuf>,
 	stage_work: Option<PathBuf>,
+	/// Optional forwarder executable path (`aidash-acp`) used in `delegated_sandbox` turns
+	/// to rewrite Plugin `hooks.json` command hooks via `forward-exec` (ADR 0298).
+	hook_forwarder: Option<PathBuf>,
 	/// Held while a read-only directory is open for a change.
 	changing: Mutex<()>,
 }
@@ -94,6 +98,7 @@ impl SharedContext {
 			temp,
 			stage_root: None,
 			stage_work: None,
+			hook_forwarder: None,
 			changing: Mutex::default(),
 		})
 	}
@@ -104,6 +109,13 @@ impl SharedContext {
 	pub fn with_stage_root(mut self, stage_root: PathBuf, stage_work: Option<PathBuf>) -> Self {
 		self.stage_root = Some(stage_root);
 		self.stage_work = stage_work;
+		self
+	}
+
+	/// Configure the `aidash-acp` forwarder binary used in `delegated_sandbox` turns to wrap
+	/// command hooks inside staged Plugins via `forward-exec` (ADR 0298).
+	pub fn with_hook_forwarder(mut self, forwarder: PathBuf) -> Self {
+		self.hook_forwarder = Some(forwarder);
 		self
 	}
 

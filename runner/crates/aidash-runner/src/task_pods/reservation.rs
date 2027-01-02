@@ -1,7 +1,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-pub(crate) fn reservation(settings: &V) -> Reply<V> {
+pub(crate) fn base_reservation(settings: &V) -> Reply<V> {
 	let cpu = if let Some(v) = settings.get("cpu_millis") {
 		positive(v)?
 	} else {
@@ -25,6 +25,27 @@ pub(crate) fn reservation(settings: &V) -> Reply<V> {
 		return Err(bad());
 	}
 	Ok(r.clone())
+}
+
+pub(crate) fn reservation(settings: &V) -> Reply<V> {
+	let mut res = base_reservation(settings)?;
+	if settings["delegated_auth"].as_bool().unwrap_or(false) {
+		let extra_cpu = u64::from(aidash_runner_protocol::task::DELEGATED_AUTH_CPU_MILLIS);
+		let extra_mem = aidash_runner_protocol::task::DELEGATED_AUTH_MEMORY_BYTES;
+		for key in ["start_cpu_millis", "floor_cpu_millis"] {
+			let value = positive(&res[key])?
+				.checked_add(extra_cpu)
+				.ok_or_else(bad)?;
+			res[key] = json!(value);
+		}
+		for key in ["start_memory_bytes", "floor_memory_bytes"] {
+			let value = positive(&res[key])?
+				.checked_add(extra_mem)
+				.ok_or_else(bad)?;
+			res[key] = json!(value);
+		}
+	}
+	Ok(res)
 }
 
 fn quantity(q: &str, scale: u64) -> Option<u64> {

@@ -25,6 +25,8 @@ mod client;
 mod control;
 #[path = "helpers/files.rs"]
 mod files;
+#[path = "helpers/forward.rs"]
+mod forward;
 #[path = "helpers/pod.rs"]
 mod pod;
 #[path = "helpers/scratch_ignore.rs"]
@@ -39,49 +41,88 @@ const MAX_INPUT_BYTES: u64 = 1024 * 1024;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
 	use aidash_runner_protocol::version::{AcpManifest, AcpProtocolVersion, SemVer};
-	let args: Vec<_> = env::args_os().skip(1).collect();
-	if args.len() != 3 {
-		match args.first().and_then(|arg| arg.to_str()) {
-			Some("--version") if args.len() == 1 => {
-				println!("aidash-acp {}", env!("CARGO_PKG_VERSION"));
-				return Ok(());
+	let mut argv = env::args_os();
+	let argv0 = argv.next();
+	let args: Vec<_> = argv.collect();
+
+	// Multicall shell forwarder when invoked via `/opt/aidash/forward-bin/{sh,bash,zsh}`.
+	if let Some(prog) = argv0.as_deref()
+		&& let Some(shell_name) = PathBuf::from(prog)
+			.file_name()
+			.and_then(|name| name.to_str())
+			.filter(|name| matches!(*name, "sh" | "bash" | "zsh"))
+	{
+		match forward::run_shell_multicall(shell_name, &args).await {
+			Ok(code) => std::process::exit(code),
+			Err(err) => {
+				eprintln!("{err}");
+				std::process::exit(126);
 			}
-			Some("--capabilities") if args.len() == 1 => {
-				let manifest = AcpManifest {
-					protocol_version: AcpProtocolVersion(SemVer {
-						major: 1,
-						minor: 0,
-						patch: 0,
-					}),
-					capabilities: [
-						"account_sign_in",
-						"job_files",
-						"acp_process",
-						"direct_control",
-					]
-					.map(String::from)
-					.into(),
-				};
-				println!("{}", serde_json::to_string(&manifest)?);
-				return Ok(());
-			}
-			Some("control") if args.len() == 1 => return control::run().await,
-			Some("mcp-bridge") if args.len() == 1 => return bridge::run().await,
-			Some("files") => {
-				if files::run(&args[1..]).is_err() {
-					eprintln!("External Agent file transfer failed");
-					std::process::exit(1);
-				}
-				return Ok(());
-			}
-			Some("account-sign-in") => {
-				if let Err(code) = sign_in::run(&args[1..]).await {
-					std::process::exit(code);
-				}
-				return Ok(());
-			}
-			_ => {}
 		}
+	}
+
+	match args.first().and_then(|arg| arg.to_str()) {
+		Some("--version") if args.len() == 1 => {
+			println!("aidash-acp {}", env!("CARGO_PKG_VERSION"));
+			return Ok(());
+		}
+		Some("--capabilities") if args.len() == 1 => {
+			let manifest = AcpManifest {
+				protocol_version: AcpProtocolVersion(SemVer {
+					major: 1,
+					minor: 0,
+					patch: 0,
+				}),
+				capabilities: [
+					"account_sign_in",
+					"job_files",
+					"acp_process",
+					"direct_control",
+				]
+				.map(String::from)
+				.into(),
+			};
+			println!("{}", serde_json::to_string(&manifest)?);
+			return Ok(());
+		}
+		Some("control") if args.len() == 1 => return control::run().await,
+		Some("mcp-bridge") if args.len() == 1 => return bridge::run().await,
+		Some("idle") if args.len() == 1 => return forward::run_idle().await,
+		Some("terminate-all") if args.len() == 1 => {
+			if let Err(err) = forward::run_terminate_all() {
+				eprintln!("{err}");
+				std::process::exit(1);
+			}
+			return Ok(());
+		}
+		Some("forward-exec") => match forward::run_forward_exec(&args[1..]).await {
+			Ok(code) => std::process::exit(code),
+			Err(err) => {
+				eprintln!("{err}");
+				std::process::exit(126);
+			}
+		},
+		Some("agy-pre-tool-hook") if args.len() == 1 => match forward::run_agy_pre_tool_hook() {
+			Ok(code) => std::process::exit(code),
+			Err(err) => {
+				eprintln!("{err}");
+				std::process::exit(1);
+			}
+		},
+		Some("files") => {
+			if files::run(&args[1..]).is_err() {
+				eprintln!("External Agent file transfer failed");
+				std::process::exit(1);
+			}
+			return Ok(());
+		}
+		Some("account-sign-in") => {
+			if let Err(code) = sign_in::run(&args[1..]).await {
+				std::process::exit(code);
+			}
+			return Ok(());
+		}
+		_ => {}
 	}
 	let [adapters, profile, work]: [PathBuf; 3] = args
 		.into_iter()

@@ -86,6 +86,17 @@ pub struct AcceleratorRequest {
 	pub count: std::num::NonZeroU32,
 }
 
+/// Extra CPU millicores reserved on top of `ScratchSettings` for the `acp-auth`
+/// Authentication environment container in a 2-container delegated Execution Pod (ADR 0298).
+pub const DELEGATED_AUTH_CPU_MILLIS: u32 = 500;
+/// Extra memory bytes (1 GiB) reserved on top of `ScratchSettings` for the `acp-auth`
+/// Authentication environment container in a 2-container delegated Execution Pod (ADR 0298).
+pub const DELEGATED_AUTH_MEMORY_BYTES: u64 = 1 << 30;
+
+fn is_false(value: &bool) -> bool {
+	!*value
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct EnsurePod {
 	pub scratch_space_id: String,
@@ -97,6 +108,8 @@ pub struct EnsurePod {
 	pub memory_bytes: u64,
 	pub capacity_bytes: u64,
 	pub docker_enabled: bool,
+	#[serde(default, skip_serializing_if = "is_false")]
+	pub delegated_auth: bool,
 	#[serde(default, skip_serializing_if = "RuntimeKind::is_default")]
 	pub runtime: RuntimeKind,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -182,6 +195,8 @@ pub struct AcpStart {
 	pub operation_id: Uuid,
 	pub harness: String,
 	pub timeout_seconds: u32,
+	#[serde(default, skip_serializing_if = "is_false")]
+	pub delegated_auth: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub gateway: Option<crate::job::Gateway>,
 	pub control: crate::job::AcpControl,
@@ -197,6 +212,7 @@ impl std::fmt::Debug for AcpStart {
 			.field("operation_id", &self.operation_id)
 			.field("harness", &self.harness)
 			.field("timeout_seconds", &self.timeout_seconds)
+			.field("delegated_auth", &self.delegated_auth)
 			.field("gateway", &self.gateway)
 			.field("control", &self.control)
 			.field("proxy_credential", &self.proxy_credential)

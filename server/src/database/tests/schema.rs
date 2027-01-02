@@ -127,7 +127,7 @@ async fn the_schema_keeps_tenants_and_workspaces_apart_and_calls_accounted_for(
 		),
 		(
 			"external_agent_profiles_harness_check",
-			profile(personal, "personal", person, "antigravity"),
+			profile(personal, "personal", person, "unknown_harness"),
 		),
 		// A Tenant is never without an Owner.
 		(

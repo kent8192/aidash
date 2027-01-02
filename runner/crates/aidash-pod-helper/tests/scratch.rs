@@ -576,3 +576,59 @@ fn round5_fifo_displaced_and_empty_tombstone_exclusions() {
 		"non-empty tombstone must never be hidden from archives"
 	);
 }
+
+#[test]
+fn delegated_stage_root_manifest_excludes_staged_skills_from_fingerprint() {
+	let tmp = tempfile::tempdir().unwrap();
+	let root = tmp.path().join("work");
+	let staged_dir = tmp.path().join("acp-staged");
+	let stage_root = tmp.path().join("acp-stage");
+	let manifests = stage_root.join("manifests");
+	fs::create_dir_all(&staged_dir).unwrap();
+	fs::create_dir_all(&manifests).unwrap();
+	fs::create_dir_all(&root).unwrap();
+	fs::write(root.join("app.txt"), b"hello").unwrap();
+
+	let fp = || -> ScratchFingerprint {
+		let out = Command::new(env!("CARGO_BIN_EXE_aidash-pod-helper"))
+			.env("AIDASH_ACP_STAGED_DIR", &staged_dir)
+			.env("AIDASH_ACP_STAGE_ROOT", &stage_root)
+			.arg("scratch-fingerprint")
+			.arg(root.canonicalize().unwrap())
+			.arg("4096")
+			.stdin(Stdio::null())
+			.output()
+			.unwrap();
+		serde_json::from_slice(&success(out)).unwrap()
+	};
+
+	let baseline = fp();
+	let owner = "delegated-owner-1";
+	let skill_dir = root.join(".agents/skills/delegated-demo");
+	fs::create_dir_all(&skill_dir).unwrap();
+	fs::write(skill_dir.join(".aidash-staged"), owner).unwrap();
+	fs::write(skill_dir.join("SKILL.md"), b"delegated-skill-body").unwrap();
+	#[cfg(unix)]
+	let (dev, ino) = {
+		use std::os::unix::fs::MetadataExt;
+		let meta = fs::symlink_metadata(&skill_dir).unwrap();
+		(meta.dev(), meta.ino())
+	};
+	#[cfg(not(unix))]
+	let (dev, ino) = (0u64, 0u64);
+
+	fs::write(
+		manifests.join("op-delegated.json"),
+		serde_json::json!({
+			"owner": owner,
+			"skills": [{"path": ".agents/skills/delegated-demo", "dev": dev, "ino": ino}],
+			"created_dirs": [".agents/skills", ".agents"],
+		})
+		.to_string(),
+	)
+	.unwrap();
+
+	let with_delegated_skill = fp();
+	assert_eq!(with_delegated_skill.digest, baseline.digest);
+	assert_eq!(with_delegated_skill.bytes, baseline.bytes);
+}

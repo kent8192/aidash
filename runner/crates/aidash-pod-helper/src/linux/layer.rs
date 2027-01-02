@@ -148,6 +148,13 @@ pub fn runtime(root: &Path) -> Result<()> {
 			read_only(&dest)?;
 		}
 		mount("/scratch-system/scratch", Path::new("/work"), None)?;
+	} else if Path::new("/context").try_exists()? {
+		// In a 2-container delegated_auth Pod, expose shared `/context` read-only
+		// inside the guest rootfs at the same absolute path so forwarded Plugin
+		// stdio MCP servers and command hooks can read it (ADR 0298).
+		let dest = dirs(root, "context")?;
+		mount("/context", &dest, None)?;
+		read_only(&dest)?;
 	}
 	Ok(())
 }

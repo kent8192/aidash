@@ -260,6 +260,7 @@ impl Runtime for Engine {
 					session: Some("reports".into()),
 					prompt_queued: Some(true),
 					final_text: (!cancelled).then(|| "Checked.".into()),
+					usage: None,
 				},
 				write_back_failed: vec![],
 			},

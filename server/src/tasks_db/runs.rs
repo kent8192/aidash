@@ -666,11 +666,26 @@ pub(super) async fn save(
 		steps::note_condition(tx, old, s, run, now).await?;
 	}
 	// Apply atomic post-lease Execution Pod updates (H6) and mark Pods releasing when a Run
-	// enters a terminal phase (ADR 0295, PL20). Strictly ordered at rank 425 after TaskRuns (420)
-	// and before TaskSpecialists (430).
+	// enters a terminal phase (ADR 0295, PL20), while preserving an active Pod across bounded
+	// explicit-stop settling so the Worker can capture its final Release checkpoint (CK15).
+	// Strictly ordered at rank 425 after TaskRuns (420) and before TaskSpecialists (430).
 	for (&id, run) in &s.runs {
 		let prior = old.and_then(|p| p.runs.get(&id));
-		if run.phase.has_ended() && prior.is_some_and(|p| !p.phase.has_ended()) {
+		let settling_stop = run.phase == aidash_domain::RunPhase::Stopped
+			&& s.scratch_settling(id)
+				.ok()
+				.flatten()
+				.is_some_and(|settling| settling.active(run.execution_generation, now));
+		let prior_settling_stop = prior.is_some_and(|p| {
+			p.phase == aidash_domain::RunPhase::Stopped
+				&& old
+					.and_then(|prev| prev.scratch_settling(id).ok().flatten())
+					.is_some_and(|settling| settling.active(p.execution_generation, now))
+		});
+		let should_release = !settling_stop
+			&& run.phase.has_ended()
+			&& (prior.is_some_and(|p| !p.phase.has_ended()) || prior_settling_stop);
+		if should_release {
 			let now_ts = crate::database::postgres_timestamp(now);
 			ExecutionPods::objects()
 				.filter(ExecutionPods::field_workspace_id().eq(run.workspace_id.get()))

@@ -446,7 +446,7 @@ fn is_other_process(path: &Path) -> bool {
 /// The absolute path behind `path`, with `..` and symlinks resolved. Its last
 /// parts need not exist. `None` if the links lead round in a circle, or if `..`
 /// follows an entry of `/proc`, whose links are not resolved here.
-fn resolve(base: &Path, path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve(base: &Path, path: &Path) -> Option<PathBuf> {
 	/// As many links as Linux follows in one path.
 	const MAX_LINKS: usize = 40;
 	fn parts(path: &Path) -> impl Iterator<Item = OsString> + '_ {

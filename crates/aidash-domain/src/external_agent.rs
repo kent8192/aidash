@@ -41,40 +41,48 @@ text_enum! {
 	}
 }
 
-/// How a harness's personal subscription credentials are kept away from arbitrary code (ADR 0295 OA2).
+/// How a harness's personal subscription credentials are kept away from arbitrary code (ADR 0295 OA2, ADR 0298).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OauthIsolation {
 	/// The harness talks to the Egress gateway with a per-operation token; the OAuth token stays
 	/// outside the turn Pod.
 	Broker,
+	/// The harness runs in a separate Authentication environment container inside the Execution
+	/// Pod (`shareProcessNamespace: false`) and delegates all subprocesses over a local socket to
+	/// the Sandbox container (ADR 0298).
+	DelegatedSandbox,
 	/// Neither a broker nor a separate-authentication delegation path is verified for this harness.
 	None,
 }
 
-/// Deployment facts that credential isolation depends on (ADR 0295 OA6/OA7).
+/// Deployment facts that credential isolation depends on (ADR 0295 OA6/OA7, ADR 0298).
 /// Closed by default so callers must pass real Deployment state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct IsolationFacts {
 	pub has_gateway: bool,
+	/// Whether Runner Execution Pods + External Agent jobs are enabled for 2-container delegated
+	/// sandbox execution (ADR 0298).
+	#[serde(default)]
+	pub has_delegated_sandbox: bool,
 }
 
 impl Harness {
-	/// How personal subscription OAuth credentials can be isolated for this harness (ADR 0295 OA2).
+	/// How personal subscription OAuth credentials can be isolated for this harness (ADR 0295 OA2, ADR 0298).
 	pub const fn oauth_isolation(self) -> OauthIsolation {
 		match self {
 			Self::ClaudeCode | Self::Codex => OauthIsolation::Broker,
-			Self::Antigravity => OauthIsolation::None,
+			Self::Antigravity => OauthIsolation::DelegatedSandbox,
 		}
 	}
 
-	/// Exact pinned adapter version verified with the Egress broker (ADR 0295 OA7).
+	/// Exact pinned adapter version verified with the Egress broker or delegated sandbox (ADR 0295 OA7, ADR 0298).
 	/// Checked against `runner/acp/package.json` and `runner/acp.Dockerfile` by `static_checks.py`.
 	pub const fn verified_adapter(self) -> &'static str {
 		match self {
-			Self::ClaudeCode => "0.114.0",
-			Self::Codex => "2.13.0",
-			Self::Antigravity => "1.5.25-4542227695927296",
+			Self::ClaudeCode => "0.120.1",
+			Self::Codex => "2.18.0",
+			Self::Antigravity => "1.6.7-6098544143237120",
 		}
 	}
 
@@ -110,10 +118,11 @@ pub enum ExternalAgentAuthMode {
 }
 
 impl ExternalAgentAuthMode {
-	/// Every External Agent turn requires the Egress gateway so no credential enters the Pod.
+	/// Every API-key turn requires the Egress gateway so no credential enters the Pod.
 	/// A Connection of the Tenant Registry serves every harness in every Tenant. Without one, only
 	/// the person of a Personal Tenant can pay, and only on harnesses with verified OAuth isolation
-	/// on a SelfHosted Deployment (ADR 0295 OA1/OA2/OA5/OA6).
+	/// (Egress broker or 2-container delegated sandbox) on a SelfHosted Deployment
+	/// (ADR 0295 OA1/OA2/OA5/OA6, ADR 0298).
 	pub fn select(
 		harness: Harness,
 		connection: Option<ConnectionId>,
@@ -121,30 +130,46 @@ impl ExternalAgentAuthMode {
 		offering: Offering,
 		facts: IsolationFacts,
 	) -> Result<Self> {
-		if !facts.has_gateway {
-			return Err(Error::ForbiddenBecause(
-				ForbiddenReason::CredentialsNotIsolated,
-			));
-		}
 		if connection.is_some() {
+			if !facts.has_gateway {
+				return Err(Error::ForbiddenBecause(
+					ForbiddenReason::CredentialsNotIsolated,
+				));
+			}
 			return Ok(Self::ApiKeyGateway);
 		}
-		tenant.require_personal_account()?;
-		if harness.oauth_isolation() == OauthIsolation::None {
-			return Err(Error::ForbiddenBecause(
-				ForbiddenReason::CredentialsNotIsolated,
-			));
-		}
-		match (harness, offering) {
-			// Where Aidash runs the Deployment, neither Claude Code nor Codex subscription runs
-			// (ADR 0187 / ADR 0295 / docs/plan-connections.md).
-			(Harness::ClaudeCode | Harness::Codex, Offering::Cloud | Offering::Dedicated) => {
-				Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		match harness.oauth_isolation() {
+			OauthIsolation::Broker => {
+				if !facts.has_gateway {
+					return Err(Error::ForbiddenBecause(
+						ForbiddenReason::CredentialsNotIsolated,
+					));
+				}
+				tenant.require_personal_account()?;
+				// Where Aidash runs the Deployment, personal subscriptions never run
+				// (ADR 0187 / ADR 0295 / docs/plan-connections.md).
+				match offering {
+					Offering::Cloud | Offering::Dedicated => {
+						Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+					}
+					Offering::SelfHosted => Ok(Self::SubscriptionOAuth),
+				}
 			}
-			(Harness::ClaudeCode | Harness::Codex, Offering::SelfHosted) => {
-				Ok(Self::SubscriptionOAuth)
+			OauthIsolation::DelegatedSandbox => {
+				if !facts.has_delegated_sandbox {
+					return Err(Error::ForbiddenBecause(
+						ForbiddenReason::CredentialsNotIsolated,
+					));
+				}
+				tenant.require_personal_account()?;
+				match offering {
+					Offering::Cloud | Offering::Dedicated => {
+						Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+					}
+					Offering::SelfHosted => Ok(Self::SubscriptionOAuth),
+				}
 			}
-			(Harness::Antigravity, _) => Err(Error::ForbiddenBecause(
+			OauthIsolation::None => Err(Error::ForbiddenBecause(
 				ForbiddenReason::CredentialsNotIsolated,
 			)),
 		}

@@ -56,7 +56,10 @@ fn local(ws: &WorkspaceState) -> AgentEngine {
 #[test]
 fn ordinary_tasks_default_to_offered_agents_but_duties_use_the_reviewed_counts() {
 	let (mut ws, _) = participants(1, NOW);
-	ws.isolation = aidash_domain::external_agent::IsolationFacts { has_gateway: true };
+	ws.isolation = aidash_domain::external_agent::IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let owner = ws.tenant.owner_identity_id;
 	let engine = local(&ws);
 	let writer = save_agent(&mut ws, "Writer", engine.clone());
@@ -126,7 +129,10 @@ fn ordinary_tasks_default_to_offered_agents_but_duties_use_the_reviewed_counts()
 #[test]
 fn a_judge_takes_an_engine_of_the_task_that_works_and_stays_on_it() {
 	let (mut ws, _) = participants(1, NOW);
-	ws.isolation = aidash_domain::external_agent::IsolationFacts { has_gateway: true };
+	ws.isolation = aidash_domain::external_agent::IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let owner = ws.tenant.owner_identity_id;
 	let key = connect(
 		&mut ws,

@@ -124,6 +124,7 @@ fn reserve(
 	};
 	dispatch::begin(state, reservation, route, now)?;
 	open.active_gateway_attempts.insert(attempt);
+	open.had_gateway_attempts = true;
 	exchange.save(state, auth)
 }
 

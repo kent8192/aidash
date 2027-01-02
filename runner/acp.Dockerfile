@@ -21,9 +21,9 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund && npm cache clean -
 # published in Google's CLI update manifest.
 FROM adapters AS antigravity
 ARG TARGETARCH
-ARG AGY_RELEASE=1.5.25-4542227695927296
-ARG AGY_AMD64_SHA512=b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a
-ARG AGY_ARM64_SHA512=dc0b974affde9623b159eec34d72fd48f0d220538a7fa60c68ff78615e65b732a3e02069f0c46c3c7d25493a19f9a6da6fe60dd71d35dc3eb1dc5718b747d446
+ARG AGY_RELEASE=1.6.7-6098544143237120
+ARG AGY_AMD64_SHA512=2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b
+ARG AGY_ARM64_SHA512=07912ba513449f8804faf28dccf258482a104121f1c661f517f61dba1518533abcccef3451ef7b0463648a7260745ef2f088964a1c2de82d9727aacbab57eddd
 RUN set -eux; \
     case "${TARGETARCH}" in \
         amd64) platform=x64; archive=cli_linux_x64.tar.gz; digest="${AGY_AMD64_SHA512}" ;; \
@@ -45,9 +45,13 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates git python3 && \
     rm -rf /var/lib/apt/lists/* && \
-    install -d -o 10000 -g 10000 -m 0700 /profile /session /work /context
+    install -d -o 10000 -g 10000 -m 0700 /profile /session /work /context /run/aidash-acp-exec /run/aidash-acp-stage
 COPY --from=antigravity /out/agy.version /opt/aidash/adapters/agy.version
 COPY --from=acp /aidash-acp /usr/local/bin/aidash-acp
+RUN install -d -m 0755 /opt/aidash/forward-bin && \
+    ln -sf /usr/local/bin/aidash-acp /opt/aidash/forward-bin/sh && \
+    ln -sf /usr/local/bin/aidash-acp /opt/aidash/forward-bin/bash && \
+    ln -sf /usr/local/bin/aidash-acp /opt/aidash/forward-bin/zsh
 COPY --from=antigravity /out/agy /opt/aidash/adapters/node_modules/.bin/agy
 COPY --chmod=0755 runner/acp/open-login-browser.cjs /opt/aidash/adapters/node_modules/.bin/login/xdg-open
 USER 10000:10000

@@ -784,7 +784,10 @@ async fn an_output_stays_when_a_run_never_had_a_copy(
 fn a_subscription_run_waiting_for_sign_in_reports_account_sign_in_detail() {
 	let (mut ws, runs) = participants(1, NOW);
 	let auth = runs[0];
-	ws.isolation = aidash_domain::external_agent::IsolationFacts { has_gateway: true };
+	ws.isolation = aidash_domain::external_agent::IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let agent = ws
 		.task(auth.task_id)
 		.unwrap()

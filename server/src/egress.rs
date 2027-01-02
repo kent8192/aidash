@@ -204,6 +204,12 @@ fn operator_allows_all(set: Option<&OsStr>) -> bool {
 	})
 }
 
+/// Whether the live Deployment environment permits all-host Workspace egress (`AIDASH_EGRESS_ALLOW_ALL`).
+pub(crate) fn operator_allows_all_from_env() -> bool {
+	let set = std::env::var_os("AIDASH_EGRESS_ALLOW_ALL");
+	operator_allows_all(set.as_deref())
+}
+
 /// What a credential of the Run reaches at least: no host at all.
 pub(crate) fn scope(auth: RunAuthority) -> ScopeSettings {
 	ScopeSettings {

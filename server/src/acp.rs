@@ -351,6 +351,53 @@ impl Turn {
 					.map_err(|_| app::Error::Unavailable("The archive took too long".into()))??;
 				Ok(nothing())
 			}
+			("GET", ["auth", "bundle"]) => {
+				let grant = detached(move |outside| {
+					Box::pin(async move {
+						let turn = store
+							.read_workspace(outside, auth.workspace_id, move |state, now| {
+								aidash_harness::acp::turn(state, auth, operation, now)
+							})
+							.await?;
+						if turn.agent.harness != Harness::Antigravity
+							|| turn.auth_mode != ExternalAgentAuthMode::SubscriptionOAuth
+						{
+							return Err(app::Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
+						}
+						accounts::get_turn_bundle(&store, outside, tenant).await
+					})
+				})
+				.await?;
+				Ok(reply(StatusCode::OK, &json!(grant)))
+			}
+			("PUT", ["auth", "bundle"]) => {
+				let upload: aidash_runner_protocol::job::LocalAuthBundleUpload = read_json(
+					body,
+					aidash_runner_protocol::job::MAX_AUTH_BUNDLE_BYTES * 2 + 4096,
+				)
+				.await?;
+				detached(move |outside| {
+					Box::pin(async move {
+						let turn = store
+							.read_workspace(outside, auth.workspace_id, move |state, now| {
+								aidash_harness::acp::turn(state, auth, operation, now)
+							})
+							.await?;
+						if turn.agent.harness != Harness::Antigravity
+							|| turn.auth_mode != ExternalAgentAuthMode::SubscriptionOAuth
+						{
+							return Err(app::Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
+						}
+						accounts::cas_update_bundle(&store, outside, tenant, upload).await
+					})
+				})
+				.await?;
+				Ok(nothing())
+			}
 			("POST", ["tools"]) => {
 				let (call, permit) =
 					read_tool_body::<aidash_harness::acp::Call>(&store, tenant, body).await?;

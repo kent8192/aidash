@@ -172,9 +172,20 @@ impl Bound {
 		let count = receipt["terminated"]
 			.as_u64()
 			.and_then(|count| u32::try_from(count).ok());
-		if let Some(count) = count
-			&& receipt["confirmed"] == true
-		{
+		let mut total_terminated = count;
+		let mut both_confirmed = count.is_some() && receipt["confirmed"] == true;
+		if both_confirmed && has_acp_auth_container(&pod) {
+			match scope.terminate_acp_auth(&self.pod).await {
+				Ok(auth_count) => {
+					total_terminated =
+						total_terminated.map(|exec_count| exec_count.saturating_add(auth_count));
+				}
+				Err(_) => {
+					both_confirmed = false;
+				}
+			}
+		}
+		if both_confirmed && let Some(count) = total_terminated {
 			// Stamp confirmed termination on records interrupted by this suspend BEFORE
 			// clearing `suspend_pending` so `scripts/stop`, `preview_stop`, and
 			// `background_ended` all share one immutable confirmation proof (H3-3, M3-2).
@@ -197,7 +208,10 @@ impl Bound {
 		let mut state = scope.space_record(p)?;
 		scope.closing(&path, &mut state, &body)?;
 		scope.stop_pod(&body).await?;
-		Ok(outcome(SuspendOutcome::Discarded, count.unwrap_or(0)))
+		Ok(outcome(
+			SuspendOutcome::Discarded,
+			total_terminated.unwrap_or(0),
+		))
 	}
 }
 

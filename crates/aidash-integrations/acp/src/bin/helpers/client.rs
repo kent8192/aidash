@@ -12,7 +12,9 @@ use std::{
 };
 
 use aidash_acp::process::Harness;
-use aidash_runner_protocol::job::{ACP_ADAPTER_HEADER, OAuthCredentialUpload};
+use aidash_runner_protocol::job::{
+	ACP_ADAPTER_HEADER, LocalAuthBundleUpload, OAuthCredentialUpload,
+};
 use futures_util::stream;
 use reqwest::{
 	Body, Certificate, Client, Identity, Method, RequestBuilder, Response, StatusCode, Url,
@@ -239,6 +241,13 @@ impl ControlClient {
 			.transpose()
 	}
 
+	pub(crate) fn operation_id(&self) -> Option<String> {
+		self.job
+			.path_segments()?
+			.rfind(|segment| !segment.is_empty())
+			.map(str::to_owned)
+	}
+
 	pub(crate) async fn upload_credential(
 		&self,
 		credential: &OAuthCredentialUpload,
@@ -249,6 +258,22 @@ impl ControlClient {
 				let request = self
 					.request(Method::PUT, "auth/credential")?
 					.json(credential)
+					.timeout(limit);
+				accepted(request.send().await).await.map(drop)
+			})
+			.await
+	}
+
+	pub(crate) async fn upload_auth_bundle(
+		&self,
+		bundle: &LocalAuthBundleUpload,
+		patience: Patience,
+	) -> Result<(), Failure> {
+		patience
+			.persist(async |limit| {
+				let request = self
+					.request(Method::PUT, "auth/bundle")?
+					.json(bundle)
 					.timeout(limit);
 				accepted(request.send().await).await.map(drop)
 			})

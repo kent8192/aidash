@@ -211,7 +211,7 @@ fn register(req: &Request) -> Result<File> {
 /// because a symlink of the Task Layer resolves differently outside its root.
 /// `-p` keeps an image's `BASH_ENV` from running before the command, and still
 /// passes the variable on to it.
-fn shell_selector(bash: &str) -> String {
+pub(crate) fn shell_selector(bash: &str) -> String {
 	format!(
 		r#"if [ -f {bash} ] && [ -x {bash} ]; then exec {bash} -p -c "$1"; fi; exec /bin/sh -c "$1""#
 	)
@@ -365,12 +365,20 @@ impl Request<'_> {
 			|| path(self.id, "stop-command").try_exists()?
 			|| STOP.load(Ordering::Relaxed)
 		{
+			if self.kind == "acp-delegated" {
+				crate::delegated::cleanup_exec_dir();
+			}
 			json!({"status":"stopped","exit_code":null})
+		} else if self.kind == "acp-delegated" {
+			self.execute_delegated()?
 		} else {
 			self.execute(&mut id, channel)?
 		};
-		if self.kind == "acp" {
+		if matches!(self.kind, "acp" | "acp-delegated") {
 			crate::scratch::cleanup_staged_operation(self.id);
+		}
+		if self.kind == "acp-delegated" {
+			crate::delegated::cleanup_exec_dir();
 		}
 		self.persist(&id, &mut result)?;
 		for name in [&id[..], self.id] {
@@ -381,6 +389,33 @@ impl Request<'_> {
 			}
 		}
 		Ok(result)
+	}
+	fn execute_delegated(&self) -> Result<Value> {
+		ensure!(
+			self.mode == "normal" && self.proof.is_some() && self.private_files.is_none(),
+			"invalid delegated ACP supervisor"
+		);
+		let stage_root = crate::scratch::stage_root_dir();
+		crate::delegated::ensure_delegated_dir(&stage_root)?;
+		crate::delegated::ensure_delegated_dir(&crate::scratch::delegated_staged_dir())?;
+		let config = crate::delegated::ServerConfig {
+			operation_id: self.id.to_owned(),
+			rootfs: PathBuf::from("/scratch-system/image-root/rootfs"),
+			socket_path: PathBuf::from(aidash_runner_protocol::job::DELEGATED_EXEC_SOCKET_PATH),
+			token_path: PathBuf::from(aidash_runner_protocol::job::DELEGATED_EXEC_TOKEN_PATH),
+			proxy: self.proxy.clone(),
+			inspect_downloads: self.inspect_downloads
+				|| env::var("AIDASH_INSPECT_DOWNLOADS").as_deref() == Ok("1"),
+			timeout: self.timeout,
+			use_guest_exec: true,
+			reap_subreaper: true,
+			stop_file: path(self.id, "stop"),
+			stop_command_file: path(self.id, "stop-command"),
+			finish_file: path(self.id, "finish"),
+		};
+		crate::delegated::run_server(config, &STOP, || {
+			let _ = self.persist(self.id, &mut json!({"status":"termination_unconfirmed"}));
+		})
 	}
 	fn execute(&self, id: &mut String, channel: &mut Option<io::PipeWriter>) -> Result<Value> {
 		let diagnostic = if self.background() && self.timeout.is_none() {
@@ -604,7 +639,7 @@ fn key() -> Result<String> {
 pub fn run(args: &[&str]) -> Result<()> {
 	let [
 		mode @ ("normal" | "docker" | "investigation"),
-		kind @ ("command" | "session" | "background" | "acp"),
+		kind @ ("command" | "session" | "background" | "acp" | "acp-delegated"),
 		id,
 		run,
 		cwd,

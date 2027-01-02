@@ -131,10 +131,20 @@ pub(crate) async fn load(tx: &mut Tx, tenant: &Tenant) -> Result<Registry> {
 			registry.subscriptions.insert(Subscription::ChatgptPlan);
 		}
 		for row in ExternalAgentProfiles::rows(tx, id).await? {
-			if row.state == "active" && row.harness == "claude_code" {
-				registry.subscriptions.insert(Subscription::ExternalAgent(
-					aidash_domain::external_agent::Harness::ClaudeCode,
-				));
+			if row.state == "active" {
+				match row.harness.as_str() {
+					"claude_code" => {
+						registry.subscriptions.insert(Subscription::ExternalAgent(
+							aidash_domain::external_agent::Harness::ClaudeCode,
+						));
+					}
+					"antigravity" => {
+						registry.subscriptions.insert(Subscription::ExternalAgent(
+							aidash_domain::external_agent::Harness::Antigravity,
+						));
+					}
+					_ => {}
+				}
 			}
 		}
 	}

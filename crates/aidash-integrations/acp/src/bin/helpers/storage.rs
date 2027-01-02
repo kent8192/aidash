@@ -9,6 +9,9 @@ use std::{
 };
 
 use aidash_acp::{
+	antigravity_auth::{
+		parse_antigravity_bundle, read_antigravity_token, zeroize_and_unlink_antigravity_token,
+	},
 	beneath::{Entry, remove},
 	process::{Harness, JobOutcome, JobRequest},
 };
@@ -132,6 +135,7 @@ impl Storage<'_> {
 		request: &JobRequest,
 		outcome: &JobOutcome,
 		skills: &[PathBuf],
+		bundle_base_generation: Option<i64>,
 		patience: Patience,
 	) -> Result<Vec<&'static str>, Failure> {
 		let Directories {
@@ -147,8 +151,20 @@ impl Storage<'_> {
 		if matches!(request, JobRequest::Authenticate | JobRequest::Renew)
 			&& matches!(outcome, JobOutcome::Authenticated)
 		{
-			let upload = credential(profile)?;
-			self.control.upload_credential(&upload, patience).await?;
+			match self.harness {
+				Harness::ClaudeCode => {
+					let upload = credential(profile)?;
+					self.control.upload_credential(&upload, patience).await?;
+				}
+				Harness::Antigravity => {
+					let raw = read_antigravity_token(profile)?;
+					let upload = parse_antigravity_bundle(&raw, bundle_base_generation)?;
+					let uploaded = self.control.upload_auth_bundle(&upload, patience).await;
+					let _ = zeroize_and_unlink_antigravity_token(profile);
+					uploaded?;
+				}
+				Harness::Codex => {}
+			}
 			return Ok(Vec::new());
 		}
 		let session = async {

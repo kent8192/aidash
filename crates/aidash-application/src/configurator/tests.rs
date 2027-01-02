@@ -1416,7 +1416,10 @@ async fn a_command_with_words_guides_the_engine(#[case] prompt: &str, #[case] to
 #[tokio::test]
 async fn an_agent_can_run_on_a_model_or_on_an_external_agent() {
 	let mut state = paid(bare(TenantKind::Shared));
-	state.isolation = aidash_domain::external_agent::IsolationFacts { has_gateway: true };
+	state.isolation = aidash_domain::external_agent::IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let registry = &state.registry;
 	let model = *registry.models.keys().next().unwrap();
 	let connection = *registry.connections.keys().next().unwrap();

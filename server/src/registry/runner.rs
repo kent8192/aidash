@@ -346,6 +346,7 @@ impl Runner {
 				has_gateway: runner
 					.external_agents()
 					.is_ok_and(|agents| agents.has_gateway_for(tenant, workspace)),
+				has_delegated_sandbox: runner.external_agents().is_ok(),
 			};
 		}
 		let _ = store;
@@ -357,10 +358,16 @@ impl Runner {
 		tenant: TenantId,
 		workspace: Option<WorkspaceId>,
 	) -> aidash_domain::external_agent::IsolationFacts {
-		let has_gateway = Self::configured_cached()
-			.and_then(|runner| runner.external_agents().ok().cloned())
+		let agents =
+			Self::configured_cached().and_then(|runner| runner.external_agents().ok().cloned());
+		let has_gateway = agents
+			.as_ref()
 			.is_some_and(|agents| agents.has_gateway_for(tenant, workspace));
-		aidash_domain::external_agent::IsolationFacts { has_gateway }
+		let has_delegated_sandbox = agents.is_some();
+		aidash_domain::external_agent::IsolationFacts {
+			has_gateway,
+			has_delegated_sandbox,
+		}
 	}
 
 	/// Live Tenant-level isolation facts checking both the Tenant and all of its Workspaces so
@@ -377,6 +384,7 @@ impl Runner {
 				has_gateway: runner
 					.external_agents()
 					.is_ok_and(|agents| agents.has_gateway_for_any(tenant, workspaces)),
+				has_delegated_sandbox: runner.external_agents().is_ok(),
 			};
 		}
 		let _ = store;
@@ -387,10 +395,16 @@ impl Runner {
 		tenant: TenantId,
 		workspaces: impl IntoIterator<Item = WorkspaceId>,
 	) -> aidash_domain::external_agent::IsolationFacts {
-		let has_gateway = Self::configured_cached()
-			.and_then(|runner| runner.external_agents().ok().cloned())
+		let agents =
+			Self::configured_cached().and_then(|runner| runner.external_agents().ok().cloned());
+		let has_gateway = agents
+			.as_ref()
 			.is_some_and(|agents| agents.has_gateway_for_any(tenant, workspaces));
-		aidash_domain::external_agent::IsolationFacts { has_gateway }
+		let has_delegated_sandbox = agents.is_some();
+		aidash_domain::external_agent::IsolationFacts {
+			has_gateway,
+			has_delegated_sandbox,
+		}
 	}
 
 	/// Parse `egress.tenant_groups` from the active capability profile for standalone Egress
@@ -880,14 +894,24 @@ impl Runner {
 				},
 			));
 		};
-		let (image, architectures, custom_image_id) = {
-			let pin: Option<(String, Vec<String>, Option<Uuid>)> = store
+		let (image, architectures, custom_image_id, delegated_auth) = {
+			let pin: Option<(String, Vec<String>, Option<Uuid>, bool)> = store
 				.read_task(
 					outside,
 					auth.workspace_id,
 					auth.task_id,
 					move |state, now| {
-						state.admit(auth, now)?;
+						let run = state.admit(auth, now)?;
+						let delegated_auth = state.definition(run).is_ok_and(|def| {
+							matches!(
+								def.agent.engine,
+								aidash_domain::AgentEngine::ExternalAcp {
+									harness: aidash_domain::external_agent::Harness::Antigravity,
+									connection_id: None,
+									..
+								}
+							)
+						});
 						let task = state.task(auth.task_id)?;
 						if let Some(pinned) = task.pinned_image(auth.run_id)? {
 							// Retention never overrides withdrawal (`IM38`).
@@ -914,10 +938,15 @@ impl Runner {
 								.iter()
 								.map(|a| a.as_str().to_owned())
 								.collect();
-							return Ok(Some((pinned.reference, arches, pinned.image_id)));
+							return Ok(Some((
+								pinned.reference,
+								arches,
+								pinned.image_id,
+								delegated_auth,
+							)));
 						}
 						if let Some(legacy) = task.kept::<String>(auth.run_id, "execution_image")? {
-							return Ok(Some((legacy, Vec::new(), None)));
+							return Ok(Some((legacy, Vec::new(), None, delegated_auth)));
 						}
 						Ok(None)
 					},
@@ -934,8 +963,18 @@ impl Runner {
 						auth.workspace_id,
 						auth.task_id,
 						move |state, now| {
-							let choice = {
+							let (choice, delegated_auth) = {
 								let run = state.admit(auth, now)?;
+								let definition = state.definition(run)?;
+								let delegated_auth = matches!(
+									definition.agent.engine,
+									aidash_domain::AgentEngine::ExternalAcp {
+										harness:
+											aidash_domain::external_agent::Harness::Antigravity,
+										connection_id: None,
+										..
+									}
+								);
 								let task = state.task(auth.task_id)?;
 								if let Some(pinned) = task.pinned_image(auth.run_id)? {
 									let arches = pinned
@@ -943,12 +982,19 @@ impl Runner {
 										.iter()
 										.map(|a| a.as_str().to_owned())
 										.collect();
-									return Ok((pinned.reference, arches, pinned.image_id));
+									return Ok((
+										pinned.reference,
+										arches,
+										pinned.image_id,
+										delegated_auth,
+									));
 								}
-								let definition = state.definition(run)?;
-								WorkspaceState::image_choice(
-									task,
-									definition.agent.uses.base_image.as_ref(),
+								(
+									WorkspaceState::image_choice(
+										task,
+										definition.agent.uses.base_image.as_ref(),
+									),
+									delegated_auth,
 								)
 							};
 							Arc::make_mut(&mut state.registry).image_settings =
@@ -965,7 +1011,7 @@ impl Runner {
 								.task_mut(auth.task_id)?
 								.keep_pinned_image(auth.run_id, &pinned)?;
 							state.pin_run_image(auth.task_id, auth.run_id, &reference, now)?;
-							Ok((reference, arches, image_id))
+							Ok((reference, arches, image_id, delegated_auth))
 						},
 					)
 					.await?
@@ -1032,13 +1078,14 @@ impl Runner {
 			match self
 				.http
 				.pod(&current)
-				.ensure_with_architectures(
+				.ensure_with_options(
 					outside,
 					&image,
 					slots,
 					None,
 					&self.needs,
 					architectures.clone(),
+					delegated_auth,
 					&tenant_id,
 				)
 				.await

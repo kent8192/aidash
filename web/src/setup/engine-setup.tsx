@@ -116,9 +116,10 @@ export const EngineSetup = ({
   const id = useId();
   const personal = usesPersonalSignIn(tenant.kind);
   const subscriptionHarnesses = useSubscriptionHarnesses();
-  // Only Claude Code has personal OAuth profile sign-in; Codex uses ChatGPT Plan.
+  // Claude Code and Antigravity have personal OAuth profile sign-in (ADR 0295 OA5, ADR 0298);
+  // Codex uses ChatGPT Plan.
   const signInHarnesses = subscriptionHarnesses.filter(
-    (harness) => harness === "claude_code",
+    (harness) => harness === "claude_code" || harness === "antigravity",
   );
   const broken = repair?.kind === "credential" ? repair.connection : null;
   const ways: Way[] = [

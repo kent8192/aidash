@@ -6,7 +6,10 @@ use crate::{
 };
 use aidash_domain::{
 	external_agent::DispatchProof,
-	provider::{strip_nul_text, usage::ReportedUsage},
+	provider::{
+		strip_nul_text,
+		usage::{ProviderIdentity, ReportedUsage},
+	},
 };
 use chrono::Duration;
 
@@ -25,6 +28,21 @@ pub struct Completion {
 	pub write_back_failed: Vec<String>,
 }
 
+/// Token and prompt-cache usage reported on an External Agent turn's `/complete` reply
+/// (ADR 0298; mirrors `aidash_runner_protocol::job::AcpTurnUsage` without adding a crate edge).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnUsage {
+	pub input_tokens: u64,
+	#[serde(default)]
+	pub cache_read_tokens: u64,
+	#[serde(default)]
+	pub cache_write_tokens: u64,
+	pub output_tokens: u64,
+	#[serde(default)]
+	pub thinking_tokens: u64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Report {
 	#[serde(flatten)]
@@ -39,6 +57,9 @@ pub struct Report {
 	/// What the Agent said after its last tool call.
 	#[serde(default)]
 	pub final_text: Option<String>,
+	/// Token and prompt-cache usage accumulated during this turn (ADR 0298).
+	#[serde(default)]
+	pub usage: Option<TurnUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +83,7 @@ pub enum Outcome {
 
 #[derive(Clone)]
 enum End {
-	Reported(Completion),
+	Reported(Box<Completion>),
 	/// Its job never started.
 	Unsent,
 	/// Its job ended without a word.
@@ -111,7 +132,7 @@ pub async fn complete_with_quota(
 				state,
 				auth,
 				operation,
-				End::Reported(completion),
+				End::Reported(Box::new(completion)),
 				quota_bytes,
 				now,
 			)
@@ -159,6 +180,7 @@ fn close(
 		exchange.context_window = usize::try_from(size).ok();
 	}
 	open.record_deferral_latency(now);
+	let had_gateway = open.had_gateway_attempts || !open.active_gateway_attempts.is_empty();
 	for &id in &open.active_gateway_attempts {
 		dispatch::settle(
 			state,
@@ -168,7 +190,7 @@ fn close(
 		)?;
 	}
 	let completion = match end {
-		End::Reported(completion) => Some(completion),
+		End::Reported(completion) => Some(*completion),
 		End::Unsent | End::Lost => None,
 	};
 	let proof = if is_unsent {
@@ -177,9 +199,36 @@ fn close(
 		DispatchProof::from_observation(completion.as_ref().and_then(|c| c.reply.prompt_queued))
 	};
 	let never_left = proof == DispatchProof::ProvenUnqueued;
+	let reported_model = completion
+		.as_ref()
+		.and_then(|c| c.reply.model.as_deref())
+		.map(str::trim)
+		.filter(|model| !model.is_empty())
+		.map(str::to_owned)
+		.or_else(|| open.model.clone());
+	// Record harness-reported turn usage only when no Egress gateway sub-attempts fired
+	// during this turn so gateway-metered turns are never double-counted (ADR 0298).
+	let turn_usage = (!never_left && !had_gateway)
+		.then(|| completion.as_ref().and_then(|c| c.reply.usage))
+		.flatten();
 	if !(never_left && state.release_unsent(attempt(operation), now)?) {
+		let reported = match turn_usage {
+			Some(u) => ReportedUsage {
+				input_tokens: Some(u.input_tokens),
+				cache_read_tokens: Some(u.cache_read_tokens),
+				cache_write_tokens: (u.cache_write_tokens > 0).then_some(u.cache_write_tokens),
+				output_tokens: Some(u.output_tokens),
+				reasoning_tokens: (u.thinking_tokens > 0).then_some(u.thinking_tokens),
+				provider_identity: reported_model.map(|reported_model| ProviderIdentity {
+					reported_model: Some(reported_model),
+					..Default::default()
+				}),
+				..Default::default()
+			},
+			None => ReportedUsage::default(),
+		};
 		// What the turn cost stands in the attempts of its own requests, or a plan covers it.
-		state.record_usage(attempt(operation), ReportedUsage::default(), now)?;
+		state.record_usage(attempt(operation), reported, now)?;
 	}
 
 	let is_saved = |archive: &str| {
@@ -280,7 +329,15 @@ fn close(
 			"message": "What the previous turn did with its tools has happened. Read the Board before you repeat anything. Files changed in /work since the last saved copy may be missing.",
 		})));
 	}
-	record(state, auth, &open, outcome.as_ref(), is_unsent, now)?;
+	record(
+		state,
+		auth,
+		&open,
+		outcome.as_ref(),
+		turn_usage,
+		is_unsent,
+		now,
+	)?;
 	if !is_unsent {
 		exchange.completed_turns = exchange.completed_turns.saturating_add(1);
 		// H-R2-03 & H-R4-02: Only advance `synced_turns` when the turn completed cleanly without
@@ -316,6 +373,7 @@ fn record(
 	auth: RunAuthority,
 	open: &Open,
 	outcome: Option<&Outcome>,
+	turn_usage: Option<TurnUsage>,
 	is_unsent: bool,
 	now: DateTime<Utc>,
 ) -> Result<()> {
@@ -354,6 +412,21 @@ fn record(
 		payload.insert("context_used".into(), json!(used));
 		payload.insert("context_size".into(), json!(size));
 	}
+	if let Some(u) = turn_usage {
+		payload.insert("cache_read_tokens".into(), json!(u.cache_read_tokens));
+		if u.cache_write_tokens > 0 {
+			payload.insert("cache_write_tokens".into(), json!(u.cache_write_tokens));
+		}
+		if u.thinking_tokens > 0 {
+			payload.insert("thinking_tokens".into(), json!(u.thinking_tokens));
+		}
+	}
+	let usage = turn_usage.map_or_else(ActivityUsage::default, |u| ActivityUsage {
+		input_tokens: Some(u.input_tokens),
+		output_tokens: Some(u.output_tokens),
+		cost_nanocredits: None,
+		source_bytes_read: 0,
+	});
 	state.record_activity(
 		auth.task_id,
 		auth.run_id,
@@ -363,7 +436,7 @@ fn record(
 			status: Some(status),
 			started_at: open.started_at,
 			finished_at: Some(now),
-			usage: ActivityUsage::default(),
+			usage,
 			payload,
 		},
 	)

@@ -158,11 +158,21 @@ fn acp_start_request(
 ) -> app::Result<AcpStart> {
 	let settings = runner.external_agents()?;
 	let (auth, operation) = (turn.authority, turn.operation);
-	let (base_url, gateway_token) = gateway::address(store, runner, tenant, turn)?;
-	let headers = [(
-		aidash_domain::external_agent::GATEWAY_HEADER.to_owned(),
-		gateway_token.expose_secret().to_owned(),
-	)];
+	let delegated_auth = turn.auth_mode == ExternalAgentAuthMode::SubscriptionOAuth
+		&& turn.agent.harness == Harness::Antigravity;
+	let gateway = if delegated_auth {
+		None
+	} else {
+		let (base_url, gateway_token) = gateway::address(store, runner, tenant, turn)?;
+		let headers = [(
+			aidash_domain::external_agent::GATEWAY_HEADER.to_owned(),
+			gateway_token.expose_secret().to_owned(),
+		)];
+		Some(Gateway {
+			base_url,
+			headers: headers.into(),
+		})
+	};
 	let control_token = tokens::of_run(store, tokens::Purpose::Control, tenant, auth, operation)?;
 	Ok(AcpStart {
 		scratch_space_id: auth.run_id.to_string(),
@@ -170,10 +180,8 @@ fn acp_start_request(
 		operation_id: operation.get(),
 		harness: turn.agent.harness.to_string(),
 		timeout_seconds: TURN_SECONDS,
-		gateway: Some(Gateway {
-			base_url,
-			headers: headers.into(),
-		}),
+		delegated_auth,
+		gateway,
 		control: AcpControl {
 			url: format!("{}{ROUTES}jobs/{operation}", settings.control_url),
 			token: control_token.expose_secret().to_owned(),
@@ -243,19 +251,28 @@ pub(crate) async fn take_turn(
 			Ok(state.tenant.id)
 		})
 		.await?;
-	// Ensure a Claude Code subscription access token is fresh before starting the turn Pod
-	// operation so renewal always runs out-of-band in a short-lived auth Pod (ADR 0295 OA6).
+	// Ensure a Claude Code or Antigravity subscription access token is fresh before starting the
+	// turn Pod operation so renewal always runs out-of-band in a short-lived auth Pod
+	// (ADR 0295 OA6, ADR 0298).
 	if turn.auth_mode == ExternalAgentAuthMode::SubscriptionOAuth
-		&& turn.agent.harness == Harness::ClaudeCode
-	{
-		let generation = accounts::ready(store, outside, tenant).await?;
+		&& matches!(
+			turn.agent.harness,
+			Harness::ClaudeCode | Harness::Antigravity
+		) {
+		let generation = accounts::ready(store, outside, tenant, turn.agent.harness).await?;
 		acp::record_subscription_generation(outside, store, auth, turn.operation, generation)
 			.await?;
 	}
 	let judge = turn.role == RunKind::GoalJudge;
+	let delegated_auth = turn.auth_mode == ExternalAgentAuthMode::SubscriptionOAuth
+		&& turn.agent.harness == Harness::Antigravity;
 	let mut session =
 		AcpPodSession::prepare(store, outside, &runner, auth, judge, turn.operation.get()).await?;
-	let proxy_credential = session.harness_egress(outside).await?;
+	let proxy_credential = if delegated_auth {
+		session.sandbox_egress(outside).await?
+	} else {
+		session.harness_egress(outside).await?
+	};
 	let request = acp_start_request(store, &runner, tenant, &turn, proxy_credential)?;
 	let pod_generation = session.pod_generation();
 	let mut waiting = Waiting {
@@ -322,8 +339,40 @@ async fn wait_pod_turn(
 	let mut dispatch_attempted = false;
 	let operation_id = request.operation_id;
 	loop {
+		let lease = match session.lease(outside).await {
+			Ok(lease) => lease,
+			Err(error)
+				if error.is_forbidden()
+					|| matches!(
+						error,
+						app::Error::Domain(_)
+							| app::Error::ToolRefused(_)
+							| app::Error::NotFound(_)
+					) =>
+			{
+				// The Task stopped or Run authority ended; exit immediately so `Waiting::drop`
+				// cancels any in-Pod ACP turn and the Worker lets go of the Run cleanly.
+				return Err(if is_known || dispatch_attempted {
+					End::Unknown
+				} else {
+					End::Refused {
+						error,
+						pod_lost: false,
+					}
+				});
+			}
+			Err(error) => {
+				dispatch_attempted = true;
+				failures += 1;
+				if failures == MOST_FAILURES {
+					tracing::warn!(%error, "Could not renew Execution Pod lease for ACP turn");
+					return Err(End::Unknown);
+				}
+				tokio::time::sleep(POLL).await;
+				continue;
+			}
+		};
 		let step = async {
-			let lease = session.lease(outside).await?;
 			let found = if !is_known {
 				let reply = runner.http.pod(&lease).acp_start(outside, request).await?;
 				dispatch_attempted = true;
@@ -431,11 +480,16 @@ pub(super) async fn complete(
 				.await?;
 			if let Some(turn) = turn {
 				match (turn.auth_mode, turn.agent.harness, turn.agent.connection_id) {
-					(ExternalAgentAuthMode::SubscriptionOAuth, Harness::ClaudeCode, _) => {
+					(
+						ExternalAgentAuthMode::SubscriptionOAuth,
+						Harness::ClaudeCode | Harness::Antigravity,
+						_,
+					) => {
 						accounts::signed_out(
 							store,
 							outside,
 							tenant,
+							turn.agent.harness,
 							turn.rejected_subscription_generation
 								.or(turn.subscription_credential_generation),
 							turn.started_at,

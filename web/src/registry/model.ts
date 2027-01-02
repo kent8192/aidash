@@ -108,15 +108,15 @@ export const personalEntries = (
   /** `undefined` where the server offers no Plan at all. */
   plan: PlanConnectionStatus | null | undefined,
 ): RegistryEntry[] => {
-  // Only Claude Code uses personal OAuth profiles; Codex runs on ChatGPT Plan and
-  // Antigravity personal subscription is disabled (ADR 0295 OA5).
-  const claudeProfile = profiles.find(
-    (profile) => profile.harness === "claude_code",
-  );
-  const signIns: RegistryEntry[] =
-    claudeProfile || subscriptionHarnesses.includes("claude_code")
-      ? [{ kind: "sign_in", id: "claude_code", item: claudeProfile ?? null }]
+  // Claude Code and Antigravity use personal OAuth profiles (ADR 0295 OA5, ADR 0298);
+  // Codex runs on ChatGPT Plan.
+  const profileHarnesses = ["claude_code", "antigravity"] as const;
+  const signIns: RegistryEntry[] = profileHarnesses.flatMap((harness) => {
+    const found = profiles.find((profile) => profile.harness === harness);
+    return found || subscriptionHarnesses.includes(harness)
+      ? [{ kind: "sign_in", id: harness, item: found ?? null }]
       : [];
+  });
   return plan === undefined
     ? signIns
     : [...signIns, { kind: "plan", id: PLAN_ID, item: plan }];

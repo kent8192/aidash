@@ -1235,10 +1235,16 @@ impl ScratchStorage for Store {
 			match capture_result {
 				Ok(record) => return Ok(record),
 				Err(SaveError::Failed(ref err))
-					if authority.worker_synced
-						&& RunnerRefusal::of(err)
-							.is_some_and(|r| r.code == ExecutionPodErrorCode::RouteNotFound) =>
+					if RunnerRefusal::of(err)
+						.is_some_and(|r| r.code == ExecutionPodErrorCode::RouteNotFound) =>
 				{
+					if !authority.worker_synced {
+						// Legacy Runner without `POST scratch/archive` before `sync_from_pod`:
+						// never fall back to stale Worker files (R2-H2), and mark the missing
+						// route as non-transient so release/stop settling does not retry a
+						// permanent 404 for the full checkpoint retry window.
+						return Err(SaveError::Failed(Error::NotFound(err.to_string())));
+					}
 					// Legacy Runner without `POST scratch/archive`: safe to use the Worker volume
 					// ONLY because `sync_from_pod` already synchronized the latest settled command.
 				}

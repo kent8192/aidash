@@ -991,10 +991,16 @@ async fn a_job_that_cannot_begin_never_starts_its_agent() {
 		assert!(!String::from_utf8_lossy(&output.stderr).contains(TOKEN));
 	}
 	let aidash = Aidash::new(json!({"operation": "authenticate"}), nothing_more);
+	aidash.set("harness", json!("codex"));
 	aidash.set("gateway", Value::Null);
 	let pod = Pod::new("begin()\n");
 	let url = aidash.serve().await;
-	let output = pod.command("control", &url).output().await.unwrap();
+	let output = pod
+		.command("control", &url)
+		.env("AIDASH_ACP_HARNESS", "codex")
+		.output()
+		.await
+		.unwrap();
 	assert_eq!(output.status.code(), Some(1), "{output:?}");
 	assert!(!pod.0.path().join("agent-started").exists());
 }
@@ -1083,4 +1089,554 @@ fn a_harness_is_never_held_up_by_a_bridge_that_waits_for_an_answer() {
 	}
 	drop(control);
 	assert!(bridge.wait().unwrap().success());
+}
+
+fn sample_antigravity_token(access: &str, refresh: &str, expiry: &str, email: &str) -> String {
+	json!({
+		"auth_method": "consumer",
+		"id_token_email": email,
+		"token": {
+			"access_token": access,
+			"refresh_token": refresh,
+			"token_type": "Bearer",
+			"expiry": expiry,
+			"expires_in": 3599,
+		}
+	})
+	.to_string()
+}
+
+#[tokio::test]
+async fn antigravity_sign_in_relays_challenge_and_uploads_auth_bundle() {
+	let aidash = Aidash::new(json!({"operation": "authenticate"}), |aidash, path, _| {
+		if path != "auth/callback" {
+			return (200, json!({}));
+		}
+		let port = &aidash.received("auth/challenge")[0]["callback_port"];
+		let url = format!("http://localhost:{port}/auth/callback?state=s1&code=c1");
+		(200, json!({"callback_url": url}))
+	});
+	aidash.set("gateway", Value::Null);
+	let token_json = sample_antigravity_token(
+		"ya29.fresh-access",
+		"1//fresh-refresh",
+		"2027-06-01T12:00:00Z",
+		"user@example.com",
+	);
+	let pod = Pod::new(&format!(
+		r#"
+import socket
+assert sys.argv[1:] == ["acp", "--login"], sys.argv
+assert os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "1"
+assert os.environ["AIDASH_ACP_AUTH_HARNESS"] == "antigravity"
+assert os.environ["HTTPS_PROXY"] == "http://192.0.2.20:3128"
+assert "acp.v1" not in json.dumps(dict(os.environ))
+listener = socket.create_server(("127.0.0.1", 0))
+Path(os.environ["AIDASH_ACP_AUTH_CHALLENGE_FILE"]).write_text(json.dumps({{
+    "flow": "loopback_redirect", "harness": "antigravity", "state": "s1",
+    "authorization_url": "https://accounts.google.com/o/oauth2/auth",
+    "callback_host": "localhost", "callback_port": listener.getsockname()[1],
+    "callback_path": "/auth/callback",
+}}))
+connection, _ = listener.accept()
+line = connection.makefile().readline()
+assert line.startswith("GET /auth/callback?state=s1&code=c1 "), line
+connection.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+tok_dir = HOME / ".gemini/antigravity-cli"
+tok_dir.mkdir(parents=True, exist_ok=True)
+(tok_dir / "antigravity-oauth-token").write_text({token_json:?})
+"#
+	));
+	let output = pod
+		.command("control", &aidash.serve().await)
+		.env("AIDASH_ACP_AUTH_JOB", "1")
+		.env("AIDASH_ACP_HTTPS_PROXY", "http://192.0.2.20:3128")
+		.output()
+		.await
+		.unwrap();
+	pod.check(&output);
+	assert_eq!(aidash.completion()["reply"]["status"], "authenticated");
+	let bundles = aidash.received("auth/bundle");
+	assert_eq!(bundles.len(), 1);
+	assert_eq!(bundles[0]["account_label"], "user@example.com");
+	assert_eq!(bundles[0]["expires_at_ms"], 1_811_851_200_000_i64);
+	assert_eq!(bundles[0].get("base_generation"), None);
+	let decoded = STANDARD
+		.decode(bundles[0]["bundle_b64"].as_str().unwrap())
+		.unwrap();
+	assert_eq!(String::from_utf8(decoded).unwrap(), token_json);
+	// Token file must be zeroized and unlinked after upload.
+	assert!(
+		!pod.0
+			.path()
+			.join("profile/.gemini/antigravity-cli/antigravity-oauth-token")
+			.exists()
+	);
+}
+
+#[tokio::test]
+async fn antigravity_renewal_refreshes_bundle_with_base_generation() {
+	let initial = sample_antigravity_token(
+		"ya29.old-access",
+		"1//keep-refresh",
+		"2027-01-01T00:00:00Z",
+		"renew@example.com",
+	);
+	let refreshed = sample_antigravity_token(
+		"ya29.new-access",
+		"1//keep-refresh",
+		"2027-06-02T00:00:00Z",
+		"renew@example.com",
+	);
+	let grant_b64 = STANDARD.encode(&initial);
+	let aidash = Aidash::new(json!({"operation": "renew"}), move |_, path, _| {
+		if path == "auth/bundle" {
+			(
+				200,
+				json!({
+					"bundle_b64": grant_b64,
+					"expires_at_ms": 1_798_761_600_000_i64,
+					"credential_generation": 7,
+				}),
+			)
+		} else {
+			(200, json!({}))
+		}
+	});
+	aidash.set("gateway", Value::Null);
+	let pod = Pod::new(&format!(
+		r#"
+assert sys.argv[1:] == ["login", "--status"], sys.argv
+assert os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "1"
+assert os.environ["HTTPS_PROXY"] == "http://192.0.2.20:3128"
+tok = HOME / ".gemini/antigravity-cli/antigravity-oauth-token"
+assert json.loads(tok.read_text())["token"]["access_token"] == "ya29.old-access"
+tok.write_text({refreshed:?})
+"#
+	));
+	let output = pod
+		.command("control", &aidash.serve().await)
+		.env("AIDASH_ACP_AUTH_JOB", "1")
+		.env("AIDASH_ACP_HTTPS_PROXY", "http://192.0.2.20:3128")
+		.output()
+		.await
+		.unwrap();
+	pod.check(&output);
+	assert_eq!(aidash.completion()["reply"]["status"], "authenticated");
+	assert_eq!(
+		*aidash.requests.lock().unwrap(),
+		[
+			"GET manifest",
+			"GET auth/bundle",
+			"PUT auth/bundle",
+			"POST complete"
+		]
+	);
+	let uploaded = &aidash.received("auth/bundle")[0];
+	assert_eq!(uploaded["base_generation"], 7);
+	assert_eq!(uploaded["account_label"], "renew@example.com");
+	assert_eq!(
+		String::from_utf8(
+			STANDARD
+				.decode(uploaded["bundle_b64"].as_str().unwrap())
+				.unwrap()
+		)
+		.unwrap(),
+		refreshed
+	);
+	assert!(
+		!pod.0
+			.path()
+			.join("profile/.gemini/antigravity-cli/antigravity-oauth-token")
+			.exists()
+	);
+}
+
+#[tokio::test]
+async fn delegated_sandbox_turn_rewrites_mcp_collects_usage_and_handles_cas_writeback() {
+	for (put_status, expect_put) in [(200_u16, true), (409_u16, true)] {
+		let initial = sample_antigravity_token(
+			"ya29.turn-old",
+			"1//turn-refresh",
+			"2027-01-01T00:00:00Z",
+			"turn@example.com",
+		);
+		let refreshed = sample_antigravity_token(
+			"ya29.turn-new",
+			"1//turn-refresh",
+			"2027-06-03T00:00:00Z",
+			"turn@example.com",
+		);
+		let grant_b64 = STANDARD.encode(&initial);
+		let aidash = Aidash::new(prompt(None), move |_, path, json| {
+			if path == "auth/bundle" && json.is_null() {
+				(
+					200,
+					json!({
+						"bundle_b64": grant_b64,
+						"expires_at_ms": 1_798_761_600_000_i64,
+						"credential_generation": 4,
+					}),
+				)
+			} else if path == "auth/bundle" {
+				(put_status, json!({}))
+			} else {
+				(200, json!({}))
+			}
+		});
+		aidash.set("gateway", Value::Null);
+		aidash.set("delegated_sandbox", json!(true));
+		aidash.set("allow_search_web", json!(false));
+		let plugin_mcp = json!({"mcpServers": {"calc": {"type": "stdio", "command": "python3", "args": ["./srv.py"]}}});
+		let plugin_hooks = json!({
+			"p-hook": {
+				"PostToolUse": [
+					{"matcher": "write_file", "hooks": [{"type": "command", "command": "./post.sh"}]}
+				]
+			}
+		});
+		aidash.set(
+			"plugins",
+			json!([{
+				"name": "calc-plugin",
+				"files": [
+					{"path": "plugin.json", "content": r#"{"name": "calc-plugin", "version": "1.0.0"}"#},
+					{"path": "mcp.json", "content": plugin_mcp.to_string()},
+					{"path": "hooks.json", "content": plugin_hooks.to_string()},
+					{"path": "srv.py", "content": "print('hi')"},
+				]
+			}]),
+		);
+
+		let pod = Pod::new(&format!(
+			r#"
+assert sys.argv[1:] == ["acp", "--disable-telemetry", "--add-dir", "/context"], sys.argv
+assert os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "1"
+assert os.environ["SHELL"].endswith("/bash")
+assert os.environ["PATH"].startswith(os.path.dirname(os.environ["SHELL"]) + ":")
+assert os.environ["AIDASH_ACP_OPERATION_ID"] == "op-1"
+assert os.environ["AIDASH_ACP_ALLOW_SEARCH_WEB"] == "0"
+assert os.environ["HTTPS_PROXY"] == "http://192.0.2.20:3128"
+
+# PreToolUse hook installed in $HOME/.gemini/config/hooks.json
+hooks = json.loads((HOME / ".gemini/config/hooks.json").read_text())
+assert "aidash-sandbox-guard" in hooks
+
+# Plugin hooks.json wrapped via forward-exec
+p_hooks = json.loads((CONTEXT / "plugins/calc-plugin/hooks.json").read_text())
+assert "forward-exec --cwd" in p_hooks["p-hook"]["PostToolUse"][0]["hooks"][0]["command"]
+
+# Initialize without gateway authenticate
+init = receive("initialize")
+reply(init, {{"protocolVersion": 1, "agentInfo": {{"name": "agy", "version": "1.6.7"}}}})
+session = receive("session/new")
+servers = session["params"]["mcpServers"]
+assert [s["name"] for s in servers] == ["aidash_coordination", "calc"]
+assert servers[0]["args"] == ["mcp-bridge"]
+assert servers[1]["args"][0] == "forward-exec"
+assert servers[1]["args"][1] == "--cwd"
+assert servers[1]["args"][3] == "--"
+assert servers[1]["args"][4].endswith("python3")
+assert servers[1]["args"][5] == "./srv.py"
+mode = {{"id": "mode", "name": "Mode", "type": "select", "currentValue": "default", "options": []}}
+reply(session, {{"sessionId": "delegated-1", "configOptions": [mode]}})
+prompt_req = receive("session/prompt")
+
+# Write transcript.jsonl lines for AcpTurnUsage delta
+logs = HOME / ".gemini/antigravity-cli/brain/delegated-1/.system_generated/logs"
+logs.mkdir(parents=True, exist_ok=True)
+(logs / "transcript.jsonl").write_text(
+    json.dumps({{"input_tokens": 1000, "cache_read_tokens": 400, "output_tokens": 120, "thinking_tokens": 30}}) + "\n" +
+    json.dumps({{"input_tokens": 500, "cache_write_tokens": 200, "output_tokens": 80}}) + "\n"
+)
+
+# Refresh token in place during the turn
+tok = HOME / ".gemini/antigravity-cli/antigravity-oauth-token"
+assert json.loads(tok.read_text())["token"]["access_token"] == "ya29.turn-old"
+tok.write_text({refreshed:?})
+
+end(prompt_req)
+"#
+		));
+		// Seed a prior transcript line to ensure delta excludes pre-turn usage.
+		let prior_logs = pod
+			.0
+			.path()
+			.join("profile/.gemini/antigravity-cli/brain/old-conv/.system_generated/logs");
+		fs::create_dir_all(&prior_logs).unwrap();
+		fs::write(
+			prior_logs.join("transcript.jsonl"),
+			format!(
+				"{}\n",
+				json!({"input_tokens": 99999, "output_tokens": 99999})
+			),
+		)
+		.unwrap();
+
+		let output = pod
+			.command("control", &aidash.serve().await)
+			.env("AIDASH_ACP_HTTPS_PROXY", "http://192.0.2.20:3128")
+			.env("AIDASH_ACP_FORWARD_BIN", "/opt/aidash/forward-bin")
+			.output()
+			.await
+			.unwrap();
+		pod.check(&output);
+
+		let completion = aidash.completion();
+		assert_eq!(
+			completion["reply"]["status"], "stopped",
+			"status={put_status}"
+		);
+		assert_eq!(completion["reply"]["reason"], "end_turn");
+		assert_eq!(
+			completion["reply"]["usage"],
+			json!({
+				"input_tokens": 1500,
+				"cache_read_tokens": 400,
+				"cache_write_tokens": 200,
+				"output_tokens": 200,
+				"thinking_tokens": 30,
+			})
+		);
+		if expect_put {
+			let uploaded = aidash.received("auth/bundle");
+			assert_eq!(uploaded.len(), 1);
+			assert_eq!(uploaded[0]["base_generation"], 4);
+		}
+		assert!(
+			!pod.0
+				.path()
+				.join("profile/.gemini/antigravity-cli/antigravity-oauth-token")
+				.exists()
+		);
+	}
+}
+
+#[tokio::test]
+async fn delegated_unix_socket_forwarder_and_shell_multicall_stream_io_and_exit_code() {
+	use aidash_runner_protocol::job::{
+		DelegatedExecFrame, DelegatedExecRequest, decode_delegated_frame, encode_delegated_frame,
+	};
+	use tokio::{
+		io::{AsyncReadExt, AsyncWriteExt},
+		net::UnixListener as AsyncUnixListener,
+	};
+
+	let tmp = tempfile::tempdir().unwrap();
+	let sock_path = tmp.path().join("exec.sock");
+	let tok_path = tmp.path().join("turn.token");
+	fs::write(&tok_path, "turn-secret-token\n").unwrap();
+	let listener = AsyncUnixListener::bind(&sock_path).unwrap();
+
+	type RecordedRequest = (DelegatedExecRequest, Vec<u8>);
+	let seen_requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::default();
+	let recorded = Arc::clone(&seen_requests);
+	let server = tokio::spawn(async move {
+		for code in [0_i32, 42_i32] {
+			let (mut stream, _) = listener.accept().await.unwrap();
+			let mut len_buf = [0u8; 4];
+			stream.read_exact(&mut len_buf).await.unwrap();
+			let len = u32::from_be_bytes(len_buf) as usize;
+			let mut buf = vec![0u8; len];
+			stream.read_exact(&mut buf).await.unwrap();
+			let req: DelegatedExecRequest = decode_delegated_frame(&buf).unwrap();
+
+			let mut stdin_collected = Vec::new();
+			loop {
+				stream.read_exact(&mut len_buf).await.unwrap();
+				let flen = u32::from_be_bytes(len_buf) as usize;
+				let mut fbuf = vec![0u8; flen];
+				stream.read_exact(&mut fbuf).await.unwrap();
+				match decode_delegated_frame::<DelegatedExecFrame>(&fbuf).unwrap() {
+					DelegatedExecFrame::Stdin { data } => {
+						stdin_collected.extend_from_slice(&STANDARD.decode(&data).unwrap());
+					}
+					DelegatedExecFrame::StdinEof => break,
+					_ => {}
+				}
+			}
+			recorded.lock().unwrap().push((req, stdin_collected));
+
+			for frame in [
+				DelegatedExecFrame::Stdout {
+					data: STANDARD.encode(b"hello-stdout\n"),
+				},
+				DelegatedExecFrame::Stderr {
+					data: STANDARD.encode(b"hello-stderr\n"),
+				},
+				DelegatedExecFrame::Exit {
+					exit_code: code,
+					error: (code != 0).then(|| "boom".to_owned()),
+				},
+			] {
+				let bytes = encode_delegated_frame(&frame).unwrap();
+				stream.write_all(&bytes).await.unwrap();
+			}
+			stream.flush().await.unwrap();
+		}
+	});
+
+	// 1. Explicit `forward-exec --cwd /work -- python3 ./srv.py`
+	let mut child = Command::new(env!("CARGO_BIN_EXE_aidash-acp"))
+		.args([
+			"forward-exec",
+			"--cwd",
+			"/work",
+			"--",
+			"python3",
+			"./srv.py",
+		])
+		.env_clear()
+		.env("AIDASH_ACP_EXEC_SOCKET", &sock_path)
+		.env("AIDASH_ACP_EXEC_TOKEN_FILE", &tok_path)
+		.env("AIDASH_ACP_OPERATION_ID", "op-fwd")
+		.env("AGY_SECRET", "must-strip")
+		.env("HOME", "/profile")
+		.env("HTTPS_PROXY", "http://proxy:3128")
+		.env("SAFE_VAR", "kept")
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	child
+		.stdin
+		.take()
+		.unwrap()
+		.write_all(b"ping-stdin")
+		.await
+		.unwrap();
+	let out1 = child.wait_with_output().await.unwrap();
+	assert_eq!(out1.status.code(), Some(0));
+	assert_eq!(out1.stdout, b"hello-stdout\n");
+	assert_eq!(out1.stderr, b"hello-stderr\n");
+
+	// 2. Multicall symlink `bash -lc "exit 42"`
+	let bash_link = tmp.path().join("bash");
+	std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_aidash-acp"), &bash_link).unwrap();
+	let child2 = Command::new(&bash_link)
+		.args(["-lc", "exit 42"])
+		.env_clear()
+		.env("AIDASH_ACP_EXEC_SOCKET", &sock_path)
+		.env("AIDASH_ACP_EXEC_TOKEN_FILE", &tok_path)
+		.env("AIDASH_ACP_OPERATION_ID", "op-shell")
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let out2 = child2.wait_with_output().await.unwrap();
+	assert_eq!(out2.status.code(), Some(42));
+	assert_eq!(out2.stdout, b"hello-stdout\n");
+	assert_eq!(
+		String::from_utf8_lossy(&out2.stderr),
+		"hello-stderr\nboom\n"
+	);
+
+	server.await.unwrap();
+	let requests = seen_requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	assert_eq!(requests[0].0.operation_id, "op-fwd");
+	assert_eq!(requests[0].0.token, "turn-secret-token");
+	assert_eq!(requests[0].0.program, "python3");
+	assert_eq!(requests[0].0.args, vec!["./srv.py"]);
+	assert!(!requests[0].0.shell);
+	assert_eq!(requests[0].0.cwd, "/work");
+	assert_eq!(
+		requests[0].0.env.get("SAFE_VAR").map(String::as_str),
+		Some("kept")
+	);
+	assert!(!requests[0].0.env.contains_key("AIDASH_ACP_OPERATION_ID"));
+	assert!(!requests[0].0.env.contains_key("AGY_SECRET"));
+	assert!(!requests[0].0.env.contains_key("HOME"));
+	assert!(!requests[0].0.env.contains_key("HTTPS_PROXY"));
+	assert_eq!(requests[0].1, b"ping-stdin");
+
+	assert_eq!(requests[1].0.operation_id, "op-shell");
+	assert_eq!(requests[1].0.program, "exit 42");
+	assert!(requests[1].0.shell);
+}
+
+#[tokio::test]
+async fn idle_subcommand_exits_cleanly_on_sigterm_and_pre_tool_hook_cli_blocks_forbidden_calls() {
+	// Test `aidash-acp idle` exits 0 on SIGTERM
+	let mut idle = Command::new(env!("CARGO_BIN_EXE_aidash-acp"))
+		.arg("idle")
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.spawn()
+		.unwrap();
+	sleep(Duration::from_millis(50)).await;
+	let pid = Pid::from_raw(idle.id().unwrap().try_into().unwrap()).unwrap();
+	kill_process(pid, Signal::TERM).unwrap();
+	assert_eq!(idle.wait().await.unwrap().code(), Some(0));
+
+	// Test `aidash-acp agy-pre-tool-hook` binary end-to-end
+	let tmp = tempfile::tempdir().unwrap();
+	let work = tmp.path().join("work");
+	let context = tmp.path().join("context");
+	fs::create_dir_all(&work).unwrap();
+	fs::create_dir_all(&context).unwrap();
+
+	let mut hook = Command::new(env!("CARGO_BIN_EXE_aidash-acp"))
+		.arg("agy-pre-tool-hook")
+		.env("AIDASH_ACP_ALLOW_SEARCH_WEB", "0")
+		.env("AIDASH_ACP_WORK_DIR", &work)
+		.env("AIDASH_ACP_CONTEXT_DIR", &context)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	hook.stdin
+		.take()
+		.unwrap()
+		.write_all(
+			json!({"toolCall": {"name": "search_web", "args": {"query": "test"}}})
+				.to_string()
+				.as_bytes(),
+		)
+		.await
+		.unwrap();
+	let out = hook.wait_with_output().await.unwrap();
+	assert_eq!(out.status.code(), Some(0));
+	let decision: Value = serde_json::from_slice(&out.stdout).unwrap();
+	assert_eq!(decision["decision"], "deny");
+	assert!(decision["reason"].as_str().is_some_and(|r| !r.is_empty()));
+
+	// Test `agy-pre-tool-hook` invoked through multicall `sh -c "<exe> agy-pre-tool-hook"`
+	let sh_link = tmp.path().join("sh");
+	std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_aidash-acp"), &sh_link).unwrap();
+	let mut hook_via_sh = Command::new(&sh_link)
+		.args([
+			"-c",
+			&format!("{} agy-pre-tool-hook", env!("CARGO_BIN_EXE_aidash-acp")),
+		])
+		.env("AIDASH_ACP_ALLOW_SEARCH_WEB", "1")
+		.env("AIDASH_ACP_WORK_DIR", &work)
+		.env("AIDASH_ACP_CONTEXT_DIR", &context)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	hook_via_sh
+		.stdin
+		.take()
+		.unwrap()
+		.write_all(
+			json!({"toolCall": {"name": "search_web", "args": {"query": "allowed"}}})
+				.to_string()
+				.as_bytes(),
+		)
+		.await
+		.unwrap();
+	let out_sh = hook_via_sh.wait_with_output().await.unwrap();
+	assert_eq!(out_sh.status.code(), Some(0));
+	let decision_sh: Value = serde_json::from_slice(&out_sh.stdout).unwrap();
+	assert_eq!(decision_sh["decision"], "allow");
 }

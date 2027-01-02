@@ -284,6 +284,8 @@ pub(crate) fn runnable_harnesses_for(
 ) -> &'static [Harness] {
 	if isolation.has_gateway {
 		Harness::ALL
+	} else if isolation.has_delegated_sandbox {
+		&[Harness::Antigravity]
 	} else {
 		&[]
 	}

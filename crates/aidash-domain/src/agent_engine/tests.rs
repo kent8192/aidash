@@ -65,8 +65,14 @@ fn an_external_agent_works_and_judges_but_does_not_dream(
 	}
 }
 
-const WITH_GATEWAY: IsolationFacts = IsolationFacts { has_gateway: true };
-const NO_GATEWAY: IsolationFacts = IsolationFacts { has_gateway: false };
+const WITH_GATEWAY: IsolationFacts = IsolationFacts {
+	has_gateway: true,
+	has_delegated_sandbox: true,
+};
+const NO_GATEWAY: IsolationFacts = IsolationFacts {
+	has_gateway: false,
+	has_delegated_sandbox: false,
+};
 
 #[rstest]
 fn a_connection_pays_for_any_harness_in_any_tenant_when_gateway_is_configured(
@@ -104,8 +110,8 @@ fn a_shared_tenant_never_runs_on_someones_subscription(
 	);
 }
 
-/// ADR 0187 & ADR 0295: Claude Code and Codex subscriptions run only on SelfHosted with a gateway;
-/// Antigravity has no verified OAuth isolation so its subscription is refused everywhere.
+/// ADR 0187, ADR 0295 & ADR 0298: Claude Code, Codex, and Antigravity subscriptions run only on
+/// SelfHosted when their isolation path is active (Egress broker or 2-container delegated sandbox).
 #[rstest]
 #[case(Harness::ClaudeCode, Offering::SelfHosted, None)]
 #[case(
@@ -121,20 +127,16 @@ fn a_shared_tenant_never_runs_on_someones_subscription(
 #[case(Harness::Codex, Offering::SelfHosted, None)]
 #[case(Harness::Codex, Offering::Cloud, Some(ForbiddenReason::NotGranted))]
 #[case(Harness::Codex, Offering::Dedicated, Some(ForbiddenReason::NotGranted))]
-#[case(
-	Harness::Antigravity,
-	Offering::SelfHosted,
-	Some(ForbiddenReason::CredentialsNotIsolated)
-)]
+#[case(Harness::Antigravity, Offering::SelfHosted, None)]
 #[case(
 	Harness::Antigravity,
 	Offering::Cloud,
-	Some(ForbiddenReason::CredentialsNotIsolated)
+	Some(ForbiddenReason::NotGranted)
 )]
 #[case(
 	Harness::Antigravity,
 	Offering::Dedicated,
-	Some(ForbiddenReason::CredentialsNotIsolated)
+	Some(ForbiddenReason::NotGranted)
 )]
 fn a_personal_tenant_runs_on_its_persons_subscription_only_when_isolated(
 	#[case] harness: Harness,
@@ -147,6 +149,10 @@ fn a_personal_tenant_runs_on_its_persons_subscription_only_when_isolated(
 		None => assert_eq!(mode, Ok(Some(ExternalAgentAuthMode::SubscriptionOAuth))),
 		Some(_) => assert_eq!(because(mode), refusal),
 	}
+	assert_eq!(
+		because(external(harness, None).auth_mode(&personal, offering, NO_GATEWAY)),
+		Some(ForbiddenReason::CredentialsNotIsolated)
+	);
 }
 
 #[test]

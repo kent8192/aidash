@@ -70,7 +70,7 @@ that Agent version.
 
 ### 3. Symmetric sandbox permissions and credential isolation
 
-_(Amended by [ADR 0295](0295-rebuild-run-environments-from-scratch-checkpoints.md): harness turns execute inside the Run's shared Execution Pod with `/profile` empty and `aidash-acp control` running outside the guest chroot. Personal subscriptions are isolated through the Egress OAuth broker — server-held tokens for `Claude Code` and the owner's ChatGPT Plan Connection for `Codex` on `SelfHosted` deployments — and `Antigravity` personal subscription is disabled. No OAuth token ever enters a turn Pod; every turn verifies `x-aidash-acp-adapter` before receiving a gateway token, and `/work` uses the shared Scratch checkpoint ledger.)_
+_(Amended by [ADR 0295](0295-rebuild-run-environments-from-scratch-checkpoints.md) and [ADR 0298](0298-delegate-sandbox-execution-for-local-credential-harnesses.md): brokered and API-key harness turns execute inside the Run's shared Execution Pod with `/profile` empty and `aidash-acp control` running outside the guest chroot, isolating `Claude Code` and `Codex` personal subscriptions through the Egress OAuth broker on `SelfHosted` deployments. `Antigravity` personal subscription Runs on `SelfHosted` deployments split the Execution Pod into an Authentication environment and a Sandbox container (`shareProcessNamespace: false`), forwarding every command, Plugin `stdio` server and hook into the Sandbox so arbitrary code never shares a container with OAuth tokens. Every turn verifies `x-aidash-acp-adapter`, and `/work` uses the shared Scratch checkpoint ledger.)_
 
 Match `aidash-harness` isolation rules without exception:
 
@@ -84,14 +84,14 @@ Match `aidash-harness` isolation rules without exception:
   Task-shared `ExternalOperation` record and `Exact-call consent` as an
   internal Model Run.
 - **`Personal Tenant` vs `Shared Tenant` credentials.** Isolated personal
-  subscription OAuth (`Claude Code` via the server-held OAuth broker and
-  `Codex` via the owner's ChatGPT Plan Connection on `SelfHosted`
-  deployments) is permitted only in a `Personal Tenant` with an Egress
-  gateway. `Antigravity` personal subscription is disabled because its
-  adapter has no verified OAuth broker mode. In a `Shared Tenant`, all Runs
-  (internal Model and External ACP alike, across `Claude Code`, `Codex`
-  and `Antigravity`) authenticate exclusively through shared API-key or
-  Gateway `Connections` in the Tenant Registry.
+  subscription OAuth (`Claude Code` via the server-held OAuth broker,
+  `Codex` via the owner's ChatGPT Plan Connection, and `Antigravity` via
+  [ADR 0298](0298-delegate-sandbox-execution-for-local-credential-harnesses.md)
+  two-container Sandbox delegation on `SelfHosted` deployments) is permitted
+  only in a `Personal Tenant` with an Egress gateway. In a `Shared Tenant`,
+  all Runs (internal Model and External ACP alike, across `Claude Code`,
+  `Codex` and `Antigravity`) authenticate exclusively through shared API-key
+  or Gateway `Connections` in the Tenant Registry.
 - **One `Inference attempt` per metered request.** Before the gateway
   forwards a metered request of an External Agent, write down its attempt,
   then settle the reported cost and tokens against it once. The ACP turn

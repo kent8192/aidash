@@ -44,7 +44,8 @@ pub(crate) fn ended(pod: &Pod) -> bool {
 	};
 	matches!(status.phase.as_deref(), Some("Failed" | "Succeeded"))
 		|| status.container_statuses.iter().flatten().any(|c| {
-			c.name == "execution" && c.state.as_ref().is_some_and(|s| s.terminated.is_some())
+			matches!(c.name.as_str(), "execution" | "acp-auth")
+				&& c.state.as_ref().is_some_and(|s| s.terminated.is_some())
 		})
 }
 

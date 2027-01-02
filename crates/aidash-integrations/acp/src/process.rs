@@ -11,14 +11,20 @@ use std::{
 	time::Duration,
 };
 
-use aidash_runner_protocol::job::OAuthRefreshGrant;
+use aidash_runner_protocol::job::{
+	AcpTurnUsage, DELEGATED_EXEC_SOCKET_PATH, DELEGATED_EXEC_TOKEN_PATH, OAuthRefreshGrant,
+};
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, time::Instant};
 
 use crate::{
 	AuthenticationMethod, CancellationToken, ExternalAgentRecord, McpServer, Observation, Outcome,
 	PermissionBroker, Provisions, Recorder, Request, SkippedServer, StopReason, TurnError,
-	TurnEvent, UpdateSource, capture::CapturedHistory, exchange_with,
+	TurnEvent, UpdateSource,
+	capture::CapturedHistory,
+	delegated::DEFAULT_FORWARD_BIN_DIR,
+	exchange_with,
+	usage::{TranscriptSnapshot, add_usage},
 };
 pub use crate::{GatewayConfig, harness::Harness};
 use agent_client_protocol::v1::schema::ToolCallId;
@@ -43,6 +49,13 @@ pub struct Job {
 	/// minutes. The job's own deadline cuts it shorter.
 	#[serde(default)]
 	pub permission_wait_seconds: Option<u64>,
+	/// Run `Harness::Antigravity` in 2-container delegated sandbox mode using
+	/// personal-subscription OAuth without a model gateway (ADR 0298).
+	#[serde(default)]
+	pub delegated_sandbox: bool,
+	/// Whether `search_web` is allowed during a delegated sandbox turn (ADR 0298).
+	#[serde(default)]
+	pub allow_search_web: bool,
 }
 
 /// How long a permission request waits when the server names no limit.
@@ -105,6 +118,9 @@ pub struct Report {
 	pub authentication_methods: Vec<AuthenticationMethod>,
 	/// What the agent said after its last tool call, cut at 128 KiB.
 	pub final_text: Option<String>,
+	/// Token and prompt-cache usage accumulated during this turn (ADR 0298).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub usage: Option<AcpTurnUsage>,
 }
 
 /// A report with the records of the exchange.
@@ -182,6 +198,7 @@ struct Progress {
 	authentication_methods: Vec<AuthenticationMethod>,
 	tool_calls: HashSet<ToolCallId>,
 	final_text: String,
+	acp_usage: Option<AcpTurnUsage>,
 }
 
 impl Progress {
@@ -197,6 +214,7 @@ impl Progress {
 			}
 			TurnEvent::ModelReported(model) => self.model = Some(model.0.to_string()),
 			TurnEvent::PromptQueued => self.prompt_queued = true,
+			TurnEvent::Usage(delta) => add_usage(&mut self.acp_usage, delta),
 			TurnEvent::Update {
 				source: UpdateSource::Live,
 				update,
@@ -223,6 +241,10 @@ impl Progress {
 	}
 
 	fn report(&mut self, outcome: JobOutcome) -> Report {
+		self.report_with_usage(outcome, None)
+	}
+
+	fn report_with_usage(&mut self, outcome: JobOutcome, usage: Option<AcpTurnUsage>) -> Report {
 		let progress = std::mem::take(self);
 		Report {
 			outcome,
@@ -233,6 +255,7 @@ impl Progress {
 			prompt_queued: progress.prompt_queued,
 			authentication_methods: progress.authentication_methods,
 			final_text: Some(progress.final_text).filter(|text| !text.is_empty()),
+			usage: usage.or(progress.acp_usage),
 		}
 	}
 }
@@ -270,6 +293,13 @@ pub enum ProcessError {
 pub struct Host {
 	/// Consumed only by the login CLI in a renewal Pod.
 	pub refresh: Option<OAuthRefreshGrant>,
+	/// Set when an Antigravity renewal Pod staged a `LocalAuthBundleGrant` into `HOME`
+	/// before spawning `agy` (ADR 0298).
+	pub auth_bundle_generation: Option<i64>,
+	/// Context directory passed to `AIDASH_ACP_CONTEXT_DIR` in delegated sandbox turns.
+	pub context_dir: Option<PathBuf>,
+	/// Operation ID passed to `AIDASH_ACP_OPERATION_ID` in delegated sandbox turns.
+	pub operation_id: Option<String>,
 	/// Answers permission requests. Without a broker every one is rejected.
 	pub permissions: Option<Arc<dyn PermissionBroker>>,
 	pub mcp_servers: Vec<McpServer>,
@@ -345,8 +375,14 @@ pub async fn run_streaming(
 		job.request,
 		JobRequest::Prompt { .. } | JobRequest::RecoverHistory { .. }
 	);
+	let delegated_sandbox = job.delegated_sandbox
+		|| std::env::var_os("AIDASH_ACP_DELEGATED_SANDBOX").is_some_and(|v| v == "1");
+	let delegated_antigravity = delegated_sandbox && job.harness == Harness::Antigravity;
 	let guest = std::env::var_os("AIDASH_ACP_GUEST_EXEC").is_some();
-	if (turn && job.gateway.is_none()) || (guest && !turn) {
+	if (turn && job.gateway.is_none() && !delegated_antigravity)
+		|| (delegated_sandbox && turn && job.harness != Harness::Antigravity)
+		|| (guest && !turn)
+	{
 		return Err(ProcessError::InvalidGateway);
 	}
 	let gateway_host = job
@@ -375,15 +411,19 @@ pub async fn run_streaming(
 	let timeout = Duration::from_secs(job.timeout_seconds);
 	let deadline = Instant::now() + timeout;
 	let login = matches!(job.request, JobRequest::Authenticate | JobRequest::Renew);
+	let is_renew = matches!(job.request, JobRequest::Renew);
+	let mut transcript_usage: Option<AcpTurnUsage> = None;
 	let result = if cancel.is_cancelled() {
 		Err(TurnError::CancelledBeforePrompt)
 	} else if login
 		&& (job.gateway.is_some()
-			|| job.harness != Harness::ClaudeCode
-			|| matches!(job.request, JobRequest::Renew) != host.refresh.is_some())
+			|| !matches!(job.harness, Harness::ClaudeCode | Harness::Antigravity)
+			|| (job.harness == Harness::ClaudeCode && is_renew != host.refresh.is_some())
+			|| (job.harness == Harness::Antigravity
+				&& is_renew != host.auth_bundle_generation.is_some()))
 	{
 		Err(TurnError::AuthenticationUnavailable)
-	} else if login {
+	} else if login && job.harness == Harness::ClaudeCode {
 		claude_account_login(
 			mounts,
 			host.refresh,
@@ -391,10 +431,22 @@ pub async fn run_streaming(
 			&cancel,
 		)
 		.await?
+	} else if login && job.harness == Harness::Antigravity {
+		antigravity_account_auth(
+			mounts,
+			is_renew,
+			deadline.saturating_duration_since(Instant::now()),
+			&cancel,
+		)
+		.await?
 	} else {
-		let (program, args) = job.harness.command(job.gateway.is_some());
+		let transcript_snapshot = (turn && job.harness == Harness::Antigravity)
+			.then(|| TranscriptSnapshot::capture(&profile));
+		let (program, args) = job
+			.harness
+			.command_for(job.gateway.is_some(), delegated_antigravity);
 		let asks = host.permissions.is_some();
-		let environment = asks
+		let mut environment: Vec<(&'static str, String)> = asks
 			.then(|| job.harness.asking_environment())
 			.flatten()
 			.into_iter()
@@ -402,7 +454,48 @@ pub async fn run_streaming(
 				job.gateway
 					.iter()
 					.flat_map(|gateway| job.harness.gateway_environment(gateway)),
-			);
+			)
+			.collect();
+		let forward_bin = delegated_antigravity.then(|| {
+			std::env::var("AIDASH_ACP_FORWARD_BIN")
+				.ok()
+				.filter(|v| !v.is_empty())
+				.unwrap_or_else(|| DEFAULT_FORWARD_BIN_DIR.to_owned())
+		});
+		if let Some(ref forward_bin) = forward_bin {
+			let exec_socket = std::env::var("AIDASH_ACP_EXEC_SOCKET")
+				.ok()
+				.filter(|v| !v.is_empty())
+				.unwrap_or_else(|| DELEGATED_EXEC_SOCKET_PATH.to_owned());
+			let exec_token_file = std::env::var("AIDASH_ACP_EXEC_TOKEN_FILE")
+				.ok()
+				.filter(|v| !v.is_empty())
+				.unwrap_or_else(|| DELEGATED_EXEC_TOKEN_PATH.to_owned());
+			let context_dir = host
+				.context_dir
+				.as_ref()
+				.map(|p| p.to_string_lossy().into_owned())
+				.or_else(|| std::env::var("AIDASH_ACP_CONTEXT_DIR").ok())
+				.unwrap_or_else(|| "/context".to_owned());
+			environment.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1".to_owned()));
+			environment.push(("AGY_CLI_DISABLE_AUTO_UPDATE", "1".to_owned()));
+			environment.push(("SHELL", format!("{forward_bin}/bash")));
+			environment.push(("AIDASH_ACP_EXEC_SOCKET", exec_socket));
+			environment.push(("AIDASH_ACP_EXEC_TOKEN_FILE", exec_token_file));
+			environment.push((
+				"AIDASH_ACP_ALLOW_SEARCH_WEB",
+				if job.allow_search_web { "1" } else { "0" }.to_owned(),
+			));
+			environment.push(("AIDASH_ACP_WORK_DIR", work.to_string_lossy().into_owned()));
+			environment.push(("AIDASH_ACP_CONTEXT_DIR", context_dir));
+			if let Some(operation_id) = host
+				.operation_id
+				.or_else(|| std::env::var("AIDASH_ACP_OPERATION_ID").ok())
+				.filter(|v| !v.trim().is_empty())
+			{
+				environment.push(("AIDASH_ACP_OPERATION_ID", operation_id));
+			}
+		}
 		let mut child = command(
 			&adapters,
 			&profile,
@@ -412,6 +505,7 @@ pub async fn run_streaming(
 			None,
 			mounts.proxy,
 			gateway_host.as_deref(),
+			forward_bin.as_deref(),
 		)
 		.args(args)
 		.envs(environment)
@@ -450,10 +544,13 @@ pub async fn run_streaming(
 		// The provisioned job contains any descendants until its own teardown.
 		let _ = child.start_kill();
 		let _ = child.wait().await;
+		if let Some(snapshot) = transcript_snapshot {
+			transcript_usage = snapshot.collect_delta();
+		}
 		result
 	};
 	let mut progress = progress.lock().expect("ACP job progress");
-	Ok(progress.report(result.into()))
+	Ok(progress.report_with_usage(result.into(), transcript_usage))
 }
 
 /// The only process allowed to receive a refresh token is the renewal CLI.
@@ -467,7 +564,7 @@ async fn claude_account_login(
 		let Some(file) = mounts.authentication_challenge_file else {
 			return Ok(Err(TurnError::InteractiveAuthenticationRequired));
 		};
-		Some(file)
+		Some((file, Harness::ClaudeCode))
 	} else {
 		None
 	};
@@ -480,6 +577,7 @@ async fn claude_account_login(
 		program,
 		challenge,
 		mounts.proxy,
+		None,
 		None,
 	);
 	if let Some(grant) = refresh {
@@ -495,6 +593,61 @@ async fn claude_account_login(
 		.kill_on_drop(true)
 		.spawn()
 		.map_err(ProcessError::Launch)?;
+	wait_auth_child(&mut child, timeout, cancel).await
+}
+
+/// Run `agy acp --login` (interactive sign-in) or `agy login --status` (out-of-band
+/// token refresh using `agy`'s built-in Google OAuth2 refresh flow) against
+/// `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` (ADR 0298).
+async fn antigravity_account_auth(
+	mounts: Mounts<'_>,
+	is_renew: bool,
+	timeout: Duration,
+	cancel: &CancellationToken,
+) -> Result<Result<Outcome, TurnError>, ProcessError> {
+	let challenge = if !is_renew {
+		let Some(file) = mounts.authentication_challenge_file else {
+			return Ok(Err(TurnError::InteractiveAuthenticationRequired));
+		};
+		Some((file, Harness::Antigravity))
+	} else {
+		None
+	};
+	let (program, _) = Harness::Antigravity.command(false);
+	let mut login = command(
+		mounts.adapters,
+		mounts.profile,
+		mounts.work,
+		None,
+		program,
+		challenge,
+		mounts.proxy,
+		None,
+		None,
+	);
+	login
+		.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+		.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+	if is_renew {
+		login.args(["login", "--status"]);
+	} else {
+		login.args(["acp", "--login"]);
+	}
+	let mut child = login
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.kill_on_drop(true)
+		.spawn()
+		.map_err(ProcessError::Launch)?;
+	wait_auth_child(&mut child, timeout, cancel).await
+}
+
+async fn wait_auth_child(
+	child: &mut tokio::process::Child,
+	timeout: Duration,
+	cancel: &CancellationToken,
+) -> Result<Result<Outcome, TurnError>, ProcessError> {
 	let outcome = tokio::select! {
 		status = tokio::time::timeout(timeout, child.wait()) => match status {
 			Ok(Ok(status)) if status.success() => Ok(Outcome::Authenticated),
@@ -518,9 +671,10 @@ fn command(
 	work: &Path,
 	session: Option<&Path>,
 	program: &str,
-	auth: Option<&Path>,
+	auth: Option<(&Path, Harness)>,
 	proxy: Option<&str>,
 	gateway_host: Option<&str>,
+	forward_bin: Option<&str>,
 ) -> Command {
 	let helper = std::env::var_os("AIDASH_ACP_GUEST_EXEC");
 	let mut command = if let Some(helper) = &helper {
@@ -568,14 +722,18 @@ fn command(
 		command.env("NO_PROXY", &no_proxy);
 	}
 	let mut path = OsString::new();
-	if let Some(challenge_file) = auth {
+	if let Some((challenge_file, harness)) = auth {
 		let browser = adapters.join("login");
 		path.push(browser.as_os_str());
 		path.push(":");
 		command
 			.env("BROWSER", browser.join("xdg-open"))
 			.env("AIDASH_ACP_AUTH_CHALLENGE_FILE", challenge_file)
-			.env("AIDASH_ACP_AUTH_HARNESS", Harness::ClaudeCode.as_str());
+			.env("AIDASH_ACP_AUTH_HARNESS", harness.as_str());
+	}
+	if let Some(forward_bin) = forward_bin {
+		path.push(forward_bin);
+		path.push(":");
 	}
 	if helper.is_some() {
 		path.push("/.aidash-acp/opt/aidash/adapters/node_modules/.bin:/.aidash-acp/usr/local/bin");

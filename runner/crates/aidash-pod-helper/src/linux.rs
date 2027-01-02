@@ -105,6 +105,16 @@ fn bootstrap() -> Result<()> {
 	}
 	mkdir(&output)?;
 	fs::set_permissions(output, fs::Permissions::from_mode(0o700))?;
+	crate::delegated::ensure_delegated_dir(&state.join("acp-stage"))?;
+	crate::delegated::ensure_delegated_dir(&state.join("acp-stage").join("manifests"))?;
+	if Path::new("/run/aidash-acp-stage").try_exists()? {
+		crate::delegated::ensure_delegated_dir(Path::new("/run/aidash-acp-stage"))?;
+		crate::delegated::ensure_delegated_dir(Path::new("/run/aidash-acp-stage/manifests"))?;
+	}
+	if Path::new(crate::delegated::DELEGATED_EXEC_DIR).try_exists()? {
+		crate::delegated::ensure_delegated_dir(Path::new(crate::delegated::DELEGATED_EXEC_DIR))?;
+		crate::delegated::cleanup_exec_dir();
+	}
 	if env::var_os("AIDASH_POD_PLACEMENT").is_some() {
 		while !Path::new(BINDING).try_exists()? {
 			if STOP.load(Ordering::Relaxed) {
@@ -247,6 +257,9 @@ pub fn terminate_all() -> Result<()> {
 	ensure!(read(Path::new(READY))? == uid()?.as_bytes(), "not ready");
 	let binding = Path::new(BINDING);
 	regular(binding)?.set_permissions(fs::Permissions::from_mode(0o400))?;
+	// Immediately unlink the delegated exec socket and turn token so no new
+	// delegated processes can start while processes are being terminated (ADR 0298).
+	crate::delegated::cleanup_exec_dir();
 	// The read-only binding also fences execs already sent by a previous Runner.
 	let (terminated, confirmed) = terminate(Instant::now() + Duration::from_secs(10), targets)?;
 	if confirmed {

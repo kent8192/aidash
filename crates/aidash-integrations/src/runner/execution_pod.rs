@@ -349,6 +349,31 @@ impl ExecutionPod<'_> {
 		architectures: Vec<String>,
 		tenant_id: &str,
 	) -> Result<PodReceipt> {
+		self.ensure_with_options(
+			outside,
+			image,
+			slots,
+			claim_uid,
+			needs,
+			architectures,
+			false,
+			tenant_id,
+		)
+		.await
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub async fn ensure_with_options(
+		&self,
+		outside: &mut OutsideTx,
+		image: &str,
+		slots: u32,
+		claim_uid: Option<String>,
+		needs: &PodNeeds,
+		architectures: Vec<String>,
+		delegated_auth: bool,
+		tenant_id: &str,
+	) -> Result<PodReceipt> {
 		let tenant_id = tenant_id.trim();
 		if tenant_id.is_empty() {
 			return Err(Error::Invalid("missing tenant_id for Execution Pod".into()));
@@ -375,6 +400,7 @@ impl ExecutionPod<'_> {
 			memory_bytes: capacity.memory_bytes,
 			capacity_bytes: capacity.storage_bytes,
 			docker_enabled: false,
+			delegated_auth,
 			runtime,
 			accelerators,
 			architectures,

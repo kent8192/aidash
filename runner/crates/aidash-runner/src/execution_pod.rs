@@ -15,7 +15,7 @@ use crate::{
 use aidash_runner_proof::{request_identity, verify_receipt};
 use aidash_runner_protocol::{
 	CommandRequest, CommandResult, PodReceipt,
-	task::Stopped,
+	task::{DELEGATED_AUTH_CPU_MILLIS, DELEGATED_AUTH_MEMORY_BYTES, Stopped},
 	version::{HelperManifest, HelperProtocolVersion},
 };
 use axum::http::StatusCode;
@@ -126,6 +126,12 @@ pub(crate) fn request_digest(b: &Value) -> String {
 pub(crate) fn validate_tenant(tenant: &str) -> Reply<&str> {
 	named(tenant)
 }
+pub(crate) fn has_acp_auth_container(pod: &Pod) -> bool {
+	pod.spec
+		.as_ref()
+		.is_some_and(|spec| spec.containers.iter().any(|c| c.name == "acp-auth"))
+}
+
 pub(crate) fn settings_hash(b: &Value, claim_name: &str, tenant: &Value) -> Reply<String> {
 	let image = field(b, "image")?;
 	let docker = b["docker_enabled"].as_bool().ok_or_else(bad)?;
@@ -134,6 +140,7 @@ pub(crate) fn settings_hash(b: &Value, claim_name: &str, tenant: &Value) -> Repl
 		.as_u64()
 		.or_else(|| b["cpu"].as_u64()?.checked_mul(1000))
 		.ok_or_else(bad)?;
+	let delegated_auth = b["delegated_auth"].as_bool().unwrap_or(false);
 	let mut key = json!({
 		"image": image,
 		"docker": docker,
@@ -144,6 +151,11 @@ pub(crate) fn settings_hash(b: &Value, claim_name: &str, tenant: &Value) -> Repl
 	});
 	if let Some([arch]) = b["architectures"].as_array().map(Vec::as_slice) {
 		key["arch"] = arch.clone();
+	}
+	if delegated_auth {
+		key["delegated_auth"] = json!(true);
+		key["delegated_auth_cpu_millis"] = json!(DELEGATED_AUTH_CPU_MILLIS);
+		key["delegated_auth_memory_bytes"] = json!(DELEGATED_AUTH_MEMORY_BYTES);
 	}
 	Ok(request_identity(&key))
 }
@@ -758,6 +770,39 @@ impl Controller {
 		}
 		serde_json::from_slice(&result.stdout.data).map_err(|_| unavailable())
 	}
+	/// Terminate every process inside the `acp-auth` container and verify
+	/// its memory-backed credential directories were wiped (ADR 0298 Q8).
+	pub(super) async fn terminate_acp_auth(&self, pod: &str) -> Reply<u32> {
+		let result = tokio::time::timeout(
+			Duration::from_secs(15),
+			self.kube.exec(Exec {
+				pod: pod.into(),
+				container: "acp-auth".into(),
+				command: vec!["/usr/local/bin/aidash-acp".into(), "terminate-all".into()],
+				input: vec![],
+				cap: 1024 * 1024,
+				deadline: Duration::from_secs(15),
+			}),
+		)
+		.await
+		.map_err(|_| fail("stop_failed"))?;
+		if !matches!(result.outcome, Outcome::Remote(s) if s.status.as_deref() == Some("Success"))
+			|| result.stdout.truncated
+		{
+			return Err(fail("stop_failed"));
+		}
+		let receipt: Value =
+			serde_json::from_slice(&result.stdout.data).map_err(|_| fail("stop_failed"))?;
+		let count = receipt["terminated"]
+			.as_u64()
+			.and_then(|n| u32::try_from(n).ok())
+			.ok_or_else(|| fail("stop_failed"))?;
+		if receipt["confirmed"] != true {
+			return Err(fail("stop_failed"));
+		}
+		Ok(count)
+	}
+
 	async fn pod(&self, name: &str) -> Reply<Option<Pod>> {
 		self.kube.get(name).await.map_err(|_| unavailable())
 	}
@@ -880,6 +925,7 @@ impl Controller {
 				.await?;
 			return Ok(Look::Recorded(lost));
 		}
+		let delegated_acp = record["kind"] == "acp" && record["delegated_auth"] == true;
 		let mut asked = true;
 		if stop {
 			// It may reach more by now, or the operation ended with its Pod.
@@ -890,20 +936,45 @@ impl Controller {
 			// A command shares its supervisor with what it leaves running, which a
 			// `stop` always ends. Only the supervisor knows whether the command still
 			// runs, so a stop of the command alone is for it to decide.
-			let operation = if record["background"] == true || record["stop_left"] == true {
-				"stop"
-			} else {
-				"stop-command"
-			};
+			let operation =
+				if delegated_acp || record["background"] == true || record["stop_left"] == true {
+					"stop"
+				} else {
+					"stop-command"
+				};
 			// It also fails for a process that has just ended by itself.
 			asked = self.helper(&pod, &[operation, id, &uid]).await.is_ok();
+			if delegated_acp {
+				if self.terminate_acp_auth(&pod).await.is_err() {
+					return Ok(Look::Unconfirmed(record));
+				}
+				record = self
+					.amend(id, |r| {
+						r["acp_auth_stopped"] = json!(true);
+						self.persist(r)
+					})
+					.await?;
+			}
 		}
 		let proof = match self.helper(&pod, &["result", id]).await {
 			Ok(result) => proof(&record, result),
 			Err(_) => Proof::Missing,
 		};
 		match proof {
-			Proof::Ended(receipt) => Ok(Look::Ended { record, receipt }),
+			Proof::Ended(receipt) => {
+				if delegated_acp && record["acp_auth_stopped"] != true {
+					if self.terminate_acp_auth(&pod).await.is_err() {
+						return Ok(Look::Unconfirmed(record));
+					}
+					record = self
+						.amend(id, |r| {
+							r["acp_auth_stopped"] = json!(true);
+							self.persist(r)
+						})
+						.await?;
+				}
+				Ok(Look::Ended { record, receipt })
+			}
 			Proof::Unconfirmed => Ok(Look::Unconfirmed(record)),
 			Proof::Missing if asked => Ok(Look::Recorded(record)),
 			Proof::Missing => Err(fail("stop_failed")),
@@ -1820,7 +1891,35 @@ impl Controller {
 			.node_memory(node)
 			.await
 			.map_err(|_| unavailable())?;
-		let mut input = json!({"action":"v2_limits","node_allocatable_bytes":allocatable,"cluster_node":node,"operation_id":area,"protocol":"aidash-runner/2","area_id":area,"pod_uid":p.metadata.uid,"pod_name":pod,"epoch":epoch,"container_name":container,"container_id":cid,"image":image,"cpu":settings["cpu"],"cpu_millis":settings["cpu_millis"],"memory_bytes":settings["memory_bytes"],"capacity_bytes":settings["capacity_bytes"]});
+		let delegated_auth = settings["delegated_auth"].as_bool().unwrap_or(false);
+		let (v2_cpu, v2_cpu_millis, v2_memory_bytes) = if delegated_auth {
+			let base_cpu = settings["cpu_millis"]
+				.as_u64()
+				.or_else(|| settings["cpu"].as_u64()?.checked_mul(1000))
+				.ok_or_else(bad)?;
+			let total_cpu = base_cpu
+				.checked_add(u64::from(DELEGATED_AUTH_CPU_MILLIS))
+				.ok_or_else(bad)?;
+			let base_memory = settings["memory_bytes"].as_u64().ok_or_else(bad)?;
+			let total_memory = base_memory
+				.checked_add(DELEGATED_AUTH_MEMORY_BYTES)
+				.ok_or_else(bad)?;
+			if total_memory > allocatable {
+				return Err(fail("admission_failed"));
+			}
+			(
+				json!(total_cpu as f64 / 1000.0),
+				json!(total_cpu),
+				json!(total_memory),
+			)
+		} else {
+			(
+				settings["cpu"].clone(),
+				settings["cpu_millis"].clone(),
+				settings["memory_bytes"].clone(),
+			)
+		};
+		let mut input = json!({"action":"v2_limits","node_allocatable_bytes":allocatable,"cluster_node":node,"operation_id":area,"protocol":"aidash-runner/2","area_id":area,"pod_uid":p.metadata.uid,"pod_name":pod,"epoch":epoch,"container_name":container,"container_id":cid,"image":image,"cpu":v2_cpu,"cpu_millis":v2_cpu_millis,"memory_bytes":v2_memory_bytes,"capacity_bytes":settings["capacity_bytes"]});
 		let report = self.guard_call(&guard, &input).await?;
 		let guest = runtime.guest_processes(&report)?;
 		input["guest_processes"] = json!(guest);
@@ -1898,6 +1997,15 @@ impl Controller {
 			.apply_policy(&serde_json::from_value(policy(&self.config)?).map_err(|_| bad())?)
 			.await
 			.map_err(|_| fail("admission_unverified"))?;
+		if b["delegated_auth"] == true {
+			self.kube
+				.apply_policy(
+					&serde_json::from_value(delegated_auth_policy(&self.config)?)
+						.map_err(|_| bad())?,
+				)
+				.await
+				.map_err(|_| fail("admission_unverified"))?;
+		}
 		let claim = field(&settings, "claim_name")?;
 		let uses_csi = settings["uses_csi"] == true;
 		let image = field(b, "image")?;
@@ -2639,10 +2747,16 @@ impl Controller {
 		pod_uid: &str,
 		placement: &Value,
 	) -> Reply<()> {
-		let active_ids: Vec<String> = self
+		let active_records: Vec<Value> = self
 			.records()?
 			.into_iter()
 			.filter(|r| r["pod"] == pod_name && active(r))
+			.collect();
+		let has_delegated_acp = active_records
+			.iter()
+			.any(|r| r["kind"] == "acp" && r["delegated_auth"] == true);
+		let active_ids: Vec<String> = active_records
+			.into_iter()
 			.filter_map(|r| r["operation_id"].as_str().map(str::to_owned))
 			.collect();
 		for id in &active_ids {
@@ -2657,6 +2771,14 @@ impl Controller {
 					"helper stop before final checkpoint failed"
 				);
 			}
+		}
+		if has_delegated_acp && let Err(err) = self.terminate_acp_auth(pod_name).await {
+			tracing::warn!(
+				code = ?err.code(),
+				message = err.message(),
+				pod = pod_name,
+				"acp-auth terminate-all before final checkpoint failed"
+			);
 		}
 		if active_ids.is_empty() {
 			return Ok(());
@@ -2773,6 +2895,33 @@ fn policy(cfg: &Value) -> Reply<Value> {
 		json!({"metadata":{"name":"aidash-v2-egress"},"spec":{"podSelector":{"matchLabels":{"aidash-sandbox":"true","aidash-v2":"true"}},"policyTypes":["Ingress","Egress"],"ingress":ingress,"egress":egress}}),
 	)
 }
+fn delegated_auth_policy(cfg: &Value) -> Reply<Value> {
+	let acp = &cfg["external_agent_jobs"];
+	let egress =
+		crate::external_agent::delegated_turn_egress(None, acp, cfg["namespace"].as_str())?;
+	Ok(json!({
+		"metadata": {"name": "aidash-v2-delegated-auth-egress"},
+		"spec": {
+			"podSelector": {
+				"matchLabels": {
+					"aidash-sandbox": "true",
+					"aidash-v2": "true",
+					"aidash.run/delegated-auth": "true",
+				}
+			},
+			"policyTypes": ["Egress"],
+			"egress": egress,
+		}
+	}))
+}
+fn pinned_image(reference: &str) -> bool {
+	reference.rsplit_once("@sha256:").is_some_and(|(repo, d)| {
+		!repo.is_empty()
+			&& d.len() == 64
+			&& d.bytes()
+				.all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
+	})
+}
 fn manifest(
 	cfg: &Value,
 	b: &Value,
@@ -2785,17 +2934,26 @@ fn manifest(
 		.as_str()
 		.or_else(|| cfg["helper_image"].as_str())
 		.ok_or_else(unavailable)?;
+	let delegated_auth = b["delegated_auth"].as_bool().unwrap_or(false);
 	let acp_image = cfg["external_agent_jobs"]["image"].as_str();
-	for i in [base, image].into_iter().chain(acp_image) {
-		if !i.rsplit_once("@sha256:").is_some_and(|(repo, d)| {
-			!repo.is_empty()
-				&& d.len() == 64
-				&& d.bytes()
-					.all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
-		}) {
+	for i in [base, image] {
+		if !pinned_image(i) {
 			return Err(bad());
 		}
 	}
+	let delegated_acp_image = if delegated_auth {
+		let img = acp_image
+			.filter(|i| pinned_image(i))
+			.ok_or_else(unavailable)?;
+		Some(img)
+	} else {
+		if let Some(i) = acp_image
+			&& !pinned_image(i)
+		{
+			return Err(bad());
+		}
+		None
+	};
 	let placement = &b["placement"];
 	let layer = canonical(field(placement, "layer_id")?)?;
 	let space = canonical(field(placement, "scratch_space_id")?)?;
@@ -2822,11 +2980,24 @@ fn manifest(
 		.as_u64()
 		.or_else(|| b["cpu"].as_u64()?.checked_mul(1000))
 		.ok_or_else(bad)?;
+	let total_cpu = if delegated_auth {
+		cpu.checked_add(u64::from(DELEGATED_AUTH_CPU_MILLIS))
+			.ok_or_else(bad)?
+	} else {
+		cpu
+	};
+	let total_memory = if delegated_auth {
+		memory
+			.checked_add(DELEGATED_AUTH_MEMORY_BYTES)
+			.ok_or_else(bad)?
+	} else {
+		memory
+	};
 	let slots = b["command_slots"].as_u64().unwrap_or(32);
 	if cpu == 0
-		|| cpu > cfg["max_cpu"].as_u64().unwrap_or(256).saturating_mul(1000)
+		|| total_cpu > cfg["max_cpu"].as_u64().unwrap_or(256).saturating_mul(1000)
 		|| memory == 0
-		|| memory > cfg["max_memory_bytes"].as_u64().unwrap_or(1 << 40)
+		|| total_memory > cfg["max_memory_bytes"].as_u64().unwrap_or(1 << 40)
 		|| storage == 0
 		|| cfg["max_capacity_bytes"]
 			.as_u64()
@@ -2897,8 +3068,9 @@ fn manifest(
 			&hex::encode(Sha256::digest(field(b, "tenant_id")?))[..48]
 		));
 	}
+	let base_reservation = crate::task_pods::base_reservation(b)?;
 	let reservation = crate::task_pods::reservation(b)?;
-	let capacity = json!({"cpu":format!("{cpu}m"),"memory":memory.to_string()});
+	let capacity = json!({"cpu":format!("{total_cpu}m"),"memory":total_memory.to_string()});
 	let requests = json!({"cpu":format!("{}m",reservation["start_cpu_millis"]),"memory":reservation["start_memory_bytes"].to_string()});
 	let mut env = vec![
 		json!({"name":"AIDASH_POD_UID","valueFrom":{"fieldRef":{"fieldPath":"metadata.uid"}}}),
@@ -2913,7 +3085,24 @@ fn manifest(
 	}
 	let mut volumes = vec![scratch_volume];
 	let mut mounts = vec![json!({"name":"scratch","mountPath":"/scratch-system"})];
-	if let Some(bundle) = acp_image {
+	if delegated_auth {
+		volumes
+			.push(json!({"name":"acp-context","emptyDir":{"medium":"Memory","sizeLimit":"512Mi"}}));
+		volumes.push(json!({"name":"acp-exec","emptyDir":{"medium":"Memory","sizeLimit":"4Mi"}}));
+		volumes.push(
+			json!({"name":"acp-auth-state","emptyDir":{"medium":"Memory","sizeLimit":"16Mi"}}),
+		);
+		volumes.push(
+			json!({"name":"acp-auth-home","emptyDir":{"medium":"Memory","sizeLimit":"128Mi"}}),
+		);
+		volumes
+			.push(json!({"name":"acp-auth-tmp","emptyDir":{"medium":"Memory","sizeLimit":"64Mi"}}));
+		mounts.push(
+			json!({"name":"scratch","mountPath":"/run/aidash-acp-stage","subPath":"acp-stage"}),
+		);
+		mounts.push(json!({"name":"acp-context","mountPath":"/context","readOnly":true}));
+		mounts.push(json!({"name":"acp-exec","mountPath":"/run/aidash-acp-exec"}));
+	} else if let Some(bundle) = acp_image {
 		volumes.push(
 			json!({"name":"acp-tools","image":{"reference":bundle,"pullPolicy":"IfNotPresent"}}),
 		);
@@ -2977,19 +3166,73 @@ fn manifest(
 	sec["capabilities"]["add"] = json!(caps);
 	sec["readOnlyRootFilesystem"] = json!(true);
 	let mut helpers = json!({"name":"helpers","image":base,"command":[BASE,"prepare"],"securityContext":security,"volumeMounts":[{"name":"helpers","mountPath":"/helpers"},{"name":"scratch","mountPath":"/scratch-system"}]});
-	if acp_image.is_some() {
+	if !delegated_auth && acp_image.is_some() {
 		helpers["volumeMounts"]
 			.as_array_mut()
 			.unwrap()
 			.push(json!({"name":"acp-tools","mountPath":"/opt/aidash-acp","readOnly":true}));
 	}
 	let init = json!({"name":"image-root","image":image,"command":[HELPER,"image-environment"],"securityContext":security,"volumeMounts":[{"name":"helpers","mountPath":"/.aidash-helpers","readOnly":true},{"name":"image-env","mountPath":"/run/aidash-image"}]});
-	let execution = json!({"name":"execution","image":base,"command":[BASE,"bootstrap"],"readinessProbe":{"exec":{"command":[BASE,"ready"]},"periodSeconds":2,"timeoutSeconds":5},"securityContext":sec,"env":env,"volumeMounts":mounts});
+	let mut execution = json!({"name":"execution","image":base,"command":[BASE,"bootstrap"],"readinessProbe":{"exec":{"command":[BASE,"ready"]},"periodSeconds":2,"timeoutSeconds":5},"securityContext":sec,"env":env,"volumeMounts":mounts});
+	let mut containers = Vec::new();
+	if let Some(acp_img) = delegated_acp_image {
+		execution["resources"] = json!({
+			"requests": {
+				"cpu": format!("{}m", base_reservation["start_cpu_millis"]),
+				"memory": base_reservation["start_memory_bytes"].to_string(),
+			},
+			"limits": {
+				"cpu": format!("{cpu}m"),
+				"memory": memory.to_string(),
+			},
+		});
+		containers.push(execution);
+		containers.push(json!({
+			"name": "acp-auth",
+			"image": acp_img,
+			"imagePullPolicy": "IfNotPresent",
+			"command": ["/usr/local/bin/aidash-acp", "idle"],
+			"resources": {
+				"requests": {
+					"cpu": format!("{DELEGATED_AUTH_CPU_MILLIS}m"),
+					"memory": DELEGATED_AUTH_MEMORY_BYTES.to_string(),
+				},
+				"limits": {
+					"cpu": format!("{DELEGATED_AUTH_CPU_MILLIS}m"),
+					"memory": DELEGATED_AUTH_MEMORY_BYTES.to_string(),
+				},
+			},
+			"securityContext": {
+				"runAsNonRoot": true,
+				"runAsUser": 10000,
+				"runAsGroup": 10000,
+				"allowPrivilegeEscalation": false,
+				"readOnlyRootFilesystem": true,
+				"capabilities": {"drop": ["ALL"]},
+				"seccompProfile": {"type": "RuntimeDefault"},
+			},
+			"volumeMounts": [
+				{"name": "scratch", "mountPath": "/work", "subPath": "scratch"},
+				{"name": "scratch", "mountPath": "/run/aidash-acp-stage", "subPath": "acp-stage"},
+				{"name": "acp-context", "mountPath": "/context"},
+				{"name": "acp-exec", "mountPath": "/run/aidash-acp-exec"},
+				{"name": "acp-auth-state", "mountPath": "/run/aidash-acp"},
+				{"name": "acp-auth-home", "mountPath": "/var/lib/aidash-acp"},
+				{"name": "acp-auth-tmp", "mountPath": "/tmp"},
+			],
+		}));
+		labels["aidash.run/delegated-auth"] = json!("true");
+	} else {
+		containers.push(execution);
+	}
 	labels["aidash-v2"] = json!("true");
 	labels["aidash-sandbox"] = json!("true");
 	let hash = settings_hash(b, &claim_name, &b["tenant_id"])?;
 	let metadata = json!({"name":name,"labels":labels,"annotations":{"aidash.run/settings":hash,"aidash.run/task-reservation":reservation.to_string(),"aidash.run/epoch":(now() as u64).to_string(),"aidash.run/task-placement":placement.to_string()}});
-	let mut spec = json!({"runtimeClassName":runtime,"nodeSelector":selector,"tolerations":cfg["tolerations"],"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,"hostNetwork":false,"hostPID":false,"hostIPC":false,"volumes":volumes,"containers":[execution],"initContainers":[helpers,init],"resources":{"requests":requests,"limits":capacity}});
+	let mut spec = json!({"runtimeClassName":runtime,"nodeSelector":selector,"tolerations":cfg["tolerations"],"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,"hostNetwork":false,"hostPID":false,"hostIPC":false,"volumes":volumes,"containers":containers,"initContainers":[helpers,init],"resources":{"requests":requests,"limits":capacity}});
+	if delegated_auth {
+		spec["shareProcessNamespace"] = json!(false);
+	}
 	if let Some(secrets) = cfg
 		.get("image_pull_secrets")
 		.and_then(Value::as_array)

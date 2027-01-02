@@ -3314,6 +3314,7 @@ async fn delayed_acp_completion_commits_work_and_environment_after_lease_takeove
 					model: None,
 					session: None,
 					prompt_queued: Some(true),
+					usage: None,
 				},
 				write_back_failed: vec![],
 			},

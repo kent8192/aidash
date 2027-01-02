@@ -960,6 +960,133 @@ pub(crate) fn turn_egress(config: &Value, namespace: Option<&str>) -> Reply<Vec<
 	Ok(rules)
 }
 
+/// Resolve the configured vendor CONNECT proxy URL (`external_agent_jobs.proxy_url`,
+/// falling back to `http://<proxy_ip>:<proxy_port>` when configured) for 2-container
+/// `delegated_auth` Pods (ADR 0298).
+pub(crate) fn vendor_proxy_url(config: &Value) -> Reply<Option<String>> {
+	if let Some(raw) = config["proxy_url"].as_str().filter(|s| !s.is_empty()) {
+		let uri = raw.parse::<axum::http::Uri>().map_err(io)?;
+		if !matches!(uri.scheme_str(), Some("https" | "http"))
+			|| uri.host().is_none()
+			|| uri.port_u16() == Some(0)
+			|| raw.len() > 2048
+			|| raw.contains('#')
+			|| raw.chars().any(|c| c.is_control() || c.is_whitespace())
+		{
+			return Err(unavailable());
+		}
+		if let Some(host) = uri.host()
+			&& let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+		{
+			let port = uri.port_u16().unwrap_or_else(|| {
+				if uri.scheme_str() == Some("https") {
+					443
+				} else {
+					80
+				}
+			});
+			let _ = endpoint(&json!(ip.to_string()), &json!(port))?;
+		}
+		return Ok(Some(raw.to_owned()));
+	}
+	if config.get("proxy_ip").is_some() || config.get("proxy_port").is_some() {
+		let addr = endpoint(&config["proxy_ip"], &config["proxy_port"])?;
+		return Ok(Some(format!("http://{addr}")));
+	}
+	Ok(None)
+}
+
+/// NetworkPolicy egress rules permitting the `acp-auth` container of a 2-container
+/// `delegated_auth` Pod to reach the configured vendor CONNECT proxy (ADR 0298).
+pub(crate) fn vendor_proxy_rules(config: &Value, namespace: Option<&str>) -> Reply<Vec<Value>> {
+	if let Some(raw) = config["proxy_url"].as_str().filter(|s| !s.is_empty()) {
+		let _ = vendor_proxy_url(config)?;
+		let uri = raw.parse::<axum::http::Uri>().map_err(io)?;
+		let host = uri.host().ok_or_else(unavailable)?.trim_matches(['[', ']']);
+		let port = uri.port_u16().unwrap_or_else(|| {
+			if uri.scheme_str() == Some("https") {
+				443
+			} else {
+				80
+			}
+		});
+		if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+			let addr = endpoint(&json!(ip.to_string()), &json!(port))?;
+			return Ok(vec![rule(addr)]);
+		}
+		if config.get("proxy_ip").is_some() || config.get("proxy_port").is_some() {
+			return Ok(vec![rule(endpoint(
+				&config["proxy_ip"],
+				&config["proxy_port"],
+			)?)]);
+		}
+		if let Some(selector) = config["proxy_selector"]
+			.as_object()
+			.filter(|m| !m.is_empty())
+		{
+			let proxy_ns = config["proxy_namespace"]
+				.as_str()
+				.filter(|ns| !ns.trim().is_empty())
+				.or_else(|| {
+					let mut parts = host.split('.');
+					let _svc = parts.next()?;
+					let ns = parts.next()?;
+					let svc_kw = parts.next()?;
+					(svc_kw == "svc" && !ns.is_empty()).then_some(ns)
+				})
+				.or_else(|| namespace.filter(|ns| !ns.trim().is_empty()))
+				.ok_or_else(unavailable)?;
+			return Ok(vec![
+				json!({
+					"to": [{
+						"namespaceSelector": {
+							"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}
+						},
+						"podSelector": {
+							"matchLabels": {"k8s-app": "kube-dns"}
+						},
+					}],
+					"ports": [
+						{"protocol": "UDP", "port": 53},
+						{"protocol": "TCP", "port": 53},
+					],
+				}),
+				json!({
+					"to": [{
+						"namespaceSelector": {
+							"matchLabels": {"kubernetes.io/metadata.name": proxy_ns}
+						},
+						"podSelector": {
+							"matchLabels": selector
+						},
+					}],
+					"ports": [{"protocol": "TCP", "port": port}],
+				}),
+			]);
+		}
+		return Err(unavailable());
+	}
+	if config.get("proxy_ip").is_some() || config.get("proxy_port").is_some() {
+		return Ok(vec![rule(endpoint(
+			&config["proxy_ip"],
+			&config["proxy_port"],
+		)?)]);
+	}
+	Ok(Vec::new())
+}
+
+/// Egress rules for a 2-container `delegated_auth` Execution Pod: internal
+/// `control.url` plus the vendor CONNECT proxy (`proxy_url` / `proxy_ip:proxy_port`).
+pub(crate) fn delegated_turn_egress(
+	control: Option<&AcpControl>,
+	config: &Value,
+	namespace: Option<&str>,
+) -> Reply<Vec<Value>> {
+	let mut rules = control_rules(control, config, namespace)?;
+	rules.extend(vendor_proxy_rules(config, namespace)?);
+	Ok(rules)
+}
+
 fn control_egress_addr(
 	control: Option<&AcpControl>,
 	config: &Value,

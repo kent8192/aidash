@@ -56,6 +56,7 @@ struct FakeRunner {
 	jobs: AuthJobs,
 	turns: TurnJobs,
 	pod_files: PodFiles,
+	ensures: Arc<Mutex<Vec<Value>>>,
 	runner: Runner,
 	_front: Fixture,
 	_server: MockServiceWorker,
@@ -66,6 +67,7 @@ impl FakeRunner {
 		let jobs = AuthJobs::default();
 		let turns = TurnJobs::default();
 		let pod_files = PodFiles::default();
+		let ensures: Arc<Mutex<Vec<Value>>> = Arc::default();
 		let live_pods: Arc<Mutex<BTreeMap<String, u64>>> = Arc::default();
 		let server = MockServiceWorker::new();
 
@@ -106,9 +108,11 @@ impl FakeRunner {
 		// Shared Execution Pod lifecycle & ACP turn routes (`/v3/tasks/{task}/...`).
 		let pods = live_pods.clone();
 		let files = pod_files.clone();
+		let recorded_ensures = ensures.clone();
 		server.handle(
 			rest::post(Regex::new("/pods/ensure$").unwrap()).respond_with(move |request| {
 				let ask: Value = request.body_json().unwrap();
+				recorded_ensures.lock().unwrap().push(ask.clone());
 				let space = ask["placement"]["scratch_space_id"]
 					.as_str()
 					.unwrap_or("space")
@@ -306,6 +310,7 @@ impl FakeRunner {
 			jobs,
 			turns,
 			pod_files,
+			ensures,
 			runner,
 			_front: front,
 			_server: server,
@@ -1226,9 +1231,9 @@ async fn a_person_signs_in_through_the_pod_and_only_in_their_personal_tenant() {
 			.await
 		})
 	};
-	// Only Claude Code has personal profile sign-in; Codex uses ChatGPT Plan and Antigravity
-	// subscription is refused (ADR 0295 OA5).
-	for disallowed in ["codex", "antigravity"] {
+	// Claude Code and Antigravity have personal profile sign-in; Codex uses ChatGPT Plan
+	// (ADR 0295 OA5, ADR 0298).
+	for disallowed in ["codex"] {
 		let refused = ask(tenant, "POST", vec![disallowed, "sign-in"], json!({}))
 			.await
 			.unwrap();

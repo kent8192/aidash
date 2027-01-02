@@ -120,9 +120,9 @@ export const engineObstacle = (
     if (supply.plan && !supply.plan.enabled) return "unsupported";
     return supply.plan?.connection?.state === "active" ? null : "sign_in";
   }
-  if (engine.harness === "claude_code") {
+  if (engine.harness === "claude_code" || engine.harness === "antigravity") {
     return supply.profiles.some(
-      ({ harness, state }) => harness === "claude_code" && state === "active",
+      ({ harness, state }) => harness === engine.harness && state === "active",
     )
       ? null
       : "sign_in";

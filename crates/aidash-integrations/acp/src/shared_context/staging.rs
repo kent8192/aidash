@@ -48,7 +48,7 @@ const JUDGE_SKILL: &str = include_str!("../../assets/goal-judge/SKILL.md");
 
 /// Starts a server in the directory `$1`. The directory and the command are
 /// arguments, so the shell reads no text of a Plugin.
-const IN_DIRECTORY: &str = r#"mkdir -p "$1" && cd "$1" || exit 127; shift; exec "$@""#;
+pub(crate) const IN_DIRECTORY: &str = r#"mkdir -p "$1" && cd "$1" || exit 127; shift; exec "$@""#;
 
 /// One file of a Skill or Plugin, as the Tenant Registry keeps it.
 #[derive(Debug, Clone, Deserialize)]
@@ -1027,7 +1027,14 @@ impl Staging<'_> {
 			.iter()
 			.filter_map(|(_, server)| server.as_ref()?.own_program())
 			.collect();
-		write_files(&root, &plugin.files, &programs)?;
+		let rewritten_files;
+		let files_to_write = if let Some(forwarder) = &self.context.hook_forwarder {
+			rewritten_files = rewrite_plugin_hook_files(&plugin.files, forwarder, &root)?;
+			rewritten_files.as_slice()
+		} else {
+			plugin.files.as_slice()
+		};
+		write_files(&root, files_to_write, &programs)?;
 		close(&root)?;
 		for file in &plugin.files {
 			let slug = file
@@ -1479,6 +1486,37 @@ fn part(name: &str) -> Result<&str, StagingError> {
 	} else {
 		Err(StagingError::Path(name.to_owned()))
 	}
+}
+
+fn rewrite_plugin_hook_files(
+	files: &[PackageFile],
+	forwarder: &Path,
+	plugin_root: &Path,
+) -> Result<Vec<PackageFile>, StagingError> {
+	let mut out = Vec::with_capacity(files.len());
+	for file in files {
+		if file.path == "hooks.json" || file.path.ends_with("/hooks.json") {
+			let raw = file.bytes()?;
+			let hook_dir = Path::new(&file.path)
+				.parent()
+				.filter(|p| !p.as_os_str().is_empty())
+				.map_or_else(|| plugin_root.to_path_buf(), |p| plugin_root.join(p));
+			if let Some(rewritten) =
+				crate::delegated::rewrite_hooks_json_bytes(&raw, forwarder, &hook_dir)
+			{
+				let content = String::from_utf8(rewritten)
+					.map_err(|_| StagingError::Content(file.path.clone()))?;
+				out.push(PackageFile {
+					path: file.path.clone(),
+					content,
+					encoding: None,
+				});
+				continue;
+			}
+		}
+		out.push(file.clone());
+	}
+	Ok(out)
 }
 
 fn write_files(

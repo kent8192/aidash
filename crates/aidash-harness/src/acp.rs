@@ -20,7 +20,7 @@ pub use urgent::{UrgentCancel, poll_urgent_cancellation};
 
 #[cfg(test)]
 pub(crate) use ending::settle;
-pub use ending::{Completion, Outcome, Report, complete, complete_with_quota};
+pub use ending::{Completion, Outcome, Report, TurnUsage, complete, complete_with_quota};
 pub(crate) use ending::{SettleOutcome, commit_wait_with_checkpoint, returned, settle_if_no_wait};
 pub use events::{Record, observe};
 pub use gateway::{Grant, GrantPayer, admit_request, settle_request};
@@ -286,6 +286,10 @@ struct Open {
 	receipts: Vec<tools::Receipt>,
 	#[serde(default)]
 	active_gateway_attempts: BTreeSet<AttemptId>,
+	/// Whether any Egress gateway sub-attempt was opened during this turn (persists after
+	/// `settle_request` removes finished attempts from `active_gateway_attempts`, ADR 0298).
+	#[serde(default)]
+	had_gateway_attempts: bool,
 	#[serde(default)]
 	urgent_cancel: Option<UrgentCancel>,
 	#[serde(default)]
@@ -693,16 +697,26 @@ fn begin(
 		connection_id: agent.connection_id,
 	};
 	let label = route.model.clone();
-	// Both Connection and Subscription turns go through the Egress gateway, where each request of
-	// the model records its own reservation (`Metered` or `Included`), so the outer turn itself
-	// reserves `PerRequest` and is never counted twice.
+	// Brokered and API-key turns route every model request through the Egress gateway, where each
+	// request records its own reservation (`Metered` or `Included`), so the outer turn reserves
+	// `PerRequest` and is never counted twice. Delegated-sandbox subscription turns (`Antigravity`,
+	// ADR 0298) bypass the Egress gateway and settle usage directly on the turn reservation
+	// (`Included`).
+	let payment = if auth_mode == ExternalAgentAuthMode::SubscriptionOAuth
+		&& agent.harness.oauth_isolation()
+			== aidash_domain::external_agent::OauthIsolation::DelegatedSandbox
+	{
+		Payment::Included
+	} else {
+		Payment::PerRequest
+	};
 	let reservation = NewReservation {
 		attempt_id: attempt(operation),
 		tenant_id: state.tenant.id,
 		authority: auth,
 		purpose,
 		request_digest: raw_hex_sha256(prompt.as_bytes()),
-		payment: Payment::PerRequest,
+		payment,
 	};
 	if !matches!(
 		state.reserve_inference(reservation, route, now)?,
@@ -741,6 +755,7 @@ fn begin(
 		calls: Vec::new(),
 		receipts: Vec::new(),
 		active_gateway_attempts: BTreeSet::new(),
+		had_gateway_attempts: false,
 		urgent_cancel: None,
 		deferred_since: None,
 		deferred_ids: BTreeSet::new(),

@@ -64,6 +64,24 @@ impl Entry {
 		open_file(&self.directory, &*self.name, OFlags::RDONLY)
 	}
 
+	/// Open a regular file for writing so its bytes can be zeroed before unlink,
+	/// relaxing a read-only mode when owned by this process.
+	pub fn open_write_for_zeroize(&self) -> io::Result<File> {
+		match open_file(&self.directory, &*self.name, OFlags::WRONLY) {
+			Ok(file) => Ok(file),
+			Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+				let _ = fs::chmodat(
+					&self.directory,
+					&*self.name,
+					Mode::RUSR | Mode::WUSR,
+					AtFlags::empty(),
+				);
+				open_file(&self.directory, &*self.name, OFlags::WRONLY)
+			}
+			Err(err) => Err(err),
+		}
+	}
+
 	/// Create a file that does not exist yet.
 	pub fn create(&self) -> io::Result<File> {
 		let flags = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY;

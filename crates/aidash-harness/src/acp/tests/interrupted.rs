@@ -1142,7 +1142,10 @@ async fn concurrent_mutual_peer_wait_refusal_commits_checkpoint_and_yields_clean
 	use aidash_domain::task::{GoalText, NewTask, TaskLimits};
 	let now = Utc::now();
 	let (mut state, others) = participants(1, now);
-	state.isolation = aidash_domain::external_agent::IsolationFacts { has_gateway: true };
+	state.isolation = aidash_domain::external_agent::IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let owner = state.tenant.owner_identity_id;
 	let ws = state.workspace.id;
 	state.stop_task(others[0].task_id, owner, now).unwrap();
@@ -1376,7 +1379,10 @@ async fn worker_takeover_after_complete_without_checkpoint_preserves_recovery_ga
 	use aidash_domain::task::{GoalText, NewTask, TaskLimits};
 	let mut now = Utc::now();
 	let (mut state, others) = participants(1, now);
-	state.isolation = aidash_domain::external_agent::IsolationFacts { has_gateway: true };
+	state.isolation = aidash_domain::external_agent::IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let owner = state.tenant.owner_identity_id;
 	let ws = state.workspace.id;
 	state.stop_task(others[0].task_id, owner, now).unwrap();
@@ -1690,7 +1696,10 @@ async fn late_complete_after_worker_restore_does_not_advance_synced_turns_and_st
 	use aidash_domain::task::{GoalText, NewTask, TaskLimits};
 	let mut now = Utc::now();
 	let (mut state, others) = participants(1, now);
-	state.isolation = aidash_domain::external_agent::IsolationFacts { has_gateway: true };
+	state.isolation = aidash_domain::external_agent::IsolationFacts {
+		has_gateway: true,
+		has_delegated_sandbox: true,
+	};
 	let owner = state.tenant.owner_identity_id;
 	let ws = state.workspace.id;
 	state.stop_task(others[0].task_id, owner, now).unwrap();

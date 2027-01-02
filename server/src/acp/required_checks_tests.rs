@@ -103,6 +103,26 @@ impl Team {
 				};
 				let connection = Uuid::new_v4().into();
 				connect(&store, outside, ws, connection, host, INFERENCE).await;
+				let tenant_id = crate::testing::tenant_of(&store, outside, ws).await;
+				let actor = crate::http::Actor {
+					person: owner,
+					subject: "requester".into(),
+					email: None,
+					run: None,
+					script: None,
+				};
+				let secret_req = crate::http::Request {
+					method: "POST".into(),
+					path: String::new(),
+					headers: Default::default(),
+					body: json!({"credential": "test-vendor-key"}).to_string().into(),
+					query: Default::default(),
+				};
+				let id_str = connection.to_string();
+				let path = ["connections", id_str.as_str(), "secret"];
+				crate::identity::handle(&store, outside, &actor, tenant_id, &path, &secret_req)
+					.await
+					.unwrap();
 				let agent = in_tenant(&store, outside, ws, |tenant, now| {
 					tenant.register_agent(
 						owner,
