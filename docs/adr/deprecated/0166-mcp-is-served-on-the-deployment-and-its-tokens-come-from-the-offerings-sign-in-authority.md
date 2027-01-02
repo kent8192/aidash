@@ -1,3 +1,7 @@
+---
+status: superseded by ADR 0297
+---
+
 # MCP is served on the Deployment, and its tokens come from the Offering's sign-in authority
 
 Decided on 2026-11-29 in the #121 grilling (Issues #1207, #1208 and #121). Outside harnesses reach Aidash Agents through the Harness Bridge. Claude Code and Codex are MCP clients that support remote streamable HTTP servers with OAuth. ACP clients launch a local command over stdio.

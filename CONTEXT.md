@@ -73,6 +73,10 @@ exposes existing Task and Artifact history.
 **Requester** is the person asking for work, directly or through a Duty.
 Only the Requester can agree to a change of Goal.
 
+**MCP client** is an outside tool that a person authorizes to act in their
+name within selected Tenants. It never joins a Task as a Participant.
+_Avoid_: Harness Bridge, outside harness
+
 ### Shared Tasks and participation
 
 **Task proposal** is a suggested Goal for independent work in a Workspace.

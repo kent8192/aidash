@@ -1,3 +1,7 @@
+---
+status: superseded by ADR 0297
+---
+
 # An outside harness may answer approvals and questions in its person's name, with a fixed notice
 
 Decided on 2026-11-29 in the #121 grilling (Issues #1208 and #121). Through the Harness Bridge, an outside harness such as Claude Code, Codex or an ACP client hands work to an Aidash Agent in the name of the person who signed the harness in. While that work runs, the Agent may need a Tool call approval or ask a question. In an MCP client it is the harness's own model, not a person, that calls tools, so any tool that decides an approval can be used without a human seeing the request.
