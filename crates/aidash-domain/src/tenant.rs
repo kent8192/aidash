@@ -47,6 +47,10 @@ slugs! {
 	TenantSlug of "Tenant";
 }
 
+fn default_mcp_clients_enabled() -> bool {
+	true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Tenant {
 	pub id: TenantId,
@@ -55,6 +59,9 @@ pub struct Tenant {
 	pub kind: TenantKind,
 	/// Who made it, or an Owner who took their place. Always one of its Owners.
 	pub owner_identity_id: IdentityId,
+	/// Whether members may grant MCP clients access to this Tenant (ADR 0297).
+	#[serde(default = "default_mcp_clients_enabled")]
+	pub mcp_clients_enabled: bool,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 }
@@ -74,6 +81,7 @@ impl Tenant {
 			label: text::label("Tenant", label)?,
 			kind,
 			owner_identity_id: owner,
+			mcp_clients_enabled: true,
 			created_at: now,
 			updated_at: now,
 		})
@@ -98,6 +106,22 @@ impl Tenant {
 		by.require_administrator(self.id)?;
 		self.label = text::label("Tenant", label)?;
 		self.updated_at = now;
+		Ok(())
+	}
+
+	/// Enable or disable MCP client access across a Shared Tenant (ADR 0297).
+	pub fn set_mcp_clients_enabled(
+		&mut self,
+		by: TenantAccess,
+		enabled: bool,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		by.require_administrator(self.id)?;
+		by.require_shared()?;
+		if self.mcp_clients_enabled != enabled {
+			self.mcp_clients_enabled = enabled;
+			self.updated_at = now;
+		}
 		Ok(())
 	}
 

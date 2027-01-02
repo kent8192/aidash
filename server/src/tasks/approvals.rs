@@ -136,6 +136,7 @@ fn consent_view(names: &Names, consent: &Consent, arguments: &Value) -> Value {
 		"connection_name":names.get(&consent.call.connection_id).unwrap_or(&consent.call.destination),
 		"created_at":consent.created_at,"kind":"consent","status":consent.status,
 		"reason":reason,"decided_at":consent.decided_at,"decided_by":consent.decided_by,
+		"mcp_client":consent.mcp_client,
 	})
 }
 

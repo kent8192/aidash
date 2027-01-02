@@ -301,6 +301,7 @@ impl WorkspaceState {
 				body,
 				artifact_refs: vec![artifact.reference()],
 				claim_id: Some(held.claim_id),
+				mcp_client: None,
 				created_at: now,
 			})?;
 		} else {

@@ -241,6 +241,147 @@ pub async fn authenticate(store: &Store, outside: &mut OutsideTx, req: &Request)
 	})
 }
 
+pub fn public_origin(store: &Store) -> Result<Option<String>> {
+	if let Some(origin) = crate::bootstrap::build::current()
+		.extension
+		.public_origin(store)?
+	{
+		return Ok(Some(origin));
+	}
+	Ok(store
+		.identity
+		.login
+		.as_ref()
+		.map(|c| c.callback.origin().ascii_serialization()))
+}
+
+pub async fn begin_browser_login(
+	store: &Store,
+	outside: &mut OutsideTx,
+	return_to: &str,
+) -> Result<Reply> {
+	if let Some(reply) = crate::bootstrap::build::current()
+		.extension
+		.begin_browser_login(store, outside, return_to)
+		.await?
+	{
+		return Ok(reply);
+	}
+	begin_login(store, outside, return_to, true).await
+}
+
+pub async fn check_identity_status(
+	store: &Store,
+	outside: &mut OutsideTx,
+	identity_id: IdentityId,
+) -> Result<()> {
+	crate::bootstrap::build::current()
+		.extension
+		.check_identity_status(store, outside, identity_id)
+		.await
+}
+
+pub async fn browser_session(
+	store: &Store,
+	outside: &mut OutsideTx,
+	req: &Request,
+	csrf_override: Option<&str>,
+) -> Result<crate::bootstrap::build::VerifiedBrowserSession> {
+	if let Some(verified) = crate::bootstrap::build::current()
+		.extension
+		.browser_session(store, outside, req, csrf_override)
+		.await?
+	{
+		return Ok(verified);
+	}
+	if req.header("authorization").is_some() {
+		return Err(Error::Unauthorized);
+	}
+	let config = settings(store)?;
+	let mutation = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+	if mutation {
+		config.origin(req)?;
+	}
+	let csrf_token = match csrf_override {
+		Some(value) => SecretString::from(value.to_owned()),
+		None if mutation => SecretString::from(
+			req.header("x-aidash-csrf")
+				.ok_or(Error::Unauthorized)?
+				.to_owned(),
+		),
+		None => cookie(req, "aidash-csrf")?,
+	};
+	let csrf_hash = token_hash(&csrf_token);
+	let session_cookie = cookie(req, "aidash-session")?;
+	let now = Utc::now();
+	let Principal::Person(id) = config
+		.service(store)?
+		.session(outside, &session_cookie, now)
+		.await?
+	else {
+		return Err(Error::Unauthorized);
+	};
+	store
+		.pool
+		.atomic_with(outside, &Global, async |tx| {
+			use crate::database::lock_order::{self, SortedIds};
+			lock_order::lock_rows::<lock_order::Identities, lock_order::Update>(
+				tx,
+				SortedIds::new([id.get()]),
+			)
+			.await?;
+			let person = Identities::objects()
+				.filter(Identities::field_id().eq(id.get()))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.ok_or(Error::Unauthorized)?;
+			let hash = token_hash(&session_cookie);
+			let candidate = OidcExchanges::objects()
+				.filter(OidcExchanges::field_session_token_hash().eq(Some(hash.to_vec())))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.ok_or(Error::Unauthorized)?;
+			lock_order::lock_rows::<lock_order::OidcExchanges, lock_order::Update>(
+				tx,
+				SortedIds::new([candidate.id]),
+			)
+			.await?;
+			let row = OidcExchanges::objects()
+				.filter(OidcExchanges::field_id().eq(candidate.id))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.ok_or(Error::Unauthorized)?;
+			let auth_time = row.auth_time.ok_or(Error::Unauthorized)?;
+			if row.session_token_hash.as_deref() != Some(hash.as_slice())
+				|| row.identity_id != Some(id.get())
+				|| person.disabled_at.is_some()
+				|| person.issuer != config.provider.issuer
+				|| aidash_domain::identity::dashboard::session_revoked(
+					auth_time,
+					person.valid_since,
+				) || row.session_expires_at.is_none_or(|until| now >= until)
+				|| row.session_ended_at.is_some()
+				|| !desktop::live(config, &row, now, false)?
+				|| row.csrf_hash.as_deref() != Some(csrf_hash.as_slice())
+			{
+				return Err(Error::Unauthorized);
+			}
+			Ok(crate::bootstrap::build::VerifiedBrowserSession {
+				identity_id: id,
+				exchange_id: row.id,
+				issuer: row.issuer,
+				auth_time,
+				provider_session: row.provider_session,
+				csrf_token,
+				csrf_hash,
+			})
+		})
+		.await
+}
+
 async fn begin_login(
 	store: &Store,
 	outside: &mut OutsideTx,

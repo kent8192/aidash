@@ -388,6 +388,7 @@ impl TaskState {
 			body: body.into(),
 			artifact_refs: Vec::new(),
 			claim_id: None,
+			mcp_client: None,
 			created_at: now,
 		})
 	}

@@ -25,6 +25,7 @@ pub(super) fn tenant_row(tenant: &Tenant) -> Tenants {
 		label: tenant.label.clone(),
 		kind: tenant.kind.to_string(),
 		owner_identity_id: tenant.owner_identity_id.get(),
+		mcp_clients_enabled: tenant.mcp_clients_enabled,
 		created_at: tenant.created_at,
 		updated_at: tenant.updated_at,
 	}

@@ -150,6 +150,8 @@ pub struct Task {
 	/// The submission the Goal judge accepted.
 	pub deliverable_candidate_id: Option<CandidateId>,
 	pub duty_event_id: Option<DutyEventId>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mcp_client: Option<crate::identity::mcp_clients::McpClientProvenance>,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 }
@@ -190,6 +192,7 @@ impl Task {
 			all_retired_review_rounds: 0,
 			deliverable_candidate_id: None,
 			duty_event_id: new.duty_event_id,
+			mcp_client: None,
 			created_at: now,
 			updated_at: now,
 		};

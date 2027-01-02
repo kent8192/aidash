@@ -1,9 +1,28 @@
 //! Rules for MCP clients that sign in to a Deployment's `/mcp` resource
 //! (#1207, ADR 0166). A client identifies itself by the HTTPS URL of its Client
 //! ID Metadata Document; nothing is registered in advance.
+use crate::text::text_enum;
 use crate::{Error, Result};
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+
+text_enum! {
+	/// How an MCP client delivered a decision or answer on a person's behalf (ADR 0297).
+	pub enum McpAnswerSource {
+		HumanDialog => "human_dialog",
+		ModelTool => "model_tool",
+	}
+}
+
+/// Which MCP client performed an action for the signed-in person (ADR 0297).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct McpClientProvenance {
+	pub client_id: String,
+	pub client_name: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub answer_source: Option<McpAnswerSource>,
+}
 
 /// Prefix of an access token that only `/mcp` accepts.
 pub const ACCESS_PREFIX: &str = "aidash_mcp_";

@@ -84,6 +84,11 @@ pub(super) async fn load(
 			body: row.body,
 			artifact_refs: from_value(row.artifact_refs)?,
 			claim_id: row.claim_id.map(Into::into),
+			mcp_client: super::decode_provenance(
+				row.mcp_client_id,
+				row.mcp_client_name,
+				row.mcp_answer_source,
+			)?,
 			created_at: row.created_at,
 		});
 	}
@@ -316,6 +321,13 @@ pub(super) async fn save(
 			body: message.body.clone(),
 			artifact_refs: to_value(&message.artifact_refs)?,
 			claim_id: message.claim_id.map(Into::into),
+			mcp_client_id: message.mcp_client.as_ref().map(|c| c.client_id.clone()),
+			mcp_client_name: message.mcp_client.as_ref().map(|c| c.client_name.clone()),
+			mcp_answer_source: message
+				.mcp_client
+				.as_ref()
+				.and_then(|c| c.answer_source)
+				.map(|s| s.to_string()),
 			created_at: message.created_at,
 		}
 		.add(tx)

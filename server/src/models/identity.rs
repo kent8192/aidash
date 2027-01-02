@@ -102,6 +102,100 @@ impl CredentialStoreKeys {
 	}
 }
 
+#[model(app_label = "identity", table_name = "mcp_client_sessions")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpClientSessions {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub client_id: String,
+	#[field(field_type = "text")]
+	pub client_name: String,
+	#[field(field_type = "text")]
+	pub redirect_uri: String,
+	#[field(field_type = "text", null = true)]
+	pub state: Option<String>,
+	#[field(field_type = "text")]
+	pub code_challenge: String,
+	#[field(field_type = "text")]
+	pub origin: String,
+	#[field(null = true)]
+	pub browser_exchange_id: Option<Uuid>,
+	#[field(null = true)]
+	pub code_hash: Option<Vec<u8>>,
+	#[field(null = true)]
+	pub consumed_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub identity_id: Option<Uuid>,
+	#[field(field_type = "text", null = true)]
+	pub issuer: Option<String>,
+	#[field(null = true)]
+	pub auth_time: Option<DateTime<Utc>>,
+	#[field(field_type = "text", null = true)]
+	pub provider_session: Option<String>,
+	#[field]
+	pub selected_tenants: serde_json::Value,
+	#[field(null = true)]
+	pub access_token_hash: Option<Vec<u8>>,
+	#[field(null = true)]
+	pub access_expires_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub refresh_token_hash: Option<Vec<u8>>,
+	#[field(null = true)]
+	pub previous_refresh_hash: Option<Vec<u8>>,
+	#[field(null = true)]
+	pub successor_issued_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub successor_used_at: Option<DateTime<Utc>>,
+	#[field]
+	pub idle_seconds: i64,
+	#[field]
+	pub created_at: DateTime<Utc>,
+	#[field]
+	pub expires_at: DateTime<Utc>,
+	#[field(null = true)]
+	pub last_used_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub revoked_at: Option<DateTime<Utc>>,
+}
+write_row!(McpClientSessions, id: field_id);
+impl McpClientSessions {
+	pub async fn rows(tx: &mut AtomicTransaction) -> Result<Vec<Self>> {
+		Ok(Self::objects().all().all_with_executor(tx).await?)
+	}
+}
+
+#[model(app_label = "identity", table_name = "mcp_protocol_sessions")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpProtocolSessions {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub client_session_id: Uuid,
+	#[field(field_type = "text")]
+	pub protocol_version: String,
+	#[field]
+	pub elicitation_enabled: bool,
+	#[field]
+	pub tasks_enabled: bool,
+	#[field]
+	pub initialized: bool,
+	#[field]
+	pub state_json: serde_json::Value,
+	#[field]
+	pub created_at: DateTime<Utc>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+	#[field]
+	pub expires_at: DateTime<Utc>,
+}
+write_row!(McpProtocolSessions, id: field_id);
+impl McpProtocolSessions {
+	pub async fn rows(tx: &mut AtomicTransaction) -> Result<Vec<Self>> {
+		Ok(Self::objects().all().all_with_executor(tx).await?)
+	}
+}
+
 #[model(app_label = "identity", table_name = "credential_store_resources")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CredentialStoreResources {

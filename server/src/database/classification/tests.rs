@@ -41,6 +41,8 @@ fn only_the_named_tables_belong_to_no_tenant() {
 			"identities",
 			"oidc_exchanges",
 			"credential_store_keys",
+			"mcp_client_sessions",
+			"mcp_protocol_sessions",
 			"reinhardt_migrations",
 		])
 	);

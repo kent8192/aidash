@@ -22,6 +22,9 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("label", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("kind", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("owner_identity_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("mcp_clients_enabled", FieldType::Boolean)
+					.with_not_null(true)
+					.with_default(Some("true".to_owned())),
 				ColumnDefinition::new("owner_role", FieldType::Text)
 					.with_not_null(true)
 					.with_generated(Some(GeneratedColumnDefinition::raw_sql(
@@ -63,7 +66,8 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Check {
 					name: "tenants_kind_check".into(),
-					expression: "kind IN ('personal', 'shared')".into(),
+					expression: "kind IN ('personal', 'shared') AND (kind = 'shared' OR mcp_clients_enabled)"
+						.into(),
 				},
 				Constraint::Check {
 					name: "tenants_slug_check".into(),

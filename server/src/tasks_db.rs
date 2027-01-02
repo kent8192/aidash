@@ -63,8 +63,25 @@ fn number<T: TryFrom<U>, U>(n: U) -> Result<T> {
 		.map_err(|_| Error::Invalid("Value outside the supported range".into()))
 }
 
+pub(crate) fn decode_provenance(
+	client_id: Option<String>,
+	client_name: Option<String>,
+	answer_source: Option<String>,
+) -> Result<Option<aidash_domain::McpClientProvenance>> {
+	match (client_id, client_name) {
+		(None, None) if answer_source.is_none() => Ok(None),
+		(Some(client_id), Some(client_name)) => Ok(Some(aidash_domain::McpClientProvenance {
+			client_id,
+			client_name,
+			answer_source: answer_source.map(|s| s.parse()).transpose()?,
+		})),
+		_ => Err(inconsistent()),
+	}
+}
+
 pub(crate) fn insert_task(state: &mut WorkspaceState, row: Tasks) -> Result<()> {
 	let id = TaskId::from(row.id);
+	let mcp_client = decode_provenance(row.mcp_client_id, row.mcp_client_name, None)?;
 	let task = Task {
 		id,
 		workspace_id: row.workspace_id.into(),
@@ -80,6 +97,7 @@ pub(crate) fn insert_task(state: &mut WorkspaceState, row: Tasks) -> Result<()> 
 		all_retired_review_rounds: number(row.all_retired_review_rounds)?,
 		deliverable_candidate_id: row.deliverable_candidate_id.map(Into::into),
 		duty_event_id: row.duty_event_id.map(Into::into),
+		mcp_client,
 		created_at: row.created_at,
 		updated_at: row.updated_at,
 	};
@@ -188,6 +206,8 @@ fn task_row(s: &TaskState, metadata: &Metadata) -> Result<Tasks> {
 		all_retired_review_rounds: number(task.all_retired_review_rounds)?,
 		deliverable_candidate_id: task.deliverable_candidate_id.map(Into::into),
 		duty_event_id: task.duty_event_id.map(Into::into),
+		mcp_client_id: task.mcp_client.as_ref().map(|c| c.client_id.clone()),
+		mcp_client_name: task.mcp_client.as_ref().map(|c| c.client_name.clone()),
 		created_at: task.created_at,
 		updated_at: task.updated_at,
 		ended_at: (!task.status.is_open()).then(|| {

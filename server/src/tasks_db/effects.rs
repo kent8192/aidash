@@ -129,6 +129,11 @@ pub(super) async fn load(
 			status: row.status.parse()?,
 			decided_by: row.decided_by.map(Into::into),
 			decided_at: row.decided_at,
+			mcp_client: super::decode_provenance(
+				row.mcp_client_id,
+				row.mcp_client_name,
+				row.mcp_answer_source,
+			)?,
 			created_at: row.created_at,
 		});
 	}
@@ -193,6 +198,13 @@ fn consent_row(tenant: TenantId, consent: &Consent, now: Time) -> ToolConsents {
 		status: consent.status.to_string(),
 		decided_by: consent.decided_by.map(Into::into),
 		decided_at: consent.decided_at,
+		mcp_client_id: consent.mcp_client.as_ref().map(|c| c.client_id.clone()),
+		mcp_client_name: consent.mcp_client.as_ref().map(|c| c.client_name.clone()),
+		mcp_answer_source: consent
+			.mcp_client
+			.as_ref()
+			.and_then(|c| c.answer_source)
+			.map(|s| s.to_string()),
 		created_at: consent.created_at,
 		updated_at: now,
 	}

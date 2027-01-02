@@ -1,8 +1,8 @@
 -- A changed destination, target or argument needs its own consent (ADR 0289).
 CREATE TRIGGER tool_consents_keep_their_call BEFORE UPDATE ON public.tool_consents
     FOR EACH ROW WHEN (
-        (to_jsonb(NEW) - ARRAY['status', 'decided_by', 'decided_at', 'updated_at'])
-        IS DISTINCT FROM (to_jsonb(OLD) - ARRAY['status', 'decided_by', 'decided_at', 'updated_at'])
+        (to_jsonb(NEW) - ARRAY['status', 'decided_by', 'decided_at', 'mcp_client_id', 'mcp_client_name', 'mcp_answer_source', 'updated_at'])
+        IS DISTINCT FROM (to_jsonb(OLD) - ARRAY['status', 'decided_by', 'decided_at', 'mcp_client_id', 'mcp_client_name', 'mcp_answer_source', 'updated_at'])
     )
     EXECUTE FUNCTION public.aidash_refuse_change(
         'a consent covers one exact call; a changed call needs its own');
@@ -11,7 +11,8 @@ CREATE TRIGGER tool_consents_keep_their_answer BEFORE UPDATE ON public.tool_cons
     FOR EACH ROW WHEN (
         OLD.status <> 'pending'
         AND (
-            (NEW.decided_by, NEW.decided_at) IS DISTINCT FROM (OLD.decided_by, OLD.decided_at)
+            (NEW.decided_by, NEW.decided_at, NEW.mcp_client_id, NEW.mcp_client_name, NEW.mcp_answer_source)
+                IS DISTINCT FROM (OLD.decided_by, OLD.decided_at, OLD.mcp_client_id, OLD.mcp_client_name, OLD.mcp_answer_source)
             OR (NEW.status <> OLD.status AND NOT (OLD.status = 'approved' AND NEW.status = 'invalidated'))
         )
     )

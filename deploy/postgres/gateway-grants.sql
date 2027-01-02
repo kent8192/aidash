@@ -9,6 +9,7 @@ DECLARE
   -- than the server has only what is granted explicitly below.
   private CONSTANT text[] := ARRAY[
     'identities', 'oidc_exchanges', 'credential_store_keys',
+    'mcp_client_sessions', 'mcp_protocol_sessions',
     'tenants', 'tenant_members', 'tenant_invitations', 'workspaces', 'workspace_members',
     'configurator_sessions', 'configurator_messages', 'configurator_models'
   ];

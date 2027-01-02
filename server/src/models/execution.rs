@@ -34,6 +34,10 @@ pub struct Tasks {
 	pub deliverable_candidate_id: Option<Uuid>,
 	#[field(null = true)]
 	pub duty_event_id: Option<Uuid>,
+	#[field(field_type = "text", null = true)]
+	pub mcp_client_id: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub mcp_client_name: Option<String>,
 	#[field(null = true)]
 	pub ended_at: Option<DateTime<Utc>>,
 	#[field(null = true)]
@@ -260,6 +264,12 @@ pub struct Messages {
 	pub artifact_refs: serde_json::Value,
 	#[field(null = true)]
 	pub claim_id: Option<Uuid>,
+	#[field(field_type = "text", null = true)]
+	pub mcp_client_id: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub mcp_client_name: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub mcp_answer_source: Option<String>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
@@ -555,6 +565,12 @@ pub struct ToolConsents {
 	pub decided_by: Option<Uuid>,
 	#[field(null = true)]
 	pub decided_at: Option<DateTime<Utc>>,
+	#[field(field_type = "text", null = true)]
+	pub mcp_client_id: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub mcp_client_name: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub mcp_answer_source: Option<String>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]

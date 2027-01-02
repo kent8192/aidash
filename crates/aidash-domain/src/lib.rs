@@ -124,6 +124,7 @@ pub use consent::{
 };
 pub use duties::Duty;
 pub use external_operations::ExternalOperation;
+pub use identity::mcp_clients::{McpAnswerSource, McpClientProvenance};
 pub use ids::{ArtifactId, CandidateId, ExecutionGeneration, RunId, TaskId, TenantId, WorkspaceId};
 pub use judgment::JudgmentAttempt;
 pub use message::{BoardEntry, BoardEntryKind, Message};

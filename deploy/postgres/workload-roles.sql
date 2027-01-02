@@ -45,7 +45,7 @@ BEGIN
     FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
     WHERE c.relnamespace = 'public'::regnamespace
       AND a.grantee IN (0, 'aidash_dml'::regrole, 'aidash_worker'::regrole, 'aidash_preview'::regrole, 'aidash_egress'::regrole, 'aidash_runner'::regrole, 'aidash_memory_recovery'::regrole)
-      AND c.relname IN ('identities', 'oidc_exchanges', 'credential_store_keys')
+      AND c.relname IN ('identities', 'oidc_exchanges', 'credential_store_keys', 'mcp_client_sessions', 'mcp_protocol_sessions')
     GROUP BY c.oid, a.grantee
   LOOP EXECUTE r; END LOOP;
   EXECUTE format('ALTER DATABASE %I OWNER TO aidash_owner', current_database());

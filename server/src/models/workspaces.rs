@@ -21,6 +21,8 @@ pub struct Tenants {
 	#[field]
 	pub owner_identity_id: Uuid,
 	#[field]
+	pub mcp_clients_enabled: bool,
+	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
 	pub updated_at: DateTime<Utc>,

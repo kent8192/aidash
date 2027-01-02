@@ -117,6 +117,7 @@ pub struct TenantState {
 #[derive(Debug, Clone, Default)]
 pub struct TenantSettings {
 	pub label: Option<String>,
+	pub mcp_clients_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +214,9 @@ impl TenantState {
 		let mut updated = self.tenant.clone();
 		if let Some(label) = change.label {
 			updated.rename(by, label, now)?;
+		}
+		if let Some(enabled) = change.mcp_clients_enabled {
+			updated.set_mcp_clients_enabled(by, enabled, now)?;
 		}
 		self.tenant = updated;
 		Ok(())

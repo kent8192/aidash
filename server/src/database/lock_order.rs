@@ -118,7 +118,7 @@ macro_rules! entities {
     )*}
 }
 // Every ranked table whose primary key is the single column `id`.
-entities!(Identities => "id", OidcExchanges => "id", Tenants => "id", Workspaces => "id",
+entities!(Identities => "id", OidcExchanges => "id", McpClientSessions => "id", McpProtocolSessions => "id", Tenants => "id", Workspaces => "id",
     TenantInvitations => "id", ConfiguratorSessions => "id", PlanConnections => "id",
     ExternalAgentProfiles => "id", TenantConnections => "id", TenantModels => "id",
     TenantSkills => "id", TenantScriptTools => "id", Duties => "id",

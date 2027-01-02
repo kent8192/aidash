@@ -116,6 +116,53 @@ impl Extension for Adapters {
 		}
 	}
 
+	fn public_origin(&self, _store: &Store) -> Result<Option<String>> {
+		Ok(provider()?.map(|gcip| gcip.public_origin().to_owned()))
+	}
+
+	async fn browser_session(
+		&self,
+		store: &Store,
+		outside: &mut OutsideTx,
+		req: &Request,
+		csrf_override: Option<&str>,
+	) -> Result<Option<aidash_server::bootstrap::build::VerifiedBrowserSession>> {
+		match provider()? {
+			Some(gcip) => gcip
+				.browser_session(store, outside, req, csrf_override)
+				.await
+				.map(Some),
+			None => Ok(None),
+		}
+	}
+
+	async fn begin_browser_login(
+		&self,
+		_store: &Store,
+		_outside: &mut OutsideTx,
+		return_to: &str,
+	) -> Result<Option<Reply>> {
+		match provider()? {
+			Some(gcip) => gcip.begin_browser_login(return_to).map(Some),
+			None => Ok(None),
+		}
+	}
+
+	async fn check_identity_status(
+		&self,
+		store: &Store,
+		outside: &mut OutsideTx,
+		identity_id: aidash_domain::ids::IdentityId,
+	) -> Result<()> {
+		match provider()? {
+			Some(gcip) => {
+				gcip.check_identity_status(store, outside, identity_id)
+					.await
+			}
+			None => Ok(()),
+		}
+	}
+
 	async fn route(
 		&self,
 		store: &Store,

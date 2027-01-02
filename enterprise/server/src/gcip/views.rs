@@ -57,6 +57,10 @@ fn set(reply: &mut Reply, name: &str, value: &str, age: i64) -> Result<()> {
 	Ok(())
 }
 
+pub(super) fn sign_in_redirect(params: &[(&str, &str)]) -> Result<Reply> {
+	sign_in_page(params)
+}
+
 fn sign_in_page(params: &[(&str, &str)]) -> Result<Reply> {
 	let query = form_urlencoded::Serializer::new(String::new())
 		.extend_pairs(params)

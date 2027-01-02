@@ -238,6 +238,8 @@ pub struct Consent {
 	pub status: ConsentStatus,
 	pub decided_by: Option<IdentityId>,
 	pub decided_at: Option<DateTime<Utc>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mcp_client: Option<crate::identity::mcp_clients::McpClientProvenance>,
 	pub created_at: DateTime<Utc>,
 }
 
@@ -254,6 +256,7 @@ impl Consent {
 			status: ConsentStatus::Pending,
 			decided_by: None,
 			decided_at: None,
+			mcp_client: None,
 			created_at: now,
 		}
 	}

@@ -457,6 +457,9 @@ pub(super) fn migration() -> Migration {
 					.with_default(Some("'pending'::text".to_owned())),
 				ColumnDefinition::new("decided_by", FieldType::Uuid).with_not_null(false),
 				ColumnDefinition::new("decided_at", FieldType::TimestampTz).with_not_null(false),
+				ColumnDefinition::new("mcp_client_id", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("mcp_client_name", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("mcp_answer_source", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz)
 					.with_not_null(true)
 					.with_default(Some("now()".to_owned())),
@@ -468,6 +471,13 @@ pub(super) fn migration() -> Migration {
 				Constraint::Unique {
 					name: "tool_consents_operation_key".into(),
 					columns: vec!["workspace_id".into(), "operation_id".into(), "id".into()],
+				},
+				Constraint::Check {
+					name: "tool_consents_mcp_client_check".into(),
+					expression: "(mcp_client_id IS NULL) = (mcp_client_name IS NULL) \
+						AND (mcp_client_id IS NULL OR (mcp_client_id <> '' AND mcp_client_name <> '')) \
+						AND (mcp_answer_source IS NULL OR (mcp_client_id IS NOT NULL AND mcp_answer_source IN ('human_dialog', 'model_tool')))"
+						.into(),
 				},
 				Constraint::ForeignKey {
 					name: "tool_consents_workspace_fkey".into(),

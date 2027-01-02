@@ -63,6 +63,8 @@ pub const TABLES: &[Table] = &[
 	table("identity", "identities", GlobalIdentityOrSystem),
 	table("identity", "oidc_exchanges", GlobalIdentityOrSystem),
 	table("identity", "credential_store_keys", GlobalIdentityOrSystem),
+	table("identity", "mcp_client_sessions", GlobalIdentityOrSystem),
+	table("identity", "mcp_protocol_sessions", GlobalIdentityOrSystem),
 	table("identity", "credential_store_resources", TenantOwned),
 	table("identity", "credential_store_versions", TenantOwned),
 	table("identity", "plan_connections", TenantOwned),

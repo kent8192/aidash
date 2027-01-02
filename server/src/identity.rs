@@ -3,6 +3,7 @@ mod connections;
 pub(crate) mod crypto;
 mod exchanges;
 mod login;
+pub mod mcp_token;
 mod plan;
 #[cfg(test)]
 mod tests;
@@ -45,7 +46,9 @@ pub(crate) use connections::{
 };
 pub(crate) use crypto::{open, seal};
 pub(crate) use login::auth;
-pub use login::authenticate;
+pub use login::{
+	authenticate, begin_browser_login, browser_session, check_identity_status, public_origin,
+};
 pub(crate) use plan::{configurator_plan, plan_access, retire_plan};
 
 #[derive(Clone, Default)]

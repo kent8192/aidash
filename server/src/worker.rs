@@ -763,6 +763,7 @@ impl terminal::OutcomeSink for Store {
 					body,
 					artifact_refs,
 					claim_id: None,
+					mcp_client: None,
 					created_at: now,
 				});
 			}

@@ -2,7 +2,7 @@
 //! redeeming the authorization code, and only open it for the same issuer.
 use super::*;
 use crate::database::lock_order::{self, LockKey, LockResource, SortedIds, advisory_xact};
-use crate::models::{Identities, OidcExchanges};
+use crate::models::{Identities, McpClientSessions, OidcExchanges};
 use aidash_application::sign_in::{Binding, Pending, Repository, Revocation, Session};
 use aidash_domain::identity::dashboard::{Account, SignIn, session_revoked};
 use reinhardt::query::Expr;
@@ -103,20 +103,48 @@ async fn end_sessions(
 		.into_iter()
 		.map(|row| row.id)
 		.collect::<Vec<_>>();
-	if ids.is_empty() {
-		return Ok(());
+	if !ids.is_empty() {
+		lock_exchanges(tx, ids.iter().copied()).await?;
+		for mut row in OidcExchanges::objects()
+			.filter(OidcExchanges::field_id().is_in(ids))
+			.all_with_executor(tx)
+			.await?
+		{
+			if row.session_ended_at.is_none()
+				&& sid.is_none_or(|id| row.provider_session.as_deref() == Some(id))
+			{
+				row.session_ended_at = Some(now);
+				row.put(tx).await?;
+			}
+		}
 	}
-	lock_exchanges(tx, ids.iter().copied()).await?;
-	for mut row in OidcExchanges::objects()
-		.filter(OidcExchanges::field_id().is_in(ids))
+	let mcp_ids = McpClientSessions::objects()
+		.filter(
+			McpClientSessions::field_identity_id()
+				.is_in(people.iter().copied().map(Some).collect::<Vec<_>>()),
+		)
 		.all_with_executor(tx)
 		.await?
-	{
-		if row.session_ended_at.is_none()
-			&& sid.is_none_or(|id| row.provider_session.as_deref() == Some(id))
+		.into_iter()
+		.map(|row| row.id)
+		.collect::<Vec<_>>();
+	if !mcp_ids.is_empty() {
+		lock_order::lock_rows::<lock_order::McpClientSessions, lock_order::Update>(
+			tx,
+			SortedIds::new(mcp_ids.iter().copied()),
+		)
+		.await?;
+		for mut row in McpClientSessions::objects()
+			.filter(McpClientSessions::field_id().is_in(mcp_ids))
+			.all_with_executor(tx)
+			.await?
 		{
-			row.session_ended_at = Some(now);
-			row.put(tx).await?;
+			if row.revoked_at.is_none()
+				&& sid.is_none_or(|id| row.provider_session.as_deref() == Some(id))
+			{
+				row.revoked_at = Some(now);
+				row.put(tx).await?;
+			}
 		}
 	}
 	Ok(())

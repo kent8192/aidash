@@ -12,6 +12,18 @@ use tokio::sync::watch;
 
 pub use super::management::current;
 pub type Service = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+#[derive(Clone, Debug)]
+pub struct VerifiedBrowserSession {
+	pub identity_id: aidash_domain::ids::IdentityId,
+	pub exchange_id: uuid::Uuid,
+	pub issuer: String,
+	pub auth_time: chrono::DateTime<chrono::Utc>,
+	pub provider_session: Option<String>,
+	pub csrf_token: secrecy::SecretString,
+	pub csrf_hash: [u8; 32],
+}
+
 pub struct Build {
 	pub migrations: &'static [&'static str],
 	pub extension: &'static dyn Extension,
@@ -50,6 +62,34 @@ pub trait Extension: Sync + Send {
 		_request: &Request,
 	) -> Result<Option<Actor>> {
 		Ok(None)
+	}
+	fn public_origin(&self, _store: &Store) -> Result<Option<String>> {
+		Ok(None)
+	}
+	async fn browser_session(
+		&self,
+		_store: &Store,
+		_outside: &mut OutsideTx,
+		_request: &Request,
+		_csrf_override: Option<&str>,
+	) -> Result<Option<VerifiedBrowserSession>> {
+		Ok(None)
+	}
+	async fn begin_browser_login(
+		&self,
+		_store: &Store,
+		_outside: &mut OutsideTx,
+		_return_to: &str,
+	) -> Result<Option<Reply>> {
+		Ok(None)
+	}
+	async fn check_identity_status(
+		&self,
+		_store: &Store,
+		_outside: &mut OutsideTx,
+		_identity_id: aidash_domain::ids::IdentityId,
+	) -> Result<()> {
+		Ok(())
 	}
 	/// Runs before sign-in. Each claimed route checks its own credentials.
 	async fn route(

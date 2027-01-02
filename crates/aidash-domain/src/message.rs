@@ -116,6 +116,8 @@ pub struct Message {
 	pub body: String,
 	pub artifact_refs: Vec<ArtifactVersionRef>,
 	pub claim_id: Option<ClaimId>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mcp_client: Option<crate::identity::mcp_clients::McpClientProvenance>,
 	pub created_at: DateTime<Utc>,
 }
 
@@ -242,6 +244,7 @@ impl Message {
 			body: new.body,
 			artifact_refs: new.artifact_refs,
 			claim_id: None,
+			mcp_client: None,
 			created_at: now,
 		})
 	}
@@ -268,6 +271,7 @@ impl Message {
 			body,
 			artifact_refs: Vec::new(),
 			claim_id: None,
+			mcp_client: None,
 			created_at: now,
 		}
 	}
@@ -447,6 +451,7 @@ mod tests {
 			body,
 			artifact_refs: vec![],
 			claim_id: None,
+			mcp_client: None,
 			created_at: DateTime::UNIX_EPOCH,
 		};
 		assert_eq!(message(format!("@{id}, and @{id}")).mentions(), [id].into());

@@ -45,6 +45,7 @@ fn a_message_keeps_its_author_and_never_crosses_a_task_boundary() {
 		body: r#"{"author_kind":"person","seq":4}"#.into(),
 		artifact_refs: vec![],
 		claim_id: None,
+		mcp_client: None,
 		created_at: now,
 	};
 	let input = RunInput::for_run(&run, 1, &message).unwrap();

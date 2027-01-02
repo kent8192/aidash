@@ -155,6 +155,8 @@ struct Create {
 struct Patch {
 	#[serde(default, deserialize_with = "present")]
 	label: Option<String>,
+	#[serde(default, deserialize_with = "present")]
+	mcp_clients_enabled: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -253,7 +255,10 @@ pub(super) async fn handle(
 		}
 		("PATCH", []) => {
 			let patch: Patch = serde_json::from_slice(&req.body)?;
-			let settings = TenantSettings { label: patch.label };
+			let settings = TenantSettings {
+				label: patch.label,
+				mcp_clients_enabled: patch.mcp_clients_enabled,
+			};
 			store
 				.transact_tenant(outside, id, move |state, now| {
 					state.change_settings(person, settings, now)

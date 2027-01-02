@@ -34,6 +34,8 @@ resources! {
 	// Who somebody is, before any Tenant is known.
 	Identities = 100 => "identities",
 	OidcExchanges = 110 => "oidc_exchanges",
+	McpClientSessions = 115 => "mcp_client_sessions",
+	McpProtocolSessions = 116 => "mcp_protocol_sessions",
 	CredentialStoreKeys = 120 => "credential_store_keys",
 	// A Tenant, a Workspace of it, and who belongs to them.
 	Tenants = 200 => "tenants",

@@ -40,6 +40,8 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("deliverable_candidate_id", FieldType::Uuid)
 					.with_not_null(false),
 				ColumnDefinition::new("duty_event_id", FieldType::Uuid).with_not_null(false),
+				ColumnDefinition::new("mcp_client_id", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("mcp_client_name", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("ended_at", FieldType::TimestampTz).with_not_null(false),
 				ColumnDefinition::new("outcome_delivered_at", FieldType::TimestampTz)
 					.with_not_null(false),
@@ -72,6 +74,12 @@ pub(super) fn migration() -> Migration {
 					on_delete: ForeignKeyAction::NoAction,
 					on_update: ForeignKeyAction::NoAction,
 					deferrable: None,
+				},
+				Constraint::Check {
+					name: "tasks_mcp_client_check".into(),
+					expression: "(mcp_client_id IS NULL) = (mcp_client_name IS NULL) \
+						AND (mcp_client_id IS NULL OR (mcp_client_id <> '' AND mcp_client_name <> ''))"
+						.into(),
 				},
 				Constraint::Check {
 					name: "tasks_status_check".into(),
