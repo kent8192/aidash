@@ -16,6 +16,7 @@ import type {
   Approval,
   ApprovalResponse,
   Artifact,
+  AuthorizedMcpClient,
   BoardEntry,
   ClaimRenewal,
   Collection,
@@ -47,6 +48,7 @@ import type {
   Json,
   Judgment,
   LivePreviewStatus,
+  McpClientPatch,
   Member,
   MemoryNote,
   MemoryNotePatch,
@@ -181,6 +183,13 @@ const revisionPath = (item: InboxItem) =>
 export const api = {
   session: {
     get: (options?: Options) => get<Session>("/api/session", options),
+  },
+  mcpClients: {
+    list: (options?: Options) =>
+      get<AuthorizedMcpClient[]>("/api/mcp-clients", options),
+    update: (id: string, body: McpClientPatch) =>
+      send<AuthorizedMcpClient>("PATCH", path`/api/mcp-clients/${id}`, body),
+    remove: (id: string) => remove(path`/api/mcp-clients/${id}`),
   },
   inbox: {
     revision: (item: InboxItem, options?: Options) =>

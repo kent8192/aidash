@@ -22,6 +22,7 @@ import { CreateTenantDialog } from "../tenants/create-tenant";
 import { useCopy, type Locale } from "../ui";
 import { shellCopy } from "./copy";
 import { InvitationDialog } from "./invitation-dialog";
+import { McpClientsGroup } from "./mcp-clients";
 import { serverCopy, ServersDialog } from "./server-list";
 import { menuItem } from "./styles";
 
@@ -215,6 +216,7 @@ export const AccountPanel = ({ onNavigate }: { onNavigate: () => void }) => {
           ))}
         </fieldset>
       </Group>
+      <McpClientsGroup />
       <AccountEntries provider={provider ?? ""} />
       <div className="grid gap-px border-t border-border pt-1.5">
         {failed && (

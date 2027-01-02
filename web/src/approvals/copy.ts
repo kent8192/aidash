@@ -19,6 +19,9 @@ type Words = {
   arguments: string;
   run: string;
   asked: string;
+  decidedBy: string;
+  decidedAt: string;
+  decidedVia: string;
   sent: string;
 };
 /** Words for one external call, its consent and what became of it. */
@@ -62,6 +65,9 @@ export const approvalWords = localized<Words>(
     arguments: "Parameters",
     run: "Run",
     asked: "Requested at",
+    decidedBy: "Decided by",
+    decidedAt: "Decided at",
+    decidedVia: "Decided via",
     sent: "Dispatched at",
   },
   {
@@ -103,6 +109,9 @@ export const approvalWords = localized<Words>(
     arguments: "パラメータ",
     run: "Run",
     asked: "申請日時",
+    decidedBy: "判断者",
+    decidedAt: "判断日時",
+    decidedVia: "経由クライアント",
     sent: "送信日時",
   },
 );

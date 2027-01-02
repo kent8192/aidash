@@ -21,6 +21,7 @@ import {
   TabsTrigger,
 } from "../components/ui/tabs";
 import { usePeople } from "../people";
+import { McpProvenance } from "../mcp/provenance";
 import { useScreenTitle } from "../shell/title";
 import { localized, useCopy, useI18n } from "../ui";
 import { useMedia } from "../use-media";
@@ -155,9 +156,12 @@ const TaskFrame = () => {
       <ScreenHeader
         title={task.title}
         status={
-          <StateBadge tone={taskTone[task.status]}>
-            {words.status[task.status]}
-          </StateBadge>
+          <span className="flex flex-wrap items-center gap-2">
+            {task.mcp_client && <McpProvenance provenance={task.mcp_client} />}
+            <StateBadge tone={taskTone[task.status]}>
+              {words.status[task.status]}
+            </StateBadge>
+          </span>
         }
         actions={
           <>

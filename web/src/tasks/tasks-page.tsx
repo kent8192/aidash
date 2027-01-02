@@ -17,6 +17,7 @@ import {
 import { SearchInput } from "../components/search-input";
 import { Button } from "../components/ui/button";
 import { formatDateTime, formatRelative } from "../format";
+import { describeProvenance } from "../mcp/provenance-model";
 import { usePeople } from "../people";
 import { localized, useCopy, useI18n } from "../ui";
 import { useNow } from "../use-now";
@@ -202,6 +203,9 @@ const TaskRow = ({ task, decisions }: { task: Task; decisions: number }) => {
         <span className="flex flex-wrap gap-x-2 text-[11px] text-faint">
           {workspace.tenant_kind === "shared" && (
             <span>{nameOf(task.requester_identity_id)}</span>
+          )}
+          {task.mcp_client && (
+            <span>{describeProvenance(task.mcp_client, locale)?.viaLabel}</span>
           )}
           <span>{copy.revision(task.current_goal_revision)}</span>
           {task.duty_event_id && <span>{copy.duty}</span>}

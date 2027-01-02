@@ -8,6 +8,7 @@ import {
   StateBadge,
 } from "../components/patterns";
 import { formatDateTime } from "../format";
+import { McpProvenance } from "../mcp/provenance";
 import { useTask } from "../tasks/context";
 import { localized, useCopy, useI18n } from "../ui";
 import { useWorkspace } from "../workspaces/context";
@@ -66,6 +67,9 @@ const CallRow = ({ approval }: { approval: Approval }) => {
           <span className="min-w-0 truncate font-mono text-xs">
             {call.operation} → {call.target}
           </span>
+          {approval.kind === "consent" && approval.mcp_client && (
+            <McpProvenance provenance={approval.mcp_client} />
+          )}
         </span>
       }
     >

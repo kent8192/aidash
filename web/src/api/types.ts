@@ -23,6 +23,24 @@ export type Session = {
   harnesses: AgentHarness[];
 };
 
+// MCP clients --------------------------------------------------------------
+
+export type McpAnswerSource = "human_dialog" | "model_tool";
+export type McpClientProvenance = {
+  client_id: string;
+  client_name: string;
+  answer_source?: McpAnswerSource | null;
+};
+export type AuthorizedMcpClient = {
+  id: string;
+  client_id: string;
+  client_name: string;
+  selected_tenant_ids: string[];
+  created_at: string;
+  last_used_at: string | null;
+};
+export type McpClientPatch = { selected_tenant_ids: string[] };
+
 // Tenants ------------------------------------------------------------------
 
 export type TenantKind = "personal" | "shared";
@@ -35,6 +53,8 @@ export type TenantSummary = {
   /** What the signed-in person is in it. */
   role: TenantRole;
   owner_identity_id: string;
+  /** Whether `/mcp` access and OAuth selection are allowed for this Tenant. */
+  mcp_clients_enabled?: boolean;
   created_at: string;
   updated_at: string;
 };
@@ -62,7 +82,7 @@ export type CreatedTenant = {
   tenant: TenantSummary;
   default_workspace: Workspace;
 };
-export type TenantPatch = { label?: string };
+export type TenantPatch = { label?: string; mcp_clients_enabled?: boolean };
 export type TenantMember = {
   identity_id: string;
   role: TenantRole;
@@ -479,6 +499,7 @@ export type Task = {
   all_retired_review_rounds: number;
   deliverable_candidate_id: string | null;
   duty_event_id: string | null;
+  mcp_client?: McpClientProvenance | null;
   created_at: string;
   updated_at: string;
 };
@@ -631,6 +652,7 @@ export type Message = Author & {
   body: string;
   artifact_refs: ArtifactRef[];
   claim_id: string | null;
+  mcp_client?: McpClientProvenance | null;
   created_at: string;
 };
 /**
@@ -1006,6 +1028,9 @@ export type ConsentApproval = ApprovalBase & {
   status: "pending" | "approved" | "denied" | "invalidated";
   /** Why the call needs a person. */
   reason: string;
+  decided_by?: string | null;
+  decided_at?: string | null;
+  mcp_client?: McpClientProvenance | null;
 };
 export type OperationApproval = ApprovalBase & {
   kind: "operation";

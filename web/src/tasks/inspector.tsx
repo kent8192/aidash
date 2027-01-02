@@ -10,6 +10,7 @@ import {
 } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { formatDateTime } from "../format";
+import { McpProvenance } from "../mcp/provenance";
 import { localized, useCopy, useI18n } from "../ui";
 import { SpendingFacts } from "../usage/spending-facts";
 import { useWorkspace } from "../workspaces/context";
@@ -101,14 +102,17 @@ const GoalSection = () => {
           <p className="max-h-72 overflow-y-auto whitespace-pre-wrap text-[13px] leading-relaxed [overflow-wrap:anywhere]">
             {goal.text}
           </p>
-          <p className="text-[11px] text-faint">
-            {workspace.tenant_kind === "shared"
-              ? copy.agreed(
-                  personName(goal.agreed_by),
-                  formatDateTime(goal.created_at, locale),
-                )
-              : formatDateTime(goal.created_at, locale)}
-          </p>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-faint">
+            <span>
+              {workspace.tenant_kind === "shared"
+                ? copy.agreed(
+                    personName(goal.agreed_by),
+                    formatDateTime(goal.created_at, locale),
+                  )
+                : formatDateTime(goal.created_at, locale)}
+            </span>
+            {task.mcp_client && <McpProvenance provenance={task.mcp_client} />}
+          </div>
         </>
       )}
       {open && !requester && <Hint>{copy.requesterOnly}</Hint>}

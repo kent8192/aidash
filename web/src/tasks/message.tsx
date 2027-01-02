@@ -12,6 +12,7 @@ import {
 import { MarkdownText } from "../file-preview/markdown-preview";
 import { formatDateTime, shortId } from "../format";
 import { cn } from "../lib/utils";
+import { McpProvenance } from "../mcp/provenance";
 import { menuItem } from "../shell/styles";
 import { localized, useCopy, useI18n } from "../ui";
 import { boardTone, hasNewerVersion } from "./board-model";
@@ -214,6 +215,7 @@ const MessageMeta = ({
           authorName(message)
         )}
       </span>
+      {message.mcp_client && <McpProvenance provenance={message.mcp_client} />}
       {showKind && message.board_kind && (
         <Badge tone={boardTone[message.board_kind]}>
           {words.board[message.board_kind]}

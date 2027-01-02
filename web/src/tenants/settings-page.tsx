@@ -1,10 +1,14 @@
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Plus } from "lucide-react";
 import { useState } from "react";
+import { messageOf } from "../api/errors";
 import { FoldRow } from "../components/fold-row";
 import { FormFooter, onSubmit } from "../components/form";
 import {
+  Alert,
+  Check,
   EmptyState,
+  Hint,
   MainColumn,
   RowList,
   ScreenHeader,
@@ -57,6 +61,7 @@ export const SettingsPage = () => {
         {several && administers && <TenantNameForm key={tenant.label} />}
         {tenant.kind === "shared" && <MembersSection />}
         <WorkspacesSection alone={!several} />
+        {tenant.kind === "shared" && administers && <McpClientsSection />}
         {administers && <ConfiguratorModelSection />}
         {assignsRoles(tenant) && <DeleteSection />}
       </MainColumn>
@@ -211,6 +216,34 @@ const WorkspaceRow = ({
         <WorkspaceSettings />
       </WorkspaceProvider>
     </FoldRow>
+  );
+};
+
+const McpClientsSection = () => {
+  const copy = useCopy(tenantCopy);
+  const { tenant } = useTenant();
+  const update = useTenantUpdate(tenant);
+  const [optimistic, setOptimistic] = useState<boolean | null>(null);
+  const enabled = optimistic ?? tenant.mcp_clients_enabled ?? true;
+  return (
+    <Section title={copy.mcpClients} description={copy.mcpClientsBody}>
+      <Check
+        checked={enabled}
+        disabled={update.isPending}
+        onChange={(event) => {
+          const next = event.target.checked;
+          setOptimistic(next);
+          update.mutate(
+            { mcp_clients_enabled: next },
+            { onSettled: () => setOptimistic(null) },
+          );
+        }}
+      >
+        {copy.mcpClientsEnable}
+      </Check>
+      <Hint>{copy.mcpClientsDisabledNote}</Hint>
+      {update.isError && <Alert>{messageOf(update.error)}</Alert>}
+    </Section>
   );
 };
 

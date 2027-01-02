@@ -15,6 +15,12 @@ export const tenantCopy = localized(
 
     // Settings
     nameOfTenant: "Tenant name",
+    mcpClients: "MCP clients",
+    mcpClientsBody:
+      "Controls whether external MCP clients signed in via OAuth can access Workspaces in this Shared Tenant.",
+    mcpClientsEnable: "Allow external MCP clients for this Shared Tenant",
+    mcpClientsDisabledNote:
+      "Disabling blocks /mcp access and OAuth selection for this Shared Tenant immediately without revoking existing client sessions.",
     workspaces: "Workspaces",
     workspacesBody:
       "Tasks, files, Memory, Collections, and Duties are strictly isolated within their Workspace.",
@@ -110,6 +116,12 @@ export const tenantCopy = localized(
     done: "完了",
 
     nameOfTenant: "テナント名",
+    mcpClients: "MCP クライアント",
+    mcpClientsBody:
+      "OAuth でサインインした外部 MCP クライアントが、この共有テナント内のワークスペースへアクセスできるかを制御します。",
+    mcpClientsEnable: "この共有テナントへの外部 MCP クライアント接続を許可する",
+    mcpClientsDisabledNote:
+      "無効にすると、既存のクライアントセッションを取り消すことなく、この共有テナントへの /mcp アクセスと OAuth での選択が即座にブロックされます。",
     workspaces: "ワークスペース",
     workspacesBody:
       "タスク、ファイル、メモリ、コレクション、定期タスクは作成したワークスペース単位で分離されます。",

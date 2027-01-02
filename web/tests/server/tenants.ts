@@ -129,7 +129,10 @@ export const tenantRoutes: Routes = {
   },
   [`PATCH ${tenant}`]: (call) => {
     const { tenant } = asAdministrator(call);
-    Object.assign(tenant, call.body, { updated_at: stamp(call.world) });
+    const patch = call.body as Api.TenantPatch;
+    if (tenant.kind === "personal" && patch.mcp_clients_enabled === false)
+      refuse(422, "shared_tenant_only");
+    Object.assign(tenant, patch, { updated_at: stamp(call.world) });
     return summary(call.world, tenant, call.me);
   },
   [`DELETE ${tenant}`]: (call) => {
@@ -300,6 +303,38 @@ export const tenantRoutes: Routes = {
     return shown(call.world, workspace, call.me);
   },
   [`GET ${ws}/usage`]: (call) => here(call).shelf.usage satisfies Api.Usage,
+  "GET /api/mcp-clients": ({ world }) => {
+    if (world.mcpClientsUnavailable) refuse(404, "NOT_FOUND");
+    return world.mcpClients;
+  },
+  "PATCH /api/mcp-clients/:client": ({ world, me, params, body }) => {
+    if (world.mcpClientsUnavailable) refuse(404, "NOT_FOUND");
+    const entry = found(
+      world.mcpClients.find(({ id }) => id === params.client),
+    );
+    const { selected_tenant_ids } = body as Api.McpClientPatch;
+    if (selected_tenant_ids.length === 0)
+      refuse(422, "at_least_one_tenant_required");
+    for (const tenantId of selected_tenant_ids) {
+      if (!roleIn(world, tenantId, me)) refuse(403, "tenant_not_accessible");
+      const target = found(world.tenants.find(({ id }) => id === tenantId));
+      if (
+        !entry.selected_tenant_ids.includes(tenantId) &&
+        target.kind === "shared" &&
+        target.mcp_clients_enabled === false
+      )
+        refuse(422, "mcp_clients_disabled");
+    }
+    entry.selected_tenant_ids = [...selected_tenant_ids];
+    return entry;
+  },
+  "DELETE /api/mcp-clients/:client": ({ world, params }) => {
+    if (world.mcpClientsUnavailable) refuse(404, "NOT_FOUND");
+    const entry = found(
+      world.mcpClients.find(({ id }) => id === params.client),
+    );
+    world.mcpClients = world.mcpClients.filter((item) => item !== entry);
+  },
   [`GET ${tenant}/billing`]: (call) =>
     // The community server has no such route.
     inTenant(call).registry.billing ?? refuse(404, "NOT_FOUND"),

@@ -6,6 +6,7 @@ import type {
   AdvanceConsent,
   Agent,
   Artifact,
+  AuthorizedMcpClient,
   BoardEntry,
   BoardEntryKind,
   Collection,
@@ -86,8 +87,20 @@ export const tenant = (given: Partial<TenantRow> = {}): TenantRow => ({
   label: "Kestrel Lab",
   kind: "shared",
   owner_identity_id: owner,
+  mcp_clients_enabled: true,
   created_at: minutes(-9000),
   updated_at: minutes(-9000),
+  ...given,
+});
+export const mcpClient = (
+  given: Partial<AuthorizedMcpClient> = {},
+): AuthorizedMcpClient => ({
+  id: uuid(1500),
+  client_id: "https://claude.example.test/oauth/client.json",
+  client_name: "Claude Code",
+  selected_tenant_ids: [personalTenant],
+  created_at: minutes(-180),
+  last_used_at: minutes(-10),
   ...given,
 });
 export const workspace = (given: Partial<WorkspaceRow> = {}): WorkspaceRow => ({

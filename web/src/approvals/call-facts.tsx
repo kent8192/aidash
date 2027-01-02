@@ -1,6 +1,7 @@
 import type { Approval, OperationReceipt } from "../api/types";
 import { Facts, RowList, type Fact } from "../components/patterns";
 import { formatDateTime } from "../format";
+import { McpProvenance } from "../mcp/provenance";
 import { usePeople } from "../people";
 import { RunName } from "../tasks/run-name";
 import { useCopy, useI18n } from "../ui";
@@ -10,6 +11,7 @@ import { approvalWords } from "./copy";
 export const CallFacts = ({ approval }: { approval: Approval }) => {
   const words = useCopy(approvalWords);
   const { locale } = useI18n();
+  const { nameOf } = usePeople();
   const { call } = approval;
   const facts: Fact[] = [
     [words.operationName, call.operation, true],
@@ -19,6 +21,19 @@ export const CallFacts = ({ approval }: { approval: Approval }) => {
     [words.run, <RunName key="run" id={approval.run_id} />],
     [words.asked, formatDateTime(approval.created_at, locale), true],
   ];
+  if (approval.kind === "consent" && approval.decided_by)
+    facts.push([words.decidedBy, nameOf(approval.decided_by)]);
+  if (approval.kind === "consent" && approval.decided_at)
+    facts.push([
+      words.decidedAt,
+      formatDateTime(approval.decided_at, locale),
+      true,
+    ]);
+  if (approval.kind === "consent" && approval.mcp_client)
+    facts.push([
+      words.decidedVia,
+      <McpProvenance key="mcp" provenance={approval.mcp_client} />,
+    ]);
   if (approval.kind === "operation" && approval.dispatched_at)
     facts.push([
       words.sent,

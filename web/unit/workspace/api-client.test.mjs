@@ -101,6 +101,13 @@ const records = `${w}/collections/papers/records`;
 /** Every call with what it must send, in the order of the API contract. */
 const calls = [
   ["session.get", [], "GET /api/session"],
+  ["mcpClients.list", [], "GET /api/mcp-clients"],
+  [
+    "mcpClients.update",
+    ["c", { selected_tenant_ids: ["t"] }],
+    "PATCH /api/mcp-clients/c",
+  ],
+  ["mcpClients.remove", ["c"], "DELETE /api/mcp-clients/c"],
   [
     "inbox.revision",
     [{ workspace_id: "w", task_id: "x", id: "i" }],
