@@ -3,6 +3,7 @@ mod connections;
 pub(crate) mod crypto;
 mod exchanges;
 mod login;
+pub mod mcp_oauth;
 pub mod mcp_token;
 mod plan;
 #[cfg(test)]

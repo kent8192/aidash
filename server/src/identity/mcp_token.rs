@@ -122,6 +122,9 @@ pub async fn authenticate_access_token(
 			}
 			let selected_tenants: Vec<TenantId> =
 				serde_json::from_value(row.selected_tenants.clone()).unwrap_or_default();
+			if row.successor_issued_at.is_some() && row.successor_used_at.is_none() {
+				row.successor_used_at = Some(now);
+			}
 			row.last_used_at = Some(last_seen.max(now));
 			row.put(tx).await?;
 			Ok(Some(AuthenticatedMcpClient {
