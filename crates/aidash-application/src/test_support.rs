@@ -79,10 +79,11 @@ impl Rows {
 
 	fn commit_tenant(&mut self, mut state: TenantState) {
 		for workspace in std::mem::take(&mut state.workspaces).into_values() {
-			let stored = self
-				.workspaces
-				.entry(workspace.id)
-				.or_insert_with(|| WorkspaceState::new(state.tenant.clone(), workspace.clone()));
+			let stored = self.workspaces.entry(workspace.id).or_insert_with(|| {
+				let mut ws = WorkspaceState::new(state.tenant.clone(), workspace.clone());
+				ws.isolation = state.isolation;
+				ws
+			});
 			assert_eq!(
 				stored.workspace, workspace,
 				"a Tenant transaction changes no existing Workspace"
@@ -109,6 +110,7 @@ impl Rows {
 		state.tenant_members = Arc::new(tenant.members);
 		state.registry = Arc::new(tenant.registry);
 		state.offering = tenant.offering;
+		state.isolation = tenant.isolation;
 		Ok(state)
 	}
 }
@@ -608,6 +610,7 @@ fn tenant_of(state: &WorkspaceState) -> TenantState {
 		workspaces: BTreeMap::from([(state.workspace.id, state.workspace.clone())]),
 		registry: (*state.registry).clone(),
 		offering: state.offering,
+		isolation: state.isolation,
 		..TenantState::new((*state.tenant).clone())
 	}
 }

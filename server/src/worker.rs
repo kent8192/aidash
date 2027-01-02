@@ -32,7 +32,7 @@ mod binding;
 pub use binding::{brokered, install_credential_broker};
 pub(crate) use binding::{is_issued, origins, plugin_package};
 mod execution_pods;
-mod pod_tools;
+pub(crate) mod pod_tools;
 #[cfg(test)]
 mod required_checks_tests;
 pub(crate) mod scratch;

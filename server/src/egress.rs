@@ -285,13 +285,15 @@ impl ServiceDispatch for DurableScopes {
 
 async fn gateway(store: Store) -> Result<(Arc<DurableScopes>, GatewaySettings)> {
 	let agents = crate::acp::authority(store.clone()).await?;
+	let tenant_groups = crate::registry::Runner::egress_tenant_groups(&store);
 	let revocations = store.revocations.clone();
 	let scopes = Arc::new(DurableScopes { store, tools: None });
 	let settings = GatewaySettings {
 		services: Some(scopes.clone()),
-		agents: Some(agents),
+		agents,
 		revocations,
 		group: std::env::var("AIDASH_EGRESS_IP_GROUP").ok(),
+		tenant_groups,
 		..Default::default()
 	};
 	Ok((scopes, settings))

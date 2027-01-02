@@ -148,7 +148,7 @@ pub fn runtime(root: &Path) -> Result<()> {
 		mount("/opt/aidash-acp", &tools, None)?;
 		read_only(&tools)?;
 		// Anchor the guest targets before it can replace directories with links.
-		for dir in ["var/lib/aidash-acp", "tmp/aidash-acp"] {
+		for dir in ["var/lib/aidash-acp", "tmp/aidash-acp", "context"] {
 			let dest = dirs(root, dir)?;
 			mount(&format!("/{dir}"), &dest, None)?;
 			read_only(&dest)?;
@@ -189,11 +189,16 @@ fn private_mounts() -> Result<()> {
 	)
 }
 
-/// Only the harness's HOME, session and bridge cross the chroot. Each turn
-/// gets fresh mounts, even when another operation is still using the Pod.
+/// Only the harness's HOME, session, bridge and read-only Shared Task Context
+/// cross the chroot. Each turn gets fresh mounts, even when another operation
+/// is still using the Pod.
 pub(crate) fn acp_turn() -> Result<()> {
 	private_mounts()?;
-	for dir in ["var/lib/aidash-acp", "tmp/aidash-acp"] {
+	for (dir, mode, ro) in [
+		("var/lib/aidash-acp", c"mode=0700", false),
+		("tmp/aidash-acp", c"mode=0700", true),
+		("context", c"mode=0755", true),
+	] {
 		let trusted = Path::new("/").join(dir);
 		let guest = Path::new(ROOT).join(dir);
 		directory(&guest)?;
@@ -202,10 +207,10 @@ pub(crate) fn acp_turn() -> Result<()> {
 			&trusted,
 			c"tmpfs",
 			libc::MS_NOSUID | libc::MS_NODEV,
-			c"mode=0700",
+			mode,
 		)?;
 		mount(trusted.to_str().unwrap(), &guest, None)?;
-		if dir == "tmp/aidash-acp" {
+		if ro {
 			read_only(&guest)?;
 		}
 	}

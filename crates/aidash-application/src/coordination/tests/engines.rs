@@ -56,6 +56,7 @@ fn local(ws: &WorkspaceState) -> AgentEngine {
 #[test]
 fn ordinary_tasks_default_to_offered_agents_but_duties_use_the_reviewed_counts() {
 	let (mut ws, _) = participants(1, NOW);
+	ws.isolation = aidash_domain::external_agent::IsolationFacts { has_gateway: true };
 	let owner = ws.tenant.owner_identity_id;
 	let engine = local(&ws);
 	let writer = save_agent(&mut ws, "Writer", engine.clone());
@@ -125,6 +126,7 @@ fn ordinary_tasks_default_to_offered_agents_but_duties_use_the_reviewed_counts()
 #[test]
 fn a_judge_takes_an_engine_of_the_task_that_works_and_stays_on_it() {
 	let (mut ws, _) = participants(1, NOW);
+	ws.isolation = aidash_domain::external_agent::IsolationFacts { has_gateway: true };
 	let owner = ws.tenant.owner_identity_id;
 	let key = connect(
 		&mut ws,
@@ -324,7 +326,7 @@ fn a_step_is_never_lost_over_its_wording(
 }
 
 #[test]
-fn a_subscription_reaches_its_vendor_where_the_workspace_reaches_no_host() {
+fn a_subscription_does_not_open_vendor_hosts_in_the_workspace_proxy() {
 	let (mut ws, auths) = participants(1, NOW);
 	let auth = auths[0];
 	ws.workspace.network = AllowedHosts::none();
@@ -344,10 +346,12 @@ fn a_subscription_reaches_its_vendor_where_the_workspace_reaches_no_host() {
 		};
 		ws.allowed_hosts(auth, NOW).unwrap()
 	};
-	// Its model requests go through the Egress gateway itself.
+	// Both API-key and subscription model requests go through the Egress gateway, never the
+	// Workspace's public-host proxy.
 	let paid = runs_on(&mut ws, Some(Uuid::from_u128(77).into()));
 	assert_eq!(paid, AllowedHosts::none());
 	let subscribed = runs_on(&mut ws, None);
-	assert!(subscribed.permits("api.anthropic.com", true));
+	assert_eq!(subscribed, AllowedHosts::none());
+	assert!(!subscribed.permits("api.anthropic.com", true));
 	assert!(!subscribed.permits("example.com", true));
 }

@@ -15,6 +15,7 @@ use aidash_domain::{
 	WorkspaceMembership, WorkspaceSlug,
 	budgets::BudgetMonth,
 	egress::AllowedHosts,
+	external_agent::IsolationFacts,
 	ids::{IdentityId, InvitationId},
 	offering::Offering,
 	tenant::InvitedRole,
@@ -109,6 +110,7 @@ pub struct TenantState {
 	pub joined: Vec<WorkspaceMembership>,
 	pub registry: Registry,
 	pub offering: Offering,
+	pub isolation: IsolationFacts,
 	/// What all Workspaces and the Tenant Configurator spent this month.
 	pub spending: Spending,
 }
@@ -177,6 +179,7 @@ impl TenantState {
 			joined: Vec::new(),
 			registry: Registry::default(),
 			offering: Offering::default(),
+			isolation: IsolationFacts::default(),
 			spending: Spending::default(),
 		}
 	}

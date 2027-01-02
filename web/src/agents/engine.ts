@@ -5,8 +5,12 @@ import type {
   EngineKind,
   ExternalAgentProfile,
   Model,
+  Session,
   TenantKind,
+  TenantSummary,
+  Workspace,
 } from "../api/types.ts";
+import type { PlanConnectionStatus } from "../plan-connection-api.ts";
 import { usableModels, usesPersonalSignIn } from "../tenants/model.ts";
 
 export const harnesses = [
@@ -64,12 +68,17 @@ export type EngineSupply = {
   profiles: ExternalAgentProfile[];
   /** The External Agents that this deployment can run at all. */
   harnesses: readonly AgentHarness[];
+  /** External Agents whose personal subscription can run isolated here (ADR 0295 OA5). */
+  subscriptionHarnesses: readonly AgentHarness[];
+  /** Personal ChatGPT Plan status when offered (`undefined` if not applicable). */
+  plan?: PlanConnectionStatus | null;
 };
 export type EngineObstacle =
   | "unsupported"
   | "no_model"
   | "no_connection"
   | "connection_inactive"
+  | "not_isolated"
   | "sign_in";
 /** The Connection that pays for an engine, by id; `null` when none does. */
 export const payerOf = (
@@ -105,11 +114,20 @@ export const engineObstacle = (
   }
   if (engine.kind === "internal_model") return null;
   if (!usesPersonalSignIn(supply.kind)) return "no_connection";
-  return supply.profiles.some(
-    ({ harness, state }) => harness === engine.harness && state === "active",
-  )
-    ? null
-    : "sign_in";
+  if (!supply.subscriptionHarnesses.includes(engine.harness))
+    return "not_isolated";
+  if (engine.harness === "codex") {
+    if (supply.plan && !supply.plan.enabled) return "unsupported";
+    return supply.plan?.connection?.state === "active" ? null : "sign_in";
+  }
+  if (engine.harness === "claude_code") {
+    return supply.profiles.some(
+      ({ harness, state }) => harness === "claude_code" && state === "active",
+    )
+      ? null
+      : "sign_in";
+  }
+  return "not_isolated";
 };
 
 /**
@@ -158,4 +176,43 @@ export const engineOf = (
     model: chosen.model.trim() || null,
     connection_id: chosen.connection_id || null,
   };
+};
+
+/**
+ * Capability scope:
+ * - `"tenant"`: Tenant-level screens (Registry, sign-in, Setup, Agent definitions),
+ *   never constrained by a remembered Workspace that lacks its own gateway (ADR 0295 M-R3-03).
+ * - `"workspace"`: Execution inside a specific Workspace (Task workforce).
+ */
+export type CapabilityScope = "tenant" | "workspace";
+
+export const resolveHarnesses = (
+  session: Pick<Session, "harnesses">,
+  tenant: Pick<TenantSummary, "harnesses"> | null | undefined,
+  workspace: Pick<Workspace, "harnesses"> | null | undefined,
+  scope: CapabilityScope = "tenant",
+): AgentHarness[] => {
+  const allowed =
+    scope === "workspace"
+      ? (workspace?.harnesses ?? tenant?.harnesses ?? session.harnesses)
+      : (tenant?.harnesses ?? session.harnesses);
+  return harnesses.filter((harness) => allowed.includes(harness));
+};
+
+export const resolveSubscriptionHarnesses = (
+  session: Pick<Session, "subscription_harnesses">,
+  tenant: Pick<TenantSummary, "subscription_harnesses"> | null | undefined,
+  workspace: Pick<Workspace, "subscription_harnesses"> | null | undefined,
+  scope: CapabilityScope = "tenant",
+): AgentHarness[] => {
+  const allowed =
+    scope === "workspace"
+      ? (workspace?.subscription_harnesses ??
+        tenant?.subscription_harnesses ??
+        session.subscription_harnesses ??
+        [])
+      : (tenant?.subscription_harnesses ??
+        session.subscription_harnesses ??
+        []);
+  return harnesses.filter((harness) => allowed.includes(harness));
 };

@@ -94,6 +94,7 @@ pub struct Store {
 pub(crate) fn offering() -> Offering {
 	crate::bootstrap::build::current().extension.offering()
 }
+
 /// Enough for all Workspaces that one process works for at a time.
 const KNOWN_TENANTS: usize = 10_000;
 impl Store {
@@ -259,6 +260,22 @@ impl Store {
 			.await
 	}
 
+	pub(crate) fn isolation_for(
+		&self,
+		tenant: TenantId,
+		workspace: Option<WorkspaceId>,
+	) -> aidash_domain::external_agent::IsolationFacts {
+		crate::registry::Runner::isolation_for(self, tenant, workspace)
+	}
+
+	pub(crate) fn isolation_for_tenant_workspaces(
+		&self,
+		tenant: TenantId,
+		workspaces: impl IntoIterator<Item = WorkspaceId>,
+	) -> aidash_domain::external_agent::IsolationFacts {
+		crate::registry::Runner::isolation_for_tenant_workspaces(self, tenant, workspaces)
+	}
+
 	async fn read_scope<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,
@@ -266,10 +283,12 @@ impl Store {
 		task: Option<TaskId>,
 		read: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
+		let store = self.clone();
 		let (state, now) = self
 			.look(outside, workspace, async |tx, _| {
 				let left_out = tasks_db::Conversations::LeftOut;
-				let (state, _) = Box::pin(load_scope(tx, workspace, task, left_out)).await?;
+				let (mut state, _) = Box::pin(load_scope(tx, workspace, task, left_out)).await?;
+				state.isolation = store.isolation_for(state.tenant.id, Some(workspace));
 				// Whoever held a lease until the Workspace was read may have lost it since.
 				Ok((state, clock(tx).await?))
 			})
@@ -314,6 +333,7 @@ async fn access_state(
 	let tenant = tenants::read_tenant(tx, workspace.tenant_id).await?;
 	let mut state = WorkspaceState::new(tenant, workspace);
 	state.offering = offering();
+	state.isolation = crate::registry::Runner::configured_isolation_for(state.tenant.id, Some(ws));
 	let members = if let Some(person) = requester {
 		if let Some(row) = TenantMembers::objects()
 			.filter(TenantMembers::field_tenant_id().eq(state.tenant.id.get()))
@@ -565,6 +585,7 @@ impl Store {
 			.tenant()
 			.map(TenantId::from)
 			.ok_or_else(|| Error::Internal("A Workspace scope without a Tenant".into()))?;
+		let isolation = self.isolation_for(tenant, Some(workspace));
 		let result = self
 			.pool
 			.atomic_with(outside, &scope, async move |tx| {
@@ -572,6 +593,7 @@ impl Store {
 				let loaded = tasks_db::Conversations::Loaded;
 				let (mut state, mut metadata) =
 					Box::pin(load_scope(tx, workspace, write.task(), loaded)).await?;
+				state.isolation = isolation;
 				let now = clock(tx).await?;
 				let mut before = state.clone();
 				let output = change(&mut state, now)?;

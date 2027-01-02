@@ -564,7 +564,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		pre_save: PreSave,
 	) -> Result<()> {
 		tracing::warn!(run_id = %auth.run_id, %error, "no model call was made");
-		let (may_hold, is_external, step) = self
+		let (may_hold, step) = self
 			.repository
 			.transact_task(outside, auth.workspace_id, auth.task_id, |state, now| {
 				let run = state.admit(auth, now)?;
@@ -573,12 +573,14 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				let is_external = state
 					.engine(run)
 					.is_ok_and(|engine| engine.harness_kind().is_external());
-				let step = if can_hold && !is_external {
-					Progress::load(state, auth)?.steps
-				} else {
+				let step = if !can_hold {
 					0
+				} else if is_external {
+					crate::acp::checkpoint_turns(state, auth)?
+				} else {
+					Progress::load(state, auth)?.steps
 				};
-				Ok((can_hold, is_external, step))
+				Ok((can_hold, step))
 			})
 			.await?;
 		let mut saved_copy = None;
@@ -587,11 +589,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			match pre_save {
 				PreSave::None => {
 					self.pods.suspend(outside, auth).await?;
-					let mounted = if is_external {
-						false
-					} else {
-						self.scratch.is_mounted(outside, auth).await?
-					};
+					let mounted = self.scratch.is_mounted(outside, auth).await?;
 					if mounted {
 						saved_copy = self.release_copy(outside, auth, step).await;
 						if saved_copy.is_none() {
@@ -1132,7 +1130,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 	/// is mounted for this lease, yield, and release the Pod immediately (`Paused` on save or
 	/// unmounted, `SaveFailed` if a required save failed).
 	async fn pause_yield(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<()> {
-		let (step, is_external) = self
+		let step = self
 			.repository
 			.transact_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
 				let run = state.task(auth.task_id)?.run(auth.run_id)?;
@@ -1140,18 +1138,14 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					.engine(run)
 					.is_ok_and(|engine| engine.harness_kind().is_external());
 				let step = if is_external {
-					0
+					crate::acp::checkpoint_turns(state, auth)?
 				} else {
 					Progress::load(state, auth)?.steps
 				};
-				Ok((step, is_external))
+				Ok(step)
 			})
 			.await?;
-		let mounted = if is_external {
-			false
-		} else {
-			self.scratch.is_mounted(outside, auth).await?
-		};
+		let mounted = self.scratch.is_mounted(outside, auth).await?;
 		self.let_go(
 			outside,
 			auth,

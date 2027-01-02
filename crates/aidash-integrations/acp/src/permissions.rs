@@ -329,10 +329,10 @@ impl SandboxPermissionBroker {
 		let within = |mount: &PathBuf| path.starts_with(mount);
 		if within(profile) || within(session) || is_other_process(&path) {
 			Place::Private
-		} else if within(work) || within(temp) {
-			Place::Scratch
 		} else if within(context) {
 			Place::Context
+		} else if within(work) || within(temp) {
+			Place::Scratch
 		} else {
 			Place::Elsewhere
 		}

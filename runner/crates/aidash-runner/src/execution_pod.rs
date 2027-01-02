@@ -1153,16 +1153,23 @@ impl Controller {
 		if unproven(r) {
 			// Nobody saw how the command ended (ADR 0136, ADR 0181).
 			r["outcome"] = json!("unknown");
-			if self.ran_out_of_memory(r)? {
-				// But Kubernetes saw what ended every process of the Pod.
-				r["status"] = json!("failed");
-				r["exit_code"] = json!(137);
-				r["stop_reason"] = json!("pod_oom");
-				r["error_code"] = json!("memory_limit_exceeded");
-				r["message"] = json!(OUT_OF_MEMORY);
-			} else {
-				r["status"] = json!("interrupted");
-				r["stop_reason"] = json!("pod_lost");
+			match self.lost_stop_reason(r)?.as_deref() {
+				Some("pod_oom") => {
+					// But Kubernetes saw what ended every process of the Pod.
+					r["status"] = json!("failed");
+					r["exit_code"] = json!(137);
+					r["stop_reason"] = json!("pod_oom");
+					r["error_code"] = json!("memory_limit_exceeded");
+					r["message"] = json!(OUT_OF_MEMORY);
+				}
+				Some("pod_evicted") => {
+					r["status"] = json!("interrupted");
+					r["stop_reason"] = json!("pod_evicted");
+				}
+				_ => {
+					r["status"] = json!("interrupted");
+					r["stop_reason"] = json!("pod_lost");
+				}
 			}
 			let seen = self.printed()?.remove(field(r, "operation_id")?);
 			if r["isolated_tests"] != true
@@ -1175,15 +1182,37 @@ impl Controller {
 		r["pod_stop_confirmed"] = json!(true);
 		self.finish(r)
 	}
-	/// Whether Kubernetes said, before the Pod of this record went away, that
-	/// its memory limit ended it.
-	fn ran_out_of_memory(&self, r: &Value) -> Reply<bool> {
+	/// Confirmed terminal stop reason (`pod_oom` / `pod_evicted`) observed for the exact
+	/// `pod_uid` of `r` before it went away (ADR 0295 M-R2-02).
+	fn lost_stop_reason(&self, r: &Value) -> Reply<Option<String>> {
 		let path = self.space_file(field(r, "pod")?);
 		if !path.try_exists().map_err(|_| unavailable())? {
-			return Ok(false);
+			return Ok(None);
 		}
 		let state = read(&path).map_err(|_| unavailable())?;
-		Ok(state["pod_uid"] == r["pod_uid"] && state["out_of_memory"] == true)
+		if state["pod_uid"] != r["pod_uid"] {
+			return Ok(None);
+		}
+		if state["out_of_memory"] == true
+			|| matches!(
+				state["terminal_reason"].as_str(),
+				Some("pod_oom" | "out_of_memory")
+			) || matches!(
+			state["stop_reason"].as_str(),
+			Some("pod_oom" | "out_of_memory")
+		) {
+			return Ok(Some("pod_oom".into()));
+		}
+		if matches!(
+			state["terminal_reason"].as_str(),
+			Some("pod_evicted" | "evicted")
+		) || matches!(
+			state["stop_reason"].as_str(),
+			Some("pod_evicted" | "evicted")
+		) {
+			return Ok(Some("pod_evicted".into()));
+		}
+		Ok(None)
 	}
 	fn finish(&self, r: &mut Value) -> Reply<()> {
 		self.printed()?.remove(field(r, "operation_id")?);
@@ -2383,10 +2412,12 @@ impl Controller {
 			json!({"scratch_space_id":allocation(b)?})
 		};
 		let mut out_of_memory = false;
+		let mut terminal_reason = None;
 		let held = self.pod(&name).await?;
 		let uid = match &held {
 			Some(pod) => {
 				out_of_memory = crate::task_pods::out_of_memory(pod);
+				terminal_reason = crate::task_pods::terminal_reason(pod);
 				Some(pod.metadata.uid.clone().ok_or_else(unavailable)?)
 			}
 			None => None,
@@ -2416,6 +2447,20 @@ impl Controller {
 				// `closing` saves it before the Pod and its status go away.
 				state["out_of_memory"] = json!(true);
 			}
+			if let Some(terminal) = terminal_reason {
+				state["terminal_reason"] = json!(terminal);
+			}
+		}
+		if matches!(
+			b["reason"].as_str(),
+			Some("pod_oom" | "out_of_memory" | "pod_evicted" | "evicted")
+		) && state["terminal_reason"].is_null()
+			&& (b["pod_uid"].is_null() || state["pod_uid"] == b["pod_uid"])
+		{
+			state["terminal_reason"] = b["reason"].clone();
+		}
+		if !state["terminal_reason"].is_null() || state["out_of_memory"] == true {
+			save(&path, &state).map_err(unwritten)?;
 		}
 		if !state["guard"].is_null() && state["guard_terminated"] != true {
 			self.closing(&path, &mut state, b)?;
@@ -2856,6 +2901,7 @@ fn manifest(
 			("acp-work", "/work"),
 			("acp-guest", "/var/lib/aidash-acp"),
 			("acp-bridge", "/tmp/aidash-acp"),
+			("acp-context", "/context"),
 		] {
 			volumes.push(json!({"name":key,"emptyDir":{"medium":"Memory","sizeLimit":"1Mi"}}));
 			mounts.push(json!({"name":key,"mountPath":dir}));

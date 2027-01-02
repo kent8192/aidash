@@ -41,27 +41,40 @@ text_enum! {
 	}
 }
 
+/// How a harness's personal subscription credentials are kept away from arbitrary code (ADR 0295 OA2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OauthIsolation {
+	/// The harness talks to the Egress gateway with a per-operation token; the OAuth token stays
+	/// outside the turn Pod.
+	Broker,
+	/// Neither a broker nor a separate-authentication delegation path is verified for this harness.
+	None,
+}
+
+/// Deployment facts that credential isolation depends on (ADR 0295 OA6/OA7).
+/// Closed by default so callers must pass real Deployment state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct IsolationFacts {
+	pub has_gateway: bool,
+}
+
 impl Harness {
-	/// The hosts on which the vendor signs in a subscription and answers its model requests, as
-	/// the vendor documents them for firewalls. Without them the harness can't work at all.
-	pub const fn vendor_hosts(self) -> &'static [&'static str] {
+	/// How personal subscription OAuth credentials can be isolated for this harness (ADR 0295 OA2).
+	pub const fn oauth_isolation(self) -> OauthIsolation {
 		match self {
-			// https://code.claude.com/docs/en/network-config
-			Self::ClaudeCode => &["api.anthropic.com", "claude.ai", "platform.claude.com"],
-			// https://help.openai.com/en/articles/9247338
-			Self::Codex => &["chatgpt.com", "auth.openai.com", "api.openai.com"],
-			// https://antigravity.google/docs/business/networking
-			Self::Antigravity => &[
-				"accounts.google.com",
-				"oauth2.googleapis.com",
-				"www.googleapis.com",
-				"antigravity.google",
-				"businessaicode.googleapis.com",
-				"cloudcode-pa.googleapis.com",
-				"daily-cloudcode-pa.googleapis.com",
-				"aicode.googleapis.com",
-				"cloudresourcemanager.googleapis.com",
-			],
+			Self::ClaudeCode | Self::Codex => OauthIsolation::Broker,
+			Self::Antigravity => OauthIsolation::None,
+		}
+	}
+
+	/// Exact pinned adapter version verified with the Egress broker (ADR 0295 OA7).
+	/// Checked against `runner/acp/package.json` and `runner/acp.Dockerfile` by `static_checks.py`.
+	pub const fn verified_adapter(self) -> &'static str {
+		match self {
+			Self::ClaudeCode => "0.114.0",
+			Self::Codex => "2.13.0",
+			Self::Antigravity => "1.5.25-4542227695927296",
 		}
 	}
 }
@@ -70,44 +83,52 @@ impl Harness {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalAgentAuthMode {
-	/// With the subscription of the one person a Personal Tenant belongs to.
+	/// With the subscription of the one person a Personal Tenant belongs to, via the Egress broker.
 	SubscriptionOAuth,
 	/// With the API key of a Connection, which the Egress gateway attaches and meters.
 	ApiKeyGateway,
 }
 
 impl ExternalAgentAuthMode {
+	/// Every External Agent turn requires the Egress gateway so no credential enters the Pod.
 	/// A Connection of the Tenant Registry serves every harness in every Tenant. Without one, only
-	/// the person of a Personal Tenant can pay.
+	/// the person of a Personal Tenant can pay, and only on harnesses with verified OAuth isolation
+	/// on a SelfHosted Deployment (ADR 0295 OA1/OA2/OA5/OA6).
 	pub fn select(
 		harness: Harness,
 		connection: Option<ConnectionId>,
 		tenant: &Tenant,
 		offering: Offering,
+		facts: IsolationFacts,
 	) -> Result<Self> {
+		if !facts.has_gateway {
+			return Err(Error::ForbiddenBecause(
+				ForbiddenReason::CredentialsNotIsolated,
+			));
+		}
 		if connection.is_some() {
 			return Ok(Self::ApiKeyGateway);
 		}
 		tenant.require_personal_account()?;
+		if harness.oauth_isolation() == OauthIsolation::None {
+			return Err(Error::ForbiddenBecause(
+				ForbiddenReason::CredentialsNotIsolated,
+			));
+		}
 		match (harness, offering) {
-			// Where Aidash runs the Deployment, Claude Code takes API keys alone (ADR 0187).
-			(Harness::ClaudeCode, Offering::Cloud | Offering::Dedicated) => {
+			// Where Aidash runs the Deployment, neither Claude Code nor Codex subscription runs
+			// (ADR 0187 / ADR 0295 / docs/plan-connections.md).
+			(Harness::ClaudeCode | Harness::Codex, Offering::Cloud | Offering::Dedicated) => {
 				Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 			}
-			(Harness::ClaudeCode, Offering::SelfHosted)
-			| (Harness::Codex | Harness::Antigravity, _) => Ok(Self::SubscriptionOAuth),
+			(Harness::ClaudeCode | Harness::Codex, Offering::SelfHosted) => {
+				Ok(Self::SubscriptionOAuth)
+			}
+			(Harness::Antigravity, _) => Err(Error::ForbiddenBecause(
+				ForbiddenReason::CredentialsNotIsolated,
+			)),
 		}
 	}
-}
-
-/// How a Run holds the credentials of the account it is signed in to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AcpProfileMode {
-	/// Session changes stay in this Run.
-	EphemeralSnapshot,
-	/// Serialized write lock on master `/profile` reserved for sign-in or token refresh.
-	MasterSerialized,
 }
 
 /// The account that the person of a Personal Tenant has with one harness. All of their Workspaces
@@ -164,6 +185,7 @@ pub struct TurnChecks<'a> {
 	pub tenant: &'a Tenant,
 	pub workspace: &'a Workspace,
 	pub offering: Offering,
+	pub isolation: IsolationFacts,
 	/// The call that the gateway would pay for, if the Agent names a Connection.
 	pub gateway: Option<GatewayCall<'a>>,
 	pub task: &'a Task,
@@ -201,6 +223,7 @@ impl ExternalAgentSnapshot {
 			tenant,
 			workspace,
 			offering,
+			isolation,
 			gateway,
 			task,
 			run,
@@ -224,8 +247,13 @@ impl ExternalAgentSnapshot {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		}
 		self.engine().require_role(run.role_kind)?;
-		let mode =
-			ExternalAgentAuthMode::select(self.harness, self.connection_id, tenant, offering)?;
+		let mode = ExternalAgentAuthMode::select(
+			self.harness,
+			self.connection_id,
+			tenant,
+			offering,
+			isolation,
+		)?;
 		if let Some(pays) = self.connection_id {
 			let call = gateway
 				.filter(|call| {

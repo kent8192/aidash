@@ -255,7 +255,13 @@ fn of_the_tenant(state: &TenantState) -> Option<Candidate> {
 	let model = registry.model(registry.operator.tenant?).ok()?;
 	let engine = AgentEngine::InternalModel { model_id: model.id };
 	let pays = match registry
-		.admit_engine(&state.tenant, state.offering, None, &engine)
+		.admit_engine(
+			&state.tenant,
+			state.offering,
+			state.isolation,
+			None,
+			&engine,
+		)
 		.ok()?
 	{
 		Payer::Connection {

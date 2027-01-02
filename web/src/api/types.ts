@@ -21,6 +21,8 @@ export type Session = {
   default_workspace_id: string;
   /** The External Agents that this deployment can run. Others are not offered. */
   harnesses: AgentHarness[];
+  /** External Agents whose personal subscription can run isolated on this deployment. */
+  subscription_harnesses: AgentHarness[];
 };
 
 // Tenants ------------------------------------------------------------------
@@ -37,6 +39,10 @@ export type TenantSummary = {
   owner_identity_id: string;
   created_at: string;
   updated_at: string;
+  /** External Agents enabled for this Tenant (or any of its Workspaces). */
+  harnesses?: AgentHarness[];
+  /** External Agents whose personal subscription can run isolated in this Tenant. */
+  subscription_harnesses?: AgentHarness[];
 };
 /** What calls cost together. Only calls that are paid for by use cost credits. */
 export type Spending = {
@@ -116,6 +122,10 @@ export type Workspace = {
   network: AllowedHosts;
   created_at: string;
   updated_at: string;
+  /** External Agents enabled for this Workspace. */
+  harnesses?: AgentHarness[];
+  /** External Agents whose personal subscription can run isolated in this Workspace. */
+  subscription_harnesses?: AgentHarness[];
 };
 export type NewWorkspace = {
   label: string;
@@ -509,6 +519,7 @@ export type RunWaitDetail =
   | "model_reply"
   | "retry_backoff"
   | "model_unbound"
+  | "account_sign_in"
   | "worker_slot"
   | "peer_wait";
 

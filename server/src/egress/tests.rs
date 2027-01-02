@@ -953,3 +953,43 @@ async fn mcp_outcomes_split_failed_not_delivered_and_uncertain_calls() {
 	)
 	.await;
 }
+
+/// M-R2-09 & M-R2-10: When External Agents are disabled in the capability profile, `gateway()`
+/// succeeds cleanly with `settings.agents == None` even without provider-credential keys; when
+/// `egress.tenant_groups` is configured, `gateway()` populates `settings.tenant_groups`.
+#[tokio::test]
+async fn gateway_disables_agents_when_acp_disabled_and_loads_tenant_groups() {
+	let (_db, mut store, _, _) = crate::testing::workspace().await;
+	crate::identity::configure_store_for_test(&mut store, None, None).unwrap();
+	let tenant_eu = TenantId::from(Uuid::new_v4());
+	store.runner = Some(
+		crate::registry::Runner::from_profile_value_for_test(json!({
+			"admission": true,
+			"runner": {
+				"endpoint": "https://runner.test",
+				"image": "runner",
+				"external_agent_jobs": false
+			},
+			"egress": {
+				"endpoint": "http://10.96.0.90:8950",
+				"tenant_groups": {
+					tenant_eu.to_string(): "eu"
+				}
+			}
+		}))
+		.unwrap(),
+	);
+	let (_, settings) = gateway(store.clone()).await.unwrap();
+	assert!(
+		settings.agents.is_none(),
+		"disabled ACP must keep GatewaySettings.agents = None without requiring transit keys"
+	);
+	assert_eq!(
+		settings.tenant_groups.get(&tenant_eu).map(String::as_str),
+		Some("eu")
+	);
+
+	// When ACP IS enabled without any fingerprint/master key, standalone authority fails closed.
+	store.runner = Some(crate::registry::Runner::with_gateway_only());
+	assert!(gateway(store).await.is_err());
+}

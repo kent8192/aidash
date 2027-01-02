@@ -182,7 +182,7 @@ impl WorkspaceState {
 					|| state.operation_needs_a_person(run.id);
 				(!is_excluded).then(|| {
 					if state.is_unbound(run.id) {
-						RunWaitDetail::ModelUnbound.as_str()
+						self.unbound_wait_detail(run).as_str()
 					} else {
 						"external_operation"
 					}
@@ -228,7 +228,7 @@ impl WorkspaceState {
 			} else if waits && state.retry_waits.contains_key(&run.id) {
 				RunWaitDetail::RetryBackoff
 			} else if waits && state.is_unbound(run.id) {
-				RunWaitDetail::ModelUnbound
+				self.unbound_wait_detail(run)
 			} else if run.phase == RunPhase::Ready && state.has_room(run.id, now) {
 				RunWaitDetail::WorkerSlot
 			} else {
@@ -237,6 +237,19 @@ impl WorkspaceState {
 			details.insert(run.id, detail);
 		}
 		Ok(details)
+	}
+
+	/// Distinguishes a Run waiting for a personal subscription sign-in (`AccountSignIn`) from
+	/// one waiting for a Connection or Model setup (`ModelUnbound`) (ADR 0295 OA).
+	fn unbound_wait_detail(&self, run: &TaskRun) -> RunWaitDetail {
+		if let Ok(engine) = self.engine(run)
+			&& matches!(
+				self.registry.payer(&engine),
+				Ok(crate::registry::Payer::Subscription(_))
+			) {
+			return RunWaitDetail::AccountSignIn;
+		}
+		RunWaitDetail::ModelUnbound
 	}
 
 	/// The Requester or an administrator decides about a Run of an open Task.

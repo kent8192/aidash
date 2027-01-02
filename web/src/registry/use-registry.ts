@@ -5,7 +5,7 @@ import {
   type UseQueryResult,
 } from "@tanstack/react-query";
 import { useEngineSupply } from "../agents/use-engine-supply";
-import { useHarnesses } from "../agents/use-harnesses";
+import { useSubscriptionHarnesses } from "../agents/use-harnesses";
 import { queries, registry, type RegistryKind } from "../api/queries";
 import { usePlanOffer } from "../connections/use-plan-offer";
 import { useTenant } from "../tenants/context";
@@ -62,7 +62,7 @@ export const useRegistry = () => {
   const { tenant } = useTenant();
   const personal = usesPersonalSignIn(tenant.kind);
   const offersPlan = usePlanOffer();
-  const harnesses = useHarnesses();
+  const subscriptionHarnesses = useSubscriptionHarnesses();
   const lists = useQueries({
     queries: registryKinds.map((kind) => entriesOf(kind, tenant.id)),
   });
@@ -83,7 +83,7 @@ export const useRegistry = () => {
     entries.push(
       ...personalEntries(
         profiles.data,
-        harnesses,
+        subscriptionHarnesses,
         offersPlan ? (plan.data ?? null) : undefined,
       ),
     );

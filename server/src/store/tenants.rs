@@ -155,7 +155,7 @@ pub(super) fn workspace_member(row: WorkspaceMembers) -> WorkspaceMembership {
 }
 
 /// The Workspaces of the scope's Tenant as `person` sees them, with whether each is open to them.
-pub(super) async fn read_workspaces(
+pub(crate) async fn read_workspaces(
 	tx: &mut Tx,
 	person: IdentityId,
 ) -> Result<Vec<(Workspace, bool)>> {
@@ -283,9 +283,15 @@ pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, Date
 		joined: Vec::new(),
 		registry,
 		offering: offering(),
+		isolation: aidash_domain::external_agent::IsolationFacts::default(),
 		spending: scope::tenant_month_spend(tx, month.starts_at(), month.ends_at()).await?,
 		tenant,
 	};
+	let mut state = state;
+	state.isolation = crate::registry::Runner::configured_isolation_for_tenant_workspaces(
+		id,
+		state.workspaces.keys().copied(),
+	);
 	Ok((state, now))
 }
 
@@ -417,8 +423,14 @@ impl Store {
 		tenant: TenantId,
 		read: impl FnOnce(&TenantState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
+		let store = self.clone();
 		let (state, now) = self
-			.look_at_tenant(outside, tenant, async |tx| Box::pin(load(tx, tenant)).await)
+			.look_at_tenant(outside, tenant, async |tx| {
+				let (mut state, now) = Box::pin(load(tx, tenant)).await?;
+				state.isolation =
+					store.isolation_for_tenant_workspaces(tenant, state.workspaces.keys().copied());
+				Ok((state, now))
+			})
 			.await?;
 		read(&state, now)
 	}
@@ -475,8 +487,11 @@ impl TenantRepository for Store {
 		tenant: TenantId,
 		change: impl for<'a> FnOnce(&'a mut TenantState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
+		let store = self.clone();
 		self.in_tenant(outside, tenant, async |tx| {
 			let (mut state, now) = load(tx, tenant).await?;
+			state.isolation =
+				store.isolation_for_tenant_workspaces(tenant, state.workspaces.keys().copied());
 			let before = state.clone();
 			let output = change(&mut state, now)?;
 			save(tx, &before, &state, now).await?;

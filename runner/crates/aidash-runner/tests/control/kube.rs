@@ -457,6 +457,15 @@ impl Cluster {
 		);
 		revise(&mut pod.metadata);
 	}
+	pub fn mark_evicted(&self, name: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods.get_mut(name).unwrap();
+		let status = pod.status.as_mut().unwrap();
+		status.phase = Some("Failed".into());
+		status.reason = Some("Evicted".into());
+		status.message = Some("The node was low on resource: ephemeral-storage.".into());
+		revise(&mut pod.metadata);
+	}
 	/// The Pod's sandbox runs, but its helper has not answered yet.
 	pub fn starting(&self, name: &str) {
 		let mut pods = self.pods.lock().unwrap();

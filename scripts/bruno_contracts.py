@@ -163,7 +163,8 @@ STEPS = [
          body={"refresh_token": "{{refresh}}", "next_token": REFRESH}),
     Step("POST /auth/desktop/revoke", "Desktop signs out", 204, {"refresh_token": REFRESH}, who="nobody"),
     # A Tenant and who is in it.
-    Step("GET /api/session", "The owner reads who they are", save={"personal": "body.default_tenant_id"}),
+    Step("GET /api/session", "The owner reads who they are", save={"personal": "body.default_tenant_id"},
+         checks='expect(body.subscription_harnesses).to.be.an("array");'),
     Step("GET /api/tenants", "The owner lists their Tenants", checks="expect(body.length).to.equal(2);"),
     Step("GET /api/tenants", "A stranger lists only their own Tenant", who="stranger",
          checks='expect(body.map(tenant => tenant.id)).to.not.include(bru.getVar("tenant") || bru.getEnvVar("tenant"));'),
@@ -267,6 +268,8 @@ STEPS = [
     Step("GET " + TENANT + "/external-agent-profiles", "A Shared Tenant has no such accounts", 403),
     Step("POST " + TENANT + "/external-agent-profiles/{harness}/sign-in", "Without a Runner nobody can sign in", 422, {},
          at={"tenant": "{{personal}}"}, why="acp/tests.rs signs in on a test Runner"),
+    Step("POST " + TENANT + "/external-agent-profiles/antigravity/sign-in", "Antigravity has no personal sign-in", 404, {},
+         at={"tenant": "{{personal}}"}, why="ADR 0295 OA5 disables Antigravity subscription sign-in"),
     Step("POST " + TENANT + "/external-agent-profiles/{harness}/callback", "Nobody began the sign-in that this would end", 404,
          {"callback_url": "http://localhost:1/callback?code=a&state=b"}, at={"tenant": "{{personal}}"},
          why="acp/tests.rs signs in on a test Runner"),

@@ -131,7 +131,28 @@ pub(crate) async fn restore(
 			auth.workspace_id,
 			auth.task_id,
 			move |state, now| {
-				let role = state.task(auth.task_id)?.run(auth.run_id)?.role_kind;
+				let run = state.task(auth.task_id)?.run(auth.run_id)?;
+				let role = run.role_kind;
+				let is_external = state
+					.engine(run)
+					.is_ok_and(|engine| engine.harness_kind().is_external());
+				if is_external {
+					let steps = crate::acp::completed_turns(state, auth)?;
+					let report = state.recover_scratch_with_facts(
+						auth,
+						id,
+						steps,
+						facts.pod_replaced,
+						facts.replacement_reason.clone(),
+						facts.current_image.clone(),
+						quota_bytes,
+						now,
+					)?;
+					if let Some(report) = &report {
+						crate::acp::note_scratch_recovered(state, auth, report, role)?;
+					}
+					return Ok(report.is_none_or(|report| !report.has_gap()));
+				}
 				let mut progress = Progress::load(state, auth)?;
 				let report = state.recover_scratch_with_facts(
 					auth,

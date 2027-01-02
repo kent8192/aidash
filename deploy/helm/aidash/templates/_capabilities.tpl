@@ -35,12 +35,18 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- with $e.sandboxImages -}}{{- $_ := set $runner "images" . -}}{{- end -}}
 {{- with $e.runner.externalAgentJobs -}}
 {{- if .enabled -}}
+{{- if not $e.pods.enabled -}}{{ fail "execution.runner.externalAgentJobs.enabled requires execution.pods.enabled because External Agent turns run inside Execution Pods (ADR 0295)" }}{{- end -}}
 {{- $_ := set $runner "external_agent_jobs" true -}}
 {{- $_ := set $runner "acp_control_url" (.controlEndpoint | default (printf "http://%s-backend.%s.svc:8080" $.Release.Name $.Release.Namespace)) -}}
 {{- end -}}
 {{- end -}}
 {{- $profile := dict "admission" true "blob_storage" ($blobJson | fromJson) "operation_seconds" (min 120 $maximum) "runner" $runner -}}
-{{- if $e.egress.enabled -}}{{- $_ := set $profile "egress" (include "aidash.egressSettings" . | fromJson) -}}{{- end -}}
+{{- if $e.egress.enabled -}}
+{{- $_ := set $profile "egress" (include "aidash.egressSettings" . | fromJson) -}}
+{{- else if $e.runner.externalAgentJobs.enabled -}}
+{{- $externalGateway := include "aidash.externalAgentGateway" . | fromJson -}}
+{{- $_ := set $profile "egress" (dict "endpoint" $externalGateway.gateway_origin) -}}
+{{- end -}}
 {{- if .Values.preview.enabled -}}{{- $_ := set $profile "preview_port" (int .Values.preview.podPort) -}}{{- $_ := set $profile "preview_maximum_seconds" (int .Values.preview.limits.absolute_seconds) -}}{{- end -}}
 {{- toJson (mergeOverwrite (omit (deepCopy $e.limits) "host_tasks") $profile) -}}
 {{- else if $blobJson -}}
@@ -149,4 +155,49 @@ install limits may not exceed maximum_seconds. */ -}}
   "endpoint" (printf "http://%s:%d" $e.clusterIP (int $e.port))
   "tenant_endpoints" $tenantEndpoints
   "tenant_groups" $tenantGroups) -}}
+{{- end -}}
+
+{{- /* Resolve the Egress gateway endpoint used by External Agent turns (from execution.egress
+or explicit externalAgentJobs.gateway* overrides) so both Runner and Server profiles match
+(ADR 0295 OA6, M2). */ -}}
+{{- define "aidash.externalAgentGateway" -}}
+{{- $e := .Values.execution -}}
+{{- $acp := $e.runner.externalAgentJobs -}}
+{{- $gatewayPort := int ($acp.gatewayPort | default 0) -}}
+{{- if not (or $e.egress.enabled $acp.gatewayIP (gt $gatewayPort 0) $acp.gatewayOrigin) -}}
+  {{- fail "execution.runner.externalAgentJobs.enabled requires an Egress gateway (execution.egress.enabled or gatewayIP/gatewayOrigin)" -}}
+{{- end -}}
+{{- $builtinOrigin := "" -}}
+{{- if $e.egress.enabled -}}
+  {{- $builtinOrigin = printf "http://%s:%d" $e.egress.clusterIP (int $e.egress.port) -}}
+  {{- if and $acp.gatewayIP (ne $acp.gatewayIP $e.egress.clusterIP) -}}
+    {{- fail "execution.runner.externalAgentJobs.gatewayIP conflicts with built-in execution.egress.clusterIP; disable execution.egress or remove the override so Server and Runner agree" -}}
+  {{- end -}}
+  {{- if and (gt $gatewayPort 0) (ne $gatewayPort (int $e.egress.port)) -}}
+    {{- fail "execution.runner.externalAgentJobs.gatewayPort conflicts with built-in execution.egress.port; disable execution.egress or remove the override so Server and Runner agree" -}}
+  {{- end -}}
+  {{- if and $acp.gatewayOrigin (ne (trimSuffix "/" $acp.gatewayOrigin) $builtinOrigin) -}}
+    {{- fail "execution.runner.externalAgentJobs.gatewayOrigin conflicts with built-in execution.egress endpoint; disable execution.egress or remove the override so Server and Runner agree" -}}
+  {{- end -}}
+{{- end -}}
+{{- $gatewayIP := $acp.gatewayIP | default (ternary $e.egress.clusterIP "" $e.egress.enabled) -}}
+{{- if not $gatewayIP -}}
+  {{- fail "execution.runner.externalAgentJobs.gatewayIP is required when configuring external agent gateway without execution.egress.enabled" -}}
+{{- end -}}
+{{- if eq $gatewayPort 0 -}}
+  {{- if $e.egress.enabled -}}
+    {{- $gatewayPort = int $e.egress.port -}}
+  {{- else -}}
+    {{- fail "execution.runner.externalAgentJobs.gatewayPort is required when gatewayIP is set without execution.egress.enabled" -}}
+  {{- end -}}
+{{- end -}}
+{{- $gatewayOrigin := $acp.gatewayOrigin -}}
+{{- if not $gatewayOrigin -}}
+  {{- if contains ":" $gatewayIP -}}
+    {{- $gatewayOrigin = printf "http://[%s]:%d" $gatewayIP $gatewayPort -}}
+  {{- else -}}
+    {{- $gatewayOrigin = printf "http://%s:%d" $gatewayIP $gatewayPort -}}
+  {{- end -}}
+{{- end -}}
+{{- toJson (dict "gateway_ip" $gatewayIP "gateway_port" $gatewayPort "gateway_origin" $gatewayOrigin) -}}
 {{- end -}}

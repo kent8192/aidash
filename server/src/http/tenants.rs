@@ -29,6 +29,8 @@ struct Summary {
 	#[serde(flatten)]
 	tenant: Tenant,
 	role: TenantRole,
+	harnesses: &'static [aidash_domain::external_agent::Harness],
+	subscription_harnesses: Vec<aidash_domain::external_agent::Harness>,
 }
 
 /// A Workspace as somebody of its Tenant sees it.
@@ -39,6 +41,8 @@ pub(super) struct View {
 	tenant_kind: aidash_domain::TenantKind,
 	is_member: bool,
 	my_tenant_role: TenantRole,
+	harnesses: &'static [aidash_domain::external_agent::Harness],
+	subscription_harnesses: Vec<aidash_domain::external_agent::Harness>,
 }
 
 #[derive(Serialize)]
@@ -64,22 +68,48 @@ pub(super) async fn profiles(
 		.collect())
 }
 
+async fn summarize(
+	store: &Store,
+	outside: &mut OutsideTx,
+	person: IdentityId,
+	tenant: Tenant,
+	role: TenantRole,
+) -> Result<Summary> {
+	let isolation = if store.isolation_for(tenant.id, None).has_gateway {
+		aidash_domain::external_agent::IsolationFacts { has_gateway: true }
+	} else {
+		let workspaces: Vec<WorkspaceId> = store
+			.tenant_workspaces(outside, tenant.id, person)
+			.await?
+			.into_iter()
+			.map(|(ws, _)| ws.id)
+			.collect();
+		store.isolation_for_tenant_workspaces(tenant.id, workspaces)
+	};
+	let harnesses = crate::identity::runnable_harnesses_for(isolation);
+	let subscription_harnesses =
+		crate::identity::subscription_harnesses_for(store, &tenant, isolation);
+	Ok(Summary {
+		tenant,
+		role,
+		harnesses,
+		subscription_harnesses,
+	})
+}
+
 async fn own(
 	store: &Store,
 	outside: &mut OutsideTx,
 	person: IdentityId,
 	id: TenantId,
 ) -> Result<Summary> {
-	store
+	let (tenant, member) = store
 		.identity_tenants(outside, person)
 		.await?
 		.into_iter()
 		.find(|(tenant, _)| tenant.id == id)
-		.map(|(tenant, member)| Summary {
-			tenant,
-			role: member.role,
-		})
-		.ok_or_else(|| Error::NotFound("Tenant".into()))
+		.ok_or_else(|| Error::NotFound("Tenant".into()))?;
+	summarize(store, outside, person, tenant, member.role).await
 }
 
 async fn views(
@@ -92,11 +122,19 @@ async fn views(
 		.tenant_workspaces(outside, summary.tenant.id, person)
 		.await?
 		.into_iter()
-		.map(|(workspace, is_member)| View {
-			workspace,
-			tenant_kind: summary.tenant.kind,
-			is_member,
-			my_tenant_role: summary.role,
+		.map(|(workspace, is_member)| {
+			let isolation = store.isolation_for(summary.tenant.id, Some(workspace.id));
+			let harnesses = crate::identity::runnable_harnesses_for(isolation);
+			let subscription_harnesses =
+				crate::identity::subscription_harnesses_for(store, &summary.tenant, isolation);
+			View {
+				workspace,
+				tenant_kind: summary.tenant.kind,
+				is_member,
+				my_tenant_role: summary.role,
+				harnesses,
+				subscription_harnesses,
+			}
 		})
 		.collect())
 }
@@ -109,10 +147,7 @@ pub(super) async fn every_view(
 ) -> Result<Vec<View>> {
 	let mut all = Vec::new();
 	for (tenant, member) in store.identity_tenants(outside, person).await? {
-		let summary = Summary {
-			tenant,
-			role: member.role,
-		};
+		let summary = summarize(store, outside, person, tenant, member.role).await?;
 		all.extend(views(store, outside, person, &summary).await?);
 	}
 	Ok(all)
@@ -213,15 +248,11 @@ pub(super) async fn handle(
 	let (id, tail) = match (method, path) {
 		("GET", []) => {
 			let tenants = store.identity_tenants(outside, person).await?;
-			return Reply::json(
-				tenants
-					.into_iter()
-					.map(|(tenant, member)| Summary {
-						tenant,
-						role: member.role,
-					})
-					.collect::<Vec<_>>(),
-			);
+			let mut summaries = Vec::with_capacity(tenants.len());
+			for (tenant, member) in tenants {
+				summaries.push(summarize(store, outside, person, tenant, member.role).await?);
+			}
+			return Reply::json(summaries);
 		}
 		("POST", []) => {
 			let new: Create = serde_json::from_slice(&req.body)?;

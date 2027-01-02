@@ -301,15 +301,13 @@ execution:
       # A dedicated HTTPS CONNECT proxy restricted to approved vendor hosts.
       proxyIP: ""
       proxyPort: 3128
-      # Optional internal gateway override; defaults to execution.egress when enabled.
+      # Internal gateway override; defaults to execution.egress when enabled.
+      # An Egress gateway is required whenever externalAgentJobs.enabled is true (ADR 0295).
       gatewayIP: ""
       gatewayPort: 0
       gatewayOrigin: ""
       # Optional internal ACP control endpoint override; defaults to the release backend Service.
       controlEndpoint: ""
-      # Harnesses with a recorded test that a refresh from an unpacked profile
-      # copy does not invalidate the encrypted master profile (ADR 0279).
-      snapshotHarnesses: []
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
     existingSecret: ""

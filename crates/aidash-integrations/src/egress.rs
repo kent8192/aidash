@@ -996,9 +996,12 @@ pub struct GatewaySettings {
 	pub services: Option<Arc<dyn ServiceDispatch>>,
 	pub agents: Option<Arc<dyn ExternalAgentAuthority>>,
 	pub memory_limit_bytes: Option<u64>,
-	/// The default group is named `shared`; absent Workspaces belong to it.
+	/// The default group is named `shared`; absent Workspaces/Tenants belong to it.
 	pub group: Option<String>,
 	pub workspace_groups: std::collections::HashMap<aidash_domain::WorkspaceId, String>,
+	/// Tenant-level IP group assignments from `egress.tenant_groups` in the capability profile
+	/// (ADR 0295 M-R2-10).
+	pub tenant_groups: std::collections::HashMap<aidash_domain::TenantId, String>,
 }
 
 impl GatewaySettings {
@@ -1006,6 +1009,19 @@ impl GatewaySettings {
 		let group = self.group.as_deref().unwrap_or("shared");
 		self.workspace_groups
 			.get(workspace)
+			.map_or("shared", String::as_str)
+			== group
+	}
+
+	pub(crate) fn accepts_tenant(
+		&self,
+		tenant: &aidash_domain::TenantId,
+		workspace: &aidash_domain::WorkspaceId,
+	) -> bool {
+		let group = self.group.as_deref().unwrap_or("shared");
+		self.workspace_groups
+			.get(workspace)
+			.or_else(|| self.tenant_groups.get(tenant))
 			.map_or("shared", String::as_str)
 			== group
 	}
@@ -2082,6 +2098,18 @@ async fn forward_external_agent_gateway(
 	let status = response.status();
 	completion.status = status.as_u16();
 	usage.answered(status, &headers);
+	// M-R3-04: Persist the rejected subscription generation synchronously BEFORE sending HTTP 401
+	// to the harness so `/complete` cannot race ahead of generation tracking. If persistence fails
+	// after retries, return 503 instead of an unrecorded 401.
+	if status == StatusCode::UNAUTHORIZED
+		&& let Err(error) = usage.record_auth_rejected().await
+	{
+		tracing::warn!(
+			%error,
+			"Could not persist rejected subscription generation before forwarding 401"
+		);
+		return failure(StatusCode::SERVICE_UNAVAILABLE, "broker_unavailable");
+	}
 	if matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
 		let mut result = Response::new(
 			Full::new(Bytes::new())

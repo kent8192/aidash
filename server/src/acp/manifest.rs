@@ -31,13 +31,24 @@ fn slug(name: &str, id: Uuid) -> String {
 	slug
 }
 
+/// Outcome of building a turn manifest: either the JSON manifest or an isolation refusal when
+/// the `x-aidash-acp-adapter` header is missing or does not match `Harness::verified_adapter()`.
+pub(super) enum ManifestReply {
+	Ok(Value),
+	NotIsolated {
+		expected: String,
+		got: Option<String>,
+	},
+}
+
 pub(super) async fn of(
 	store: &Store,
 	outside: &mut OutsideTx,
 	tenant: TenantId,
 	auth: RunAuthority,
 	operation: OperationId,
-) -> app::Result<Value> {
+	adapter_header: Option<&str>,
+) -> app::Result<ManifestReply> {
 	let (turn, skills, index) = store
 		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			let turn = aidash_harness::acp::turn(state, auth, operation, now)?;
@@ -62,6 +73,18 @@ pub(super) async fn of(
 			Ok((turn, skills, index(state, auth, now)?))
 		})
 		.await?;
+	let expected_adapter = format!(
+		"{}@{}",
+		turn.agent.harness.as_str(),
+		turn.agent.harness.verified_adapter()
+	);
+	if adapter_header.map(str::trim) != Some(expected_adapter.as_str()) {
+		return Ok(ManifestReply::NotIsolated {
+			expected: expected_adapter,
+			got: adapter_header.map(str::to_owned),
+		});
+	}
+
 	let turn = archives::verified_turn(store, outside, turn).await?;
 	archives::prune(store, outside, &turn).await?;
 
@@ -81,11 +104,15 @@ pub(super) async fn of(
 			plugins.push(json!({
 				"name": loaded.manifest.name,
 				"files": files.into_iter().map(file).collect::<Vec<_>>(),
+				"skill_directories": loaded
+					.skills
+					.iter()
+					.map(|skill| &skill.directory)
+					.collect::<Vec<_>>(),
 			}));
 		}
 	}
 
-	let is_subscription = turn.auth_mode == ExternalAgentAuthMode::SubscriptionOAuth;
 	let runner = Runner::for_agents(store)
 		.await?
 		.ok_or_else(|| app::Error::Unavailable("Runner disabled".into()))?;
@@ -94,14 +121,12 @@ pub(super) async fn of(
 	} else {
 		None
 	};
-	let gateway = if is_subscription {
-		Value::Null
-	} else {
-		let (base_url, token) = gateway::address(store, &runner, tenant, &turn)?;
-		let header = aidash_domain::external_agent::GATEWAY_HEADER;
-		json!({"base_url": base_url, "headers": {header: token.expose_secret()}})
-	};
-	Ok(json!({
+	// Every turn (both API key and Subscription OAuth) routes model requests through the Egress
+	// gateway. Turn Pods never receive OAuth tokens or `/profile` archives (ADR 0295 OA1, OA3).
+	let (base_url, token) = gateway::address(store, &runner, tenant, &turn)?;
+	let header = aidash_domain::external_agent::GATEWAY_HEADER;
+	let gateway = json!({"base_url": base_url, "headers": {header: token.expose_secret()}});
+	Ok(ManifestReply::Ok(json!({
 		"harness": turn.agent.harness,
 		"timeout_seconds": jobs::TURN_SECONDS,
 		"request": {
@@ -117,10 +142,8 @@ pub(super) async fn of(
 		"plugins": plugins,
 		"context_index": index,
 		"session_archive_url": "archives/session",
-		"work_archive_url": "archives/work",
-		"profile_archive_url": is_subscription.then_some("archives/profile"),
-		"profile_writable": is_subscription,
-	}))
+		"work_archive_url": Value::Null,
+	})))
 }
 
 /// What the Agent finds in its context directory. It reads the files themselves with tools.

@@ -50,6 +50,17 @@ pub(super) fn managed_operator_key(root: &SecretString) -> Arc<CredentialKey> {
 	Arc::new(CredentialKey::derive(master))
 }
 
+/// Domain-separated AEAD key shared by `server` and standalone `egress-gateway` to seal
+/// short-lived per-request OAuth subscription tokens in transit without granting `egress-gateway`
+/// the PostgreSQL master key (ADR 0295 H1).
+pub(super) fn gateway_transit_key(root: &SecretString) -> Arc<CredentialKey> {
+	let mut master = Zeroizing::new([0u8; 32]);
+	Hkdf::<Sha256>::new(Some(keys::HKDF_SALT), root.expose_secret().as_bytes())
+		.expand(b"external-agent-gateway-transit/v1", master.as_mut())
+		.expect("fixed HKDF output");
+	Arc::new(CredentialKey::derive(master))
+}
+
 impl Config {
 	/// The keys that may seal and open the secret `resource`, the current one first.
 	fn sealing(&self, resource: &str) -> impl Iterator<Item = &CredentialKey> {
@@ -228,4 +239,70 @@ pub(crate) fn open(store: &Store, row: &CredentialStoreVersions) -> Result<Secre
 		ciphertext: row.ciphertext.clone(),
 	};
 	Ok(key.open_version(row.tenant_id.into(), &row.resource, row.version, &sealed)?)
+}
+
+/// Verify at gateway startup that both `service_proof` signing and ephemeral gateway transit
+/// decryption are configured (ADR 0295 H1).
+pub(crate) fn require_gateway_transit(store: &Store) -> app::Result<()> {
+	store.identity.signing_key()?;
+	if store.identity.gateway_transit.is_some() || !store.identity.keys.is_empty() {
+		Ok(())
+	} else {
+		Err(app::Error::ConnectionStoreUnavailable)
+	}
+}
+
+/// Seal a per-request subscription access token in transit from `server` to `egress-gateway`.
+/// Uses the domain-separated `gateway_transit` key when `fingerprint_key` is configured,
+/// falling back to the primary store key in single-process / local-dev setups.
+pub(crate) fn seal_gateway_transit(
+	store: &Store,
+	tenant: TenantId,
+	operation: aidash_domain::ids::OperationId,
+	value: &SecretString,
+) -> Result<CredentialStoreVersions> {
+	let resource = format!("external-agent-gateway/{operation}");
+	if let Some(key) = &store.identity.gateway_transit {
+		let SealedVersion { nonce, ciphertext } = key.seal_version(tenant, &resource, 1, value)?;
+		return Ok(CredentialStoreVersions {
+			tenant_id: tenant.get(),
+			resource,
+			version: 1,
+			key_id: key.id().into(),
+			nonce: nonce.to_vec(),
+			ciphertext,
+			created_at: Utc::now(),
+		});
+	}
+	seal(store, tenant, &resource, 1, value)
+}
+
+/// Open a per-request subscription access token sealed by [`seal_gateway_transit`], bound to
+/// `operation` and version `1`. Cannot decrypt any database credential row.
+pub(crate) fn open_gateway_transit(
+	store: &Store,
+	operation: aidash_domain::ids::OperationId,
+	row: &CredentialStoreVersions,
+) -> Result<SecretString> {
+	let expected = format!("external-agent-gateway/{operation}");
+	if row.resource != expected || row.version != 1 {
+		return Err(app::Error::ForbiddenBecause(ForbiddenReason::WrongScope).into());
+	}
+	if let Some(key) = store
+		.identity
+		.gateway_transit
+		.as_deref()
+		.filter(|key| key.id() == row.key_id)
+	{
+		let sealed = SealedVersion {
+			nonce: row
+				.nonce
+				.as_slice()
+				.try_into()
+				.map_err(|_| app::Error::ConnectionStoreUnavailable)?,
+			ciphertext: row.ciphertext.clone(),
+		};
+		return Ok(key.open_version(row.tenant_id.into(), &row.resource, row.version, &sealed)?);
+	}
+	open(store, row)
 }

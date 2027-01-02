@@ -68,6 +68,10 @@ pub struct Options {
 	pub max_entries: usize,
 	/// Paths below the root that Aidash writes itself.
 	pub skip: Vec<PathBuf>,
+	/// Directories created by Aidash only to hold skipped runtime files (for example
+	/// `.agents` / `.claude` created solely for staged Skills); skipped when they hold
+	/// no non-skipped entries so checkpoints and fingerprints stay identical to user state.
+	pub skip_if_empty: Vec<PathBuf>,
 	/// Whether links, modes and times are kept. Without them an archive has only
 	/// private files, and a link in one is refused.
 	faithful: bool,
@@ -84,6 +88,7 @@ impl Options {
 			quota_bytes,
 			max_entries: MAX_WORK_ENTRIES,
 			skip: Vec::new(),
+			skip_if_empty: Vec::new(),
 			faithful: true,
 			apply_rules: true,
 			cancel: None,
@@ -97,6 +102,7 @@ impl Options {
 			quota_bytes,
 			max_entries: MAX_WORK_ENTRIES,
 			skip: Vec::new(),
+			skip_if_empty: Vec::new(),
 			faithful: true,
 			apply_rules: false,
 			cancel: None,
@@ -109,6 +115,7 @@ impl Options {
 			quota_bytes,
 			max_entries,
 			skip: Vec::new(),
+			skip_if_empty: Vec::new(),
 			faithful: false,
 			apply_rules: false,
 			cancel: None,
@@ -118,6 +125,12 @@ impl Options {
 	#[must_use]
 	pub fn without(mut self, skip: impl IntoIterator<Item = PathBuf>) -> Self {
 		self.skip.extend(skip);
+		self
+	}
+
+	#[must_use]
+	pub fn without_empty_dirs(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+		self.skip_if_empty.extend(dirs);
 		self
 	}
 

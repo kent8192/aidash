@@ -345,34 +345,16 @@ data:
     {{- if hasKey $e.runner "uncertainRetentionSeconds" }}{{- $_ := set $runner "uncertain_retention_seconds" $e.runner.uncertainRetentionSeconds }}{{- end }}
     {{- with $e.runner.externalAgentJobs }}
     {{- if .enabled }}
+    {{- if not $e.pods.enabled }}{{- fail "execution.runner.externalAgentJobs.enabled requires execution.pods.enabled because External Agent turns run inside Execution Pods (ADR 0295)" }}{{- end }}
     {{- $acpImage := required "execution.runner.externalAgentJobs.image must be digest pinned" .image }}
     {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $acpImage) }}{{- fail "execution.runner.externalAgentJobs.image must be digest pinned" }}{{- end }}
     {{- $proxyIP := required "execution.runner.externalAgentJobs.proxyIP is required" .proxyIP }}
     {{- $controlEndpoint := .controlEndpoint | default (printf "http://%s-backend.%s.svc:8080" $.Release.Name $.Release.Namespace) }}
     {{- $acp := dict "image" $acpImage "proxy_ip" $proxyIP "proxy_port" (int .proxyPort) "control_endpoint" $controlEndpoint "control_namespace" $.Release.Namespace "control_selector" (dict "app.kubernetes.io/instance" $.Release.Name "app.kubernetes.io/component" "server") }}
-    {{- $gatewayPort := int (.gatewayPort | default 0) }}
-    {{- if or $e.egress.enabled .gatewayIP (gt $gatewayPort 0) .gatewayOrigin }}
-    {{- $gatewayIP := .gatewayIP | default (ternary $e.egress.clusterIP "" $e.egress.enabled) }}
-    {{- if not $gatewayIP }}{{- fail "execution.runner.externalAgentJobs.gatewayIP is required when configuring external agent gateway without execution.egress.enabled" }}{{- end }}
-    {{- if eq $gatewayPort 0 }}
-      {{- if $e.egress.enabled }}
-        {{- $gatewayPort = int $e.egress.port }}
-      {{- else }}
-        {{- fail "execution.runner.externalAgentJobs.gatewayPort is required when gatewayIP is set without execution.egress.enabled" }}
-      {{- end }}
-    {{- end }}
-    {{- $gatewayOrigin := .gatewayOrigin }}
-    {{- if not $gatewayOrigin }}
-      {{- if contains ":" $gatewayIP }}
-        {{- $gatewayOrigin = printf "http://[%s]:%d" $gatewayIP $gatewayPort }}
-      {{- else }}
-        {{- $gatewayOrigin = printf "http://%s:%d" $gatewayIP $gatewayPort }}
-      {{- end }}
-    {{- end }}
-    {{- $_ := set $acp "gateway_ip" $gatewayIP }}
-    {{- $_ := set $acp "gateway_port" $gatewayPort }}
-    {{- $_ := set $acp "gateway_origin" $gatewayOrigin }}
-    {{- end }}
+    {{- $gw := include "aidash.externalAgentGateway" $ | fromJson }}
+    {{- $_ := set $acp "gateway_ip" $gw.gateway_ip }}
+    {{- $_ := set $acp "gateway_port" (int $gw.gateway_port) }}
+    {{- $_ := set $acp "gateway_origin" $gw.gateway_origin }}
     {{- if and $e.egress.enabled $e.egress.ipGroups }}
     {{- $extraGateways := list }}
     {{- range $groupName := (keys $e.egress.ipGroups | sortAlpha) }}
@@ -381,9 +363,6 @@ data:
       {{- $extraGateways = append $extraGateways (dict "ip" $group.clusterIP "port" $groupPort "origin" (printf "http://%s:%d" $group.clusterIP $groupPort)) }}
     {{- end }}
     {{- $_ := set $acp "extra_gateways" $extraGateways }}
-    {{- end }}
-    {{- if .snapshotHarnesses }}
-    {{- $_ := set $acp "snapshot_harnesses" .snapshotHarnesses }}
     {{- end }}
     {{- $_ := set $runner "external_agent_jobs" $acp }}
     {{- end }}

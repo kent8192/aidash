@@ -423,6 +423,23 @@ pub(crate) fn left_open(tool: &str) -> Option<AgentResult> {
 	.then(|| AgentResult::uncertain(&LeftOpen))
 }
 
+/// Validate a `peer_wait` call for an External ACP turn without releasing the lease yet.
+/// The Worker commits the wait atomically with its post-suspend release checkpoint.
+pub(crate) fn prepare_peer_wait(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	args: &Value,
+	now: DateTime<Utc>,
+) -> Result<Effect> {
+	let outcome = state.prepare_peer_wait(auth, decode(args)?, now)?;
+	Ok(match outcome {
+		PeerWaitOutcome::Waiting(registration) => {
+			Effect::Parting(Parting::PeerWait { registration })
+		}
+		resolved @ PeerWaitOutcome::Resolved(_) => Effect::Done(serde_json::to_value(resolved)?),
+	})
+}
+
 /// Carry out a tool that works on the shared Task. `None` is for the [`Runtime`](crate::Runtime).
 pub(crate) fn carry_out(
 	state: &mut WorkspaceState,

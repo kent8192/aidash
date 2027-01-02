@@ -19,6 +19,7 @@ export const agentCopy = localized<{
   model: string;
   payer: string;
   ownSignIn: string;
+  ownPlan: string;
   harnessChooses: string;
   version: string;
   plugins: string;
@@ -53,6 +54,9 @@ export const agentCopy = localized<{
   fitting: (harness: string) => string;
   others: string;
   noConnection: (harness: string) => string;
+  notIsolated: (harness: string) => string;
+  planNeeded: string;
+  planUnavailable: string;
   signInNeeded: (harness: string) => string;
   description: string;
   descriptionHint: string;
@@ -92,6 +96,7 @@ export const agentCopy = localized<{
     model: "Model",
     payer: "Billing source",
     ownSignIn: "Personal OAuth",
+    ownPlan: "ChatGPT Plan",
     harnessChooses: "Engine default",
     version: "Version",
     plugins: "Plugins",
@@ -102,6 +107,7 @@ export const agentCopy = localized<{
       no_model: "Model removed",
       no_connection: "Connection required",
       connection_inactive: "Connection inactive",
+      not_isolated: "Subscription unavailable — use a Connection",
       sign_in: "Sign-in required",
     },
     edit: "Edit",
@@ -140,6 +146,12 @@ export const agentCopy = localized<{
     others: "Other Connections & gateways",
     noConnection: (harness) =>
       `Configure an API key or gateway Connection compatible with ${harness}.`,
+    notIsolated: (harness) =>
+      `Personal subscriptions cannot run isolated for ${harness}. Select an API key or gateway Connection instead.`,
+    planNeeded:
+      "Connect your ChatGPT Plan in Connections & Models to run Codex without an API key.",
+    planUnavailable:
+      "ChatGPT Plan is unavailable on this deployment. Select an API key or gateway Connection instead.",
     signInNeeded: (harness) =>
       `Sign in to ${harness} to activate this Agent. Runs will pause until authentication completes.`,
     description: "Specialty summary",
@@ -183,6 +195,7 @@ export const agentCopy = localized<{
     model: "モデル",
     payer: "課金元",
     ownSignIn: "個人 OAuth 連携",
+    ownPlan: "ChatGPT Plan",
     harnessChooses: "エンジンの既定モデル",
     version: "バージョン",
     plugins: "プラグイン",
@@ -193,6 +206,7 @@ export const agentCopy = localized<{
       no_model: "モデルが削除済み",
       no_connection: "接続が未設定",
       connection_inactive: "接続が無効",
+      not_isolated: "個人サブスクリプション不可（接続を使用）",
       sign_in: "サインインが必要",
     },
     edit: "編集",
@@ -231,6 +245,12 @@ export const agentCopy = localized<{
     others: "その他の接続・ゲートウェイ",
     noConnection: (harness) =>
       `${harness} で利用可能な API キーまたはゲートウェイ接続を追加してください。`,
+    notIsolated: (harness) =>
+      `${harness} の個人サブスクリプションは資格情報を隔離して実行できません。API キーまたはゲートウェイ接続を選択してください。`,
+    planNeeded:
+      "API キーなしで Codex を実行するには、「接続とモデル」から ChatGPT Plan を連携してください。",
+    planUnavailable:
+      "この環境では ChatGPT Plan を利用できません。API キーまたはゲートウェイ接続を選択してください。",
     signInNeeded: (harness) =>
       `${harness} へのサインインが未完了です。認証が終わるまでこのエージェントは待機します。`,
     description: "得意領域の概要",

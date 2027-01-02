@@ -2998,7 +2998,7 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
 OUTSIDE_TX_RUN_ROOT_SITES = {
     ("enterprise/server/src/provider_credentials/provider.rs", "check_run"): 1,
     ("enterprise/server/src/provider_credentials/provider.rs", "get"): 1,
-    ("server/src/acp.rs", "route"): 4,
+    ("server/src/acp.rs", "route"): 3,
     ("server/src/apps/execution/repositories/scope_egress.rs", "account"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_connection"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_external"): 1,
@@ -7457,6 +7457,78 @@ def check_browser_evidence_mapping(root):
     return errors
 
 
+def check_acp_isolation(root):
+    """ACP adapter pins match Harness::verified_adapter() and jobs expose no profile archive (ADR 0295 OA7)."""
+    errors = []
+    domain_rel = "crates/aidash-domain/src/external_agent.rs"
+    domain_text = (root / domain_rel).read_text()
+    fn_match = re.search(
+        r"pub\s+const\s+fn\s+verified_adapter\s*\([^)]*\)[^{]*\{(.*?)\n\t\}",
+        domain_text,
+        re.S,
+    )
+    if not fn_match:
+        return [f"{domain_rel}: missing Harness::verified_adapter()"]
+    body = fn_match.group(1)
+    pins = dict(
+        re.findall(r"Self::(ClaudeCode|Codex|Antigravity)\s*=>\s*\"([^\"]+)\"", body)
+    )
+    pkg_rel = "runner/acp/package.json"
+    pkg_deps = json.loads((root / pkg_rel).read_text()).get("dependencies", {})
+    dockerfile_rel = "runner/acp.Dockerfile"
+    dockerfile = (root / dockerfile_rel).read_text()
+    agy_match = re.search(r"^\s*ARG\s+AGY_RELEASE=(\S+)", dockerfile, re.M)
+    expected = {
+        "ClaudeCode": (pkg_deps.get("@agentclientprotocol/claude-agent-acp"), pkg_rel),
+        "Codex": (pkg_deps.get("@agentclientprotocol/codex-acp"), pkg_rel),
+        "Antigravity": (agy_match.group(1) if agy_match else None, dockerfile_rel),
+    }
+    for variant, (wanted, source) in expected.items():
+        if not wanted:
+            errors.append(f"{source}: missing pinned adapter version for {variant}")
+            continue
+        got = pins.get(variant)
+        if got != wanted:
+            errors.append(
+                f"{domain_rel}: Harness::{variant}.verified_adapter() is {got!r}, "
+                f"must equal {wanted!r} from {source} (ADR 0295 OA7)"
+            )
+    acp_rel = "server/src/acp.rs"
+    acp_code = _without_test_module(strip_rust_comments((root / acp_rel).read_text()))
+    turn_match = re.search(r"impl\s+Turn\s*\{(.*)", acp_code, re.S)
+    if not turn_match:
+        errors.append(f"{acp_rel}: missing impl Turn route block")
+    elif re.search(r'"profile"', turn_match.group(1)):
+        errors.append(
+            f'{acp_rel}: Turn::route must not expose any "profile" archive route (ADR 0295 OA1)'
+        )
+    archives_rel = "server/src/acp/archives.rs"
+    archives_code = _without_test_module(
+        strip_rust_comments((root / archives_rel).read_text())
+    )
+    kind_match = re.search(r"enum\s+Kind\s*\{([^}]*)\}", archives_code, re.S)
+    if not kind_match:
+        errors.append(f"{archives_rel}: missing enum Kind")
+    else:
+        variants = set(re.findall(r"\b([A-Z][A-Za-z0-9_]*)\b", kind_match.group(1)))
+        if "Profile" in variants or not variants.issubset({"Session", "Work"}):
+            errors.append(
+                f"{archives_rel}: Kind must allow only Session/Work archives (found {sorted(variants)}, ADR 0295 OA1)"
+            )
+    parse_match = re.search(
+        r"pub\s+fn\s+parse\s*\([^)]*\)[^{]*\{(.*?)\n\t\}", archives_code, re.S
+    )
+    if not parse_match:
+        errors.append(f"{archives_rel}: missing Kind::parse()")
+    else:
+        parsed_names = set(re.findall(r'"([^"]+)"', parse_match.group(1)))
+        if "profile" in parsed_names or not parsed_names.issubset({"session", "work"}):
+            errors.append(
+                f"{archives_rel}: Kind::parse must allow only session/work archives (found {sorted(parsed_names)}, ADR 0295 OA1)"
+            )
+    return errors
+
+
 CHECKS = {
     "workspace-rls": check_workspace_rls,
     "retired-subsystems": check_retired_subsystems,
@@ -7496,6 +7568,7 @@ CHECKS = {
     "run-input-writes": check_run_input_writes,
     "old-visibility-calls": check_old_visibility_calls,
     "external-agent-tokens": check_external_agent_tokens,
+    "acp-isolation": check_acp_isolation,
     "runner-codes": check_runner_codes,
     "runner-refusals": check_runner_refusals,
     "observation-kinds": check_observation_kinds,

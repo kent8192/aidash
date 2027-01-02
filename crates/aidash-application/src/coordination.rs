@@ -9,6 +9,7 @@ use aidash_domain::{
 	WorkspaceMembership,
 	budgets::Reservation,
 	egress::EgressGrant,
+	external_agent::IsolationFacts,
 	ids::{AttemptId, ConnectionId, IdentityId, OperationId},
 	offering::Offering,
 	task::{
@@ -61,6 +62,7 @@ pub struct WorkspaceState {
 	pub tenant_members: Arc<BTreeMap<IdentityId, TenantMembership>>,
 	pub registry: Arc<Registry>,
 	pub offering: Offering,
+	pub isolation: IsolationFacts,
 	pub members: BTreeMap<IdentityId, WorkspaceMembership>,
 	pub tasks: BTreeMap<TaskId, TaskState>,
 	pub files: crate::workspace_files::Files,
@@ -161,6 +163,7 @@ impl WorkspaceState {
 			tenant: Arc::new(tenant),
 			registry: Default::default(),
 			offering: Offering::default(),
+			isolation: IsolationFacts::default(),
 			members: BTreeMap::new(),
 			tasks: BTreeMap::new(),
 			duties: Default::default(),

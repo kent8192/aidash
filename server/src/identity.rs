@@ -46,6 +46,7 @@ pub(crate) use connections::{
 pub(crate) use crypto::{open, seal};
 pub(crate) use login::auth;
 pub use login::authenticate;
+pub(crate) use login::{runnable_harnesses_for, subscription_harnesses_for};
 pub(crate) use plan::{configurator_plan, plan_access, retire_plan};
 
 #[derive(Clone, Default)]
@@ -54,6 +55,7 @@ pub(crate) struct Config {
 	keys: Arc<Vec<crypto::Key>>,
 	managed_signing: Option<Arc<zeroize::Zeroizing<[u8; 32]>>>,
 	managed_operator: Option<Arc<aidash_integrations::provider_credentials::CredentialKey>>,
+	gateway_transit: Option<Arc<aidash_integrations::provider_credentials::CredentialKey>>,
 	fingerprint_key: Option<SecretString>,
 }
 
@@ -72,13 +74,9 @@ fn configured_secret(value: &Value) -> Result<SecretString> {
 
 pub(crate) async fn configure(store: &mut Store, outside: &mut OutsideTx) -> Result<()> {
 	store.identity.login = login::from_env()?.map(Arc::new);
-	let fingerprint_key = env::var("AIDASH_PROVIDER_FINGERPRINT_KEY").ok().map(|key| {
-		if store.connection_broker.is_some() {
-			SecretString::from(key.trim_end().to_owned())
-		} else {
-			SecretString::from(key)
-		}
-	});
+	let fingerprint_key = env::var("AIDASH_PROVIDER_FINGERPRINT_KEY")
+		.ok()
+		.map(|key| SecretString::from(key.trim_end().to_owned()));
 	let config = if let Some(path) = env::var_os("AIDASH_PROVIDER_CREDENTIAL_SETTINGS") {
 		let bytes = tokio::fs::read(path)
 			.await
@@ -137,12 +135,28 @@ fn configure_store(
 			"Credential fingerprint key needs at least 32 bytes".into(),
 		));
 	}
-	let root = fingerprint_key.as_ref().filter(|_| managed);
-	store.identity.managed_signing = root.map(crypto::managed_signing_key);
-	store.identity.managed_operator = root.map(crypto::managed_operator_key);
+	// Derive shared Run/gateway signing and ephemeral gateway transit keys from
+	// `fingerprint_key` whenever present so a standalone `egress-gateway` in SelfHosted
+	// PostgreSQL Store mode can sign `service_proof` and open transit OAuth tokens without
+	// ever holding `AIDASH_PROVIDER_STORE_MASTER_KEY` (ADR 0295 H1).
+	store.identity.managed_signing = fingerprint_key.as_ref().map(crypto::managed_signing_key);
+	store.identity.managed_operator = fingerprint_key
+		.as_ref()
+		.filter(|_| managed)
+		.map(crypto::managed_operator_key);
+	store.identity.gateway_transit = fingerprint_key.as_ref().map(crypto::gateway_transit_key);
 	store.identity.fingerprint_key = fingerprint_key;
 	store.identity.keys = Arc::new(keys);
 	Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn configure_store_for_test(
+	store: &mut Store,
+	config: Option<&Value>,
+	fingerprint_key: Option<SecretString>,
+) -> Result<()> {
+	configure_store(store, config, fingerprint_key)
 }
 
 #[cfg(test)]

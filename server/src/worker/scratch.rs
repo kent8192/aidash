@@ -65,6 +65,35 @@ fn mid_lease_restores() -> &'static Mutex<HashMap<RunLeaseKey, RestoredSeedSourc
 	MAP.get_or_init(Mutex::default)
 }
 
+type MountedRestore = (ExecutionGeneration, u64, CheckpointPurpose);
+
+/// Minimal metadata for a `Periodic` checkpoint mounted at the start of a lease
+/// (`ScratchStorage::mount`), keyed by `RunId` so each new generation overwrites the previous
+/// one without accumulating entries across finished leases (ADR 0295 H-R3-02, L-R4-01).
+fn mounted_restores() -> &'static Mutex<HashMap<RunId, MountedRestore>> {
+	static MAP: OnceLock<Mutex<HashMap<RunId, MountedRestore>>> = OnceLock::new();
+	MAP.get_or_init(Mutex::default)
+}
+
+fn peek_mounted_restore(auth: RunAuthority) -> Option<(u64, CheckpointPurpose)> {
+	mounted_restores()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.get(&auth.run_id)
+		.filter(|(generation, _, _)| *generation == auth.generation)
+		.map(|&(_, step, purpose)| (step, purpose))
+}
+
+fn clear_mounted_restore(auth: RunAuthority) {
+	let mut map = mounted_restores().lock().unwrap_or_else(|e| e.into_inner());
+	if map
+		.get(&auth.run_id)
+		.is_some_and(|(generation, _, _)| *generation <= auth.generation)
+	{
+		map.remove(&auth.run_id);
+	}
+}
+
 type MergedDirtyRecord = (NonZeroU64, Uuid);
 
 /// Checkpoints produced by `checkpoint_from_pod_merging_dirty` where unflushed Agent edits
@@ -194,6 +223,7 @@ pub(super) fn mark_pod_worker_synced(auth: RunAuthority, pod_generation: NonZero
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.remove(&key);
+	clear_mounted_restore(auth);
 	merged_dirty_checkpoints()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
@@ -209,23 +239,28 @@ pub(super) fn clear_pod_authoritative_only(auth: RunAuthority) {
 }
 
 pub(super) fn reset_all_pod_tracking(auth: RunAuthority) {
-	let key = (auth.run_id, auth.generation);
+	// Prune both the current generation and any stale older generations of this Run so
+	// long-lived Runs never accumulate per-lease tracking entries (ADR 0295 L-R4-01).
+	let keep = |(run_id, generation): &(RunId, ExecutionGeneration)| {
+		*run_id != auth.run_id || *generation > auth.generation
+	};
 	pod_authoritative()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.remove(&key);
+		.retain(|k, _| keep(k));
 	agent_dirty_paths()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.remove(&key);
+		.retain(|k, _| keep(k));
 	mid_lease_restores()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.remove(&key);
+		.retain(|k, _| keep(k));
+	clear_mounted_restore(auth);
 	merged_dirty_checkpoints()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.remove(&key);
+		.retain(|k, _| keep(k));
 }
 
 fn remove_agent_dirty_path(auth: RunAuthority, path: &str) {
@@ -316,8 +351,8 @@ pub(super) async fn refresh_mirror_on_pod_loss(
 				},
 			)
 			.await?;
+		let scratch_store = storage(store)?;
 		if !ledger.records().is_empty() {
-			let scratch_store = storage(store)?;
 			let mut chosen = None;
 			for record in ledger.records() {
 				if scratch_store.verify(outside, auth, record).await? {
@@ -329,24 +364,51 @@ pub(super) async fn refresh_mirror_on_pod_loss(
 			scratch_store
 				.remount_from_checkpoint(outside, auth, chosen.as_ref())
 				.await?;
-			if fallback_used {
-				let intact_id = chosen.as_ref().map(|r| r.id);
-				let last_step = ledger.newest().map_or(0, |r| r.through_step);
-				store
-					.transact_task(
-						outside,
-						auth.workspace_id,
-						auth.task_id,
-						move |state, now| {
+			let restored_step = chosen.as_ref().map_or(0, |r| r.through_step);
+			let intact_id = chosen.as_ref().map(|r| r.id);
+			let last_step = ledger.newest().map_or(0, |r| r.through_step);
+			store
+				.transact_task(
+					outside,
+					auth.workspace_id,
+					auth.task_id,
+					move |state, now| {
+						state.admit(auth, now)?;
+						if fallback_used {
 							let _ = state.recover_scratch(auth, intact_id, last_step, now)?;
-							Ok(())
-						},
-					)
-					.await?;
-			}
+						}
+						aidash_harness::acp::cap_synced_turns(state, auth, restored_step, now)?;
+						Ok(())
+					},
+				)
+				.await?;
 			let source = RestoredSeedSource {
 				record: chosen,
 				fallback_used,
+			};
+			mid_lease_restores()
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.insert(key, source.clone());
+			restored_source = Some(source);
+		} else {
+			// H-R2-03: Even when no prior checkpoint exists, losing an unsynced Pod means the
+			// Worker mirror reflects step 0 (not the lost turn/command). Record `record: None`
+			// so a subsequent Release checkpoint never advances `through_step` past 0.
+			scratch_store
+				.remount_from_checkpoint(outside, auth, None)
+				.await?;
+			store
+				.transact_task(
+					outside,
+					auth.workspace_id,
+					auth.task_id,
+					move |state, now| aidash_harness::acp::cap_synced_turns(state, auth, 0, now),
+				)
+				.await?;
+			let source = RestoredSeedSource {
+				record: None,
+				fallback_used: false,
 			};
 			mid_lease_restores()
 				.lock()
@@ -1094,7 +1156,19 @@ impl ScratchStorage for Store {
 		record: Option<&CheckpointRecord>,
 	) -> Result<()> {
 		reset_all_pod_tracking(auth);
-		storage(self)?.mount(outside, auth, record).await
+		storage(self)?.mount(outside, auth, record).await?;
+		if let Some(record) = record
+			&& record.purpose == CheckpointPurpose::Periodic
+		{
+			mounted_restores()
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.insert(
+					auth.run_id,
+					(auth.generation, record.through_step, record.purpose),
+				);
+		}
+		Ok(())
 	}
 	async fn checkpoint(
 		&self,
@@ -1171,9 +1245,43 @@ impl ScratchStorage for Store {
 				Err(err) => return Err(err),
 			}
 		}
+		// H-R2-03 & H-R3-02: If the Worker mirror was rolled back to an older checkpoint after a
+		// mid-lease Pod loss, never stamp `through_step` higher than what was actually restored
+		// (and keep `Periodic` purpose if the restored copy was mid-step). Similarly, when an
+		// immediate `Release` re-saves an unmodified `Periodic` checkpoint mounted at lease start
+		// without advancing steps, keep `Periodic` so `ledger.commit()` never erases the gap.
+		let (effective_step, effective_purpose) =
+			if let Some(restored) = peek_mid_lease_restore(auth) {
+				let cap = restored.record.as_ref().map_or(0, |r| r.through_step);
+				let purpose = if restored
+					.record
+					.as_ref()
+					.is_some_and(|r| r.purpose == CheckpointPurpose::Periodic)
+				{
+					CheckpointPurpose::Periodic
+				} else {
+					purpose
+				};
+				(through_step.min(cap), purpose)
+			} else if purpose == CheckpointPurpose::Release
+				&& let Some((mounted_step, mounted_purpose)) = peek_mounted_restore(auth)
+				&& mounted_purpose == CheckpointPurpose::Periodic
+				&& through_step <= mounted_step
+			{
+				(through_step.min(mounted_step), CheckpointPurpose::Periodic)
+			} else {
+				(through_step, purpose)
+			};
 		let record = storage(self)?
-			.checkpoint(outside, auth, through_step, purpose)
+			.checkpoint(outside, auth, effective_step, effective_purpose)
 			.await?;
+		// M-R5-06: Only clear `mounted_restores` on a completed `Step` (or local write / Pod
+		// sync / next lease `mount`). A `Release` checkpoint has not yet committed to the DB
+		// when `checkpoint()` returns, so an interrupting Pause that takes another `Release`
+		// copy in the same lease must still preserve the restored `Periodic` purpose.
+		if effective_purpose == CheckpointPurpose::Step {
+			clear_mounted_restore(auth);
+		}
 		if let Ok(Some(target)) = active_pod_for_checkpoint(self, outside, auth, None).await {
 			sample_pod_disk_usage(self, outside, &target.runner, &target.primary, auth).await;
 		}
@@ -1196,6 +1304,10 @@ impl ScratchStorage for Store {
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.retain(|(run_id, _), _| *run_id != space.run_id);
+		mounted_restores()
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.remove(&space.run_id);
 		merged_dirty_checkpoints()
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
@@ -1396,6 +1508,7 @@ pub(super) async fn save_all(
 		})
 	})
 	.await?;
+	clear_mounted_restore(auth);
 	agent_dirty_paths()
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
@@ -1513,5 +1626,129 @@ mod tests {
 			let (dir, name) = target(root, "copy", false).unwrap();
 			assert!(read_regular(dir, name).is_err());
 		}
+	}
+
+	/// M-R5-06: Mounting a `Periodic` checkpoint and taking a `Release` copy that is interrupted
+	/// by Pause BEFORE DB commit must keep `mounted_restores` intact so the second `Release` copy
+	/// in the same lease STILL carries `CheckpointPurpose::Periodic` (and never upgrades an
+	/// unmodified `Periodic` checkpoint to a clean `Release`). A `Step` checkpoint clears it.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn uncommitted_release_after_periodic_mount_preserves_periodic_purpose() {
+		use aidash_application::ports::WorkspaceRepository as _;
+		use aidash_domain::{
+			CheckpointPurpose, TaskId,
+			task::{GoalText, Leave, NewTask, TaskLimits},
+		};
+		use aidash_harness::recovery::ScratchStorage as _;
+
+		let (_db, store, ws, owner) = crate::testing::workspace().await;
+		let task_id = TaskId::from(Uuid::new_v4());
+		crate::database::test_root(async |outside| {
+			let agent = crate::testing::hire(&store, outside, ws, "scratch-m5-06", "Work.").await;
+			let (run_id, auth) = store
+				.transact(outside, ws, move |ws_state, now| {
+					let new = NewTask {
+						id: task_id,
+						workspace_id: ws,
+						requester: owner,
+						title: "M-R5-06 release restore purpose".into(),
+						goal: GoalText::parse("Keep periodic purpose across interrupted Release")?,
+						limits: TaskLimits {
+							initial_participants: 1,
+							max_concurrency: 1,
+							..Default::default()
+						},
+						duty_event_id: None,
+					};
+					let task = ws_state.start_task(new, &[agent], now)?;
+					let run = *ws_state.task(task)?.runs.keys().next().unwrap();
+					let auth = ws_state.acquire(
+						task,
+						run,
+						"worker-m5-06-1",
+						chrono::Duration::minutes(5),
+						now,
+					)?;
+					Ok((run, auth))
+				})
+				.await
+				.unwrap();
+
+			// Create and record a baseline `Periodic` checkpoint at step 3.
+			store.mount(outside, auth, None).await.unwrap();
+			save(&store, outside, auth, "work.txt", b"mid-step".to_vec())
+				.await
+				.unwrap();
+			let periodic = store
+				.checkpoint(outside, auth, 3, CheckpointPurpose::Periodic)
+				.await
+				.unwrap();
+			assert_eq!(periodic.purpose, CheckpointPurpose::Periodic);
+			let local_vol = volume(&store, outside, auth).await.unwrap();
+			let periodic_commit = periodic.clone();
+			store
+				.transact(outside, ws, move |ws_state, now| {
+					ws_state.commit_checkpoint(auth, periodic_commit, now)?;
+					ws_state.leave(auth, Leave::Yield {}, now)
+				})
+				.await
+				.unwrap();
+			// Wipe local Worker scratch volume so the next lease genuinely mounts `periodic`
+			// from durable blob storage (simulating a replacement Worker).
+			std::fs::remove_dir_all(local_vol.parent().unwrap()).unwrap();
+
+			// Next lease mounts the `Periodic` checkpoint (step 3) and immediately starts a
+			// `Release` checkpoint without modifying Scratch.
+			let auth2 = store
+				.transact(outside, ws, move |ws_state, now| {
+					ws_state.acquire(
+						task_id,
+						run_id,
+						"worker-m5-06-2",
+						chrono::Duration::minutes(5),
+						now,
+					)
+				})
+				.await
+				.unwrap();
+			store.mount(outside, auth2, Some(&periodic)).await.unwrap();
+
+			// First Release copy (before DB commit — e.g. interrupted by Pause).
+			let first_release = store
+				.checkpoint(outside, auth2, 3, CheckpointPurpose::Release)
+				.await
+				.unwrap();
+			assert_eq!(
+				first_release.purpose,
+				CheckpointPurpose::Periodic,
+				"first Release copy of unmodified Periodic mount must stay Periodic"
+			);
+
+			// Second Release copy in the SAME lease (Pause's `pause_yield()` after interrupting
+			// the first uncommitted Release): MUST STILL preserve `Periodic`!
+			let second_release = store
+				.checkpoint(outside, auth2, 3, CheckpointPurpose::Release)
+				.await
+				.unwrap();
+			assert_eq!(
+				second_release.purpose,
+				CheckpointPurpose::Periodic,
+				"M-R5-06: second Release copy in the same lease must STILL stay Periodic"
+			);
+
+			// Once a real `Step` checkpoint completes, `mounted_restores` clears and a later
+			// `Release` carries `CheckpointPurpose::Release`.
+			let step_rec = store
+				.checkpoint(outside, auth2, 4, CheckpointPurpose::Step)
+				.await
+				.unwrap();
+			assert_eq!(step_rec.purpose, CheckpointPurpose::Step);
+			let clean_release = store
+				.checkpoint(outside, auth2, 4, CheckpointPurpose::Release)
+				.await
+				.unwrap();
+			assert_eq!(clean_release.purpose, CheckpointPurpose::Release);
+		})
+		.await;
 	}
 }

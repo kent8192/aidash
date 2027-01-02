@@ -45,16 +45,9 @@ struct VendorRule {
 
 fn vendor_rules(harness: Harness) -> &'static [VendorRule] {
 	match harness {
-		Harness::Codex => &[VendorRule {
-			origin: "https://auth.openai.com",
-			paths: &["/oauth/authorize"],
-			callback_paths: &["/auth/callback"],
-		}],
-		Harness::Antigravity => &[VendorRule {
-			origin: "https://accounts.google.com",
-			paths: &["/o/oauth2/auth", "/o/oauth2/v2/auth"],
-			callback_paths: &["/auth/callback", "/oauth2callback"],
-		}],
+		// Codex uses the ChatGPT Plan Connection and Antigravity has no verified OAuth isolation
+		// (ADR 0295 OA2/OA5); only Claude Code keeps direct account sign-in.
+		Harness::Codex | Harness::Antigravity => &[],
 		Harness::ClaudeCode => &[
 			VendorRule {
 				origin: "https://claude.com",
@@ -212,53 +205,56 @@ mod tests {
 	}
 
 	#[test]
-	fn accepts_all_three_vendor_challenges_and_matching_callbacks() {
-		for (harness, expected_state, callback) in [
-			(
-				Harness::Codex,
-				"codex-state",
-				"http://127.0.0.1:1455/auth/callback?code=one-use&state=codex-state",
-			),
-			(
-				Harness::Antigravity,
-				"google-state",
-				"http://localhost:38331/auth/callback?code=one-use&state=google-state&scope=openid",
-			),
-			(
-				Harness::ClaudeCode,
-				"claude-state",
-				"http://localhost:35475/callback?error=access_denied&state=claude-state",
-			),
-		] {
-			let c = challenge(harness);
-			assert_eq!(validate_challenge(harness, &c).unwrap(), expected_state);
-			assert!(validate_callback_url(&c, callback).is_ok());
-		}
+	fn accepts_claude_code_challenge_and_rejects_codex_and_antigravity_sign_in() {
+		let claude = challenge(Harness::ClaudeCode);
+		assert_eq!(
+			validate_challenge(Harness::ClaudeCode, &claude).unwrap(),
+			"claude-state"
+		);
+		assert!(
+			validate_callback_url(
+				&claude,
+				"http://localhost:35475/callback?error=access_denied&state=claude-state"
+			)
+			.is_ok()
+		);
+		assert!(
+			validate_callback_url(
+				&claude,
+				"http://localhost:35475/callback?code=one-use&state=claude-state"
+			)
+			.is_ok()
+		);
+		// Codex and Antigravity direct account sign-in are disabled (ADR 0295 OA5).
+		assert!(validate_challenge(Harness::Codex, &challenge(Harness::Codex)).is_err());
+		assert!(
+			validate_challenge(Harness::Antigravity, &challenge(Harness::Antigravity)).is_err()
+		);
 	}
 
 	#[test]
 	fn rejects_untrusted_origins_mismatched_redirects_and_token_callbacks() {
-		let google = challenge(Harness::Antigravity);
-		assert!(validate_challenge(Harness::Codex, &google).is_err());
+		let claude = challenge(Harness::ClaudeCode);
+		assert!(validate_challenge(Harness::Codex, &claude).is_err());
 
-		let mut evil_origin = google.clone();
+		let mut evil_origin = claude.clone();
 		evil_origin.authorization_url = evil_origin
 			.authorization_url
-			.replace("accounts.google.com", "evil.example");
-		assert!(validate_challenge(Harness::Antigravity, &evil_origin).is_err());
+			.replace("claude.com", "evil.example");
+		assert!(validate_challenge(Harness::ClaudeCode, &evil_origin).is_err());
 
 		for bad in [
-			"https://localhost:38331/auth/callback?code=c&state=google-state",
-			"http://127.0.0.1:38331/auth/callback?code=c&state=google-state",
-			"http://localhost:38332/auth/callback?code=c&state=google-state",
-			"http://localhost:38331/other?code=c&state=google-state",
-			"http://localhost:38331/auth/callback?code=c&state=wrong",
-			"http://localhost:38331/auth/callback?code=c&error=access_denied&state=google-state",
-			"http://localhost:38331/auth/callback?state=google-state",
-			"http://localhost:38331/auth/callback?code=c&state=google-state&access_token=bad",
-			"http://localhost:38331/auth/callback?code=c&state=google-state#frag",
+			"https://localhost:35475/callback?code=c&state=claude-state",
+			"http://127.0.0.1:35475/callback?code=c&state=claude-state",
+			"http://localhost:35476/callback?code=c&state=claude-state",
+			"http://localhost:35475/other?code=c&state=claude-state",
+			"http://localhost:35475/callback?code=c&state=wrong",
+			"http://localhost:35475/callback?code=c&error=access_denied&state=claude-state",
+			"http://localhost:35475/callback?state=claude-state",
+			"http://localhost:35475/callback?code=c&state=claude-state&access_token=bad",
+			"http://localhost:35475/callback?code=c&state=claude-state#frag",
 		] {
-			assert!(validate_callback_url(&google, bad).is_err(), "{bad}");
+			assert!(validate_callback_url(&claude, bad).is_err(), "{bad}");
 		}
 	}
 }

@@ -116,6 +116,20 @@ spec:
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
             {{- include "aidash.telemetryEnv" (dict "root" $ "service" "aidash-egress" "metricExportIntervalMs" $.Values.telemetry.metricExportIntervalMs) | nindent 12 }}
             - { name: AIDASH_DATABASE_STATEMENT_TIMEOUT_SECONDS, value: {{ $.Values.database.statementTimeoutSeconds | int64 | toString | quote }} }
+            {{- $egressSecret := $.Values.server.existingSecret | default $.Values.existingSecret }}
+            {{- $hasFingerprintKey := false }}
+            {{- if eq (toJson $.Values.providerCredentials.settings) `"postgres"` }}
+            {{- $hasFingerprintKey = true }}
+            {{- else if and (kindIs "map" $.Values.providerCredentials.settings) (not (kindIs "invalid" $.Values.providerCredentials.settings.fingerprint_key)) }}
+            {{- $hasFingerprintKey = true }}
+            {{- end }}
+            {{- if and $egressSecret $hasFingerprintKey }}
+            - name: AIDASH_PROVIDER_FINGERPRINT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $egressSecret | quote }}
+                  key: AIDASH_PROVIDER_FINGERPRINT_KEY
+            {{- end }}
             {{- if $provider }}
             - { name: AIDASH_PROVIDER_CREDENTIAL_SETTINGS, value: /etc/aidash/provider-credentials/settings.json }
             {{- end }}

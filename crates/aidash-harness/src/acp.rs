@@ -18,10 +18,12 @@ mod urgent;
 pub(crate) use urgent::urgent_cancellation;
 pub use urgent::{UrgentCancel, poll_urgent_cancellation};
 
+#[cfg(test)]
+pub(crate) use ending::settle;
 pub use ending::{Completion, Outcome, Report, complete, complete_with_quota};
-pub(crate) use ending::{returned, settle};
+pub(crate) use ending::{SettleOutcome, commit_wait_with_checkpoint, returned, settle_if_no_wait};
 pub use events::{Record, observe};
-pub use gateway::{Grant, admit_request, settle_request};
+pub use gateway::{Grant, GrantPayer, admit_request, settle_request};
 pub use tools::{Answer, Call, call_tool};
 
 use crate::{activity, brief, coordination::Parting, dispatch};
@@ -33,6 +35,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	AgentEngine, ExecutionGeneration, ForbiddenReason, RunAuthority, RunKind, TaskRun, TaskStatus,
+	agent_result::Explain,
 	budgets::{NewReservation, Payment, Reserved},
 	digest::raw_hex_sha256,
 	external_agent::{ExternalAgentAuthMode, ExternalAgentSnapshot, GatewayCall, TurnChecks},
@@ -203,6 +206,12 @@ pub struct Turn {
 	pub work: Option<OperationId>,
 	pub prompt: String,
 	pub started_at: DateTime<Utc>,
+	/// Server-held Claude Code OAuth credential generation initially resolved for this turn
+	/// (ADR 0295 M6). Never overwritten by later generations within the same turn.
+	pub subscription_credential_generation: Option<i64>,
+	/// Exact server-held Claude Code OAuth credential generation that upstream rejected with 401
+	/// during this turn (ADR 0295 M-R2-07), when observed by the Egress gateway.
+	pub rejected_subscription_generation: Option<i64>,
 }
 
 /// What ends a turn at once, as a job is told.
@@ -231,6 +240,14 @@ struct Exchange {
 	ended: Option<Ended>,
 	/// How many turns in a row broke off without a reason that passes.
 	broken: u32,
+	/// Monotonic count of turns that were sent (completed or lost) across the whole Run,
+	/// used as `last_step` during Scratch recovery (ADR 0295 M7).
+	completed_turns: u64,
+	/// Highest turn count whose `/work` state is known to have completed cleanly without loss,
+	/// used as `through_step` when saving checkpoints so a restored mirror after a lost Pod
+	/// never hides the missing turn (ADR 0295 H-R2-03).
+	#[serde(default)]
+	synced_turns: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -282,6 +299,13 @@ struct Open {
 	parting: Option<Parting>,
 	/// Since when another execution of the Run waits for its report.
 	orphaned_at: Option<DateTime<Utc>>,
+	/// Server-held OAuth credential generation initially resolved for this turn (ADR 0295 M6).
+	#[serde(default)]
+	subscription_credential_generation: Option<i64>,
+	/// Exact server-held OAuth credential generation that received HTTP 401 from upstream
+	/// during this turn (ADR 0295 M-R2-07).
+	#[serde(default)]
+	rejected_subscription_generation: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -330,8 +354,88 @@ impl Exchange {
 			work: self.work,
 			prompt: open.prompt.clone(),
 			started_at: open.started_at,
+			subscription_credential_generation: open.subscription_credential_generation,
+			rejected_subscription_generation: open.rejected_subscription_generation,
 		}
 	}
+}
+
+/// Monotonic count of ACP turns that were sent (completed or lost) across the whole Run,
+/// used as `last_step` during Scratch recovery (ADR 0295 M7).
+pub fn completed_turns(state: &WorkspaceState, auth: RunAuthority) -> Result<u64> {
+	Ok(Exchange::load(state, auth)?.completed_turns)
+}
+
+/// Highest ACP turn count whose `/work` state is verified intact (not lost mid-turn),
+/// used as `through_step` for Step/Periodic/Release checkpoints (ADR 0295 H-R2-03).
+pub fn checkpoint_turns(state: &WorkspaceState, auth: RunAuthority) -> Result<u64> {
+	Ok(Exchange::load(state, auth)?.synced_turns)
+}
+
+/// Clamp `synced_turns` down to `max_step` when a mid-lease Execution Pod loss rolls back
+/// the Worker mirror after `/complete` arrived (ADR 0295 H-R3-02, M-R4-04). Always verifies
+/// current lease authority (`state.admit`) first so a stale Worker can never rewind a
+/// successor Worker's `synced_turns`. No-op when `synced_turns` is already `<= max_step`
+/// (including non-ACP Runs).
+pub fn cap_synced_turns(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	max_step: u64,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	state.admit(auth, now)?;
+	let mut exchange = Exchange::load(state, auth)?;
+	if exchange.synced_turns > max_step {
+		exchange.synced_turns = max_step;
+		exchange.save(state, auth)?;
+	}
+	Ok(())
+}
+
+/// Record the initial server-held OAuth credential generation resolved for `operation`
+/// without letting a later mid-turn re-login overwrite the generation already handed to an
+/// earlier in-flight request (ADR 0295 M6, M-R2-07).
+pub async fn record_subscription_generation(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+	operation: OperationId,
+	generation: i64,
+) -> Result<()> {
+	repo.transact_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
+		let mut exchange = Exchange::load(state, auth)?;
+		if let Some(open) = exchange.turn_mut(operation) {
+			open.subscription_credential_generation
+				.get_or_insert(generation);
+			exchange.save(state, auth)?;
+		}
+		Ok(())
+	})
+	.await
+}
+
+/// Record the exact server-held OAuth credential generation that received HTTP 401 from upstream
+/// during `operation` so `complete()` never revokes a newer login while still catching a broken
+/// newer login that itself receives 401 (ADR 0295 M-R2-07).
+pub async fn record_rejected_subscription_generation(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+	operation: OperationId,
+	generation: i64,
+) -> Result<()> {
+	repo.transact_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
+		let mut exchange = Exchange::load(state, auth)?;
+		if let Some(open) = exchange.turn_mut(operation) {
+			open.rejected_subscription_generation = Some(
+				open.rejected_subscription_generation
+					.map_or(generation, |prev| prev.max(generation)),
+			);
+			exchange.save(state, auth)?;
+		}
+		Ok(())
+	})
+	.await
 }
 
 impl Open {
@@ -398,18 +502,53 @@ fn add_recall(
 	Ok(())
 }
 
-/// Begin the next turn. `None` if the Run was let go of instead.
+/// Outcome of attempting to open the next ACP turn without releasing the lease prematurely.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum OpenOutcome {
+	Turn(Box<Turn>),
+	/// The Run already ended (e.g. out of calls -> `Leave::Failed`).
+	Ended,
+	/// Cannot start a turn right now (unbound model/account or engine switched to InternalModel).
+	/// Caller MUST suspend the Execution Pod, save a release checkpoint, and then call
+	/// [`commit_open_leave`] (ADR 0295 H5).
+	NeedsLeave,
+}
+
+/// Begin the next turn, or return [`OpenOutcome::NeedsLeave`] before mutating the lease when
+/// waiting or yielding so the Worker can suspend and checkpoint the Execution Pod first.
+pub(crate) async fn open_if_ready(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+) -> Result<OpenOutcome> {
+	open_with(outside, repo, auth, false).await
+}
+
+/// Begin the next turn. `None` if the Run was let go of instead (direct unit-test helper).
+#[cfg(test)]
 pub(crate) async fn open(
 	outside: &mut OutsideTx,
 	repo: &impl WorkspaceRepository,
 	auth: RunAuthority,
 ) -> Result<Option<Turn>> {
+	match open_with(outside, repo, auth, true).await? {
+		OpenOutcome::Turn(turn) => Ok(Some(*turn)),
+		OpenOutcome::Ended | OpenOutcome::NeedsLeave => Ok(None),
+	}
+}
+
+async fn open_with(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+	allow_leave: bool,
+) -> Result<OpenOutcome> {
 	let opened = repo
 		.transact_task(
 			outside,
 			auth.workspace_id,
 			auth.task_id,
-			move |state, now| begin(state, auth, now),
+			move |state, now| begin(state, auth, now, allow_leave),
 		)
 		.await;
 	let error = match opened {
@@ -426,25 +565,83 @@ pub(crate) async fn open(
 		move |state, now| state.leave(auth, Leave::Failed, now),
 	)
 	.await?;
-	Ok(None)
+	Ok(OpenOutcome::Ended)
+}
+
+/// Commit a post-suspend release checkpoint together with the wait or yield that prevented
+/// opening a turn (ADR 0295 H5). Re-evaluates the condition inside the transaction and returns
+/// whether the Run reached a terminal phase.
+pub(crate) async fn commit_open_leave(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+	copy: Option<aidash_domain::CheckpointRecord>,
+	leave_how: aidash_domain::PodLeave,
+	quota_bytes: u64,
+) -> Result<bool> {
+	repo.transact_task(
+		outside,
+		auth.workspace_id,
+		auth.task_id,
+		move |state, now| {
+			if let Some(copy) = &copy {
+				state.commit_checkpoint_with_quota(auth, copy.clone(), quota_bytes, now)?;
+			}
+			let run = state.admit(auth, now)?.clone();
+			if !state.wait_model_unbound(auth, now)? {
+				let definition = state.definition(&run)?.agent;
+				if snapshot(&run, &definition.engine, definition.instructions).is_none() {
+					state.leave(auth, Leave::Yield, now)?;
+				} else if let Err(Error::ForbiddenBecause(
+					ForbiddenReason::CredentialsNotIsolated,
+				)) = state.payer(&run)
+				{
+					record_not_isolated(state, auth, now)?;
+				} else {
+					// The Execution Pod is already suspended for this generation (for example
+					// the account came back while checkpointing); yield so the next generation
+					// rebinds cleanly.
+					state.leave(auth, Leave::Yield, now)?;
+				}
+			}
+			let ended = state
+				.task(auth.task_id)?
+				.run(auth.run_id)?
+				.phase
+				.has_ended();
+			if !ended {
+				state.note_pod_leave(auth, leave_how)?;
+			}
+			Ok(ended)
+		},
+	)
+	.await
 }
 
 fn begin(
 	state: &mut WorkspaceState,
 	auth: RunAuthority,
 	now: DateTime<Utc>,
-) -> Result<Option<Turn>> {
+	allow_leave: bool,
+) -> Result<OpenOutcome> {
 	let run = state.admit(auth, now)?.clone();
-	if state.wait_model_unbound(auth, now)? {
-		return Ok(None);
+	if !allow_leave {
+		if state.is_model_unbound(auth, now)? {
+			return Ok(OpenOutcome::NeedsLeave);
+		}
+	} else if state.wait_model_unbound(auth, now)? {
+		return Ok(OpenOutcome::Ended);
 	}
 	let task = state.task(auth.task_id)?.task.clone();
 	let purpose = run.role_kind.into();
 	let definition = state.definition(&run)?.agent;
 	let Some(agent) = snapshot(&run, &definition.engine, definition.instructions) else {
+		if !allow_leave {
+			return Ok(OpenOutcome::NeedsLeave);
+		}
 		// Its engine is a Model by now, which the next lease finds.
 		state.leave(auth, Leave::Yield, now)?;
-		return Ok(None);
+		return Ok(OpenOutcome::Ended);
 	};
 	let auth_mode = admit(state, &run, &agent, auth, now)?;
 
@@ -496,17 +693,16 @@ fn begin(
 		connection_id: agent.connection_id,
 	};
 	let label = route.model.clone();
-	// With a Connection, the gateway writes down each request of its model.
+	// Both Connection and Subscription turns go through the Egress gateway, where each request of
+	// the model records its own reservation (`Metered` or `Included`), so the outer turn itself
+	// reserves `PerRequest` and is never counted twice.
 	let reservation = NewReservation {
 		attempt_id: attempt(operation),
 		tenant_id: state.tenant.id,
 		authority: auth,
 		purpose,
 		request_digest: raw_hex_sha256(prompt.as_bytes()),
-		payment: match route.payment() {
-			Payment::Metered => Payment::PerRequest,
-			other => other,
-		},
+		payment: Payment::PerRequest,
 	};
 	if !matches!(
 		state.reserve_inference(reservation, route, now)?,
@@ -552,12 +748,14 @@ fn begin(
 		deferral_latency_ms: None,
 		parting: None,
 		orphaned_at: None,
+		subscription_credential_generation: None,
+		rejected_subscription_generation: None,
 	};
 	let mut turn = exchange.turn_of(auth, &open);
 	add_recall(&mut turn, state, auth, told, goal, now)?;
 	exchange.open = Some(open);
 	exchange.save(state, auth)?;
-	Ok(Some(turn))
+	Ok(OpenOutcome::Turn(Box::new(turn)))
 }
 
 /// The reservation of a turn has the id of its operation.
@@ -615,6 +813,7 @@ fn admit(
 			tenant: &state.tenant,
 			workspace: &state.workspace,
 			offering: state.offering,
+			isolation: state.isolation,
 			gateway,
 			task: &state.task(auth.task_id)?.task,
 			run,
@@ -622,6 +821,81 @@ fn admit(
 		},
 		now,
 	)?)
+}
+
+/// Record a Scratch recovery summary in the External Agent's next prompt inputs.
+pub(crate) fn note_scratch_recovered(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	report: &aidash_domain::RecoveryReport,
+	role: RunKind,
+) -> Result<()> {
+	let mut exchange = Exchange::load(state, auth)?;
+	// H-R3-02: Reset `synced_turns` to the `through_step` of the checkpoint actually restored
+	// on disk so an immediate Release checkpoint (e.g. pending PeerWait after a post-/complete
+	// Worker crash) never overwrites the lost turn's gap with `completed_turns`.
+	exchange.synced_turns = report
+		.checkpoint
+		.as_ref()
+		.map_or(0, |copy| copy.through_step);
+	exchange.parts.push(note(json!({
+		"scratch_recovered": true,
+		"summary": report.summary(role),
+	})));
+	exchange.save(state, auth)
+}
+
+fn record_not_isolated(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let run = state.admit(auth, now)?.clone();
+	let label = state
+		.engine(&run)
+		.ok()
+		.and_then(|engine| match engine {
+			AgentEngine::ExternalAcp { harness, model, .. } => {
+				Some(model.unwrap_or_else(|| harness.to_string()))
+			}
+			AgentEngine::InternalModel { .. } => None,
+		})
+		.unwrap_or_else(|| run.agent_id.clone());
+	state.record_activity(
+		auth.task_id,
+		auth.run_id,
+		NewActivity {
+			kind: RunActivityKind::AcpTurnFinished,
+			label,
+			status: Some(format!(
+				"failed: {}",
+				ForbiddenReason::CredentialsNotIsolated
+					.explain()
+					.code()
+					.as_str()
+			)),
+			started_at: now,
+			finished_at: Some(now),
+			usage: ActivityUsage::default(),
+			payload: Map::new(),
+		},
+	)?;
+	state.leave(auth, Leave::Failed, now)
+}
+
+/// Record a `credentials_not_isolated` refusal and end the Run without spinning the Worker.
+pub(crate) async fn fail_not_isolated(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+) -> Result<()> {
+	repo.transact_task(
+		outside,
+		auth.workspace_id,
+		auth.task_id,
+		move |state, now| record_not_isolated(state, auth, now),
+	)
+	.await
 }
 
 /// Why the execution of `auth` may not go on, if it may not.

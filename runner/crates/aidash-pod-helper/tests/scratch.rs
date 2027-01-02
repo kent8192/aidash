@@ -217,3 +217,362 @@ fn archive_flags_support_unfiltered_and_expected_fingerprint() {
 		Detail::Unstable
 	);
 }
+
+#[test]
+fn staged_acp_skills_are_excluded_from_fingerprint_and_archives_while_user_skills_stay() {
+	let tmp = tempfile::tempdir().unwrap();
+	let root = tmp.path().join("work");
+	let staged_dir = tmp.path().join("acp-staged");
+	fs::create_dir_all(&staged_dir).unwrap();
+	fs::create_dir_all(root.join(".claude/skills/user-skill")).unwrap();
+	fs::write(root.join(".claude/skills/user-skill/SKILL.md"), b"user").unwrap();
+	fs::write(root.join("app.txt"), b"hello").unwrap();
+
+	let run_with_staged = |op: &str, args: &[&str]| {
+		let mut child = Command::new(env!("CARGO_BIN_EXE_aidash-pod-helper"))
+			.env("AIDASH_ACP_STAGED_DIR", &staged_dir)
+			.arg(op)
+			.arg(root.canonicalize().unwrap())
+			.args(args)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()
+			.unwrap();
+		child.stdin.take().unwrap().write_all(&[]).unwrap();
+		success(child.wait_with_output().unwrap())
+	};
+
+	let baseline_fp: ScratchFingerprint =
+		serde_json::from_slice(&run_with_staged("scratch-fingerprint", &["1024"])).unwrap();
+
+	// Stage Aidash Skills into `.claude/skills` (existing dir) and `.agents/skills` (newly created).
+	let owner = "owner-integration-1";
+	let claude_staged = root.join(".claude/skills/shared-task-coordination");
+	let agents_staged = root.join(".agents/skills/shared-task-coordination");
+	fs::create_dir_all(&claude_staged).unwrap();
+	fs::write(claude_staged.join(".aidash-staged"), owner).unwrap();
+	fs::write(
+		claude_staged.join("SKILL.md"),
+		b"built-in-skill-body-that-must-not-enter-checkpoints",
+	)
+	.unwrap();
+	fs::create_dir_all(&agents_staged).unwrap();
+	fs::write(agents_staged.join(".aidash-staged"), owner).unwrap();
+	fs::write(
+		agents_staged.join("SKILL.md"),
+		b"built-in-skill-body-that-must-not-enter-checkpoints",
+	)
+	.unwrap();
+	#[cfg(unix)]
+	let (claude_dev, claude_ino, agents_dev, agents_ino) = {
+		use std::os::unix::fs::MetadataExt;
+		let cm = fs::symlink_metadata(&claude_staged).unwrap();
+		let am = fs::symlink_metadata(&agents_staged).unwrap();
+		(cm.dev(), cm.ino(), am.dev(), am.ino())
+	};
+	fs::write(
+		staged_dir.join("op-1.json"),
+		json!({
+			"owner": owner,
+			"skills": [
+				{
+					"path": ".claude/skills/shared-task-coordination",
+					"dev": claude_dev,
+					"ino": claude_ino
+				},
+				{
+					"path": ".agents/skills/shared-task-coordination",
+					"dev": agents_dev,
+					"ino": agents_ino
+				}
+			],
+			"created_dirs": [".agents", ".agents/skills"]
+		})
+		.to_string(),
+	)
+	.unwrap();
+
+	// Fingerprint and byte count match the clean baseline identically.
+	let during_fp: ScratchFingerprint =
+		serde_json::from_slice(&run_with_staged("scratch-fingerprint", &["1024"])).unwrap();
+	assert_eq!(during_fp.digest, baseline_fp.digest);
+	assert_eq!(during_fp.bytes, baseline_fp.bytes);
+	assert!(during_fp.excluded.is_empty());
+
+	// Both filtered and unfiltered archives exclude staged Skills while keeping the user Skill.
+	for flags in [&["1024"][..], &["1024", "--unfiltered"][..]] {
+		let raw = run_with_staged("scratch-archive", flags);
+		let mut frame = raw.splitn(2, |b| *b == b'\n');
+		let facts: ScratchArchiveFacts = serde_json::from_slice(frame.next().unwrap()).unwrap();
+		let gzip = frame.next().unwrap();
+		assert_eq!(facts.bytes, baseline_fp.bytes);
+		let restored = tmp.path().join(format!("restored-{}", flags.len()));
+		fs::create_dir_all(&restored).unwrap();
+		success(run("scratch-restore", &restored, &["1024"], gzip));
+		assert_eq!(
+			fs::read(restored.join(".claude/skills/user-skill/SKILL.md")).unwrap(),
+			b"user"
+		);
+		assert_eq!(fs::read(restored.join("app.txt")).unwrap(), b"hello");
+		assert!(
+			!restored
+				.join(".claude/skills/shared-task-coordination")
+				.exists()
+		);
+		assert!(!restored.join(".agents").exists());
+	}
+
+	// M-R2-03: If a staged skill cannot be removed (e.g. read-only parent), its exclusion
+	// manifest stays in `staged_dir` so subsequent `scratch-fingerprint` / `scratch-archive`
+	// calls still exclude the unremoved skill rather than capturing it into checkpoints.
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		let claude_skills = root.join(".claude/skills");
+		fs::set_permissions(&claude_skills, fs::Permissions::from_mode(0o555)).unwrap();
+		// Even while the staged skill stays on disk, byte count excludes it and archive omits it.
+		let fp_while_locked: ScratchFingerprint =
+			serde_json::from_slice(&run_with_staged("scratch-fingerprint", &["1024"])).unwrap();
+		assert_eq!(fp_while_locked.bytes, baseline_fp.bytes);
+		let raw = run_with_staged("scratch-archive", &["1024", "--unfiltered"]);
+		let mut frame = raw.splitn(2, |b| *b == b'\n');
+		let facts: ScratchArchiveFacts = serde_json::from_slice(frame.next().unwrap()).unwrap();
+		let gzip = frame.next().unwrap();
+		assert_eq!(facts.bytes, baseline_fp.bytes);
+		let restored_locked = tmp.path().join("restored-locked");
+		fs::create_dir_all(&restored_locked).unwrap();
+		success(run("scratch-restore", &restored_locked, &["1024"], gzip));
+		assert!(
+			!restored_locked
+				.join(".claude/skills/shared-task-coordination")
+				.exists()
+		);
+		assert_eq!(
+			fs::read(restored_locked.join(".claude/skills/user-skill/SKILL.md")).unwrap(),
+			b"user"
+		);
+		fs::set_permissions(&claude_skills, fs::Permissions::from_mode(0o755)).unwrap();
+	}
+
+	// H-R3-03: If the user replaces the staged Skill directory with their own directory of the
+	// same name (no `.aidash-staged`), checkpoints MUST include the user's replacement rather
+	// than hiding it behind the stale manifest entry.
+	fs::remove_dir_all(&claude_staged).unwrap();
+	fs::create_dir(&claude_staged).unwrap();
+	fs::write(claude_staged.join("SKILL.md"), b"user-replaced").unwrap();
+	let raw_replaced = run_with_staged("scratch-archive", &["1024"]);
+	let mut frame = raw_replaced.splitn(2, |b| *b == b'\n');
+	let _facts: ScratchArchiveFacts = serde_json::from_slice(frame.next().unwrap()).unwrap();
+	let gzip_replaced = frame.next().unwrap();
+	let restored_replaced = tmp.path().join("restored-replaced");
+	fs::create_dir_all(&restored_replaced).unwrap();
+	success(run(
+		"scratch-restore",
+		&restored_replaced,
+		&["1024"],
+		gzip_replaced,
+	));
+	assert_eq!(
+		fs::read(restored_replaced.join(".claude/skills/shared-task-coordination/SKILL.md"))
+			.unwrap(),
+		b"user-replaced"
+	);
+
+	// M-R3-02: A corrupt JSON manifest in `staged_dir` MUST fail closed for both
+	// `scratch-fingerprint` and `scratch-archive` (filtered & unfiltered) instead of being
+	// treated as an empty manifest.
+	fs::write(staged_dir.join("corrupt.json"), b"{not-valid-json").unwrap();
+	for (op, flags) in [
+		("scratch-fingerprint", &["1024"][..]),
+		("scratch-archive", &["1024"][..]),
+		("scratch-archive", &["1024", "--unfiltered"][..]),
+	] {
+		let out = Command::new(env!("CARGO_BIN_EXE_aidash-pod-helper"))
+			.arg(op)
+			.arg(&root)
+			.args(flags)
+			.env("AIDASH_ACP_STAGED_DIR", &staged_dir)
+			.stdin(Stdio::null())
+			.output()
+			.unwrap();
+		assert!(
+			!out.status.success(),
+			"{op} {flags:?} must fail closed on corrupt staged manifest"
+		);
+	}
+	assert!(
+		staged_dir.join("corrupt.json").exists(),
+		"corrupt manifest must not be deleted on failure"
+	);
+	fs::remove_file(staged_dir.join("corrupt.json")).unwrap();
+
+	// M-R4-03: A tombstone left behind by SIGKILL right after rename is still excluded from
+	// `scratch-fingerprint` and `scratch-archive` because it was persisted in the manifest
+	// BEFORE rename and still carries `.aidash-staged` + `(dev, ino)`.
+	let tomb = root.join(".agents/skills/.aidash-removing-tomb1-skill");
+	fs::create_dir_all(&tomb).unwrap();
+	fs::write(tomb.join(".aidash-staged"), "owner-tomb-1").unwrap();
+	fs::write(tomb.join("SKILL.md"), b"tombstone-must-not-leak").unwrap();
+	#[cfg(unix)]
+	let (t_dev, t_ino) = {
+		use std::os::unix::fs::MetadataExt;
+		let m = fs::symlink_metadata(&tomb).unwrap();
+		(m.dev(), m.ino())
+	};
+	fs::write(
+		staged_dir.join("op-tomb.json"),
+		json!({
+			"owner": "owner-tomb-1",
+			"skills": [{
+				"path": ".agents/skills/.aidash-removing-tomb1-skill",
+				"dev": t_dev,
+				"ino": t_ino
+			}],
+			"created_dirs": [".agents", ".agents/skills"]
+		})
+		.to_string(),
+	)
+	.unwrap();
+	let raw_tomb = run_with_staged("scratch-archive", &["1024", "--unfiltered"]);
+	let mut frame = raw_tomb.splitn(2, |b| *b == b'\n');
+	let _facts: ScratchArchiveFacts = serde_json::from_slice(frame.next().unwrap()).unwrap();
+	let gzip_tomb = frame.next().unwrap();
+	let restored_tomb = tmp.path().join("restored-tomb");
+	fs::create_dir_all(&restored_tomb).unwrap();
+	success(run("scratch-restore", &restored_tomb, &["1024"], gzip_tomb));
+	assert!(
+		!restored_tomb
+			.join(".agents/skills/.aidash-removing-tomb1-skill")
+			.exists(),
+		"crashed tombstone recorded in manifest must be excluded from checkpoints"
+	);
+}
+
+/// M-R5-02, M-R5-07 & L-R5-01 end-to-end helper binary check:
+/// - Displaced user directory awaiting restore is NOT hidden from archives.
+/// - FIFO at `.aidash-staged` never blocks `scratch-fingerprint` / `scratch-archive`.
+/// - `removing_empty: true` empty tombstone IS excluded from archives while non-empty ones are not.
+#[test]
+fn round5_fifo_displaced_and_empty_tombstone_exclusions() {
+	let tmp = tempfile::tempdir().unwrap();
+	let root = tmp.path().join("work");
+	let staged_dir = tmp.path().join("acp-staged");
+	fs::create_dir_all(&staged_dir).unwrap();
+
+	let displaced = root.join(".claude/skills/.aidash-removing-disp-1111111111111111");
+	fs::create_dir_all(&displaced).unwrap();
+	fs::write(displaced.join("SKILL.md"), b"displaced-user-data").unwrap();
+
+	let empty_tomb = root.join(".claude/skills/.aidash-removing-emp-2222222222222222");
+	fs::create_dir_all(&empty_tomb).unwrap();
+
+	let nonempty_tomb = root.join(".claude/skills/.aidash-removing-non-3333333333333333");
+	fs::create_dir_all(&nonempty_tomb).unwrap();
+	fs::write(nonempty_tomb.join("user.txt"), b"must-stay").unwrap();
+
+	let fifo_dir = root.join(".claude/skills/fifo-user");
+	fs::create_dir_all(&fifo_dir).unwrap();
+	fs::write(fifo_dir.join("SKILL.md"), b"fifo-sibling").unwrap();
+	let fifo_path = fifo_dir.join(".aidash-staged");
+	assert!(
+		Command::new("mkfifo")
+			.arg(&fifo_path)
+			.status()
+			.unwrap()
+			.success()
+	);
+
+	use std::os::unix::fs::MetadataExt;
+	let emp_m = fs::symlink_metadata(&empty_tomb).unwrap();
+	let non_m = fs::symlink_metadata(&nonempty_tomb).unwrap();
+	let fifo_m = fs::symlink_metadata(&fifo_dir).unwrap();
+	fs::write(
+		staged_dir.join("op-r5.json"),
+		json!({
+			"owner": "owner-r5",
+			"skills": [
+				{
+					"path": ".claude/skills/.aidash-removing-disp-1111111111111111",
+					"dev": null,
+					"ino": null,
+					"origin": ".claude/skills/user-skill"
+				},
+				{
+					"path": ".claude/skills/.aidash-removing-emp-2222222222222222",
+					"dev": emp_m.dev(),
+					"ino": emp_m.ino(),
+					"removing_empty": true
+				},
+				{
+					"path": ".claude/skills/.aidash-removing-non-3333333333333333",
+					"dev": non_m.dev(),
+					"ino": non_m.ino(),
+					"removing_empty": true
+				},
+				{
+					"path": ".claude/skills/fifo-user",
+					"dev": fifo_m.dev(),
+					"ino": fifo_m.ino()
+				}
+			],
+			"created_dirs": [".claude", ".claude/skills"]
+		})
+		.to_string(),
+	)
+	.unwrap();
+
+	// Must NOT hang on FIFO marker! (Also fails with UnsupportedFile because the FIFO itself
+	// sits in `/work`, proving `load_staged_exclusions` returned immediately without blocking
+	// AND refused to exclude the user directory containing the FIFO.)
+	let fp_out = Command::new(env!("CARGO_BIN_EXE_aidash-pod-helper"))
+		.env("AIDASH_ACP_STAGED_DIR", &staged_dir)
+		.arg("scratch-fingerprint")
+		.arg(root.canonicalize().unwrap())
+		.arg("4096")
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(
+		refused(fp_out),
+		Detail::UnsupportedFile {
+			path: ".claude/skills/fifo-user/.aidash-staged".into()
+		}
+	);
+	fs::remove_file(&fifo_path).unwrap();
+
+	// Now archive cleanly and verify: empty_tomb excluded, displaced + nonempty_tomb + fifo_dir kept.
+	let arch_out = Command::new(env!("CARGO_BIN_EXE_aidash-pod-helper"))
+		.env("AIDASH_ACP_STAGED_DIR", &staged_dir)
+		.arg("scratch-archive")
+		.arg(root.canonicalize().unwrap())
+		.args(["4096", "--unfiltered"])
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	let raw = success(arch_out);
+	let mut frame = raw.splitn(2, |b| *b == b'\n');
+	let _facts: ScratchArchiveFacts = serde_json::from_slice(frame.next().unwrap()).unwrap();
+	let gzip = frame.next().unwrap();
+	let restored = tmp.path().join("restored");
+	fs::create_dir_all(&restored).unwrap();
+	success(run("scratch-restore", &restored, &["4096"], gzip));
+	assert!(
+		!restored
+			.join(".claude/skills/.aidash-removing-emp-2222222222222222")
+			.exists(),
+		"owned empty tombstone must be excluded from archives"
+	);
+	assert_eq!(
+		fs::read(restored.join(".claude/skills/.aidash-removing-disp-1111111111111111/SKILL.md"))
+			.unwrap(),
+		b"displaced-user-data",
+		"displaced user directory must never be hidden from archives"
+	);
+	assert_eq!(
+		fs::read(restored.join(".claude/skills/.aidash-removing-non-3333333333333333/user.txt"))
+			.unwrap(),
+		b"must-stay",
+		"non-empty tombstone must never be hidden from archives"
+	);
+}

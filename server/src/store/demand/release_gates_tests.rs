@@ -325,6 +325,9 @@ fn check_attempts(
 
 async fn interrupt(external: bool) {
 	let (_db, mut store, ws, owner) = workspace().await;
+	if external {
+		store.runner = Some(crate::registry::Runner::with_gateway_only());
+	}
 	let broker = CertifiedNats::start(CertifiedNats::default_config(), false).await;
 	let mut bus = Bus::start(&broker, SignalRole::Worker).await;
 	let publisher = Bus::start(&broker, SignalRole::Server).await;

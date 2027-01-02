@@ -78,6 +78,7 @@ export const session = (given: Partial<Session> = {}): Session => ({
   default_tenant_id: personalTenant,
   default_workspace_id: personalId,
   harnesses: ["claude_code", "codex", "antigravity"],
+  subscription_harnesses: ["claude_code", "codex"],
   ...given,
 });
 export const tenant = (given: Partial<TenantRow> = {}): TenantRow => ({

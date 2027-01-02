@@ -152,6 +152,12 @@ impl<'a, W: Write> Walk<'a, W> {
 					let Some(child) = readable(directory, name, found.st_mode, open, &path)? else {
 						continue;
 					};
+					if self.options.skip_if_empty.contains(&path)
+						&& self.is_effectively_empty(child.as_inner(), &path, depth + 1)?
+					{
+						child.restore()?;
+						continue;
+					}
 					self.count()?;
 					self.stamp(&path, b'd', &found, &found, false);
 					// Track directory mtime for quiet-window detection (catches deletions)
@@ -273,6 +279,53 @@ impl<'a, W: Write> Walk<'a, W> {
 			return Err(ArchiveError::TooManyFiles { limit });
 		}
 		Ok(())
+	}
+
+	/// Returns true when every entry beneath `directory` is either skipped directly via
+	/// `options.skip` or is another `skip_if_empty` directory that is itself effectively empty.
+	fn is_effectively_empty(
+		&self,
+		directory: &OwnedFd,
+		path: &Path,
+		depth: usize,
+	) -> Result<bool, ArchiveError> {
+		if depth > MAX_DEPTH {
+			return Ok(false);
+		}
+		let scan = openat(directory, ".", DIRECTORY, Mode::empty())?;
+		for entry in Dir::read_from(&scan)? {
+			self.options.check_cancelled()?;
+			let entry = entry?;
+			let name = entry.file_name();
+			if matches!(name.to_bytes(), b"." | b"..") {
+				continue;
+			}
+			let child_path = path.join(OsStr::from_bytes(name.to_bytes()));
+			if self.options.skip.contains(&child_path) {
+				continue;
+			}
+			let found = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+				Ok(found) => found,
+				Err(Errno::NOENT) => continue,
+				Err(error) => return Err(error.into()),
+			};
+			if FileType::from_raw_mode(found.st_mode) == FileType::Directory
+				&& self.options.skip_if_empty.contains(&child_path)
+			{
+				let open = || Ok(openat(directory, name, DIRECTORY, Mode::empty())?);
+				let Some(child) = readable(directory, name, found.st_mode, open, &child_path)?
+				else {
+					continue;
+				};
+				let empty = self.is_effectively_empty(child.as_inner(), &child_path, depth + 1);
+				child.restore()?;
+				if empty? {
+					continue;
+				}
+			}
+			return Ok(false);
+		}
+		Ok(true)
 	}
 
 	fn take(&mut self, path: &Path, size: u64) -> Result<(), ArchiveError> {

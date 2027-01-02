@@ -36,6 +36,8 @@ pub enum ForbiddenReason {
 	ReadRecheckFailed,
 	/// A binding, declaration, consent or membership the call needs is not there.
 	NotGranted,
+	/// The External Agent's login cannot be kept away from arbitrary commands here (ADR 0295 OA1/OA5).
+	CredentialsNotIsolated,
 }
 
 /// What an Agent reads for a row that does not exist, and so for one that is hidden from it.
@@ -101,6 +103,13 @@ impl Explain for ForbiddenReason {
 				),
 				SameCall::Unknown,
 			),
+			Self::CredentialsNotIsolated => (
+				agent_code!("credentials_not_isolated"),
+				statement!(
+					"This External Agent cannot run on a personal subscription here, because its login could not be kept away from commands. Use a Connection."
+				),
+				SameCall::FailsAgain,
+			),
 		};
 		Explanation::new(code, message, same_call)
 	}
@@ -131,6 +140,7 @@ mod tests {
 	#[case(ForbiddenReason::AuthorityChanged, "authority_changed")]
 	#[case(ForbiddenReason::ReadRecheckFailed, "read_recheck_failed")]
 	#[case(ForbiddenReason::NotGranted, "not_granted")]
+	#[case(ForbiddenReason::CredentialsNotIsolated, "credentials_not_isolated")]
 	fn a_visible_resource_states_its_reason(#[case] reason: ForbiddenReason, #[case] code: &str) {
 		let explanation = reason.explain();
 

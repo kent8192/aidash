@@ -48,6 +48,8 @@ text_enum! {
 		RetryBackoff => "retry_backoff",
 		/// Nobody has connected its Model.
 		ModelUnbound => "model_unbound",
+		/// The person's subscription account needs a new sign-in (ADR 0295 OA).
+		AccountSignIn => "account_sign_in",
 		/// The Task has room for it, and no Worker has.
 		WorkerSlot => "worker_slot",
 		PeerWait => "peer_wait",

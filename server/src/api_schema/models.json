@@ -11,6 +11,10 @@
       "harnesses": {
         "type": "array",
         "items": { "$ref": "#/components/schemas/AgentHarness" }
+      },
+      "subscription_harnesses": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentHarness" }
       }
     },
     "required": [
@@ -19,7 +23,8 @@
       "email",
       "default_tenant_id",
       "default_workspace_id",
-      "harnesses"
+      "harnesses",
+      "subscription_harnesses"
     ]
   },
   "TenantKind": { "anyOf": [{ "const": "personal" }, { "const": "shared" }] },
@@ -36,7 +41,15 @@
       "role": { "$ref": "#/components/schemas/TenantRole" },
       "owner_identity_id": { "type": "string" },
       "created_at": { "type": "string" },
-      "updated_at": { "type": "string" }
+      "updated_at": { "type": "string" },
+      "harnesses": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentHarness" }
+      },
+      "subscription_harnesses": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentHarness" }
+      }
     },
     "required": [
       "id",
@@ -197,7 +210,15 @@
       "dreaming_enabled": { "type": "boolean" },
       "network": { "$ref": "#/components/schemas/AllowedHosts" },
       "created_at": { "type": "string" },
-      "updated_at": { "type": "string" }
+      "updated_at": { "type": "string" },
+      "harnesses": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentHarness" }
+      },
+      "subscription_harnesses": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentHarness" }
+      }
     },
     "required": [
       "id",
@@ -1160,6 +1181,7 @@
       { "const": "model_reply" },
       { "const": "retry_backoff" },
       { "const": "model_unbound" },
+      { "const": "account_sign_in" },
       { "const": "worker_slot" },
       { "const": "peer_wait" }
     ]

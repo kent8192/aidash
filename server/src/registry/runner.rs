@@ -64,6 +64,8 @@ struct Egress {
 	endpoint: Option<String>,
 	#[serde(default)]
 	tenant_endpoints: BTreeMap<String, String>,
+	#[serde(default)]
+	tenant_groups: BTreeMap<String, String>,
 }
 
 /// How the Pods of External Agents reach Aidash and the model gateway.
@@ -76,6 +78,29 @@ pub(crate) struct ExternalAgents {
 }
 
 impl ExternalAgents {
+	/// Whether an Egress gateway endpoint is configured for `tenant` (and optional `workspace`)
+	/// (ADR 0295 OA6, M1). Never grants isolation to Tenant B merely because Tenant A has a
+	/// dedicated endpoint.
+	pub fn has_gateway_for(&self, tenant: TenantId, workspace: Option<WorkspaceId>) -> bool {
+		self.gateways.contains_key(&tenant.to_string())
+			|| workspace.is_some_and(|ws| self.gateways.contains_key(&ws.to_string()))
+			|| self.gateway.is_some()
+	}
+
+	/// Whether `tenant` itself or any Workspace belonging to `tenant` has an Egress gateway
+	/// endpoint (ADR 0295 M-R2-04). Used by Tenant-level operations (sign-in, Tenant Registry)
+	/// so Workspace-only gateway configs stay consistent with Workspace execution and UI.
+	pub fn has_gateway_for_any(
+		&self,
+		tenant: TenantId,
+		workspaces: impl IntoIterator<Item = WorkspaceId>,
+	) -> bool {
+		self.has_gateway_for(tenant, None)
+			|| workspaces
+				.into_iter()
+				.any(|ws| self.gateways.contains_key(&ws.to_string()))
+	}
+
 	/// The origin of the gateway that serves a Workspace. A Tenant can have an IP address of its
 	/// own.
 	pub fn gateway(&self, tenant: TenantId, ws: WorkspaceId) -> app::Result<&str> {
@@ -147,6 +172,9 @@ pub(crate) struct Runner {
 	needs: PodNeeds,
 	/// Or why this Deployment runs none.
 	external_agents: std::result::Result<ExternalAgents, &'static str>,
+	/// Tenant-level Egress IP group assignments parsed from `egress.tenant_groups`
+	/// (ADR 0295 M-R2-10).
+	egress_tenant_groups: std::collections::HashMap<TenantId, String>,
 }
 
 /// Server-side attachment metadata returned alongside [`PodReceipt`] so callers can
@@ -174,6 +202,7 @@ impl Runner {
 				gateway: Some("https://gateway.test".into()),
 				gateways: BTreeMap::new(),
 			}),
+			egress_tenant_groups: Default::default(),
 		}
 	}
 
@@ -185,6 +214,30 @@ impl Runner {
 		Self::of(serde_json::from_value(profile).unwrap()).unwrap()
 	}
 
+	/// Test Runner profile that advertises an Egress gateway without talking over the network.
+	#[cfg(test)]
+	pub(crate) fn with_gateway_only() -> Self {
+		let profile = serde_json::json!({
+			"admission": true,
+			"runner": {
+				"endpoint": "https://runner.test",
+				"image": "runner",
+				"external_agent_jobs": true,
+				"acp_control_url": "https://server.test"
+			},
+			"egress": {
+				"endpoint": "https://gateway.test"
+			}
+		});
+		Self::of(serde_json::from_value(profile).unwrap()).unwrap()
+	}
+
+	/// Build a test `Runner` directly from a JSON capability profile value.
+	#[cfg(test)]
+	pub(crate) fn from_profile_value_for_test(profile: Value) -> Option<Self> {
+		Self::of(serde_json::from_value(profile).ok()?)
+	}
+
 	/// The one that runs Pods and the jobs of External Agents for `store`.
 	pub async fn for_agents(store: &Store) -> app::Result<Option<Self>> {
 		#[cfg(test)]
@@ -193,6 +246,149 @@ impl Runner {
 		}
 		let _ = store;
 		Self::configured().await
+	}
+
+	/// Live isolation facts for `tenant` (and optional `workspace`), sharing the exact same
+	/// capability-profile parsing and endpoint resolution as [`Self::for_agents`] and
+	/// [`ExternalAgents::gateway`] (ADR 0295 OA6, M1).
+	///
+	/// In production (`not(test)`), always reads `AIDASH_CAPABILITY_PROFILE` through a short-lived
+	/// cache invalidated on path/mtime/size changes or after 10 s instead of pinning to startup
+	/// `store.runner`.
+	pub(crate) fn isolation_for(
+		store: &Store,
+		tenant: TenantId,
+		workspace: Option<WorkspaceId>,
+	) -> aidash_domain::external_agent::IsolationFacts {
+		#[cfg(test)]
+		if let Some(runner) = &store.runner {
+			return aidash_domain::external_agent::IsolationFacts {
+				has_gateway: runner
+					.external_agents()
+					.is_ok_and(|agents| agents.has_gateway_for(tenant, workspace)),
+			};
+		}
+		let _ = store;
+		Self::configured_isolation_for(tenant, workspace)
+	}
+
+	/// Live isolation facts from `AIDASH_CAPABILITY_PROFILE` (without a test `Store` override).
+	pub(crate) fn configured_isolation_for(
+		tenant: TenantId,
+		workspace: Option<WorkspaceId>,
+	) -> aidash_domain::external_agent::IsolationFacts {
+		let has_gateway = Self::configured_cached()
+			.and_then(|runner| runner.external_agents().ok().cloned())
+			.is_some_and(|agents| agents.has_gateway_for(tenant, workspace));
+		aidash_domain::external_agent::IsolationFacts { has_gateway }
+	}
+
+	/// Live Tenant-level isolation facts checking both the Tenant and all of its Workspaces so
+	/// Workspace-only gateway endpoints remain consistent across sign-in, Registry, and UI
+	/// (ADR 0295 M-R2-04).
+	pub(crate) fn isolation_for_tenant_workspaces(
+		store: &Store,
+		tenant: TenantId,
+		workspaces: impl IntoIterator<Item = WorkspaceId>,
+	) -> aidash_domain::external_agent::IsolationFacts {
+		#[cfg(test)]
+		if let Some(runner) = &store.runner {
+			return aidash_domain::external_agent::IsolationFacts {
+				has_gateway: runner
+					.external_agents()
+					.is_ok_and(|agents| agents.has_gateway_for_any(tenant, workspaces)),
+			};
+		}
+		let _ = store;
+		Self::configured_isolation_for_tenant_workspaces(tenant, workspaces)
+	}
+
+	pub(crate) fn configured_isolation_for_tenant_workspaces(
+		tenant: TenantId,
+		workspaces: impl IntoIterator<Item = WorkspaceId>,
+	) -> aidash_domain::external_agent::IsolationFacts {
+		let has_gateway = Self::configured_cached()
+			.and_then(|runner| runner.external_agents().ok().cloned())
+			.is_some_and(|agents| agents.has_gateway_for_any(tenant, workspaces));
+		aidash_domain::external_agent::IsolationFacts { has_gateway }
+	}
+
+	/// Parse `egress.tenant_groups` from the active capability profile for standalone Egress
+	/// gateways so dedicated IP groups accept ACP traffic for their assigned Tenants
+	/// (ADR 0295 M-R2-10).
+	pub(crate) fn egress_tenant_groups(
+		store: &Store,
+	) -> std::collections::HashMap<TenantId, String> {
+		#[cfg(test)]
+		if let Some(runner) = &store.runner {
+			return runner.egress_tenant_groups.clone();
+		}
+		let _ = store;
+		Self::configured_cached()
+			.map(|runner| runner.egress_tenant_groups)
+			.unwrap_or_default()
+	}
+
+	fn configured_cached() -> Option<Self> {
+		let path = std::env::var_os("AIDASH_CAPABILITY_PROFILE")?;
+		Self::configured_cached_at(path.as_os_str())
+	}
+
+	fn configured_cached_at(path: &std::ffi::OsStr) -> Option<Self> {
+		use std::{
+			ffi::OsString,
+			sync::Mutex,
+			time::{Duration, Instant, SystemTime},
+		};
+		#[derive(Clone, PartialEq, Eq)]
+		struct Stamp {
+			path: OsString,
+			exists: bool,
+			modified: Option<SystemTime>,
+			len: u64,
+			#[cfg(unix)]
+			ino: Option<u64>,
+		}
+		struct Entry {
+			until: Instant,
+			stamp: Stamp,
+			runner: Option<Runner>,
+		}
+		static CACHE: OnceLock<Mutex<Option<Entry>>> = OnceLock::new();
+		const TTL: Duration = Duration::from_secs(10);
+
+		let meta = std::fs::metadata(path).ok();
+		let stamp = Stamp {
+			path: path.to_os_string(),
+			exists: meta.is_some(),
+			modified: meta.as_ref().and_then(|m| m.modified().ok()),
+			len: meta.as_ref().map_or(0, |m| m.len()),
+			#[cfg(unix)]
+			ino: meta.as_ref().map(|m| {
+				use std::os::unix::fs::MetadataExt as _;
+				m.ino()
+			}),
+		};
+		let cache = CACHE.get_or_init(|| Mutex::new(None));
+		if let Ok(guard) = cache.lock()
+			&& let Some(entry) = guard.as_ref()
+			&& Instant::now() < entry.until
+			&& entry.stamp == stamp
+		{
+			return entry.runner.clone();
+		}
+		let runner = std::fs::read(path)
+			.ok()
+			.and_then(|raw| serde_json::from_slice::<Profile>(&raw).ok())
+			.and_then(Self::of);
+		if let Ok(mut guard) = cache.lock() {
+			*guard = Some(Entry {
+				until: Instant::now() + TTL,
+				stamp,
+				runner: runner.clone(),
+			});
+		}
+		runner
 	}
 
 	pub async fn configured() -> app::Result<Option<Self>> {
@@ -213,6 +409,30 @@ impl Runner {
 			.acp_control_url
 			.map(|url| url.trim().trim_end_matches('/').to_owned())
 			.filter(|url| !url.is_empty());
+		let gateway = profile
+			.egress
+			.endpoint
+			.map(|url| url.trim().trim_end_matches('/').to_owned())
+			.filter(|url| !url.is_empty());
+		let gateways = profile
+			.egress
+			.tenant_endpoints
+			.into_iter()
+			.filter_map(|(k, v)| {
+				let trimmed = v.trim().trim_end_matches('/').to_owned();
+				(!trimmed.is_empty()).then_some((k, trimmed))
+			})
+			.collect();
+		let egress_tenant_groups = profile
+			.egress
+			.tenant_groups
+			.into_iter()
+			.filter_map(|(k, v)| {
+				let tenant = k.parse::<TenantId>().ok()?;
+				let group = v.trim().to_owned();
+				(!group.is_empty()).then_some((tenant, group))
+			})
+			.collect();
 		let external_agents = match control_url {
 			_ if !settings.external_agent_jobs => {
 				Err("runner.external_agent_jobs is not enabled in the capability profile")
@@ -220,8 +440,8 @@ impl Runner {
 			None => Err("runner.acp_control_url is missing in the capability profile"),
 			Some(control_url) => Ok(ExternalAgents {
 				control_url,
-				gateway: profile.egress.endpoint,
-				gateways: profile.egress.tenant_endpoints,
+				gateway,
+				gateways,
 			}),
 		};
 		Some(Self {
@@ -236,6 +456,7 @@ impl Runner {
 				accelerators: settings.accelerators,
 			},
 			external_agents,
+			egress_tenant_groups,
 		})
 	}
 
@@ -277,9 +498,7 @@ impl Runner {
 			// Reject an unavailable selection while the Requester can still fix it.
 			if !before.tasks.contains_key(&id) {
 				for pin in &task.agents {
-					if let Some(agent) = state.registry.agents.get(pin)
-						&& !agent.definition.engine.harness_kind().is_external()
-					{
+					if let Some(agent) = state.registry.agents.get(pin) {
 						self.image_for(task, agent.definition.uses.base_image)?;
 					}
 				}
@@ -298,9 +517,6 @@ impl Runner {
 				let Ok(definition) = state.definition(run) else {
 					continue;
 				};
-				if definition.agent.engine.harness_kind().is_external() {
-					continue;
-				}
 				let image = self.image_for(task, definition.agent.uses.base_image)?;
 				pins.push((id, run.id, image));
 			}
@@ -1478,5 +1694,63 @@ mod tests {
 			assert_eq!(row_done.retire_through, None);
 		})
 		.await;
+	}
+
+	/// M1: `Runner::configured_cached_at` reflects live updates to the capability profile file
+	/// immediately when the file changes (global gateway -> removed -> tenant-scoped gateway),
+	/// instead of staying pinned to a startup snapshot.
+	#[test]
+	fn configured_cached_at_reloads_when_profile_file_changes() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("capability-profile.json");
+		let tenant_a = TenantId::from(Uuid::new_v4());
+		let tenant_b = TenantId::from(Uuid::new_v4());
+
+		let write_profile = |egress: Value| {
+			let body = json!({
+				"admission": true,
+				"runner": {
+					"endpoint": "https://runner.test",
+					"image": "runner:latest",
+					"external_agent_jobs": true,
+					"acp_control_url": "https://server.test"
+				},
+				"egress": egress
+			});
+			std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+		};
+
+		write_profile(json!({ "endpoint": "https://egress.test" }));
+		let first = Runner::configured_cached_at(path.as_os_str())
+			.expect("profile should parse")
+			.external_agents()
+			.unwrap()
+			.clone();
+		assert!(first.has_gateway_for(tenant_a, None));
+		assert!(first.has_gateway_for(tenant_b, None));
+
+		// Removing the gateway endpoint immediately invalidates the cached view.
+		write_profile(json!({}));
+		let second = Runner::configured_cached_at(path.as_os_str())
+			.expect("updated profile should parse")
+			.external_agents()
+			.unwrap()
+			.clone();
+		assert!(!second.has_gateway_for(tenant_a, None));
+		assert!(!second.has_gateway_for(tenant_b, None));
+
+		// Adding a tenant-specific endpoint isolates only that tenant.
+		write_profile(json!({
+			"tenant_endpoints": {
+				tenant_a.to_string(): "https://egress-a.test"
+			}
+		}));
+		let third = Runner::configured_cached_at(path.as_os_str())
+			.expect("tenant-scoped profile should parse")
+			.external_agents()
+			.unwrap()
+			.clone();
+		assert!(third.has_gateway_for(tenant_a, None));
+		assert!(!third.has_gateway_for(tenant_b, None));
 	}
 }

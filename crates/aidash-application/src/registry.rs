@@ -8,7 +8,7 @@ use crate::{Error, Result, tenants::TenantState};
 use aidash_domain::{
 	AgentEngine, ConnectionScope, ConnectionWorkspaceScope, ForbiddenReason, Tenant, TenantId,
 	Workspace,
-	external_agent::Harness,
+	external_agent::{Harness, IsolationFacts},
 	ids::{ConnectionId, IdentityId, PluginId, RunId},
 	model::ModelConfig,
 	offering::Offering,
@@ -324,6 +324,11 @@ impl Registry {
 		match engine {
 			AgentEngine::InternalModel { model_id } => self.model_payer(self.model(*model_id)?),
 			AgentEngine::ExternalAcp {
+				harness: Harness::Codex,
+				connection_id: None,
+				..
+			} => Ok(Payer::Subscription(Subscription::ChatgptPlan)),
+			AgentEngine::ExternalAcp {
 				harness,
 				connection_id: None,
 				..
@@ -359,9 +364,10 @@ impl Registry {
 		&self,
 		tenant: &Tenant,
 		offering: Offering,
+		isolation: IsolationFacts,
 		engine: &AgentEngine,
 	) -> Result<()> {
-		engine.auth_mode(tenant, offering)?;
+		engine.auth_mode(tenant, offering, isolation)?;
 		match self.payer(engine)? {
 			Payer::Connection {
 				connection,
@@ -381,10 +387,11 @@ impl Registry {
 		&self,
 		tenant: &Tenant,
 		offering: Offering,
+		isolation: IsolationFacts,
 		workspace: Option<&Workspace>,
 		engine: &AgentEngine,
 	) -> Result<Payer<'_>> {
-		self.check_engine(tenant, offering, engine)?;
+		self.check_engine(tenant, offering, isolation, engine)?;
 		let payer = self.payer(engine)?;
 		match &payer {
 			Payer::Connection { connection, .. } => {
@@ -848,7 +855,7 @@ impl TenantState {
 		if let Some(model_id) = model {
 			let engine = AgentEngine::InternalModel { model_id };
 			self.registry
-				.check_engine(&self.tenant, self.offering, &engine)?;
+				.check_engine(&self.tenant, self.offering, self.isolation, &engine)?;
 		}
 		self.registry.operator.tenant = model;
 		Ok(())
@@ -947,8 +954,12 @@ impl TenantState {
 		if self.registry.agents.contains_key(pin) {
 			return Err(Error::Conflict("Agent version already exists".into()));
 		}
-		self.registry
-			.check_engine(&self.tenant, self.offering, &definition.engine)?;
+		self.registry.check_engine(
+			&self.tenant,
+			self.offering,
+			self.isolation,
+			&definition.engine,
+		)?;
 		let WorkingSet {
 			skills,
 			plugins,

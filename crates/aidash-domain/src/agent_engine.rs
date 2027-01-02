@@ -4,7 +4,7 @@
 //! Agents on either are equal peers in a Task, and either can judge its Goal. Who pays follows the
 //! Tenant: one person's own subscription serves only their Personal Tenant, whichever engine it is
 //! for. A Shared Tenant uses the Connections of its Registry.
-use crate::external_agent::{ExternalAgentAuthMode, Harness};
+use crate::external_agent::{ExternalAgentAuthMode, Harness, IsolationFacts};
 use crate::ids::ConnectionId;
 use crate::offering::Offering;
 use crate::run_activity::HarnessKind;
@@ -62,6 +62,7 @@ impl AgentEngine {
 		&self,
 		tenant: &Tenant,
 		offering: Offering,
+		facts: IsolationFacts,
 	) -> Result<Option<ExternalAgentAuthMode>> {
 		match self {
 			Self::InternalModel { .. } => Ok(None),
@@ -69,7 +70,8 @@ impl AgentEngine {
 				harness,
 				connection_id,
 				..
-			} => ExternalAgentAuthMode::select(*harness, *connection_id, tenant, offering).map(Some),
+			} => ExternalAgentAuthMode::select(*harness, *connection_id, tenant, offering, facts)
+				.map(Some),
 		}
 	}
 }

@@ -41,6 +41,7 @@ use std::{
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use uuid::Uuid;
 
+mod accounts;
 mod archives;
 mod gateway;
 mod jobs;
@@ -267,11 +268,17 @@ async fn route(store: Store, head: &Parts, body: impl Upload) -> crate::Result<R
 	match *kind {
 		"jobs" => {
 			let claims = tokens::verify_run(&store, tokens::Purpose::Control, token, operation)?;
+			let adapter = head
+				.headers
+				.get(aidash_runner_protocol::job::ACP_ADAPTER_HEADER)
+				.and_then(|value| value.to_str().ok())
+				.map(str::to_owned);
 			let turn = Turn {
 				store,
 				tenant: claims.tenant_id,
 				auth: claims.authority(),
 				operation,
+				adapter,
 			};
 			Box::pin(turn.route(method, tail, body)).await
 		}
@@ -289,6 +296,7 @@ struct Turn {
 	tenant: TenantId,
 	auth: RunAuthority,
 	operation: OperationId,
+	adapter: Option<String>,
 }
 
 impl Turn {
@@ -303,32 +311,27 @@ impl Turn {
 			tenant,
 			auth,
 			operation,
+			adapter,
 		} = self;
 		match (method, tail) {
 			("GET", ["manifest"]) => {
 				let manifest = database::run_owner(database::run_root(async |outside| {
-					manifest::of(&store, outside, tenant, auth, operation).await
+					manifest::of(&store, outside, tenant, auth, operation, adapter.as_deref()).await
 				}))
 				.await?;
-				Ok(reply(StatusCode::OK, &manifest))
-			}
-			("GET", ["archives", "profile"]) => {
-				let bundle = database::run_owner(database::run_root(async |outside| {
-					profiles::lend(&store, outside, tenant, auth, operation).await
-				}))
-				.await?;
-				Ok(bundle.map_or_else(nothing, archive))
-			}
-			("PUT", ["archives", "profile"]) => {
-				let (bundle, permit) = profiles::receive(&store, tenant, body).await?;
-				detached(move |outside| {
-					Box::pin(async move {
-						let _permit = permit;
-						profiles::take_back(&store, outside, tenant, auth, operation, bundle).await
-					})
-				})
-				.await?;
-				Ok(nothing())
+				match manifest {
+					manifest::ManifestReply::Ok(manifest) => Ok(reply(StatusCode::OK, &manifest)),
+					manifest::ManifestReply::NotIsolated { expected, got } => Ok(reply(
+						StatusCode::CONFLICT,
+						&json!({
+							"code": aidash_runner_protocol::job::HARNESS_NOT_ISOLATED_CODE,
+							"message": format!(
+								"Harness adapter version is not verified for credential isolation (expected {expected}, got {})",
+								got.as_deref().unwrap_or("missing")
+							),
+						}),
+					)),
+				}
 			}
 			("GET", ["archives", kind]) => {
 				let kind = archives::Kind::parse(kind).ok_or_else(no_route)?;
@@ -393,13 +396,4 @@ impl Turn {
 			_ => Err(no_route()),
 		}
 	}
-}
-
-/// A whole archive that is in memory already.
-fn archive(bytes: Bytes) -> ResponseBody {
-	let mut response = http::Response::new(Full::new(bytes).boxed_unsync());
-	response
-		.headers_mut()
-		.insert(CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
-	response
 }

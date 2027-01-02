@@ -14,6 +14,10 @@ pub(crate) struct Directories {
 	pub(crate) work: PathBuf,
 	pub(crate) context: PathBuf,
 	pub(crate) temp: PathBuf,
+	/// Optional private staging root (`0o700`, outside guest reach) on the same mount as
+	/// `stage_work` (ADR 0295 H-R5-02).
+	pub(crate) stage_root: Option<PathBuf>,
+	pub(crate) stage_work: Option<PathBuf>,
 }
 
 impl Directories {
@@ -26,6 +30,17 @@ impl Directories {
 				.create(&path)?;
 			path.canonicalize()
 		};
+		let optional_dir = |variable: &str| -> io::Result<Option<PathBuf>> {
+			let Some(raw) = env::var_os(variable).filter(|v| !v.is_empty()) else {
+				return Ok(None);
+			};
+			let path = PathBuf::from(raw);
+			DirBuilder::new()
+				.mode(0o700)
+				.recursive(true)
+				.create(&path)?;
+			Ok(Some(path.canonicalize()?))
+		};
 		Ok(Self {
 			adapters: directory(
 				"AIDASH_ACP_ADAPTERS_DIR",
@@ -36,6 +51,8 @@ impl Directories {
 			work: directory("AIDASH_ACP_WORK_DIR", "/work")?,
 			context: directory("AIDASH_ACP_CONTEXT_DIR", "/context")?,
 			temp: directory("AIDASH_ACP_TEMP_DIR", "/tmp")?,
+			stage_root: optional_dir("AIDASH_ACP_STAGE_ROOT")?,
+			stage_work: optional_dir("AIDASH_ACP_STAGE_WORK_DIR")?,
 		})
 	}
 }

@@ -242,6 +242,10 @@ impl Request<'_> {
 		let (harness, url): (String, String) = serde_json::from_str(self.code)?;
 		let state = Path::new("/run/aidash-acp").join(self.id);
 		fs::create_dir(&state)?;
+		let stage_root = crate::scratch::stage_root_dir();
+		fs::create_dir_all(&stage_root)?;
+		directory(&stage_root)?;
+		fs::set_permissions(&stage_root, fs::Permissions::from_mode(0o700))?;
 		#[cfg(target_os = "linux")]
 		linux::layer::acp_turn()?;
 		let mut cmd = Command::new("/.aidash-helpers/aidash-acp");
@@ -263,7 +267,13 @@ impl Request<'_> {
 			.env("AIDASH_ACP_PROFILE_DIR", "/var/lib/aidash-acp/home")
 			.env("AIDASH_ACP_SESSION_DIR", "/var/lib/aidash-acp/session")
 			.env("AIDASH_ACP_TEMP_DIR", "/tmp/aidash-acp")
-			.env("AIDASH_ACP_CONTEXT_DIR", "/tmp/aidash-acp/context")
+			.env("AIDASH_ACP_CONTEXT_DIR", "/context")
+			.env("AIDASH_ACP_STAGE_ROOT", &stage_root)
+			.env("AIDASH_ACP_STAGE_WORK_DIR", base().join("scratch"))
+			.env(
+				"AIDASH_ACP_STAGED_MANIFEST",
+				crate::scratch::staged_manifest_path(self.id),
+			)
 			.stdin(Stdio::piped())
 			.stdout(Stdio::null())
 			.stderr(Stdio::null())
@@ -353,6 +363,9 @@ impl Request<'_> {
 		} else {
 			self.execute(&mut id, channel)?
 		};
+		if self.kind == "acp" {
+			crate::scratch::cleanup_staged_operation(self.id);
+		}
 		self.persist(&id, &mut result)?;
 		for name in [&id[..], self.id] {
 			if let Err(e) = fs::remove_file(path(name, "running"))

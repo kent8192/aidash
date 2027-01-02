@@ -205,11 +205,11 @@ fn targets() -> Result<Vec<i32>> {
 		.collect())
 }
 
-fn clear(dir: &Path) -> Result<()> {
+fn clear_preserving(dir: &Path, preserve: &[&Path]) -> Result<()> {
 	for entry in fs::read_dir(dir)? {
 		let entry = entry?;
 		let path = entry.path();
-		if path == Path::new(BINDING) || path == Path::new(READY) {
+		if preserve.iter().any(|kept| *kept == path) {
 			continue;
 		}
 		if entry.file_type()?.is_dir() {
@@ -250,8 +250,18 @@ pub fn terminate_all() -> Result<()> {
 	// The read-only binding also fences execs already sent by a previous Runner.
 	let (terminated, confirmed) = terminate(Instant::now() + Duration::from_secs(10), targets)?;
 	if confirmed {
-		clear(Path::new("/dev/shm"))?;
-		clear(binding.parent().unwrap())?;
+		// Remove any Aidash-staged ACP Skills from `/work` and unpublished private staging dirs
+		// before clearing operation manifests, preserving any remaining/corrupt staged exclusion
+		// manifests while clearing `/dev/shm` with ZERO exceptions (ADR 0295 H7, M-R4-02,
+		// H-R5-02, M-R5-03).
+		crate::scratch::cleanup_all_staged(&operations::base().join("scratch"));
+		crate::scratch::cleanup_stage_root();
+		clear_preserving(Path::new("/dev/shm"), &[])?;
+		let staged = crate::scratch::staged_dir();
+		clear_preserving(
+			binding.parent().unwrap(),
+			&[binding, Path::new(READY), staged.as_path()],
+		)?;
 	}
 	println!("{}", json!({"terminated":terminated,"confirmed":confirmed}));
 	Ok(())
@@ -336,6 +346,40 @@ mod suspension_tests {
 		assert_eq!(scans.get(), 4);
 		assert!(!child.wait()?.success());
 		assert_eq!(terminate(Instant::now(), targets)?, (0, false));
+		Ok(())
+	}
+
+	#[test]
+	fn clear_preserving_keeps_exact_paths_and_clears_dev_shm_acp_staged() -> Result<()> {
+		let tmp = tempfile::tempdir()?;
+		let ops = tmp.path().join("operations");
+		let shm = tmp.path().join("shm");
+		let binding = ops.join(".task-placement");
+		let ready = ops.join(".bootstrap-ready");
+		let staged = ops.join("acp-staged");
+		let shm_staged = shm.join("acp-staged");
+		let leftover_dir = ops.join("stale-op");
+		fs::create_dir_all(&staged)?;
+		fs::create_dir_all(&shm_staged)?;
+		fs::create_dir_all(&leftover_dir)?;
+		fs::write(&binding, b"binding")?;
+		fs::write(&ready, b"ready")?;
+		fs::write(staged.join("corrupt.json"), b"{bad")?;
+		fs::write(shm_staged.join("leaked"), b"secret")?;
+		fs::write(leftover_dir.join("out"), b"gone")?;
+		fs::write(ops.join("other.json"), b"{}")?;
+
+		// M-R5-03: `/dev/shm` clears EVERY entry including `acp-staged`; `operations` preserves
+		// ONLY exact allowlisted paths.
+		clear_preserving(&shm, &[])?;
+		assert!(!shm_staged.exists(), "/dev/shm/acp-staged must be removed");
+
+		clear_preserving(&ops, &[&binding, &ready, &staged])?;
+		assert!(binding.exists());
+		assert!(ready.exists());
+		assert_eq!(fs::read(staged.join("corrupt.json"))?, b"{bad");
+		assert!(!leftover_dir.exists());
+		assert!(!ops.join("other.json").exists());
 		Ok(())
 	}
 }

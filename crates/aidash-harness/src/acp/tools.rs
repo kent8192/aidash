@@ -245,6 +245,12 @@ fn begin(
 		return answer(state, auth, operation, call, unknown, None, now).map(Begun::Answered);
 	}
 	let effect = match BuiltinTool::parse(&call.name) {
+		Some(BuiltinTool::PeerWait) => Some(coordination::prepare_peer_wait(
+			state,
+			auth,
+			&call.arguments,
+			now,
+		)?),
 		Some(tool) => coordination::carry_out(state, auth, tool, &call.arguments, free_slots, now)?,
 		None => None,
 	};
@@ -346,7 +352,7 @@ fn answer(
 		let receipt = &open.receipts[index];
 		(receipt.asked_at, receipt.answer.clone())
 	});
-	let retires = parting == Some(Parting::Retire);
+	let stops_turn = matches!(parting, Some(Parting::Retire | Parting::PeerWait { .. }));
 	if let Some(parting) = parting {
 		ends_with(&mut open.parting, parting);
 	}
@@ -366,9 +372,10 @@ fn answer(
 					media: vec![],
 				});
 			}
-			// What a Run that retires has not read stays unread.
+			// What a Run that retires or stops for a peer wait has not read stays unread.
 			if why.is_none()
-				&& !retires && let Some(news) = state.turn(auth, now)?
+				&& !stops_turn
+				&& let Some(news) = state.turn(auth, now)?
 			{
 				activity::notices(state, auth, &news.notices, now)?;
 				for notice in &news.notices {
@@ -394,7 +401,7 @@ fn answer(
 				result: keep.then(|| result.clone()),
 				is_read: is_read(&call.name),
 				notices,
-				interrupt: why.or(retires.then_some(Cut::Stop)),
+				interrupt: why.or(stops_turn.then_some(Cut::Stop)),
 			}
 		}
 	};

@@ -824,11 +824,14 @@ impl PodHost for RunHost<'_> {
 					let from_more = task
 						.kept::<Value>(auth.run_id, "harness_more")?
 						.and_then(|v| v.get("as_of")?.get(1)?.as_u64());
+					let from_acp = task
+						.kept::<Value>(auth.run_id, "acp")?
+						.and_then(|v| v.get("synced_turns")?.as_u64());
 					let from_ledger = task
 						.scratch_ledger(auth.run_id)?
 						.newest()
 						.map(|r| r.through_step);
-					Ok(from_more.max(from_ledger).unwrap_or(0))
+					Ok(from_more.max(from_acp).max(from_ledger).unwrap_or(0))
 				},
 			)
 			.await?;
@@ -2446,23 +2449,321 @@ async fn result_of(
 		.await
 }
 
+/// Stateful periodic checkpoint tracker shared by internal commands (`until_ended`) and
+/// External ACP turns (`AcpPodSession::tick_periodic`, ADR 0295 PL1/PL2/CK10).
+struct PeriodicTracker {
+	enabled: bool,
+	last_saved_fingerprint: Option<String>,
+	interval: Duration,
+	defer_step: Duration,
+	quiet_window: i64,
+	quota_bytes: u64,
+	unsaved_noted: bool,
+	unsaved_first_seen: Option<DateTime<Utc>>,
+	observed_dirty: Option<(String, Instant)>,
+	next_periodic: Instant,
+}
+
+impl PeriodicTracker {
+	fn new(host: &dyn PodHost, enabled: bool, last_saved_fingerprint: Option<String>) -> Self {
+		let interval = host.checkpoint_interval();
+		Self {
+			enabled,
+			last_saved_fingerprint,
+			interval,
+			defer_step: host.defer_step(),
+			quiet_window: host.quiet_window_secs(),
+			quota_bytes: host.quota_bytes(),
+			unsaved_noted: false,
+			unsaved_first_seen: None,
+			observed_dirty: None,
+			next_periodic: Instant::now() + interval,
+		}
+	}
+
+	async fn tick(
+		&mut self,
+		host: &dyn PodHost,
+		outside: &mut OutsideTx,
+		runner: &crate::registry::Runner,
+		pod_generation: NonZeroU64,
+		lease: &PodLease,
+	) -> Result<()> {
+		if !self.enabled || Instant::now() < self.next_periodic {
+			return Ok(());
+		}
+		match runner
+			.http
+			.pod(lease)
+			.scratch_fingerprint(outside, self.quota_bytes)
+			.await
+		{
+			Ok(fp) => {
+				// R2-M1 defense-in-depth: report quota excess immediately even if the
+				// fingerprint digest did not change since command start.
+				if fp.bytes > self.quota_bytes {
+					let _ = host
+						.record_checkpoint_failure(
+							outside,
+							SaveFailureKind::QuotaExceeded {
+								bytes: fp.bytes,
+								limit: self.quota_bytes,
+								largest: Vec::new(),
+							},
+						)
+						.await;
+					self.next_periodic = Instant::now() + self.interval;
+					return Ok(());
+				}
+				if self.last_saved_fingerprint.as_deref() == Some(fp.digest.as_str()) {
+					self.observed_dirty = None;
+					self.next_periodic = Instant::now() + self.interval;
+					return Ok(());
+				}
+				if self
+					.observed_dirty
+					.as_ref()
+					.is_none_or(|(digest, _)| digest != &fp.digest)
+				{
+					self.observed_dirty = Some((fp.digest.clone(), Instant::now()));
+				}
+				// R2-M8: Preserve the first-observed timestamp across transient DB errors
+				// and only mark `unsaved_noted = true` once persistence succeeds.
+				let first_seen = *self.unsaved_first_seen.get_or_insert_with(Utc::now);
+				if !self.unsaved_noted {
+					match host.note_unsaved_change(outside, first_seen).await {
+						Ok(()) => self.unsaved_noted = true,
+						Err(error) => tracing::debug!(
+							run_id = %host.authority().run_id,
+							%error,
+							"could not record unsaved_since; will retry on next tick"
+						),
+					}
+				}
+				// R2-M2: Enforce the full quiet window at millisecond precision (never
+				// truncating sub-second mtimes) and wait for digest stability when no
+				// mtime is reported (e.g. empty tree after deletion on a legacy mock).
+				let quiet_ms = self.quiet_window.max(0).saturating_mul(1_000);
+				let now_ms = Utc::now().timestamp_millis();
+				let quiet_mtime = if quiet_ms == 0 {
+					true
+				} else if let Some(ms) = fp.newest_change_unix_ms {
+					now_ms.saturating_sub(ms) >= quiet_ms
+				} else if let Some(secs) = fp.newest_change_unix {
+					let worst_ms = secs.saturating_mul(1_000).saturating_add(999);
+					now_ms.saturating_sub(worst_ms) >= quiet_ms
+				} else {
+					self.observed_dirty.as_ref().is_some_and(|(_, since)| {
+						since.elapsed() >= Duration::from_millis(quiet_ms as u64)
+					})
+				};
+				let no_open_writers = fp.open_writers == Some(0);
+				if !quiet_mtime || !no_open_writers {
+					// CK10: defer capture at 5 s steps without recording a failure.
+					self.next_periodic = Instant::now() + self.defer_step;
+					return Ok(());
+				}
+				// R2-M3: Re-fetch fresh lease right before periodic archive capture.
+				let save_lease = host.lease(outside, pod_generation).await?;
+				match host
+					.periodic_checkpoint(outside, runner, &save_lease, &fp.digest)
+					.await
+				{
+					Ok(()) => {
+						self.last_saved_fingerprint = Some(fp.digest);
+						self.unsaved_noted = false;
+						self.unsaved_first_seen = None;
+						self.observed_dirty = None;
+						self.next_periodic = Instant::now() + self.interval;
+					}
+					Err(SaveError::Failed(ref err)) if is_route_unsupported(err) => {
+						self.enabled = false;
+					}
+					// H3: TOCTOU mismatch or newly opened writer defers 5 s without failure.
+					Err(SaveError::Refused(SaveFailureKind::Unstable)) => {
+						self.next_periodic = Instant::now() + self.defer_step;
+					}
+					Err(SaveError::Refused(kind)) if !kind.is_transient() => {
+						self.next_periodic = Instant::now() + self.interval;
+					}
+					Err(_) => {
+						self.next_periodic = Instant::now() + self.defer_step;
+					}
+				}
+			}
+			Err(error) if is_route_unsupported(&error) => {
+				self.enabled = false;
+			}
+			Err(error) => {
+				if let Some(kind) =
+					RunnerRefusal::of(&error).and_then(RunnerRefusal::scratch_save_failure)
+					&& !kind.is_transient()
+				{
+					let _ = host.record_checkpoint_failure(outside, kind).await;
+					self.next_periodic = Instant::now() + self.interval;
+				} else {
+					self.next_periodic = Instant::now() + self.defer_step;
+				}
+			}
+		}
+		Ok(())
+	}
+}
+
+/// Execution Pod session for one External ACP turn (`PL1`, `PL2`, `contracts.md` #8): shares
+/// Pod ensuring, `/work` seeding, OS package tracking, authoritative Pod marking, periodic
+/// checkpoints, and post-turn sync with internal model commands.
+pub(crate) struct AcpPodSession<'a> {
+	host: RunHost<'a>,
+	runner: &'a crate::registry::Runner,
+	pod_generation: NonZeroU64,
+	synced: SyncedToPod,
+	packages_before: Option<LoadedPackageBaseline>,
+	periodic: PeriodicTracker,
+}
+
+impl<'a> AcpPodSession<'a> {
+	pub(crate) async fn prepare(
+		store: &'a Store,
+		outside: &mut OutsideTx,
+		runner: &'a crate::registry::Runner,
+		auth: RunAuthority,
+		judge: bool,
+		operation: Uuid,
+	) -> Result<Self> {
+		let host = RunHost { store, auth, judge };
+		let ensured = host.ensure(outside, runner).await?;
+		let pod_generation = ensured.pod_generation;
+		let synced = sync_to_pod(&host, outside, runner, &ensured)
+			.await
+			.map_err(|error| match error {
+				SyncError::TooLarge { path, size } => Error::Invalid(format!(
+					"{path} has {size} bytes, exceeding the 64 MiB Pod sync limit"
+				)),
+				SyncError::Refused(words) => Error::Invalid(words),
+				SyncError::Other(err) => err,
+			})?;
+		let pkg_lease = host.lease(outside, pod_generation).await?;
+		let packages_before =
+			observe_package_baseline(&host, outside, runner, &pkg_lease, pod_generation).await?;
+		let fp_lease = host.lease(outside, pod_generation).await?;
+		let (periodic_enabled, baseline_fingerprint) =
+			initial_periodic_baseline(&host, outside, runner, &fp_lease).await;
+		host.sending(outside, operation, pod_generation).await?;
+		host.mark_pod_authoritative(pod_generation);
+		let periodic = PeriodicTracker::new(&host, periodic_enabled, baseline_fingerprint);
+		Ok(Self {
+			host,
+			runner,
+			pod_generation,
+			synced,
+			packages_before,
+			periodic,
+		})
+	}
+
+	pub(crate) fn pod_generation(&self) -> NonZeroU64 {
+		self.pod_generation
+	}
+
+	pub(crate) async fn lease(&self, outside: &mut OutsideTx) -> Result<PodLease> {
+		self.host.lease(outside, self.pod_generation).await
+	}
+
+	pub(crate) async fn egress(&self, outside: &mut OutsideTx) -> Result<Option<EgressCredential>> {
+		self.host.egress(outside).await
+	}
+
+	pub(crate) async fn tick_periodic(
+		&mut self,
+		outside: &mut OutsideTx,
+		lease: &PodLease,
+	) -> Result<()> {
+		self.periodic
+			.tick(&self.host, outside, self.runner, self.pod_generation, lease)
+			.await
+	}
+
+	pub(crate) async fn finish_pod_lost(self, outside: &mut OutsideTx, reason: Option<PodReason>) {
+		let _ = self
+			.host
+			.on_pod_lost_mid_lease(outside, self.pod_generation, reason)
+			.await;
+	}
+
+	pub(crate) async fn finish(self, outside: &mut OutsideTx) {
+		capture_package_diff(
+			&self.host,
+			outside,
+			self.runner,
+			self.pod_generation,
+			self.packages_before,
+		)
+		.await;
+		match sync_from_pod_with_local_paths(
+			&self.host,
+			outside,
+			self.runner,
+			self.pod_generation,
+			&self.synced.known,
+			Some(&self.synced.local_paths),
+		)
+		.await
+		{
+			Ok(()) => {
+				if let Ok(settled_lease) = self.host.lease(outside, self.pod_generation).await {
+					let _ = self
+						.host
+						.on_pod_command_settled(outside, self.runner, &settled_lease)
+						.await;
+				}
+			}
+			Err(SyncError::Other(ref error)) if is_pod_gone(error) => {
+				// Pod vanished during post-turn sync: run the same mid-lease loss recovery as
+				// internal commands instead of marking the dead Pod authoritative (ADR 0295 H6).
+				let _ = self
+					.host
+					.on_pod_lost_mid_lease(outside, self.pod_generation, None)
+					.await;
+			}
+			Err(error) => {
+				// Keep the Pod authoritative so the next Step/Release checkpoint captures `/work`
+				// directly from the Pod volume even if raw mirror sync hit a refusal.
+				let _ = self
+					.host
+					.store
+					.set_seeded_pod_flags(
+						outside,
+						self.host.auth,
+						self.pod_generation,
+						Some(true),
+						None,
+					)
+					.await;
+				tracing::debug!(
+					run_id = %self.host.authority().run_id,
+					%error,
+					"post-turn mirror sync from Execution Pod deferred to checkpoint"
+				);
+			}
+		}
+	}
+}
+
+pub(crate) fn is_pod_gone_error(error: &Error) -> bool {
+	is_pod_gone(error)
+}
+
 async fn until_ended(
 	host: &dyn PodHost,
 	outside: &mut OutsideTx,
 	runner: &crate::registry::Runner,
 	pod_generation: NonZeroU64,
-	mut periodic_enabled: bool,
-	mut last_saved_fingerprint: Option<String>,
+	periodic_enabled: bool,
+	last_saved_fingerprint: Option<String>,
 	mut result: CommandResult,
 ) -> Result<CommandResult> {
-	let interval = host.checkpoint_interval();
-	let defer_step = host.defer_step();
-	let quiet_window = host.quiet_window_secs();
-	let quota_bytes = host.quota_bytes();
-	let mut unsaved_noted = false;
-	let mut unsaved_first_seen: Option<DateTime<Utc>> = None;
-	let mut observed_dirty: Option<(String, Instant)> = None;
-	let mut next_periodic = Instant::now() + interval;
+	let mut periodic = PeriodicTracker::new(host, periodic_enabled, last_saved_fingerprint);
 
 	while matches!(
 		result.status.as_str(),
@@ -2481,121 +2782,9 @@ async fn until_ended(
 		) {
 			break;
 		}
-		if periodic_enabled && Instant::now() >= next_periodic {
-			match runner
-				.http
-				.pod(&lease)
-				.scratch_fingerprint(outside, quota_bytes)
-				.await
-			{
-				Ok(fp) => {
-					// R2-M1 defense-in-depth: report quota excess immediately even if the
-					// fingerprint digest did not change since command start.
-					if fp.bytes > quota_bytes {
-						let _ = host
-							.record_checkpoint_failure(
-								outside,
-								SaveFailureKind::QuotaExceeded {
-									bytes: fp.bytes,
-									limit: quota_bytes,
-									largest: Vec::new(),
-								},
-							)
-							.await;
-						next_periodic = Instant::now() + interval;
-						continue;
-					}
-					if last_saved_fingerprint.as_deref() == Some(fp.digest.as_str()) {
-						observed_dirty = None;
-						next_periodic = Instant::now() + interval;
-						continue;
-					}
-					if observed_dirty
-						.as_ref()
-						.is_none_or(|(digest, _)| digest != &fp.digest)
-					{
-						observed_dirty = Some((fp.digest.clone(), Instant::now()));
-					}
-					// R2-M8: Preserve the first-observed timestamp across transient DB errors
-					// and only mark `unsaved_noted = true` once persistence succeeds.
-					let first_seen = *unsaved_first_seen.get_or_insert_with(Utc::now);
-					if !unsaved_noted {
-						match host.note_unsaved_change(outside, first_seen).await {
-							Ok(()) => unsaved_noted = true,
-							Err(error) => tracing::debug!(
-								run_id = %host.authority().run_id,
-								%error,
-								"could not record unsaved_since; will retry on next tick"
-							),
-						}
-					}
-					// R2-M2: Enforce the full quiet window at millisecond precision (never
-					// truncating sub-second mtimes) and wait for digest stability when no
-					// mtime is reported (e.g. empty tree after deletion on a legacy mock).
-					let quiet_ms = quiet_window.max(0).saturating_mul(1_000);
-					let now_ms = Utc::now().timestamp_millis();
-					let quiet_mtime = if quiet_ms == 0 {
-						true
-					} else if let Some(ms) = fp.newest_change_unix_ms {
-						now_ms.saturating_sub(ms) >= quiet_ms
-					} else if let Some(secs) = fp.newest_change_unix {
-						let worst_ms = secs.saturating_mul(1_000).saturating_add(999);
-						now_ms.saturating_sub(worst_ms) >= quiet_ms
-					} else {
-						observed_dirty.as_ref().is_some_and(|(_, since)| {
-							since.elapsed() >= Duration::from_millis(quiet_ms as u64)
-						})
-					};
-					let no_open_writers = fp.open_writers == Some(0);
-					if !quiet_mtime || !no_open_writers {
-						// CK10: defer capture at 5 s steps without recording a failure.
-						next_periodic = Instant::now() + defer_step;
-						continue;
-					}
-					// R2-M3: Re-fetch fresh lease right before periodic archive capture.
-					let save_lease = host.lease(outside, pod_generation).await?;
-					match host
-						.periodic_checkpoint(outside, runner, &save_lease, &fp.digest)
-						.await
-					{
-						Ok(()) => {
-							last_saved_fingerprint = Some(fp.digest);
-							unsaved_noted = false;
-							unsaved_first_seen = None;
-							observed_dirty = None;
-							next_periodic = Instant::now() + interval;
-						}
-						Err(SaveError::Failed(ref err)) if is_route_unsupported(err) => {
-							periodic_enabled = false;
-						}
-						// H3: TOCTOU mismatch or newly opened writer defers 5 s without failure.
-						Err(SaveError::Refused(SaveFailureKind::Unstable)) => {
-							next_periodic = Instant::now() + defer_step;
-						}
-						Err(SaveError::Refused(kind)) if !kind.is_transient() => {
-							next_periodic = Instant::now() + interval;
-						}
-						Err(_) => {
-							next_periodic = Instant::now() + defer_step;
-						}
-					}
-				}
-				Err(error) if is_route_unsupported(&error) => {
-					periodic_enabled = false;
-				}
-				Err(error) => {
-					if let Some(kind) =
-						RunnerRefusal::of(&error).and_then(RunnerRefusal::scratch_save_failure)
-						&& !kind.is_transient()
-					{
-						let _ = host.record_checkpoint_failure(outside, kind).await;
-						next_periodic = Instant::now() + interval;
-					} else {
-						next_periodic = Instant::now() + defer_step;
-					}
-				}
-			}
-		}
+		periodic
+			.tick(host, outside, runner, pod_generation, &lease)
+			.await?;
 	}
 	Ok(result)
 }

@@ -1,4 +1,4 @@
-import { engineObstacle, harnesses, harnessNames } from "../agents/engine.ts";
+import { engineObstacle, harnessNames } from "../agents/engine.ts";
 import type { EngineSupply } from "../agents/engine.ts";
 import type { RegistryKind } from "../api/queries.ts";
 import type {
@@ -97,17 +97,20 @@ const wordsOf = (entry: RegistryEntry): (string | null)[] => {
 /** The sign-ins that a person can use, or once stored, in their Personal Tenant. */
 export const personalEntries = (
   profiles: ExternalAgentProfile[],
-  /** The External Agents that the deployment can run. */
-  runnable: readonly AgentHarness[],
+  /** External Agents whose personal subscription can run isolated on this deployment. */
+  subscriptionHarnesses: readonly AgentHarness[],
   /** `undefined` where the server offers no Plan at all. */
   plan: PlanConnectionStatus | null | undefined,
 ): RegistryEntry[] => {
-  const signIns = harnesses.flatMap((harness): RegistryEntry[] => {
-    const item = profiles.find((profile) => profile.harness === harness);
-    return item || runnable.includes(harness)
-      ? [{ kind: "sign_in", id: harness, item: item ?? null }]
+  // Only Claude Code uses personal OAuth profiles; Codex runs on ChatGPT Plan and
+  // Antigravity personal subscription is disabled (ADR 0295 OA5).
+  const claudeProfile = profiles.find(
+    (profile) => profile.harness === "claude_code",
+  );
+  const signIns: RegistryEntry[] =
+    claudeProfile || subscriptionHarnesses.includes("claude_code")
+      ? [{ kind: "sign_in", id: "claude_code", item: claudeProfile ?? null }]
       : [];
-  });
   return plan === undefined
     ? signIns
     : [...signIns, { kind: "plan", id: PLAN_ID, item: plan }];

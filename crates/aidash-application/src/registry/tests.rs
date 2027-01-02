@@ -109,6 +109,7 @@ fn a_connection_pays_only_for_what_it_is_for(
 	#[case] pays: bool,
 ) {
 	let (mut state, owner) = of_kind(TenantKind::Shared);
+	state.isolation = IsolationFacts { has_gateway: true };
 	let draft = ConnectionDraft {
 		destinations: Some(hosts(destinations)),
 		operations: Some(hosts(operations)),
@@ -144,6 +145,7 @@ fn a_model_is_called_at_the_service_of_its_connection(
 	#[case] direct: bool,
 ) {
 	let (mut state, owner) = of_kind(TenantKind::Shared);
+	state.isolation = IsolationFacts { has_gateway: true };
 	let draft = ConnectionDraft {
 		name: "Models".into(),
 		provider: provider.into(),
@@ -171,6 +173,7 @@ fn a_model_is_called_at_the_service_of_its_connection(
 #[test]
 fn a_service_without_models_pays_for_none() {
 	let (mut state, owner) = of_kind(TenantKind::Shared);
+	state.isolation = IsolationFacts { has_gateway: true };
 	let draft = ConnectionDraft {
 		name: "Code".into(),
 		provider: "github".into(),
@@ -196,6 +199,7 @@ fn a_service_without_models_pays_for_none() {
 #[test]
 fn a_model_call_asks_its_connection_again_each_time() {
 	let (mut state, owner) = of_kind(TenantKind::Shared);
+	state.isolation = IsolationFacts { has_gateway: true };
 	let (here, there) = (
 		open_workspace(&state.tenant, "here", NOW),
 		open_workspace(&state.tenant, "there", NOW),
@@ -224,7 +228,13 @@ fn a_model_call_asks_its_connection_again_each_time() {
 	fn asks(state: &TenantState, workspace: &Workspace, engine: &AgentEngine) -> Result<()> {
 		state
 			.registry
-			.admit_engine(&state.tenant, state.offering, Some(workspace), engine)
+			.admit_engine(
+				&state.tenant,
+				state.offering,
+				state.isolation,
+				Some(workspace),
+				engine,
+			)
 			.map(|payer| {
 				assert!(
 					matches!(payer, Payer::Connection { destination, .. } if destination == "openrouter.ai")
@@ -274,6 +284,7 @@ fn a_model_call_asks_its_connection_again_each_time() {
 #[case::personal(TenantKind::Personal)]
 fn only_a_personal_tenant_uses_the_account_of_its_person(#[case] kind: TenantKind) {
 	let (mut state, owner) = of_kind(kind);
+	state.isolation = IsolationFacts { has_gateway: true };
 	let is_personal = kind == TenantKind::Personal;
 	let plan = ModelDraft {
 		slug: "gpt-5.2".into(),
@@ -306,7 +317,13 @@ fn only_a_personal_tenant_uses_the_account_of_its_person(#[case] kind: TenantKin
 		let ask = |state: &TenantState| {
 			state
 				.registry
-				.admit_engine(&state.tenant, state.offering, None, &engine)
+				.admit_engine(
+					&state.tenant,
+					state.offering,
+					state.isolation,
+					None,
+					&engine,
+				)
 				.map(|payer| matches!(payer, Payer::Subscription(paid) if paid == account))
 		};
 		assert!(matches!(ask(&state), Err(Error::ProviderUnbound { .. })));
@@ -456,4 +473,161 @@ fn only_administrators_change_the_registry() {
 			"{error:?}"
 		);
 	}
+}
+
+#[test]
+fn external_agent_isolation_refuses_antigravity_subscription_and_missing_gateway() {
+	let (mut state, owner) = of_kind(TenantKind::Personal);
+	let (google_conn, _) = state
+		.draft_connection(
+			owner,
+			ConnectionDraft {
+				name: "Google".into(),
+				provider: "google".into(),
+				destinations: None,
+				operations: None,
+				workspace_scope: None,
+			},
+			NOW,
+		)
+		.unwrap();
+	state.connect(owner, google_conn, None, NOW).unwrap();
+	let antigravity_sub = AgentEngine::ExternalAcp {
+		harness: Harness::Antigravity,
+		model: None,
+		connection_id: None,
+	};
+	let antigravity_key = AgentEngine::ExternalAcp {
+		harness: Harness::Antigravity,
+		model: None,
+		connection_id: Some(google_conn),
+	};
+	let codex_sub = AgentEngine::ExternalAcp {
+		harness: Harness::Codex,
+		model: None,
+		connection_id: None,
+	};
+
+	// Without a gateway, every External Agent registration is refused (closed by default).
+	for engine in [&antigravity_sub, &antigravity_key, &codex_sub] {
+		let err = state
+			.register_agent(owner, agent(engine.clone()), NOW)
+			.unwrap_err();
+		assert!(
+			matches!(
+				err,
+				Error::ForbiddenBecause(ForbiddenReason::CredentialsNotIsolated)
+			),
+			"expected CredentialsNotIsolated for {engine:?}, got {err:?}"
+		);
+	}
+
+	// With a gateway, Antigravity + subscription is still refused, while Antigravity + Connection
+	// and Codex + ChatGPT plan subscription are accepted.
+	state.isolation = IsolationFacts { has_gateway: true };
+	let err = state
+		.register_agent(owner, agent(antigravity_sub.clone()), NOW)
+		.unwrap_err();
+	assert!(matches!(
+		err,
+		Error::ForbiddenBecause(ForbiddenReason::CredentialsNotIsolated)
+	));
+	assert!(
+		state
+			.register_agent(owner, agent(antigravity_key.clone()), NOW)
+			.is_ok()
+	);
+	let mut codex_agent = agent(codex_sub.clone());
+	codex_agent.agent.agent_id = "codex-reader".into();
+	assert!(state.register_agent(owner, codex_agent, NOW).is_ok());
+
+	// Codex without a Connection is paid by the person's ChatGPT Plan Connection.
+	assert!(matches!(
+		state.registry.payer(&codex_sub).unwrap(),
+		Payer::Subscription(Subscription::ChatgptPlan)
+	));
+	assert!(matches!(
+		state.registry.admit_engine(
+			&state.tenant,
+			state.offering,
+			state.isolation,
+			None,
+			&codex_sub,
+		),
+		Err(Error::ProviderUnbound { ref provider }) if provider == Provider::Chatgpt.id()
+	));
+	state
+		.registry
+		.subscriptions
+		.insert(Subscription::ChatgptPlan);
+	assert!(matches!(
+		state
+			.registry
+			.admit_engine(
+				&state.tenant,
+				state.offering,
+				state.isolation,
+				None,
+				&codex_sub,
+			)
+			.unwrap(),
+		Payer::Subscription(Subscription::ChatgptPlan)
+	));
+}
+
+#[test]
+fn offered_agents_drops_preexisting_agents_that_fail_isolation() {
+	let (mut state, owner) = of_kind(TenantKind::Personal);
+	state.isolation = IsolationFacts { has_gateway: true };
+	let claude_pin = state
+		.register_agent(owner, agent(external(None)), NOW)
+		.unwrap();
+	// Simulate an Antigravity subscription Agent saved before ADR 0295.
+	let legacy_pin = AgentRef {
+		agent_id: "legacy-agy".into(),
+		agent_version: "1".into(),
+	};
+	let legacy = TenantAgent {
+		id: Uuid::new_v4(),
+		tenant_id: state.tenant.id,
+		definition: NewSpecialist {
+			agent: legacy_pin.clone(),
+			name: "Legacy".into(),
+			instructions: "Work.".into(),
+			engine: AgentEngine::ExternalAcp {
+				harness: Harness::Antigravity,
+				model: None,
+				connection_id: None,
+			},
+			uses: WorkingSet::default(),
+		},
+		description: String::new(),
+		removed_default_tools: BTreeSet::new(),
+		saved_by: owner,
+		created_by_run_id: None,
+		created_at: NOW,
+	};
+	state.registry.agents.insert(legacy_pin.clone(), legacy);
+
+	let workspace = open_workspace(&state.tenant, "main", NOW);
+	let mut ws = crate::coordination::WorkspaceState::new(state.tenant.clone(), workspace);
+	ws.registry = std::sync::Arc::new(state.registry.clone());
+	ws.isolation = IsolationFacts { has_gateway: true };
+
+	let offered: Vec<_> = ws
+		.offered_agents()
+		.into_iter()
+		.map(|a| a.definition.agent.clone())
+		.collect();
+	assert_eq!(offered, vec![claude_pin]);
+	assert!(matches!(
+		ws.offered_agent(&legacy_pin),
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CredentialsNotIsolated
+		))
+	));
+
+	// Turning off the gateway drops all External Agents from offers.
+	ws.isolation = IsolationFacts { has_gateway: false };
+	assert!(ws.offered_agents().is_empty());
 }

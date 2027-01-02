@@ -6,6 +6,8 @@ import {
   engineOf,
   harnesses,
   payingConnections,
+  resolveHarnesses,
+  resolveSubscriptionHarnesses,
   workingEngine,
 } from "../../src/agents/engine.ts";
 import {
@@ -50,13 +52,27 @@ const claude = (connection_id = null) => ({
   model: null,
   connection_id,
 });
+const codex = (connection_id = null) => ({
+  kind: "external_acp",
+  harness: "codex",
+  model: null,
+  connection_id,
+});
+const antigravity = (connection_id = null) => ({
+  kind: "external_acp",
+  harness: "antigravity",
+  model: null,
+  connection_id,
+});
 const internal = { kind: "internal_model", model_id: model().id };
+const subscriptionHarnesses = ["claude_code", "codex"];
 const supply = (kind, given = {}) => ({
   kind,
   models: [],
   connections: [],
   profiles: [],
   harnesses,
+  subscriptionHarnesses,
   ...given,
 });
 
@@ -103,6 +119,59 @@ test("an External Agent that the server cannot run is never ready", () => {
   assert.equal(workingEngine(here), null);
   // Signing in again would not help either.
   assert.equal(repairOf([agent({ engine: claude() })], here), null);
+});
+
+test("personal subscriptions check isolation before sign-in and Codex uses ChatGPT Plan", () => {
+  // Antigravity subscription is never isolated, even when runnable with a Connection.
+  const google = connection({
+    id: uuid(43),
+    name: "google",
+    provider: "Google",
+  });
+  const base = supply("personal", {
+    connections: [google],
+    profiles: [profile({ harness: "antigravity", state: "active" })],
+  });
+  assert.equal(engineObstacle(antigravity(), base), "not_isolated");
+  assert.equal(engineObstacle(antigravity(google.id), base), null);
+  assert.deepEqual(workingEngine(base), antigravity(google.id));
+  assert.equal(repairOf([agent({ engine: antigravity() })], base), null);
+
+  // Codex subscription checks ChatGPT Plan status rather than external_agent_profiles.
+  assert.equal(
+    engineObstacle(
+      codex(),
+      supply("personal", { plan: { enabled: true, connection: null } }),
+    ),
+    "sign_in",
+  );
+  assert.equal(
+    engineObstacle(
+      codex(),
+      supply("personal", {
+        plan: { enabled: true, connection: { state: "active" } },
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    engineObstacle(
+      codex(),
+      supply("personal", {
+        plan: {
+          enabled: false,
+          unavailable: "needs_postgres_secret_store",
+          connection: null,
+        },
+      }),
+    ),
+    "unsupported",
+  );
+  // When subscriptionHarnesses excludes a harness, not_isolated precedes sign_in.
+  assert.equal(
+    engineObstacle(claude(), supply("personal", { subscriptionHarnesses: [] })),
+    "not_isolated",
+  );
 });
 
 test("an internal Agent needs its Model and what pays for it", () => {
@@ -293,7 +362,7 @@ const entries = [
   entry("agents", reader),
   entry("skills", skill()),
   entry("plugins", plugin()),
-  ...personalEntries([profile()], harnesses, null),
+  ...personalEntries([profile()], subscriptionHarnesses, null),
 ];
 
 test("the Registry is one list that finds things by what they are", () => {
@@ -304,9 +373,7 @@ test("the Registry is one list that finds things by what they are", () => {
     "cite-sources",
     "book-skills",
     "count-papers v1",
-    "Antigravity",
     "Claude Code",
-    "Codex",
     "ChatGPT Plan",
     "GitHub",
     "GPT-6.3",
@@ -318,18 +385,16 @@ test("the Registry is one list that finds things by what they are", () => {
   assert.deepEqual(names("openai plan"), ["ChatGPT Plan"]);
   // Own sign-ins stand with the Connections: both pay for Runs.
   assert.deepEqual(names("", "connections"), [
-    "Antigravity",
     "Claude Code",
-    "Codex",
     "ChatGPT Plan",
     "GitHub",
   ]);
   assert.equal(kindOf(entries.at(-1)), "connections");
-  // A server without the Plan offers none.
-  assert.equal(personalEntries([], harnesses, undefined).length, 3);
-  // One that cannot run is offered to nobody, but a stored sign-in stays.
+  // Only Claude Code has a personal OAuth profile entry; Codex uses ChatGPT Plan.
+  assert.equal(personalEntries([], subscriptionHarnesses, undefined).length, 1);
+  // One that cannot run is offered to nobody, but a stored Claude Code sign-in stays.
   const shown = personalEntries([profile()], ["codex"], undefined);
-  assert.deepEqual(shown.map(nameOf), ["Claude Code", "Codex"]);
+  assert.deepEqual(shown.map(nameOf), ["Claude Code"]);
   assert.deepEqual(personalEntries([], [], undefined), []);
 });
 
@@ -389,4 +454,70 @@ test("a search takes its words in any order", () => {
   // Two texts side by side never make a word together.
   assert.equal(finds("ab", "a", "b"), false);
   assert.equal(finds("x", null, undefined), false);
+});
+
+test("M-R3-03: Tenant Registry uses Tenant capability even when a gateway-less Workspace is remembered", () => {
+  const session = {
+    harnesses: ["claude_code", "codex", "antigravity"],
+    subscription_harnesses: [],
+  };
+  // Personal Tenant owns Workspace A (has gateway) and Workspace B (no gateway).
+  const tenant = {
+    harnesses: ["claude_code", "codex", "antigravity"],
+    subscription_harnesses: ["claude_code", "codex"],
+  };
+  const wsWithGateway = {
+    harnesses: ["claude_code", "codex", "antigravity"],
+    subscription_harnesses: ["claude_code", "codex"],
+  };
+  const wsWithoutGateway = {
+    harnesses: [],
+    subscription_harnesses: [],
+  };
+
+  // Tenant scope (Registry / sign-in / Setup) MUST ignore remembered wsWithoutGateway.
+  const tenantHarnesses = resolveHarnesses(
+    session,
+    tenant,
+    wsWithoutGateway,
+    "tenant",
+  );
+  const tenantSubs = resolveSubscriptionHarnesses(
+    session,
+    tenant,
+    wsWithoutGateway,
+    "tenant",
+  );
+  assert.deepEqual(tenantHarnesses, ["claude_code", "codex", "antigravity"]);
+  assert.deepEqual(tenantSubs, ["claude_code", "codex"]);
+
+  const entries = personalEntries([], tenantSubs, null);
+  assert.equal(
+    entries.some((e) => e.kind === "sign_in" && e.id === "claude_code"),
+    true,
+    "first-time Claude Code sign-in must stay visible in Tenant Registry despite remembered gateway-less Workspace",
+  );
+
+  // Workspace scope (Task workforce execution) MUST enforce the selected Workspace's isolation.
+  assert.deepEqual(
+    resolveHarnesses(session, tenant, wsWithoutGateway, "workspace"),
+    [],
+  );
+  assert.deepEqual(
+    resolveSubscriptionHarnesses(
+      session,
+      tenant,
+      wsWithoutGateway,
+      "workspace",
+    ),
+    [],
+  );
+  assert.deepEqual(
+    resolveHarnesses(session, tenant, wsWithGateway, "workspace"),
+    ["claude_code", "codex", "antigravity"],
+  );
+  assert.deepEqual(
+    resolveSubscriptionHarnesses(session, tenant, wsWithGateway, "workspace"),
+    ["claude_code", "codex"],
+  );
 });

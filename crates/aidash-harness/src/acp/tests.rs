@@ -291,6 +291,7 @@ struct Fixture {
 /// One Task for the Agent `visitor`, which is Claude Code paid by a Connection.
 fn visited(now: DateTime<Utc>) -> (WorkspaceState, ScratchSpace, ConnectionId) {
 	let (mut state, others) = participants(1, now);
+	state.isolation = aidash_domain::external_agent::IsolationFacts { has_gateway: true };
 	let owner = state.tenant.owner_identity_id;
 	state.stop_task(others[0].task_id, owner, now).unwrap();
 	state.tasks.clear();
@@ -1489,7 +1490,7 @@ async fn each_model_request_is_written_down_and_settled_once() {
 			let grants = fx.pod.grants.lock().unwrap();
 			let grant = grants[0].as_ref().unwrap();
 			assert_eq!(grant.destination, HOST);
-			assert_eq!(grant.connection_id, fx.connection);
+			assert_eq!(grant.payer, GrantPayer::Connection(fx.connection));
 			assert_eq!(grant.expires_at, fx.now + LEASE);
 		}
 		let state = fx.repo.snapshot();

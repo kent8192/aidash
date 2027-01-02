@@ -170,10 +170,14 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 		"/v2/browser/call" => 180,
 		"/v2/browser/state" | "/v2/browser/stop" => 60,
 		// These routes share the 60 s stop loop.
-		"/v2/runs/stop" | "/v2/mcp/stop_run" | "/v2/runs/stop_sessions" | "/v2/python/stop" => 75,
+		"/v2/runs/stop"
+		| "/v2/mcp/stop_run"
+		| "/v2/runs/stop_sessions"
+		| "/v2/python/stop"
+		| "/v2/acp/cancel" => 75,
 		script::STOP_PATH => 75,
-		// Python start/cell cover Kubernetes lookup via kube().
-		"/v2/python/start" | "/v2/python/cell" => 60,
+		// Python start/cell and ACP start/status cover Kubernetes lookup via kube().
+		"/v2/python/start" | "/v2/python/cell" | "/v2/acp/start" | "/v2/acp/status" => 60,
 		"/v2/pods/suspend" => 30,
 		"/v2/pods/renew" => 15,
 		"/v2/scratch/fingerprint" | "/v2/packages" => 30,
@@ -1303,6 +1307,47 @@ impl ExecutionPod<'_> {
 		)
 		.await
 	}
+
+	/// Start an External ACP turn inside the Run's Execution Pod (`POST /v3/tasks/{task}/acp/start`).
+	pub async fn acp_start(
+		&self,
+		outside: &mut OutsideTx,
+		request: &task::AcpStart,
+	) -> Result<job::JobResponse> {
+		self.pod_call(outside, "/v2/acp/start", request).await
+	}
+
+	/// Poll an External ACP turn inside the Run's Execution Pod (`POST /v3/tasks/{task}/acp/status`).
+	pub async fn acp_status(
+		&self,
+		outside: &mut OutsideTx,
+		operation_id: Uuid,
+	) -> Result<job::JobResponse> {
+		self.pod_call(
+			outside,
+			"/v2/acp/status",
+			&OperationRequest {
+				operation_id: operation_id.to_string(),
+			},
+		)
+		.await
+	}
+
+	/// Cancel an External ACP turn inside the Run's Execution Pod (`POST /v3/tasks/{task}/acp/cancel`).
+	pub async fn acp_cancel(
+		&self,
+		outside: &mut OutsideTx,
+		operation_id: Uuid,
+	) -> Result<job::JobResponse> {
+		self.pod_call(
+			outside,
+			"/v2/acp/cancel",
+			&OperationRequest {
+				operation_id: operation_id.to_string(),
+			},
+		)
+		.await
+	}
 }
 #[cfg(test)]
 mod timeout_tests {
@@ -1326,6 +1371,9 @@ mod timeout_tests {
 			("/v2/scratch/fingerprint", json!({}), 30),
 			("/v2/scratch/archive", json!({}), 600),
 			("/v2/packages", json!({}), 30),
+			("/v2/acp/start", json!({}), 60),
+			("/v2/acp/status", json!({}), 60),
+			("/v2/acp/cancel", json!({}), 75),
 			("/v2/pods/ensure", json!({}), 1900),
 		] {
 			assert_eq!(

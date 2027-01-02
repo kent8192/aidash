@@ -319,14 +319,7 @@
                   "maximum": 65535
                 },
                 "gatewayOrigin": { "type": "string" },
-                "controlEndpoint": { "type": "string" },
-                "snapshotHarnesses": {
-                  "type": "array",
-                  "uniqueItems": true,
-                  "items": {
-                    "enum": ["claude_code", "codex", "antigravity"]
-                  }
-                }
+                "controlEndpoint": { "type": "string" }
               }
             },
             "enabled": {

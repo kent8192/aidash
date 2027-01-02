@@ -93,7 +93,7 @@ const callback = { callback_url: "http://localhost:1455/callback?code=x" };
 const t = "/api/tenants/t";
 const w = "/api/workspaces/w";
 const plan = `${t}/plan-connections/chatgpt`;
-const profile = `${t}/external-agent-profiles/codex`;
+const profile = `${t}/external-agent-profiles/claude_code`;
 const sessions = `${t}/configurator/sessions`;
 const task = `${w}/tasks/x`;
 const records = `${w}/collections/papers/records`;
@@ -175,9 +175,13 @@ const calls = [
   ],
   ["plan.disconnect", ["t", { expected_revision: 2 }], `DELETE ${plan}`],
   ["profiles.list", ["t"], `GET ${t}/external-agent-profiles`],
-  ["profiles.signIn", ["t", "codex"], `POST ${profile}/sign-in`],
-  ["profiles.callback", ["t", "codex", callback], `POST ${profile}/callback`],
-  ["profiles.remove", ["t", "codex"], `DELETE ${profile}`],
+  ["profiles.signIn", ["t", "claude_code"], `POST ${profile}/sign-in`],
+  [
+    "profiles.callback",
+    ["t", "claude_code", callback],
+    `POST ${profile}/callback`,
+  ],
+  ["profiles.remove", ["t", "claude_code"], `DELETE ${profile}`],
   ["models.list", ["t"], `GET ${t}/models`],
   ["models.create", ["t", { slug: "m" }], `POST ${t}/models`],
   ["models.remove", ["t", "m"], `DELETE ${t}/models/m`],

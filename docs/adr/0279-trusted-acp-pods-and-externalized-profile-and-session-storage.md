@@ -4,7 +4,7 @@ status: proposed
 
 # 0279. Trusted ACP Pods and externalized profile and session storage
 
-Decided on 2026-12-26. Amends [ADR 0187](0187-aidash-agents-call-external-harnesses-over-acp.md), [ADR 0193](deprecated/0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md), [ADR 0236](0236-isolate-runner-cargo-workspace-and-retain-python-execution-boundary.md), and [ADR 0252](deprecated/0252-external-agent-seats-run-directly-over-acp-with-profile-scoped-holds.md).
+Decided on 2026-12-26. Amends [ADR 0187](0187-aidash-agents-call-external-harnesses-over-acp.md), [ADR 0193](deprecated/0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md), [ADR 0236](0236-isolate-runner-cargo-workspace-and-retain-python-execution-boundary.md), and [ADR 0252](deprecated/0252-external-agent-seats-run-directly-over-acp-with-profile-scoped-holds.md). Amended by [ADR 0295](0295-rebuild-run-environments-from-scratch-checkpoints.md): prompt turns now run inside the Run's shared Execution Pod with trusted `aidash-acp control` outside the guest chroot, zero OAuth tokens in `/profile`, no `snapshot_harnesses`, and Worker-driven Scratch checkpoints for `/work`; separate short-lived auth Pods remain only for Claude Code sign-in and OAuth token renewal and upload typed credentials instead of HOME archives.
 
 ## Context
 

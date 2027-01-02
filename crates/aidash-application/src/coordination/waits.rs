@@ -71,6 +71,22 @@ impl WorkspaceState {
 		Ok(())
 	}
 
+	/// Pure read-only check matching [`Self::wait_model_unbound`]: whether the Run's model cannot
+	/// be called right now and would enter an unbound wait or fail because the Agent is gone.
+	/// Used by two-phase ACP turn opening so the Execution Pod is suspended and checkpointed
+	/// before releasing the lease (ADR 0295 H5).
+	pub fn is_model_unbound(&self, auth: RunAuthority, now: DateTime<Utc>) -> Result<bool> {
+		let run = self.admit(auth, now)?;
+		if self.agent_is_gone(run) {
+			return Ok(true);
+		}
+		match self.payer(run) {
+			Ok(_) => Ok(false),
+			Err(Error::ForbiddenBecause(ForbiddenReason::CredentialsNotIsolated)) => Ok(false),
+			Err(_) => Ok(true),
+		}
+	}
+
 	/// The Run's model could not be called. If that is because of how the Tenant is set up, let go
 	/// of the Run: asking again helps nobody until an Administrator has changed something, and a
 	/// Run whose Agent is gone has nothing left to work by. Returns whether it did.
@@ -78,10 +94,14 @@ impl WorkspaceState {
 		let run = self.admit(auth, now)?;
 		if self.agent_is_gone(run) {
 			self.leave(auth, Leave::Failed, now)?;
-		} else if self.payer(run).is_err() {
-			self.wait_operation(auth, unbound(auth.run_id), now)?;
 		} else {
-			return Ok(false);
+			match self.payer(run) {
+				Ok(_) => return Ok(false),
+				Err(Error::ForbiddenBecause(ForbiddenReason::CredentialsNotIsolated)) => {
+					return Ok(false);
+				}
+				Err(_) => self.wait_operation(auth, unbound(auth.run_id), now)?,
+			}
 		}
 		Ok(true)
 	}
@@ -122,6 +142,31 @@ impl WorkspaceState {
 		let is_over =
 			state.is_unbound(run.id) && (self.agent_is_gone(run) || self.payer(run).is_ok());
 		is_over.then_some(run.last_progress_at)
+	}
+
+	/// Wake Runs parked on `model_unbound:{run}` whose Model or OAuth profile just became usable
+	/// in the Tenant Registry so `Store::settle_tenant` transitions them to `Ready` and publishes
+	/// `WorkReady` / `DemandChanged` immediately (ADR 0295 H-R4-01, M-R5-04).
+	pub(crate) fn wake_newly_bound(&mut self, now: DateTime<Utc>) -> Result<()> {
+		let mut newly_bound = Vec::new();
+		for (&task_id, state) in &self.tasks {
+			if !state.task.status.is_open() {
+				continue;
+			}
+			for (&run_id, run) in &state.runs {
+				if run.phase == RunPhase::WaitingForOperation
+					&& state.is_unbound(run_id)
+					&& !self.agent_is_gone(run)
+					&& self.payer(run).is_ok()
+				{
+					newly_bound.push((task_id, run_id));
+				}
+			}
+		}
+		for (task_id, run_id) in newly_bound {
+			self.task_mut(task_id)?.wake(run_id, now)?;
+		}
+		Ok(())
 	}
 }
 

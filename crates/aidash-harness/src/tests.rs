@@ -212,7 +212,7 @@ impl Runtime for Environment {
 #[derive(Default)]
 pub(crate) struct Storage {
 	/// Whether the next lease finds no volume, as on another Worker Pod.
-	is_gone: AtomicBool,
+	pub(crate) is_gone: AtomicBool,
 	damaged: Mutex<BTreeSet<Uuid>>,
 	mounted: Mutex<Vec<Option<Uuid>>>,
 	purged: Mutex<Vec<ScratchSpace>>,
@@ -1371,13 +1371,14 @@ async fn aidashs_own_loop_records_the_same_kinds_of_steps_as_an_external_agent()
 				(Kind::NoticeDelivered, "question", 0),
 				(Kind::DispatchStarted, "reader", 0),
 				(Kind::DispatchFinished, "reader", 0),
+				(Kind::Environment, "Checkpoint saved (step, 1 bytes)", 0),
 				(Kind::SourceRead, "file_read", 42),
 				(Kind::ToolCall, "memory_lookup", 0),
 				(Kind::CoordinationCall, "retire", 0),
 			]
 		);
 		assert_eq!(rows[2].cost_nanocredits, Some(7));
-		assert_eq!(rows[3].payload["file_id"], "f1");
+		assert_eq!(rows[4].payload["file_id"], "f1");
 	})
 	.await
 }

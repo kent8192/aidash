@@ -779,3 +779,33 @@ async fn an_output_stays_when_a_run_never_had_a_copy(
 	})
 	.await;
 }
+
+#[test]
+fn a_subscription_run_waiting_for_sign_in_reports_account_sign_in_detail() {
+	let (mut ws, runs) = participants(1, NOW);
+	let auth = runs[0];
+	ws.isolation = aidash_domain::external_agent::IsolationFacts { has_gateway: true };
+	let agent = ws
+		.task(auth.task_id)
+		.unwrap()
+		.run(auth.run_id)
+		.unwrap()
+		.agent();
+	Arc::make_mut(&mut ws.registry)
+		.agents
+		.get_mut(&agent)
+		.unwrap()
+		.definition
+		.engine = AgentEngine::ExternalAcp {
+		harness: aidash_domain::external_agent::Harness::ClaudeCode,
+		model: None,
+		connection_id: None,
+	};
+	ws.wait_operation(auth, format!("model_unbound:{}", auth.run_id), NOW)
+		.unwrap();
+	let details = ws.wait_details(auth.task_id, NOW).unwrap();
+	assert_eq!(
+		details.get(&auth.run_id).copied(),
+		Some(RunWaitDetail::AccountSignIn)
+	);
+}

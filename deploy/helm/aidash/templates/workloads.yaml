@@ -421,6 +421,11 @@ spec:
               kubernetes.io/metadata.name: {{ include "aidash.sandboxNamespace" $ | quote }}
           podSelector:
             matchLabels: { aidash-external-agent: "true" }
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "aidash.sandboxNamespace" $ | quote }}
+          podSelector:
+            matchLabels: { aidash-sandbox: "true" }
         {{- end }}
         {{- if $.Values.execution.egress.enabled }}
         - podSelector: { matchLabels: {{ include "aidash.egressSelector" $ }} }

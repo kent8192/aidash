@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { selfHostedPlanConnections } from "@slots/plan-connections";
-import { useHarnesses } from "../agents/use-harnesses";
+import { useSubscriptionHarnesses } from "../agents/use-harnesses";
 import { keepOnly, queries } from "../api/queries";
 import type { Task, TenantSummary, Workspace } from "../api/types";
 import { Alert, Dot, Loading } from "../components/patterns";
@@ -123,7 +123,7 @@ const Results = ({ text, close }: { text: string; close: () => void }) => {
   const { tenant, tenants, workspace, administers } = useTenant();
   const { places } = usePlaces();
   const { screens, several } = useScreens();
-  const harnesses = useHarnesses();
+  const subscriptionHarnesses = useSubscriptionHarnesses();
   const typed = text.trim() !== "";
   const finds = matcher(text);
 
@@ -167,7 +167,7 @@ const Results = ({ text, close }: { text: string; close: () => void }) => {
       entries.push(
         ...personalEntries(
           [],
-          harnesses,
+          subscriptionHarnesses,
           selfHostedPlanConnections ? null : undefined,
         ),
       );

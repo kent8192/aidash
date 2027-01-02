@@ -19,7 +19,8 @@ fn response(record: &Value) -> Reply<JobResponse> {
 	};
 	serde_json::from_value(json!({
 		"operation_id": record["operation_id"], "status": status,
-		"exit_code": record["exit_code"], "unknown": record["unknown"]
+		"exit_code": record["exit_code"], "unknown": record["unknown"],
+		"stop_reason": record["stop_reason"]
 	}))
 	.map_err(|_| unavailable())
 }
@@ -81,6 +82,21 @@ impl Bound {
 		let (_, uid, slots) = scope
 			.admit_operation(&self.pod, &self.allocation, &request.run_id, "acp", false)
 			.await?;
+		// Never run two ACP turns concurrently in the same Run's Execution Pod
+		// (ADR 0295 H3): the previous turn must reach a terminal state first.
+		let concurrent_turn = scope.records()?.iter().any(|r| {
+			r["kind"] == "acp"
+				&& r["pod_uid"] == uid
+				&& r["run_id"] == request.run_id
+				&& active(r) && r["operation_id"] != id
+		});
+		if concurrent_turn {
+			return Err(crate::refusal(
+				StatusCode::CONFLICT,
+				"queue_full".into(),
+				"An ACP turn is already active for this Run",
+			));
+		}
 		let proof = token();
 		let timeout = request.timeout_seconds + 450;
 		let mut command = vec![

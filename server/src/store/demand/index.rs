@@ -268,13 +268,19 @@ impl Task {
 }
 
 /// One Task as whoever only looks sees it.
-pub(super) async fn scoped(tx: &mut Tx, ws: WorkspaceId, id: TaskId) -> Result<WorkspaceState> {
+pub(super) async fn scoped(
+	store: &Store,
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	id: TaskId,
+) -> Result<WorkspaceState> {
 	let left_out = tasks_db::Conversations::LeftOut;
-	let (state, _) = Box::pin(load_scope(tx, ws, Some(id), left_out)).await?;
+	let (mut state, _) = Box::pin(load_scope(tx, ws, Some(id), left_out)).await?;
+	state.isolation = store.isolation_for(state.tenant.id, Some(ws));
 	Ok(state)
 }
 
-pub(super) async fn read(tx: &mut Tx, scan: Scan) -> Result<Page> {
+pub(super) async fn read(store: &Store, tx: &mut Tx, scan: Scan) -> Result<Page> {
 	let mut found = Page::default();
 	let (sql, args) = tasks(scan).build(PostgresQueryBuilder);
 	let rows = TransactionExecutor::fetch_all(tx, &sql, convert_values(args)).await?;
@@ -290,7 +296,7 @@ pub(super) async fn read(tx: &mut Tx, scan: Scan) -> Result<Page> {
 		let task = TaskId::from(id);
 		let mut units = ActionableUnits::NONE;
 		if row.try_get::<bool>("exceptional")? {
-			units = scoped(tx, ws, task).await?.actionable_units(now)?;
+			units = scoped(store, tx, ws, task).await?.actionable_units(now)?;
 		} else {
 			if row.try_get::<bool>("outcome")? {
 				units.undelivered_outcomes = 1;

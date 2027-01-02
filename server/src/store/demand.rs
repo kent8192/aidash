@@ -77,10 +77,11 @@ impl Store {
 		scan: Scan,
 	) -> app::Result<Page> {
 		let scope = DatabaseScope::System(mode);
+		let store = self.clone();
 		Ok(self
 			.pool
-			.atomic_read_only_with(outside, &scope, async |tx| {
-				Box::pin(index::read(tx, scan)).await
+			.atomic_read_only_with(outside, &scope, async move |tx| {
+				Box::pin(index::read(&store, tx, scan)).await
 			})
 			.await?)
 	}
@@ -131,9 +132,10 @@ impl Store {
 
 	pub(crate) async fn census(&self, outside: &mut OutsideTx) -> app::Result<(RunCensus, u64)> {
 		let scope = DatabaseScope::System(SystemScan::ReadyRuns);
+		let store = self.clone();
 		let counted = self
 			.pool
-			.atomic_read_only_with(outside, &scope, async |tx| {
+			.atomic_read_only_with(outside, &scope, async move |tx| {
 				// orm-query-exception: DISTINCT live Task keys, without historical Run contexts.
 				let (sql, args) = Query::select()
 					.distinct()
@@ -153,7 +155,7 @@ impl Store {
 				let mut census = RunCensus::default();
 				let mut peer_waiting = 0;
 				for (ws, task) in live {
-					let state = index::scoped(tx, ws, task).await?;
+					let state = index::scoped(&store, tx, ws, task).await?;
 					let now = clock(tx).await?;
 					peer_waiting += state
 						.task(task)?

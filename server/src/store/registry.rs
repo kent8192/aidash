@@ -125,10 +125,10 @@ pub(super) async fn load(tx: &mut Tx, tenant: &Tenant) -> Result<Registry> {
 			registry.subscriptions.insert(Subscription::ChatgptPlan);
 		}
 		for row in ExternalAgentProfiles::rows(tx, id).await? {
-			if row.state == "active" {
-				registry
-					.subscriptions
-					.insert(Subscription::ExternalAgent(row.harness.parse()?));
+			if row.state == "active" && row.harness == "claude_code" {
+				registry.subscriptions.insert(Subscription::ExternalAgent(
+					aidash_domain::external_agent::Harness::ClaudeCode,
+				));
 			}
 		}
 	}

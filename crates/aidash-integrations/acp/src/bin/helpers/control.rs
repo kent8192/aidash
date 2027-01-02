@@ -27,7 +27,10 @@ use aidash_acp::{
 	beneath::remove,
 	coordination::{Interrupt, Role},
 	process::{self, Harness, Host, Job, JobRequest, Mounts},
-	shared_context::{BridgeCommand, Plugin, SharedContext, Skill, Staged},
+	shared_context::{
+		BridgeCommand, Plugin, SharedContext, Skill, Staged, StagedSkill,
+		cleanup_staged_with_manifest,
+	},
 };
 use aidash_runner_protocol::job::{
 	HARNESS_NOT_ISOLATED_CODE, HARNESS_NOT_ISOLATED_REASON, OAuthRefreshGrant,
@@ -192,26 +195,98 @@ struct Participation {
 	staged: Staged,
 }
 
+/// Removes staged Skills from `/work` on every exit path (including mid-staging errors,
+/// cancellation, or drop), keeping the exclusion manifest until removal actually succeeds
+/// (ADR 0295 H7, M-R2-03).
+struct StagedCleanup {
+	work: PathBuf,
+	owner: String,
+	skills: Vec<StagedSkill>,
+	created_dirs: Vec<PathBuf>,
+	manifest: Option<PathBuf>,
+	cleaned: bool,
+}
+
+impl StagedCleanup {
+	/// Arm cleanup BEFORE staging touches `/work` so any partial staging failure or SIGKILL
+	/// is already tracked by `AIDASH_ACP_STAGED_MANIFEST` (ADR 0295 M-R2-03).
+	fn arm(work: PathBuf) -> Self {
+		let manifest = env::var_os("AIDASH_ACP_STAGED_MANIFEST")
+			.filter(|value| !value.is_empty())
+			.map(PathBuf::from);
+		Self {
+			work,
+			owner: String::new(),
+			skills: Vec::new(),
+			created_dirs: Vec::new(),
+			manifest,
+			cleaned: false,
+		}
+	}
+
+	fn manifest(&self) -> Option<&Path> {
+		self.manifest.as_deref()
+	}
+
+	fn record_fallback(&mut self, staged: &Staged) {
+		self.owner = staged.owner.clone();
+		self.skills = staged.skill_entries.clone();
+		self.created_dirs = staged.created_dirs.clone();
+	}
+
+	fn finish(&mut self) {
+		if self.cleaned {
+			return;
+		}
+		self.cleaned = true;
+		cleanup_staged_with_manifest(
+			&self.work,
+			self.manifest.as_deref(),
+			&self.owner,
+			&self.skills,
+			&self.created_dirs,
+		);
+	}
+}
+
+impl Drop for StagedCleanup {
+	fn drop(&mut self) {
+		self.finish();
+	}
+}
+
 impl Participation {
 	fn begin(
 		task: &TaskContext,
 		directories: &Directories,
 		program: &Path,
+		manifest: Option<&Path>,
 	) -> Result<Self, Box<dyn Error>> {
 		let Directories {
 			context,
 			work,
 			temp,
+			stage_root,
+			stage_work,
 			..
 		} = directories;
-		let shared = SharedContext::create(context.clone(), work.clone(), temp.clone())?;
+		let mut shared = SharedContext::create(context.clone(), work.clone(), temp.clone())?;
+		if let Some(root) = stage_root {
+			shared = shared.with_stage_root(root.clone(), stage_work.clone());
+		}
 		task.context_index.write(&shared)?;
 		let socket = Socket::open(temp)?;
 		let bridge = BridgeCommand {
 			program,
 			socket: socket.path(),
 		};
-		let staged = shared.stage(task.role_kind, &task.skills, &task.plugins, bridge)?;
+		let staged = shared.stage_with_manifest(
+			task.role_kind,
+			&task.skills,
+			&task.plugins,
+			bridge,
+			manifest,
+		)?;
 		Ok(Self {
 			role: task.role_kind,
 			shared,
@@ -240,6 +315,13 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	} else {
 		pod::proxy()?
 	};
+	let mut staged_cleanup = StagedCleanup::arm(
+		directories
+			.stage_work
+			.clone()
+			.unwrap_or_else(|| directories.work.clone()),
+	);
+	let manifest_path = staged_cleanup.manifest().map(Path::to_path_buf);
 	let preparation = async {
 		let storage = Storage {
 			control: &control,
@@ -251,7 +333,14 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		let patience = Patience::until(started + budget, budget);
 		storage.restore(&manifest.request, patience).await?;
 		let participation = matches!(manifest.request, JobRequest::Prompt { .. })
-			.then(|| Participation::begin(&manifest.task, &directories, &program))
+			.then(|| {
+				Participation::begin(
+					&manifest.task,
+					&directories,
+					&program,
+					manifest_path.as_deref(),
+				)
+			})
 			.transpose()?;
 		let job = Job {
 			harness: manifest.harness,
@@ -276,6 +365,9 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		prepared = preparation => prepared?,
 		() = &mut stopped => return Err("the Pod was stopped before the turn began".into()),
 	};
+	if let Some(participation) = &participation {
+		staged_cleanup.record_fallback(&participation.staged);
+	}
 
 	let timeout_seconds = job.timeout_seconds;
 	let request = job.request.clone();
@@ -389,6 +481,9 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 			Patience::until(uploads, FINISH_UPLOAD_GRACE),
 		)
 		.await?;
+	// Remove staged Skills from `/work` before reporting `/complete` so post-turn
+	// Execution Pod sync and Step checkpoints never inherit Aidash-staged Skills.
+	staged_cleanup.finish();
 	let complete = json!({"reply": report, "write_back_failed": lost}).to_string();
 	let patience = Patience::until(finish, REQUEST_LIMIT);
 	control.post("complete", complete, patience).await?;

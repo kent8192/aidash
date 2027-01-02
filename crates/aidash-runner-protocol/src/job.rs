@@ -209,6 +209,10 @@ pub struct JobResponse {
 	/// (for example after Runner leadership failover).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub awaiting_control: Option<bool>,
+	/// Structured termination reason when the Execution Pod ended the operation
+	/// (for example `pod_oom`, `pod_lost`, `pod_evicted`, `lease_ended`, `cancelled`).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stop_reason: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
