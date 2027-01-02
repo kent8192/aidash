@@ -14,18 +14,20 @@ use aidash_domain::{
 	ArtifactVersionRef, BoardEntryKind, CompletionCandidate, ForbiddenReason, RunAuthority,
 	RunKind, agent_code,
 	agent_result::{AgentResult, Explanation, Quote, QuoteAuthor, SameCall},
+	capabilities::operations::FileScope,
 	consent::CallEffect,
 	duties::Definition as DutyDefinition,
 	external_operations::{OperationState, Payload},
 	identity::Principal,
 	ids::DutyId,
+	media::{FileSelection, MediaReference, ModelMedia, ScratchImageSelection},
 	message::NewMessage,
-	provider::ToolSpec,
+	provider::{ContentPart, EncodedImageBuilder, ToolSpec},
 	statement,
 	tool::{ArgumentRefusal, BuiltinTool, Replay, ToolConfig},
 };
-use aidash_harness::{Invocation, ToolOutcome};
-use aidash_integrations::tools::ToolClients;
+use aidash_harness::{Invocation, ToolMedia, ToolOutcome};
+use aidash_integrations::{media, tools::ToolClients};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
@@ -188,8 +190,8 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		),
 		spec(
 			"file_read",
-			"Read a private path, or a file_id or artifact_id and version, with optional byte offset and max_bytes.",
-			"path? file_id? artifact_id? version?:integer offset?:integer max_bytes?:integer",
+			"Read a private path, or a file_id or artifact_id and version, with optional byte offset and max_bytes. Set as=\"image\" to visually inspect a PNG, JPEG, or WebP image (up to 5 MiB) without offset/max_bytes.",
+			"path? file_id? artifact_id? version?:integer offset?:integer max_bytes?:integer as?",
 		),
 		spec(
 			"shell",
@@ -339,6 +341,9 @@ pub(crate) fn shared_files(
 struct Shared {
 	name: String,
 	bytes: Vec<u8>,
+	scope: FileScope,
+	file_id: uuid::Uuid,
+	version: i32,
 }
 
 /// The whole File or Artifact that `args` name, if they name one.
@@ -365,7 +370,13 @@ async fn shared_bytes(
 				Ok(found.map(|a| a.name.clone()).unwrap_or_default())
 			})
 			.await?;
-		return Ok(Some(Shared { name, bytes }));
+		return Ok(Some(Shared {
+			name,
+			bytes,
+			scope: FileScope::Artifacts,
+			file_id: reference.artifact_id.get(),
+			version: reference.version,
+		}));
 	}
 	if !is_given("file_id") {
 		return Ok(None);
@@ -404,7 +415,81 @@ async fn shared_bytes(
 	if current != blob {
 		return Err(denied());
 	}
-	Ok(Some(Shared { name, bytes }))
+	Ok(Some(Shared {
+		name,
+		bytes,
+		scope: FileScope::WorkspaceFiles,
+		file_id: id.into(),
+		version,
+	}))
+}
+
+fn encode_visual_image(
+	bytes: &[u8],
+) -> Result<(&'static str, media::Measurements, ContentPart, String)> {
+	let (media_type, measurements) =
+		media::validate_visual_image(bytes).map_err(|refusal| match refusal {
+			media::Refusal::TooLarge => Error::Invalid(format!(
+				"Image exceeds the {} byte or pixel limit for visual inspection",
+				media::MAX_VISUAL_IMAGE_BYTES
+			)),
+			media::Refusal::Undecodable => {
+				Error::Invalid("File is not a valid PNG, JPEG, or WebP image".into())
+			}
+		})?;
+	let mut builder = EncodedImageBuilder::new(media_type).map_err(Error::Domain)?;
+	builder.push(bytes).map_err(Error::Domain)?;
+	let part = builder.finish().map_err(Error::Domain)?;
+	let sha256 = match &part {
+		ContentPart::EncodedImage { sha256, .. } => sha256.clone(),
+		_ => unreachable!("EncodedImageBuilder always returns EncodedImage"),
+	};
+	Ok((media_type, measurements, part, sha256))
+}
+
+/// Re-resolve an anchored media reference across a lease handoff (ADR 0295 AC8).
+pub(super) async fn resolve_media(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+	reference: &MediaReference,
+) -> Result<Option<ContentPart>> {
+	let (bytes, expected_digest) = match &reference.selection {
+		ModelMedia::ScratchImage(ScratchImageSelection {
+			scratch_path,
+			expected_digest,
+		}) => match scratch::read(store, outside, auth, scratch_path).await {
+			Ok(bytes) => (bytes, expected_digest.as_str()),
+			Err(Error::NotFound(_)) => return Ok(None),
+			Err(error) => return Err(error),
+		},
+		ModelMedia::File(FileSelection {
+			scope,
+			file_id,
+			version,
+			expected_digest,
+			..
+		}) => {
+			let args = match scope {
+				FileScope::Artifacts => json!({"artifact_id": file_id, "version": version}),
+				FileScope::WorkspaceFiles => json!({"file_id": file_id, "version": version}),
+				_ => return Ok(None),
+			};
+			match shared_bytes(store, outside, auth, None, &args).await {
+				Ok(Some(shared)) => (shared.bytes, expected_digest.as_str()),
+				Ok(None) | Err(Error::NotFound(_)) => return Ok(None),
+				Err(error) => return Err(error),
+			}
+		}
+		ModelMedia::PageImage(_) => return Ok(None),
+	};
+	let Ok((_, _, part, sha256)) = encode_visual_image(&bytes) else {
+		return Ok(None);
+	};
+	if sha256 != expected_digest {
+		return Ok(None);
+	}
+	Ok(Some(part))
 }
 
 fn map_tool_error(error: Error, recovering: bool) -> Result<ToolOutcome> {
@@ -694,6 +779,17 @@ async fn call(
 			json!({"path": path, "bytes": size, "sha256": sha256})
 		}
 		"file_read" => {
+			let mode = match args.get("as") {
+				None | Some(Value::Null) => "text",
+				Some(Value::String(mode)) if matches!(mode.as_str(), "text" | "image") => {
+					mode.as_str()
+				}
+				_ => {
+					return Err(Error::Invalid(
+						"Invalid as mode; expected \"text\" or \"image\"".into(),
+					));
+				}
+			};
 			let shared = shared_bytes(
 				store,
 				outside,
@@ -702,6 +798,75 @@ async fn call(
 				&args,
 			)
 			.await?;
+			if mode == "image" {
+				let has_range = args.get("offset").is_some_and(|v| !v.is_null())
+					|| args.get("max_bytes").is_some_and(|v| !v.is_null());
+				if has_range {
+					return Err(Error::Invalid(
+						"offset and max_bytes cannot be used with as=\"image\"".into(),
+					));
+				}
+				if let Some(shared) = shared {
+					let (media_type, measurements, part, sha256) =
+						encode_visual_image(&shared.bytes)?;
+					let size = shared.bytes.len() as u64;
+					let reference = MediaReference {
+						selection: ModelMedia::File(FileSelection {
+							scope: shared.scope,
+							file_id: shared.file_id,
+							version: shared.version,
+							expected_digest: sha256.clone(),
+							wav: false,
+						}),
+						name: shared.name.clone(),
+						audio: false,
+						unavailable: false,
+						format: Some(media_type.to_owned()),
+					};
+					let data = json!({
+						"name": shared.name,
+						"as": "image",
+						"media_type": media_type,
+						"bytes": size,
+						"width": measurements.width,
+						"height": measurements.height,
+						"sha256": sha256,
+					});
+					return Ok(ToolOutcome::Image {
+						result: AgentResult::Done { data },
+						source_bytes: Some(size),
+						media: Box::new(ToolMedia { reference, part }),
+					});
+				}
+				let path: String = field(&args, "path")?;
+				let bytes = scratch::read(store, outside, auth, &path).await?;
+				let (media_type, measurements, part, sha256) = encode_visual_image(&bytes)?;
+				let size = bytes.len() as u64;
+				let reference = MediaReference {
+					selection: ModelMedia::ScratchImage(ScratchImageSelection {
+						scratch_path: path.clone(),
+						expected_digest: sha256.clone(),
+					}),
+					name: path.clone(),
+					audio: false,
+					unavailable: false,
+					format: Some(media_type.to_owned()),
+				};
+				let data = json!({
+					"path": path,
+					"as": "image",
+					"media_type": media_type,
+					"bytes": size,
+					"width": measurements.width,
+					"height": measurements.height,
+					"sha256": sha256,
+				});
+				return Ok(ToolOutcome::Image {
+					result: AgentResult::Done { data },
+					source_bytes: None,
+					media: Box::new(ToolMedia { reference, part }),
+				});
+			}
 			if let Some(shared) = shared {
 				let mut data = page(&shared.bytes, &args, READ_BYTES);
 				data["name"] = json!(shared.name);
@@ -1251,7 +1416,9 @@ mod tests {
 						.await
 						.unwrap_or_else(|_| panic!("{name} {arguments} waited for the lock"))
 						.unwrap();
-				let (ToolOutcome::Returned(result) | ToolOutcome::Read { result, .. }) = outcome
+				let (ToolOutcome::Returned(result)
+				| ToolOutcome::Read { result, .. }
+				| ToolOutcome::Image { result, .. }) = outcome
 				else {
 					panic!("{name} does not wait");
 				};

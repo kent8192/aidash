@@ -113,7 +113,7 @@ impl ExecutionPods for WorkerExecutionPods {
 				auth.workspace_id,
 				auth.task_id,
 				move |state, now| {
-					state.admit(auth, now)?;
+					state.admit_settling(auth, now)?;
 					Ok(())
 				},
 			)

@@ -879,7 +879,22 @@ impl Store {
 				let run = tasks_db::run_from_row(&row)?;
 				state.task_mut(auth.task_id)?.runs.insert(run.id, run);
 				let now = clock(tx).await?;
-				let admitted = state.admit(auth, now)?;
+				let admitted = match state.admit(auth, now) {
+					Ok(run) => run,
+					Err(_)
+						if state.task(auth.task_id)?.run(auth.run_id)?.phase
+							== aidash_domain::RunPhase::Stopped
+							&& state
+								.task(auth.task_id)?
+								.run(auth.run_id)?
+								.execution_generation == auth.generation =>
+					{
+						// Explicit stop may hold bounded `scratch_settling` inside deferred
+						// `context_state`; fall through to the full task transaction.
+						return Ok(None);
+					}
+					Err(error) => return Err(error.into()),
+				};
 				let paused = admitted.paused_at.is_some();
 				if !paused && admitted.stall(now) != Stall::None {
 					return Ok(None);

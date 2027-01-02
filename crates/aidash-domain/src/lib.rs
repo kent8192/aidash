@@ -156,7 +156,7 @@ pub use run_environment::{
 };
 pub use scratch::{
 	CheckpointLedger, CheckpointPolicy, CheckpointPurpose, CheckpointRecord, RecoveryReport,
-	SaveFailure, SaveFailureKind, ScratchSpace, StoredArchive,
+	SaveFailure, SaveFailureKind, ScratchSettling, ScratchSpace, SettlingReason, StoredArchive,
 };
 pub use task::{RunAuthority, RunKind, RunPhase, Task, TaskRun, TaskStatus, WaitReason};
 pub use tenant::{

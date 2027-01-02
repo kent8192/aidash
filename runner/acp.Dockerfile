@@ -38,7 +38,7 @@ RUN set -eux; \
     install -D -m 0755 /tmp/agy /out/agy; \
     printf '%s\n' "$AGY_RELEASE" > /out/agy.version
 
-FROM adapters AS job
+FROM adapters AS job-base
 # `python3` runs the stdio MCP servers of Agent Plugins on its standard library,
 # of which `python3-minimal` lacks even `json`.
 RUN apt-get update && \
@@ -54,3 +54,18 @@ USER 10000:10000
 WORKDIR /work
 ENTRYPOINT ["/usr/local/bin/aidash-acp"]
 CMD ["/opt/aidash/adapters/node_modules/.bin", "/profile", "/work"]
+
+# Non-production acceptance target (ADR 0295 S7): replaces only the three ACP
+# binaries with the deterministic fixture agent so scripted cluster acceptance
+# tests Pod lifecycle, isolation, checkpoints, and faults without vendor access.
+FROM job-base AS acceptance
+USER root
+COPY --chmod=0755 runner/acp/fixture-agent.cjs /opt/aidash/adapters/fixture-agent.cjs
+RUN ln -sf /opt/aidash/adapters/fixture-agent.cjs /opt/aidash/adapters/node_modules/.bin/claude-agent-acp && \
+    ln -sf /opt/aidash/adapters/fixture-agent.cjs /opt/aidash/adapters/node_modules/.bin/codex-acp && \
+    ln -sf /opt/aidash/adapters/fixture-agent.cjs /opt/aidash/adapters/node_modules/.bin/agy
+USER 10000:10000
+
+# Keep production `job` as the final (default) stage so an untargeted
+# `docker build -f runner/acp.Dockerfile .` can never publish `acceptance`.
+FROM job-base AS job

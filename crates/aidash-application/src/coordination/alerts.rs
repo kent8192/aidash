@@ -277,6 +277,8 @@ impl WorkspaceState {
 	}
 
 	/// Stop one Run. What it published stays, and the Task goes on without it.
+	/// Any active Worker gets bounded `SettlingReason::Stop` authority for a final checkpoint,
+	/// which is retained until the Task's outcome is delivered (ADR 0295 CK15).
 	pub fn stop_run(
 		&mut self,
 		task: TaskId,
@@ -292,7 +294,7 @@ impl WorkspaceState {
 			}
 			_ => {}
 		}
-		self.task_mut(task)?.end_run(run, now)?;
+		self.task_mut(task)?.end_run_explicit_stop(run, now)?;
 		self.advance(task, now)
 	}
 
@@ -445,7 +447,37 @@ fn stall(state: &TaskState, run: &TaskRun, now: DateTime<Utc>) -> Option<RunTrou
 impl TaskState {
 	fn end_run(&mut self, id: RunId, now: DateTime<Utc>) -> Result<()> {
 		self.runs.get_mut(&id).ok_or_else(|| missing("Run"))?.stop();
+		self.clear_settling(id);
+		let _ = self.set_stop_checkpoint_retained(id, false);
 		self.cleanup(id, now);
+		self.resolve_peer_waits(now)
+	}
+
+	fn end_run_explicit_stop(&mut self, id: RunId, now: DateTime<Utc>) -> Result<()> {
+		if self.is_malware_quarantined(id) {
+			return self.end_run(id, now);
+		}
+		let settling_gen = {
+			let run = self.runs.get(&id).ok_or_else(|| missing("Run"))?;
+			(run.phase == RunPhase::Running && !run.lease_has_expired(now))
+				.then_some(run.execution_generation)
+		};
+		self.runs
+			.get_mut(&id)
+			.ok_or_else(|| missing("Run"))?
+			.stop_preserving_checkpoint();
+		self.cleanup(id, now);
+		self.set_stop_checkpoint_retained(id, true)?;
+		if let Some(generation) = settling_gen {
+			self.set_settling(
+				id,
+				aidash_domain::ScratchSettling {
+					generation,
+					until: super::scratch::default_settling_until(now),
+					reason: aidash_domain::SettlingReason::Stop,
+				},
+			)?;
+		}
 		self.resolve_peer_waits(now)
 	}
 

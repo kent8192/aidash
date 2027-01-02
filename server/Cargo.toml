@@ -158,7 +158,6 @@ aidash-server-test-support.workspace = true
 [features]
 default = []
 commands-shell = ["reinhardt/commands-shell"]
-capability-runtime-tests = []
 # Deterministic integration-test scheduling seams; never enabled by default.
 test-support = []
 

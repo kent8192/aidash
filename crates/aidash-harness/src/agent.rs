@@ -13,12 +13,15 @@ use aidash_domain::{
 	budgets::NewReservation,
 	identity::Principal,
 	ids::{AttemptId, ExecutionGeneration},
+	media::{AnchoredMedia, MediaKey, MediaOmission, MediaReference},
 	memory::{SourceItem, extraction::Extraction, lookup::Lookup},
 	projection::{
 		CacheScope,
 		native::{Envelope, NativeContext, NativeMessage, Source},
 	},
-	provider::{ModelContext, ModelRequest, ModelResponse, NUL_ARGUMENTS_MARKER, ToolCall},
+	provider::{
+		ContentPart, ModelContext, ModelRequest, ModelResponse, NUL_ARGUMENTS_MARKER, ToolCall,
+	},
 	run_activity::RunActivityKind,
 	task::Leave,
 	tool::{AdmissionRefusal, ArgumentRefusal, BuiltinTool},
@@ -59,6 +62,9 @@ struct More {
 	prompt_tokens: Option<u64>,
 	/// Stands for the turns that are no longer in the history.
 	summary: Option<compaction::Summary>,
+	/// Anchored media references currently in `Progress.history`, mirrored in `MORE` so
+	/// read-only `read_task` queries can resolve media without loading `CONVERSATION` (ADR 0295 AC8).
+	media_anchors: Vec<AnchoredMedia>,
 }
 
 impl More {
@@ -106,6 +112,7 @@ struct Returned {
 	result: Value,
 	source_bytes: Option<u64>,
 	notes: Option<(usize, bool)>,
+	media: Option<MediaReference>,
 }
 
 impl Returned {
@@ -114,6 +121,7 @@ impl Returned {
 			result: serde_json::to_value(result)?,
 			source_bytes: None,
 			notes: None,
+			media: None,
 		})
 	}
 }
@@ -168,6 +176,12 @@ impl Progress {
 
 	pub fn save(&mut self, state: &mut WorkspaceState, auth: RunAuthority) -> Result<()> {
 		self.more.as_of = Some((auth.generation, self.steps));
+		self.more.media_anchors = self
+			.history
+			.iter()
+			.flat_map(NativeMessage::anchored_media)
+			.cloned()
+			.collect();
 		let task = state.task_mut(auth.task_id)?;
 		task.keep(auth.run_id, CONTEXT, self)?;
 		task.keep(auth.run_id, MORE, &self.more)
@@ -525,11 +539,12 @@ impl Progress {
 		auth: RunAuthority,
 		returned: Returned,
 		now: DateTime<Utc>,
-	) -> Result<()> {
+	) -> Result<Option<MediaKey>> {
 		let Returned {
 			result,
 			source_bytes,
 			notes,
+			media,
 		} = returned;
 		let call = self
 			.calls
@@ -558,12 +573,23 @@ impl Progress {
 			},
 			now,
 		)?;
+		let mut anchored = Vec::new();
+		let media_key = if let Some(reference) = media {
+			let key = MediaKey {
+				seq: self.next_step()?,
+				index: 0,
+			};
+			anchored.push(AnchoredMedia { key, reference });
+			Some(key)
+		} else {
+			None
+		};
 		self.history.push(NativeMessage::Tool {
 			tool_call_id: call.id,
 			envelope: brief::envelope(Source::Tool, json!({"tool":call.name}), result),
-			media: Vec::new(),
+			media: anchored,
 		});
-		Ok(())
+		Ok(media_key)
 	}
 
 	pub fn tool(
@@ -572,25 +598,26 @@ impl Progress {
 		id: Uuid,
 		outcome: ToolOutcome,
 		now: DateTime<Utc>,
-	) -> Result<Action> {
+	) -> Result<(Action, Option<MediaKey>)> {
 		state.admit(auth, now)?;
 		let mut progress = Self::load(state, auth)?;
 		if progress.invocation.is_none_or(|(open, _)| open != id) {
 			return Err(Error::Conflict("tool result is stale".into()));
 		}
-		let (result, source_bytes, parting) = outcome.into_parts();
+		let (result, source_bytes, media, parting) = outcome.into_parts();
 		let returned = Returned {
 			source_bytes,
+			media: media.map(|item| item.reference),
 			..Returned::plain(result)?
 		};
-		progress.answered(state, auth, returned, now)?;
+		let media_key = progress.answered(state, auth, returned, now)?;
 		progress.advanced(state, auth, now)?;
 		match parting {
 			Some(parting) => {
 				parting.leave(state, auth, now)?;
-				Ok(Action::Released)
+				Ok((Action::Released, media_key))
 			}
-			None => Ok(Action::Progress(progress.steps)),
+			None => Ok((Action::Progress(progress.steps), media_key)),
 		}
 	}
 
@@ -617,6 +644,7 @@ impl Progress {
 				result: refusal,
 				source_bytes: None,
 				notes: None,
+				media: None,
 			};
 			progress.answered(state, auth, returned, now)?;
 		}
@@ -628,6 +656,20 @@ impl Progress {
 		Ok(Action::Progress(progress.steps))
 	}
 
+	/// Collect every anchored media reference currently present in the Run's conversation history.
+	///
+	/// Reads only `MORE` (`harness_more`), which stays present when `read_workspace` / `read_task`
+	/// omits `CONVERSATION`.
+	pub fn pending_media_anchors(
+		state: &WorkspaceState,
+		auth: RunAuthority,
+	) -> Result<Vec<AnchoredMedia>> {
+		let task = state.task(auth.task_id)?;
+		let more: More = task.kept(auth.run_id, MORE)?.unwrap_or_default();
+		Ok(more.media_anchors)
+	}
+
+	#[cfg(test)]
 	pub fn prepare(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
@@ -635,15 +677,35 @@ impl Progress {
 		attempt: AttemptId,
 		now: DateTime<Utc>,
 	) -> Result<ModelRequest> {
+		Self::prepare_with_media(
+			state,
+			auth,
+			binding,
+			attempt,
+			&std::collections::BTreeMap::new(),
+			now,
+		)
+	}
+
+	pub fn prepare_with_media(
+		state: &mut WorkspaceState,
+		auth: RunAuthority,
+		binding: &Binding,
+		attempt: AttemptId,
+		resolved_media: &std::collections::BTreeMap<MediaKey, ContentPart>,
+		now: DateTime<Utc>,
+	) -> Result<ModelRequest> {
 		let run = state.admit(auth, now)?;
 		let role = run.role_kind;
-		let window = match state.engine(run)? {
-			AgentEngine::InternalModel { model_id } => state
-				.registry
-				.models
-				.get(&model_id)
-				.map(|model| model.definition.context_window),
-			AgentEngine::ExternalAcp { .. } => None,
+		let (window, accepts_images) = match state.engine(run)? {
+			AgentEngine::InternalModel { model_id } => match state.registry.models.get(&model_id) {
+				Some(model) => (
+					Some(model.definition.context_window),
+					model.definition.modalities.iter().any(|m| m == "image"),
+				),
+				None => (None, true),
+			},
+			AgentEngine::ExternalAcp { .. } => (None, true),
 		};
 		let mut progress = Self::load(state, auth)?;
 		if progress.inference.is_some() || !progress.calls.is_empty() || progress.answer.is_some() {
@@ -739,6 +801,21 @@ impl Progress {
 				progress.more.recalled = Some(revision);
 			}
 		}
+		let mut content_parts = Vec::new();
+		let mut media_anchors = std::collections::BTreeMap::new();
+		for message in &history {
+			for anchored in message.anchored_media() {
+				if !accepts_images && !anchored.reference.audio {
+					let index = content_parts.len();
+					content_parts.push(anchored.reference.omission(MediaOmission::Unsupported));
+					media_anchors.insert(anchored.key, index..index + 1);
+				} else if let Some(part) = resolved_media.get(&anchored.key) {
+					let index = content_parts.len();
+					content_parts.push(part.clone());
+					media_anchors.insert(anchored.key, index..index + 1);
+				}
+			}
+		}
 		let request = ModelRequest {
 			instructions: format!(
 				"{}\n{}\n{}",
@@ -759,6 +836,8 @@ impl Progress {
 			input_format: binding.input_format,
 			max_output_tokens: binding.max_output_tokens,
 			response_format: (role == RunKind::Dreaming).then(Extraction::response_format),
+			content_parts,
+			media_anchors,
 			routing_run: Some(auth.run_id.get()),
 			cache_scope,
 			cache_breakpoints: binding.cache_breakpoints,

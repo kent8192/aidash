@@ -187,8 +187,8 @@ pub(crate) async fn reclaim_run(
 	run: RunId,
 ) -> Result<()> {
 	let space = repo
-		.read_task(outside, workspace, task, move |state, _| {
-			Ok(state.task(task)?.run(run)?.scratch_to_delete())
+		.read_task(outside, workspace, task, move |state, now| {
+			Ok(state.task(task)?.scratch_to_delete(run, now))
 		})
 		.await?;
 	match space {
@@ -198,7 +198,7 @@ pub(crate) async fn reclaim_run(
 }
 
 /// A terminal Run can no longer mount anything. Retry this after an interrupted
-/// purge or an out-of-band stop, including before final outcome delivery.
+/// purge or an out-of-band stop, including after final outcome delivery (ADR 0295 CK15).
 pub async fn reclaim(
 	outside: &mut OutsideTx,
 	repo: &impl WorkspaceRepository,
@@ -207,12 +207,12 @@ pub async fn reclaim(
 	task: TaskId,
 ) -> Result<()> {
 	let spaces = repo
-		.read_task(outside, workspace, task, move |state, _| {
-			Ok(state
-				.task(task)?
+		.read_task(outside, workspace, task, move |state, now| {
+			let task = state.task(task)?;
+			Ok(task
 				.runs
-				.values()
-				.filter_map(|run| run.scratch_to_delete())
+				.keys()
+				.filter_map(|&run_id| task.scratch_to_delete(run_id, now))
 				.collect::<Vec<_>>())
 		})
 		.await?;

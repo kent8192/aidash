@@ -522,6 +522,14 @@ impl aidash_harness::Runtime for Runtime {
 	) -> Result<ToolOutcome> {
 		tools::execute(&self.store, outside, invocation, true).await
 	}
+	async fn resolve_media(
+		&self,
+		outside: &mut OutsideTx,
+		auth: aidash_domain::RunAuthority,
+		reference: &aidash_domain::media::MediaReference,
+	) -> Result<Option<aidash_domain::provider::ContentPart>> {
+		tools::resolve_media(&self.store, outside, auth, reference).await
+	}
 	async fn cancel_turn(
 		&self,
 		outside: &mut OutsideTx,

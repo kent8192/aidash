@@ -46,7 +46,7 @@ if not enterprise:
         if health.get('verified') is not True:
             detail = health.get('error') or 'verification is pending'
             raise SystemExit(f'Task Pod admission failed ({detail})')
-        command = ['cargo', 'test', '--locked', '-p', 'aidash-server', '--features', 'capability-runtime-tests',
+        command = ['cargo', 'test', '--locked', '-p', 'aidash-server',
                    '--lib', '--', '--color=never']
         # CI splits the suite over several clusters.
         environment = dict(os.environ)
@@ -67,8 +67,8 @@ if not enterprise:
         raise SystemExit(0)
     extra = sys.argv[1:]
     for command in (
-        ['cargo', 'test', '--locked', '-p', 'aidash-server', '--features', 'capability-runtime-tests', '--lib', *extra],
-        ['cargo', 'test', '--locked', '-p', 'aidash-server', '--features', 'capability-runtime-tests', '--test', 'workspace', *extra],
+        ['cargo', 'test', '--locked', '-p', 'aidash-server', '--lib', *extra],
+        ['cargo', 'test', '--locked', '-p', 'aidash-server', '--test', 'workspace', *extra],
         ['cargo', 'test', '--locked', '-p', 'aidash-integrations', '-p', 'aidash-application', '-p', 'aidash-harness', '--lib', *extra],
     ):
         result = subprocess.run(command)

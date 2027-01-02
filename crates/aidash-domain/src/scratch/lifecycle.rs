@@ -38,6 +38,15 @@ impl TaskRun {
 		Ok(self.scratch_key())
 	}
 
+	/// Authorize accessing this Run's volume under bounded settling authority verified by
+	/// the application layer (`admit_settling`, ADR 0295 CK15).
+	pub fn scratch_space_for_settling(&self, authority: &RunAuthority) -> Result<ScratchSpace> {
+		if *authority != self.authority() {
+			return Err(crate::task::run::RunRefusal::Superseded.into());
+		}
+		Ok(self.scratch_key())
+	}
+
 	/// On termination, reclaim the whole namespace, including every checkpoint.
 	/// A pause or an expired lease must preserve it.
 	pub fn scratch_to_delete(&self) -> Option<ScratchSpace> {
@@ -52,6 +61,19 @@ impl TaskRun {
 		now: DateTime<Utc>,
 	) -> Result<()> {
 		self.admits(authority, now)?;
+		self.scratch_checkpoint_id = Some(id);
+		Ok(())
+	}
+
+	/// Name the final checkpoint committed while bounded settling authority holds (ADR 0295 CK15).
+	pub fn checkpoint_scratch_settling(
+		&mut self,
+		authority: &RunAuthority,
+		id: Uuid,
+	) -> Result<()> {
+		if *authority != self.authority() {
+			return Err(crate::task::run::RunRefusal::Superseded.into());
+		}
 		self.scratch_checkpoint_id = Some(id);
 		Ok(())
 	}

@@ -17,7 +17,67 @@ enum InferStep {
 	Hold,
 }
 
+const MAX_REQUEST_IMAGES: usize = 8;
+const MAX_REQUEST_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
 impl<R: WorkspaceRepository + 'static> Worker<R> {
+	async fn resolve_request_media(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		anchors: &[aidash_domain::media::AnchoredMedia],
+	) -> Result<
+		std::collections::BTreeMap<
+			aidash_domain::media::MediaKey,
+			aidash_domain::provider::ContentPart,
+		>,
+	> {
+		let mut resolved = std::collections::BTreeMap::new();
+		if anchors.is_empty() {
+			return Ok(resolved);
+		}
+		let mut count = 0usize;
+		let mut used_bytes = 0u64;
+		for anchor in anchors.iter().rev() {
+			if count >= MAX_REQUEST_IMAGES {
+				break;
+			}
+			let candidate = match self.cached_media(auth.run_id, anchor.key) {
+				Some(part) => Some(part),
+				None => {
+					let fetched = self
+						.runtime
+						.resolve_media(outside, auth, &anchor.reference)
+						.await?;
+					if let Some(ref part) = fetched {
+						self.cache_media(auth.run_id, anchor.key, part.clone());
+					}
+					fetched
+				}
+			};
+			match candidate {
+				Some(part) => {
+					let size = part.payload_bytes();
+					if used_bytes.saturating_add(size) > MAX_REQUEST_IMAGE_BYTES {
+						continue;
+					}
+					used_bytes = used_bytes.saturating_add(size);
+					count += 1;
+					resolved.insert(anchor.key, part);
+				}
+				None => {
+					resolved.insert(
+						anchor.key,
+						anchor
+							.reference
+							.omission(aidash_domain::media::MediaOmission::Unavailable),
+					);
+				}
+			}
+		}
+		Ok(resolved)
+	}
+
 	async fn interrupt_inference(
 		&self,
 		outside: &mut OutsideTx,
@@ -94,20 +154,35 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				self.hold(outside, auth, error, retry, pre_save).await?;
 				return Ok((Action::Released, true));
 			}
+			let anchors = self
+				.repository
+				.read_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
+					Progress::pending_media_anchors(state, auth)
+				})
+				.await?;
+			let resolved_media = self.resolve_request_media(outside, auth, &anchors).await?;
 			let request = self
 				.repository
 				.transact_task(outside, auth.workspace_id, auth.task_id, |state, now| {
 					if run.role_kind == RunKind::Dreaming || Progress::has_lookups(state, auth)? {
 						return Ok(None);
 					}
-					Progress::prepare(state, auth, &binding, id, now).map(Some)
+					Progress::prepare_with_media(state, auth, &binding, id, &resolved_media, now)
+						.map(Some)
 				})
 				.await;
 			let request = match request {
 				Ok(None) => {
 					self.repository
 						.transact(outside, auth.workspace_id, |state, now| {
-							Progress::prepare(state, auth, &binding, id, now)
+							Progress::prepare_with_media(
+								state,
+								auth,
+								&binding,
+								id,
+								&resolved_media,
+								now,
+							)
 						})
 						.await
 				}

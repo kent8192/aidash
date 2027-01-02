@@ -23,6 +23,34 @@ text_enum! {
 		/// The Run lets go of its environment.
 		Release => "release",
 	}
+
+	/// Why a Run holds bounded settling authority after execution stops (ADR 0295 CK14/CK15).
+	pub enum SettlingReason {
+		Pause => "pause",
+		Stop => "stop",
+	}
+}
+
+/// Bounded settling authority permitting only final checkpoint capture, lease heartbeats,
+/// and Pod release while refusing tools, model inference, and Egress (ADR 0295 CK14/CK15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchSettling {
+	pub generation: ExecutionGeneration,
+	pub until: DateTime<Utc>,
+	pub reason: SettlingReason,
+}
+
+impl ScratchSettling {
+	/// Default settling margin beyond the checkpoint retry window (`retry + 60 s`).
+	pub const MARGIN: Duration = Duration::from_secs(60);
+
+	pub fn active(&self, generation: ExecutionGeneration, now: DateTime<Utc>) -> bool {
+		self.generation == generation && now < self.until
+	}
+
+	pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+		now >= self.until
+	}
 }
 
 /// When checkpoints are taken, and how much they may hold.

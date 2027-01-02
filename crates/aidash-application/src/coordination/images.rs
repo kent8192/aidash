@@ -583,6 +583,8 @@ impl WorkspaceState {
 				task.keep_pinned_image(run_id, &pinned)?;
 			}
 			if is_malware {
+				task.clear_settling(run_id);
+				let _ = task.set_stop_checkpoint_retained(run_id, false);
 				let mut ledger = task.scratch_ledger(run_id)?;
 				ledger.quarantine(&withdrawal.reason);
 				task.keep(run_id, "scratch_ledger", &ledger)?;

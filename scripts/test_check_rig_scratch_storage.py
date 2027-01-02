@@ -46,12 +46,12 @@ class FakeCluster:
         kind = arguments[arguments.index('get') + 1]
         if kind == 'pvc':
             return self.reply({'spec': {'volumeName': 'pv-1'} if self.bind else {}})
-        return self.reply({'status': {'phase': 'Succeeded'}})
+        return self.reply({'spec': {'nodeName': 'worker-2'}, 'status': {'phase': 'Succeeded'}})
 
-    def rig(self):
+    def rig(self, node='node-1'):
         def sleep(seconds):
             self.now += seconds
-        return CHECK.Rig(['kubectl', '--kubeconfig', 'k'], ['docker'], 'node-1', 'scratch-class',
+        return CHECK.Rig(['kubectl', '--kubeconfig', 'k'], ['docker'], node, 'scratch-class',
                          'helper@sha256:' + 'a' * 64, run=self.run, clock=lambda: self.now, sleep=sleep)
 
 
@@ -109,6 +109,15 @@ class CheckRigScratchStorageTest(unittest.TestCase):
         with self.assertRaisesRegex(CHECK.Refused, 'older than 120 s'):
             CHECK.check(cluster.rig(), self.health(age=600))
         self.assertFalse(any('create' in call for call in cluster.calls))
+
+    def test_without_pinned_node_it_checks_the_node_from_pod_spec_node_name(self):
+        cluster = FakeCluster()
+        CHECK.check(cluster.rig(node=None), self.health())
+        pod_manifest = cluster.created['items'][1]
+        self.assertNotIn('nodeSelector', pod_manifest['spec'])
+        docker_execs = [call for call in cluster.calls if call[:2] == ['docker', 'exec']]
+        self.assertTrue(docker_execs)
+        self.assertTrue(all(call[2] == 'worker-2' for call in docker_execs), docker_execs)
 
 
 if __name__ == '__main__':

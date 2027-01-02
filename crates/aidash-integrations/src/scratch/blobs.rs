@@ -127,7 +127,7 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 		let is_expected = self
 			.repository
 			.read_workspace(outside, space.workspace_id, move |state, now| {
-				if state.admit(auth, now).is_err() {
+				if state.admit_settling(auth, now).is_err() {
 					return Ok(false);
 				}
 				let ledger = state.task(space.task_id)?.scratch_ledger(space.run_id)?;

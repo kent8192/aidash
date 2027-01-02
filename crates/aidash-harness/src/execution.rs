@@ -19,13 +19,20 @@ use aidash_application::{
 	task_group::{IsolatedHandle, spawn_isolated_root},
 };
 use aidash_domain::{
-	CheckpointPurpose, CheckpointRecord, PodReason, RunAuthority, RunPhase, SaveFailureKind,
-	ScratchSpace,
+	CheckpointPurpose, CheckpointRecord, PodReason, RunAuthority, RunId, RunPhase, SaveFailureKind,
+	ScratchSpace, SettlingReason,
+	media::MediaKey,
 	notice::Interrupt,
+	provider::ContentPart,
 	task::{Leave, Stall},
 };
 use chrono::{DateTime, Utc};
-use std::{num::NonZeroU16, sync::Arc, time::Duration};
+use std::{
+	collections::BTreeMap,
+	num::NonZeroU16,
+	sync::{Arc, Mutex},
+	time::Duration,
+};
 use tokio::{sync::watch, time::Instant};
 
 mod external;
@@ -114,6 +121,9 @@ pub struct Worker<R> {
 	settings: Settings,
 	lease: chrono::Duration,
 	drain: watch::Receiver<bool>,
+	/// In-lease cache of encoded image parts returned by `file_read(as: "image")`,
+	/// cleared when the Run leaves this lease (ADR 0295 AC8).
+	media_cache: Mutex<BTreeMap<(RunId, MediaKey), ContentPart>>,
 }
 
 impl<R: WorkspaceRepository + 'static> Worker<R> {
@@ -142,6 +152,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			settings,
 			lease,
 			drain,
+			media_cache: Mutex::new(BTreeMap::new()),
 		})
 	}
 
@@ -312,7 +323,30 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		let cause = *interrupt.borrow_and_update();
 		let result = match cause {
 			Some(Interrupt::Paused) => {
-				self.supervise(outside, auth, start.elapsed(), interrupt, news, true)
+				self.supervise(
+					outside,
+					auth,
+					start.elapsed(),
+					interrupt,
+					news,
+					Some(SettlingReason::Pause),
+				)
+				.await
+			}
+			Some(Interrupt::Stopped) => {
+				self.repository
+					.transact_task(
+						outside,
+						auth.workspace_id,
+						auth.task_id,
+						move |state, now| {
+							if state.admit(auth, now).is_ok() {
+								state.interrupt(auth, Interrupt::Stopped, now)?;
+							}
+							let _ = state.leave_settled(auth, now);
+							Ok(())
+						},
+					)
 					.await
 			}
 			Some(reason) => {
@@ -329,7 +363,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					.await
 			}
 			None => {
-				self.supervise(outside, auth, start.elapsed(), interrupt, news, false)
+				self.supervise(outside, auth, start.elapsed(), interrupt, news, None)
 					.await
 			}
 		};
@@ -358,7 +392,31 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			.await?;
 		}
 		result?;
+		self.clear_media_cache(auth.run_id);
 		Ok(phase)
+	}
+
+	pub(super) fn cache_media(&self, run_id: RunId, key: MediaKey, part: ContentPart) {
+		let mut cache = self
+			.media_cache
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		cache.insert((run_id, key), part);
+	}
+
+	pub(super) fn cached_media(&self, run_id: RunId, key: MediaKey) -> Option<ContentPart> {
+		self.media_cache
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.get(&(run_id, key))
+			.cloned()
+	}
+
+	fn clear_media_cache(&self, run_id: RunId) {
+		self.media_cache
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.retain(|(id, _), _| *id != run_id);
 	}
 
 	/// An error of a Run that has been let go of meanwhile is what cut it off. An External Agent's
@@ -370,10 +428,10 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		elapsed: Duration,
 		interrupt: &mut watch::Receiver<Option<Interrupt>>,
 		news: watch::Receiver<u64>,
-		initial_pause: bool,
+		initial_settling: Option<SettlingReason>,
 	) -> Result<()> {
 		let Err(error) = self
-			.hold_lease(outside, auth, elapsed, interrupt, news, initial_pause)
+			.hold_lease(outside, auth, elapsed, interrupt, news, initial_settling)
 			.await
 		else {
 			return Ok(());
@@ -398,22 +456,24 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		elapsed: Duration,
 		interrupt: &mut watch::Receiver<Option<Interrupt>>,
 		news: watch::Receiver<u64>,
-		initial_pause: bool,
+		initial_settling: Option<SettlingReason>,
 	) -> Result<()> {
 		let worker = self.clone();
 		let mut held_until = Instant::now() + self.settings.lease.saturating_sub(elapsed);
-		let mut step = spawn_isolated_root(outside, move |child| {
-			if initial_pause {
+		let mut step = spawn_isolated_root(outside, move |child| match initial_settling {
+			Some(SettlingReason::Pause) => {
 				Box::pin(async move { worker.pause_yield(child, auth).await })
-			} else {
-				Box::pin(async move {
-					timings::with_lease(elapsed, worker.drive(child, auth, news)).await
-				})
 			}
+			Some(SettlingReason::Stop) => {
+				Box::pin(async move { worker.stop_yield(child, auth).await })
+			}
+			None => Box::pin(async move {
+				timings::with_lease(elapsed, worker.drive(child, auth, news)).await
+			}),
 		});
 		let mut pod_renew: Option<IsolatedHandle<Result<()>>> = None;
 		let mut last_pod_renew = Instant::now();
-		let mut pausing = initial_pause;
+		let mut settling = initial_settling;
 		let mut listening = true;
 		let period = (self.settings.lease / 3).min(Duration::from_secs(3));
 		let mut tick = tokio::time::interval_at(Instant::now() + period, period);
@@ -425,8 +485,8 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					listening = changed.is_ok();
 					let cause = *interrupt.borrow_and_update();
 					match cause {
-						Some(Interrupt::Paused) if !pausing => {
-							pausing = true;
+						Some(Interrupt::Paused) if settling.is_none() => {
+							settling = Some(SettlingReason::Pause);
 							if let Some(handle) = pod_renew.take() {
 								handle.abort_and_join().await;
 							}
@@ -437,6 +497,18 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 							});
 						}
 						Some(Interrupt::Paused) => {}
+						Some(Interrupt::Stopped) if settling != Some(SettlingReason::Stop) => {
+							settling = Some(SettlingReason::Stop);
+							if let Some(handle) = pod_renew.take() {
+								handle.abort_and_join().await;
+							}
+							step.abort_and_join().await;
+							let worker = self.clone();
+							step = spawn_isolated_root(outside, move |child| {
+								Box::pin(async move { worker.stop_yield(child, auth).await })
+							});
+						}
+						Some(Interrupt::Stopped) => {}
 						Some(reason) => {
 							if let Some(handle) = pod_renew.take() {
 								handle.abort_and_join().await;
@@ -470,7 +542,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					match heartbeat {
 						Ok(Stall::None|Stall::Warn) => {
 							held_until = asked + self.settings.lease;
-							if !pausing && pod_renew.is_none() && last_pod_renew.elapsed() >= POD_RENEW_INTERVAL {
+							if settling.is_none() && pod_renew.is_none() && last_pod_renew.elapsed() >= POD_RENEW_INTERVAL {
 								last_pod_renew = Instant::now();
 								let pods = self.pods.clone();
 								pod_renew = Some(spawn_isolated_root(outside, move |child| {
@@ -480,8 +552,8 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 						}
 						Ok(Stall::Pause) => {
 							held_until = asked + self.settings.lease;
-							if !pausing {
-								pausing = true;
+							if settling.is_none() {
+								settling = Some(SettlingReason::Pause);
 								if let Some(handle) = pod_renew.take() {
 									handle.abort_and_join().await;
 								}
@@ -489,6 +561,20 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 								let worker = self.clone();
 								step = spawn_isolated_root(outside, move |child| {
 									Box::pin(async move { worker.pause_yield(child, auth).await })
+								});
+							}
+						}
+						Ok(Stall::Stop) => {
+							held_until = asked + self.settings.lease;
+							if settling != Some(SettlingReason::Stop) {
+								settling = Some(SettlingReason::Stop);
+								if let Some(handle) = pod_renew.take() {
+									handle.abort_and_join().await;
+								}
+								step.abort_and_join().await;
+								let worker = self.clone();
+								step = spawn_isolated_root(outside, move |child| {
+									Box::pin(async move { worker.stop_yield(child, auth).await })
 								});
 							}
 						}
@@ -781,9 +867,13 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				} else {
 					self.copy(outside, auth, step).await
 				};
+				let image_part = match &outcome {
+					crate::ToolOutcome::Image { media, .. } => Some(media.part.clone()),
+					_ => None,
+				};
 				let is_saved = copy.is_some();
 				let quota = self.checkpoint_quota;
-				let done = self
+				let (done, media_key) = self
 					.repository
 					.transact_task(
 						outside,
@@ -798,7 +888,8 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 									now,
 								)?;
 							}
-							let done = Progress::tool(state, auth, id, outcome, now)?;
+							let (done, media_key) =
+								Progress::tool(state, auth, id, outcome.clone(), now)?;
 							if waits
 								&& matches!(done, Action::Released)
 								&& !state
@@ -814,10 +905,13 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 								};
 								state.note_pod_leave(auth, how)?;
 							}
-							Ok(done)
+							Ok((done, media_key))
 						},
 					)
 					.await?;
+				if let (Some(key), Some(part)) = (media_key, image_part) {
+					self.cache_media(auth.run_id, key, part);
+				}
 				(done, is_saved, is_saved, waits, false)
 			}
 			Err(error) => {
@@ -1124,6 +1218,73 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			)
 			.await?;
 		self.pods.leave(outside, auth, leave_how).await
+	}
+
+	/// Explicit stop: stop execution, quiesce the Pod under bounded `SettlingReason::Stop`
+	/// authority, save a final `Release` checkpoint when mounted, clear settling so the Pod
+	/// is discarded immediately, and retain the checkpoint until Task outcome delivery
+	/// (ADR 0295 CK15).
+	async fn stop_yield(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<()> {
+		let (allowed, step) = self
+			.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					if !state.begin_stop_settling(auth, now)? {
+						return Ok((false, 0));
+					}
+					let run = state.task(auth.task_id)?.run(auth.run_id)?;
+					let is_external = state
+						.engine(run)
+						.is_ok_and(|engine| engine.harness_kind().is_external());
+					let step = if is_external {
+						crate::acp::checkpoint_turns(state, auth)?
+					} else {
+						Progress::load(state, auth)?.steps
+					};
+					Ok((true, step))
+				},
+			)
+			.await?;
+		if !allowed {
+			return Ok(());
+		}
+		let copy = match self.pods.suspend(outside, auth).await {
+			Ok(_) => {
+				let mounted = self.scratch.is_mounted(outside, auth).await?;
+				if mounted {
+					self.release_copy(outside, auth, step).await
+				} else {
+					None
+				}
+			}
+			Err(error) => {
+				tracing::warn!(
+					run_id = %auth.run_id,
+					%error,
+					"could not quiesce Pod during explicit stop settling"
+				);
+				None
+			}
+		};
+		let quota = self.checkpoint_quota;
+		self.repository
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					if let Some(copy) = &copy {
+						state.commit_checkpoint_with_quota(auth, copy.clone(), quota, now)?;
+					}
+					let _ = state.leave_settled(auth, now);
+					Ok(())
+				},
+			)
+			.await?;
+		Ok(())
 	}
 
 	/// Explicit pause: stop execution, suspend, save with bounded retries when a Scratch volume

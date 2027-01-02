@@ -166,6 +166,9 @@ pub enum Stall {
 	Reclaim,
 	/// A person explicitly paused this Run; the holder should checkpoint, yield, and release its Pod.
 	Pause,
+	/// A person explicitly stopped this Run or Task; the holder has bounded settling authority
+	/// to quiesce the Pod, capture a final release checkpoint, and discard the Pod immediately.
+	Stop,
 }
 
 impl TaskRun {
@@ -405,8 +408,8 @@ impl TaskRun {
 		Ok(true)
 	}
 
-	/// End it from outside, whoever executes it: a person stopped the Task, or access is
-	/// gone. Its authority ends in the same write, before any Agent reads why.
+	/// End it from outside, whoever executes it: access is gone, or an image was revoked.
+	/// Its authority ends in the same write and no checkpoint is retained.
 	pub fn stop(&mut self) {
 		if !self.phase.has_ended() {
 			self.settle_in(RunPhase::Stopped);
@@ -420,6 +423,16 @@ impl TaskRun {
 			self.settle_in(RunPhase::WaitingForOperation);
 			self.wait_reason = Some(WaitReason::ExternalOperation);
 			self.last_progress_at = now;
+		}
+	}
+
+	/// Explicitly stop this Run (person stopped the Run or Task) while preserving its
+	/// committed `scratch_checkpoint_id` until the Task's outcome is delivered (ADR 0295 CK15).
+	pub fn stop_preserving_checkpoint(&mut self) {
+		if !self.phase.has_ended() {
+			let kept = self.scratch_checkpoint_id;
+			self.settle_in(RunPhase::Stopped);
+			self.scratch_checkpoint_id = kept;
 		}
 	}
 
@@ -447,7 +460,7 @@ impl TaskRun {
 	pub fn act_on_stall(&mut self, now: DateTime<Utc>) -> Stall {
 		let stall = self.stall(now);
 		match stall {
-			Stall::None | Stall::Pause => {}
+			Stall::None | Stall::Pause | Stall::Stop => {}
 			Stall::Warn => self.stall_warned_at = Some(now),
 			Stall::Reclaim => self.settle_in(RunPhase::Retired),
 		}

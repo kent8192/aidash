@@ -220,6 +220,27 @@ async fn load_pod(tx: &mut Tx, ws: WorkspaceId, run_id: RunId) -> Result<Option<
 		.transpose()
 }
 
+/// Read only `context_state->'scratch_settling'` for `run_id` without loading conversation history.
+async fn load_scratch_settling(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	run_id: RunId,
+) -> Result<Option<aidash_domain::ScratchSettling>> {
+	// orm-query-exception: read one small JSON scalar without loading megabytes of context_state.
+	let (sql, args) = Query::select()
+		.expr_as(
+			Expr::cust("context_state -> 'scratch_settling'"),
+			Alias::new("settling"),
+		)
+		.from(Alias::new("task_runs"))
+		.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(ws.get())))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run_id.get())))
+		.build(PostgresQueryBuilder);
+	let raw = TransactionExecutor::fetch_one(tx, &sql, convert_values(args)).await?;
+	let value = Row::from_backend(raw).try_get::<Option<Value>>("settling")?;
+	Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
 /// Reserve the next `run_activities.sequence` on `task_runs` while still at rank 420.
 async fn reserve_activity_sequence(
 	tx: &mut Tx,
@@ -1243,6 +1264,13 @@ impl Store {
 						PodReason::ResourcePressure
 					}
 					ReleaseClaim::Due => {
+						if run.phase == aidash_domain::RunPhase::Stopped
+							&& load_scratch_settling(tx, ws, run_id)
+								.await?
+								.is_some_and(|s| s.active(run.execution_generation, now))
+						{
+							return Ok((None, false));
+						}
 						let Some(due_reason) = pod.is_due(&run, grace, now) else {
 							return Ok((None, false));
 						};
@@ -1353,6 +1381,16 @@ impl Store {
 				return Ok(None);
 			};
 			if pod.state == RunPodState::Gone {
+				return Ok(Some(pod));
+			}
+			// Keep the Pod alive while an active Worker is settling an explicit-stop
+			// checkpoint (ADR 0295 CK15); the Worker releases it immediately after settling.
+			if why == PodReason::RunEnded
+				&& run.phase == aidash_domain::RunPhase::Stopped
+				&& load_scratch_settling(tx, ws, run_id)
+					.await?
+					.is_some_and(|s| s.active(run.execution_generation, now))
+			{
 				return Ok(Some(pod));
 			}
 			let emit_suspended = matches!(pod.state, RunPodState::Starting | RunPodState::Running);
@@ -1481,6 +1519,10 @@ impl Store {
 					);
 				}
 				query
+					.expr_as(
+						Expr::cust("r.context_state -> 'scratch_settling'"),
+						Alias::new("r_scratch_settling"),
+					)
 					.from_as(Alias::new("execution_pods"), Alias::new("ep"))
 					.inner_join(
 						reinhardt::query::TableRef::table_alias(
@@ -1572,6 +1614,14 @@ impl Store {
 						scratch_gap_detected: row.try_get("r_scratch_gap_detected")?,
 						image_digest: None,
 					};
+					if run.phase == aidash_domain::RunPhase::Stopped
+						&& row
+							.try_get::<Option<Value>>("r_scratch_settling")?
+							.and_then(|v| serde_json::from_value::<aidash_domain::ScratchSettling>(v).ok())
+							.is_some_and(|s| s.active(run.execution_generation, now))
+					{
+						continue;
+					}
 					if let Some(reason) = pod.is_due(&run, grace, now) {
 						due.push(DuePod {
 							workspace_id: pod.workspace_id,

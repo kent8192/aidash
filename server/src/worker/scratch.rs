@@ -1013,7 +1013,7 @@ async fn hydrate_unsynced_pod_authority(
 			auth.workspace_id,
 			auth.task_id,
 			move |state, now| {
-				state.admit(auth, now)?;
+				state.admit_settling(auth, now)?;
 				state.task(auth.task_id)?.seeded_pod(auth.run_id)
 			},
 		)
@@ -1072,7 +1072,7 @@ async fn active_pod_for_checkpoint(
 			auth.workspace_id,
 			auth.task_id,
 			move |state, now| {
-				state.admit(auth, now)?;
+				state.admit_settling(auth, now)?;
 				Ok(())
 			},
 		)

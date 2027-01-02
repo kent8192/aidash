@@ -47,16 +47,25 @@ for process in pathlib.Path("/proc").iterdir():
 """
 
 
-def values(frontend_image):
+def values(frontend_image, *, execution=None, extra=None):
     """One Worker Pod holds every Slot of this Task, and KEDA looks often so that the run stays short."""
     repository, tag = frontend_image.rsplit(":", 1)
-    return {
+    config = {
         "deployment": {"id": DEPLOYMENT},
         "existingSecret": RELEASE + "-settings",
         "frontend": {"image": {"repository": repository, "tag": tag}},
         "worker": {"autoscaling": {"enabled": True, "pollingInterval": 5, "cooldownPeriod": 30, "maxReplicaCount": 2}},
         "keylessEndpoints": {"permittedPrivateOrigins": [MODEL_ORIGIN]},
     }
+    if execution:
+        config["execution"] = execution
+    if extra:
+        for key, val in extra.items():
+            if isinstance(val, dict) and isinstance(config.get(key), dict):
+                config[key] = {**config[key], **val}
+            else:
+                config[key] = val
+    return config
 
 
 def fixture_pod(name, command, port, volumes, mounts):
@@ -73,17 +82,18 @@ def fixture_pod(name, command, port, volumes, mounts):
     ]
 
 
-def fixtures(issuer, key):
+def fixtures(issuer, key, *, model_script="cluster_fixture.py", extra_files=()):
     """The model, the issuer and the volume that stands in for Object Storage."""
     code = [{"name": "code", "configMap": {"name": "fixture-code"}}]
     mount = [{"name": "code", "mountPath": "/scripts", "readOnly": True}]
+    files = list(dict.fromkeys([*FIXTURE_FILES, model_script, *extra_files]))
     return [
         {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "fixture-code"},
-         "data": {name: (ROOT / "scripts" / name).read_text() for name in FIXTURE_FILES}},
+         "data": {name: (ROOT / "scripts" / name).read_text() for name in files}},
         {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "issuer-key"}, "stringData": {"key.pem": key}},
         {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "blobs"},
          "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}},
-        *fixture_pod("model", ["python3", "/scripts/cluster_fixture.py"], MODEL_PORT, code, mount),
+        *fixture_pod("model", ["python3", f"/scripts/{model_script}"], MODEL_PORT, code, mount),
         *fixture_pod("oidc", ["python3", "/scripts/oidc_fixture.py", "serve", "--key", "/key/key.pem",
                               "--issuer", issuer, "--port", "8000"], 8000,
                      [*code, {"name": "key", "secret": {"secretName": "issuer-key"}}],
@@ -91,13 +101,14 @@ def fixtures(issuer, key):
     ]
 
 
-def with_fixtures(manifest, issuer_port):
+def with_fixtures(manifest, issuer_port, *, mount_blobs=True):
     """The server and the Workers share the volume, and the server reaches the issuer on its own loopback."""
     name = "deployment/" + manifest["metadata"]["name"]
     if manifest["kind"] == "Deployment" and name in (SERVER, WORKER):
         pod = manifest["spec"]["template"]["spec"]
-        pod["volumes"].append({"name": "blobs", "persistentVolumeClaim": {"claimName": "blobs"}})
-        pod["containers"][0]["volumeMounts"].append({"name": "blobs", "mountPath": BLOBS})
+        if mount_blobs:
+            pod["volumes"].append({"name": "blobs", "persistentVolumeClaim": {"claimName": "blobs"}})
+            pod["containers"][0]["volumeMounts"].append({"name": "blobs", "mountPath": BLOBS})
         if name == SERVER:
             pod["containers"].append(relay_container(issuer_port, "oidc:8000", PYTHON))
     return manifest
@@ -191,27 +202,38 @@ class Cluster:
                 (self.report / name).write_text(str(error))
 
 
-def install(cluster, arguments, base, issuer, issuer_port):
+def install(cluster, arguments, base, issuer, issuer_port, *, execution=None, extra_values=None,
+            extra_settings=None, extra_manifests=None, model_script="cluster_fixture.py",
+            extra_files=(), mount_blobs=True):
     """Start the fixtures and the chart. Returns the migration Job."""
     from cluster_workload_certificates import provision_root, render
 
     with tempfile.TemporaryDirectory() as directory:
         key = generate_key(pathlib.Path(directory) / "issuer-key.pem").read_text()
-    for manifest in fixtures(issuer.issuer, key):
+    for manifest in fixtures(issuer.issuer, key, model_script=model_script, extra_files=extra_files):
+        cluster.apply(manifest)
+    for manifest in (extra_manifests or ()):
         cluster.apply(manifest)
     provision_root(cluster.apply, RELEASE)
-    cluster.apply({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": RELEASE + "-settings"}, "stringData": {
+    settings = {
         "REINHARDT_SECRET_KEY": secrets.token_hex(32),
         "AIDASH_PROVIDER_STORE_MASTER_KEY": secrets.token_hex(32),
         "AIDASH_PROVIDER_FINGERPRINT_KEY": secrets.token_hex(32),
         "AIDASH_DESKTOP_ACCESS_SECONDS": "900",
-        "AIDASH_BLOB_DIR": BLOBS,
+        **({"AIDASH_BLOB_DIR": BLOBS} if mount_blobs else {}),
         **oidc_environment(issuer, base),
-    }})
+        **(extra_settings or {}),
+    }
+    cluster.apply({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": RELEASE + "-settings"},
+                   "stringData": settings})
     uid = cluster.kube("get", "namespace", cluster.namespace, "-o", "jsonpath={.metadata.uid}")
-    manifests = render(RELEASE, cluster.namespace, uid, arguments.image, arguments.postgres_image, DATABASE, values(arguments.frontend_image))
+    chart_values = values(arguments.frontend_image, execution=execution, extra=extra_values)
+    manifests = render(
+        RELEASE, cluster.namespace, uid, arguments.image, arguments.postgres_image, DATABASE, chart_values,
+        kube_version="1.37.0" if execution else None,
+    )
     for manifest in manifests:
-        cluster.apply(with_fixtures(manifest, issuer_port))
+        cluster.apply(with_fixtures(manifest, issuer_port, mount_blobs=mount_blobs))
     migration = only([m for m in manifests if m["kind"] == "Job" and m["metadata"]["name"] == RELEASE + "-migrate-1"], "migration Job")
     cluster.finish(migration)
     cluster.rollout("deployment/model", "deployment/oidc", SERVER, f"deployment/{RELEASE}-frontend")

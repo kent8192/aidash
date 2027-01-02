@@ -3,15 +3,126 @@
 use super::*;
 use aidash_domain::{
 	CheckpointLedger, CheckpointPolicy, CheckpointPurpose, CheckpointRecord, EnvironmentEvent,
-	RecoveryReport, SaveFailureKind, StoredArchive,
+	RecoveryReport, RunPhase, SaveFailureKind, ScratchSettling, ScratchSpace, SettlingReason,
+	StoredArchive,
+	notice::Interrupt,
 	run_environment::{CheckpointView, RecoveryView, SaveState, SaveView},
 };
 
 const LEDGER: &str = "scratch_ledger";
+const SETTLING: &str = "scratch_settling";
+const STOP_RETAINED: &str = "scratch_stop_retained";
+
+pub(super) fn default_settling_until(now: DateTime<Utc>) -> DateTime<Utc> {
+	let window = CheckpointPolicy::default().retry + ScratchSettling::MARGIN;
+	let delta =
+		chrono::Duration::from_std(window).unwrap_or_else(|_| chrono::Duration::seconds(360));
+	now + delta
+}
 
 impl TaskState {
 	pub fn scratch_ledger(&self, run: RunId) -> Result<CheckpointLedger> {
 		Ok(self.kept(run, LEDGER)?.unwrap_or_default())
+	}
+
+	/// Bounded settling authority currently held by `run`, if any (ADR 0295 CK14/CK15).
+	pub fn scratch_settling(&self, run: RunId) -> Result<Option<ScratchSettling>> {
+		self.kept(run, SETTLING)
+	}
+
+	/// Whether `run` currently holds an unexpired settling window.
+	pub fn is_settling(&self, run: RunId, now: DateTime<Utc>) -> bool {
+		self.scratch_settling(run)
+			.ok()
+			.flatten()
+			.is_some_and(|settling| !settling.is_expired(now))
+	}
+
+	/// Whether `auth` holds active settling authority for `reason` at `now`.
+	pub fn is_settling_for(
+		&self,
+		auth: RunAuthority,
+		reason: SettlingReason,
+		now: DateTime<Utc>,
+	) -> bool {
+		self.scratch_settling(auth.run_id)
+			.ok()
+			.flatten()
+			.is_some_and(|settling| {
+				settling.reason == reason && settling.active(auth.generation, now)
+			})
+	}
+
+	/// Whether an explicit stop's final checkpoint is retained until Task outcome delivery.
+	pub fn stop_checkpoint_retained(&self, run: RunId) -> bool {
+		self.kept::<bool>(run, STOP_RETAINED)
+			.ok()
+			.flatten()
+			.unwrap_or(false)
+	}
+
+	/// Whether `run` has been quarantined due to malware detection (`IM35`).
+	/// Quarantined Runs must never save a new checkpoint after detection or retain checkpoints on stop.
+	pub fn is_malware_quarantined(&self, run: RunId) -> bool {
+		self.is_image_malware_wait(run)
+			|| self
+				.scratch_ledger(run)
+				.is_ok_and(|ledger| ledger.is_quarantined())
+	}
+
+	/// Storage namespace eligible for purge at `now`.
+	///
+	/// Respects both an active stop-settling window and retention of explicit-stop
+	/// checkpoints until the Task's outcome has been delivered (`delivered_at`, ADR 0295 CK15),
+	/// except when quarantined for malware (`IM35`).
+	pub fn scratch_to_delete(&self, run: RunId, now: DateTime<Utc>) -> Option<ScratchSpace> {
+		let task_run = self.runs.get(&run)?;
+		let space = task_run.scratch_to_delete()?;
+		if self.is_malware_quarantined(run) {
+			return Some(space);
+		}
+		if self.is_settling(run, now) {
+			return None;
+		}
+		let has_checkpoint = task_run.scratch_checkpoint_id.is_some()
+			|| self
+				.scratch_ledger(run)
+				.ok()
+				.is_some_and(|ledger| ledger.newest().is_some());
+		if self.stop_checkpoint_retained(run) && has_checkpoint && self.delivered_at.is_none() {
+			return None;
+		}
+		Some(space)
+	}
+
+	pub(crate) fn set_settling(&mut self, run: RunId, settling: ScratchSettling) -> Result<()> {
+		self.keep(run, SETTLING, &settling)
+	}
+
+	pub(crate) fn clear_settling(&mut self, run: RunId) -> bool {
+		self.contexts
+			.get_mut(&run)
+			.and_then(serde_json::Value::as_object_mut)
+			.is_some_and(|context| context.remove(SETTLING).is_some())
+	}
+
+	pub(crate) fn set_stop_checkpoint_retained(
+		&mut self,
+		run: RunId,
+		retained: bool,
+	) -> Result<()> {
+		if retained {
+			self.keep(run, STOP_RETAINED, &true)
+		} else {
+			if let Some(context) = self
+				.contexts
+				.get_mut(&run)
+				.and_then(serde_json::Value::as_object_mut)
+			{
+				context.remove(STOP_RETAINED);
+			}
+			Ok(())
+		}
 	}
 
 	/// Whether `run` is inside a bounded transient release-save retry window, during which stall
@@ -39,11 +150,92 @@ impl TaskState {
 		self.contexts
 			.get_mut(&run)
 			.and_then(serde_json::Value::as_object_mut)
-			.is_some_and(|context| context.remove(LEDGER).is_some())
+			.is_some_and(|context| {
+				context.remove(SETTLING);
+				context.remove(STOP_RETAINED);
+				context.remove(LEDGER).is_some()
+			})
 	}
 }
 
 impl WorkspaceState {
+	/// Authorize a Run either under its active lease (`admit`) or under bounded settling
+	/// authority (`SettlingReason::Pause` / `SettlingReason::Stop`).
+	///
+	/// Only checkpoint staging/commit/failure recording, settling heartbeats, Pod quiesce,
+	/// and `leave_settled` may call this; tools, model calls, and Egress always use `admit`.
+	pub fn admit_settling(&self, auth: RunAuthority, now: DateTime<Utc>) -> Result<&TaskRun> {
+		let normal = self.admit(auth, now);
+		if normal.is_ok() {
+			return normal;
+		}
+		let state = self.task(auth.task_id)?;
+		// Access revocation or malware quarantine immediately invalidates settling authority too.
+		self.access(state.task.requester_identity_id)?;
+		if state.is_malware_quarantined(auth.run_id) {
+			return normal;
+		}
+		let run = state.run(auth.run_id)?;
+		if let Some(settling) = state.scratch_settling(auth.run_id)?
+			&& settling.active(auth.generation, now)
+			&& run.authority() == auth
+		{
+			let valid_phase = match settling.reason {
+				SettlingReason::Stop => run.phase == RunPhase::Stopped,
+				SettlingReason::Pause => !run.phase.has_ended(),
+			};
+			if valid_phase {
+				return Ok(run);
+			}
+		}
+		normal
+	}
+
+	/// Ensure explicit-stop settling authority is active for `auth` when the Worker handles
+	/// `Interrupt::Stopped` or `Stall::Stop`. Returns `true` if the Worker should capture a
+	/// final `Release` checkpoint, or `false` if settling is no longer active (e.g., access
+	/// revoked, expired, or superseded).
+	pub fn begin_stop_settling(&mut self, auth: RunAuthority, now: DateTime<Utc>) -> Result<bool> {
+		if self.admit(auth, now).is_ok() {
+			self.interrupt(auth, Interrupt::Stopped, now)?;
+			return Ok(self
+				.task(auth.task_id)?
+				.is_settling_for(auth, SettlingReason::Stop, now));
+		}
+		let state = self.task(auth.task_id)?;
+		if self.access(state.task.requester_identity_id).is_err()
+			|| state.is_malware_quarantined(auth.run_id)
+		{
+			return Ok(false);
+		}
+		let run = state.run(auth.run_id)?;
+		Ok(run.authority() == auth
+			&& run.phase == RunPhase::Stopped
+			&& state.is_settling_for(auth, SettlingReason::Stop, now))
+	}
+
+	/// Release bounded settling authority once the final checkpoint commit or failure has been
+	/// recorded (ADR 0295 CK15).
+	pub fn leave_settled(&mut self, auth: RunAuthority, now: DateTime<Utc>) -> Result<bool> {
+		let state = self.task(auth.task_id)?;
+		let run = state.run(auth.run_id)?;
+		if run.authority() != auth {
+			return Err(aidash_domain::Error::from(
+				aidash_domain::task::run::RunRefusal::Superseded,
+			)
+			.into());
+		}
+		let has_settling = state
+			.scratch_settling(auth.run_id)?
+			.is_some_and(|settling| settling.generation == auth.generation);
+		if !has_settling {
+			// Verify authority when no settling marker exists to clear.
+			self.admit_settling(auth, now)?;
+			return Ok(false);
+		}
+		Ok(self.task_mut(auth.task_id)?.clear_settling(auth.run_id))
+	}
+
 	/// Change the ledger under the current lease. A stale Worker must never touch what its
 	/// replacement goes on from.
 	fn change_ledger<T>(
@@ -53,6 +245,21 @@ impl WorkspaceState {
 		change: impl FnOnce(&mut CheckpointLedger) -> T,
 	) -> Result<T> {
 		self.admit(auth, now)?;
+		let task = self.task_mut(auth.task_id)?;
+		let mut ledger = task.scratch_ledger(auth.run_id)?;
+		let changed = change(&mut ledger);
+		task.keep(auth.run_id, LEDGER, &ledger)?;
+		Ok(changed)
+	}
+
+	/// Change the ledger under either the active lease or bounded settling authority.
+	fn change_ledger_settling<T>(
+		&mut self,
+		auth: RunAuthority,
+		now: DateTime<Utc>,
+		change: impl FnOnce(&mut CheckpointLedger) -> T,
+	) -> Result<T> {
+		self.admit_settling(auth, now)?;
 		let task = self.task_mut(auth.task_id)?;
 		let mut ledger = task.scratch_ledger(auth.run_id)?;
 		let changed = change(&mut ledger);
@@ -76,7 +283,7 @@ impl WorkspaceState {
 		deleted: &[StoredArchive],
 		now: DateTime<Utc>,
 	) -> Result<()> {
-		self.change_ledger(auth, now, |ledger| ledger.stage(archive, deleted))
+		self.change_ledger_settling(auth, now, |ledger| ledger.stage(archive, deleted))
 	}
 
 	/// Commit a stored checkpoint, with the step that it goes through if that commits too.
@@ -110,7 +317,7 @@ impl WorkspaceState {
 		let id = record.id;
 		let fallback_record = record.clone();
 		let (contents_changed, retained_bytes, committed) =
-			self.change_ledger(auth, now, |ledger| {
+			self.change_ledger_settling(auth, now, |ledger| {
 				let changed = ledger
 					.newest()
 					.is_none_or(|prev| prev.sha256 != record.sha256);
@@ -118,7 +325,8 @@ impl WorkspaceState {
 				let committed = ledger.newest().cloned().unwrap_or(fallback_record);
 				(changed, ledger.retained_bytes(), committed)
 			})?;
-		self.scratch_run(auth)?.checkpoint_scratch(&auth, id, now)?;
+		self.scratch_run(auth)?
+			.checkpoint_scratch_settling(&auth, id)?;
 		{
 			let task = self.task_mut(auth.task_id)?;
 			let mut env = task.environment(auth.run_id)?;
@@ -155,7 +363,7 @@ impl WorkspaceState {
 		now: DateTime<Utc>,
 	) -> Result<()> {
 		let reason_code = kind.code().to_owned();
-		let (emit_event, failure_snapshot) = self.change_ledger(auth, now, |ledger| {
+		let (emit_event, failure_snapshot) = self.change_ledger_settling(auth, now, |ledger| {
 			let prev_code = ledger.failure().map(|f| f.kind.code());
 			let prev_expired = ledger.failure().is_some_and(|f| f.expired);
 			let changed = prev_code != Some(kind.code()) || (!prev_expired && expired);

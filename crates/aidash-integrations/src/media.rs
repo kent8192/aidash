@@ -23,11 +23,32 @@ pub struct Measurements {
 pub const MAX_AUDIO_MILLIS: u64 = 600_000;
 /// The largest WAV rendition the decoder can produce, from [`MAX_AUDIO_MILLIS`].
 pub const MAX_WAV_BYTES: u64 = 44 + MAX_AUDIO_MILLIS * 32;
+/// Maximum byte size of an image inspected visually by an internal model (`file_read` `as: "image"`, ADR 0295 AC8).
+pub const MAX_VISUAL_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
 	Undecodable,
 	TooLarge,
+}
+
+/// Detect and decode-validate a PNG, JPEG, or WebP image for visual inspection by an internal model.
+/// Enforces [`MAX_VISUAL_IMAGE_BYTES`] (5 MiB) and sniffs the true container format from bytes.
+pub fn validate_visual_image(bytes: &[u8]) -> Result<(&'static str, Measurements), Refusal> {
+	if bytes.is_empty() {
+		return Err(Refusal::Undecodable);
+	}
+	if bytes.len() > MAX_VISUAL_IMAGE_BYTES {
+		return Err(Refusal::TooLarge);
+	}
+	let media_type = match image::guess_format(bytes).map_err(|_| Refusal::Undecodable)? {
+		image::ImageFormat::Png => "image/png",
+		image::ImageFormat::Jpeg => "image/jpeg",
+		image::ImageFormat::WebP => "image/webp",
+		_ => return Err(Refusal::Undecodable),
+	};
+	let measurements = validate(media_type, bytes)?;
+	Ok((media_type, measurements))
 }
 
 pub fn validate(media_type: &str, bytes: &[u8]) -> Result<Measurements, Refusal> {
@@ -678,5 +699,41 @@ mod tests {
 		assert_eq!(format!("{:x}", Sha256::digest(&bytes)), rendered.sha256);
 		let measured = validate("audio/wav", &bytes).unwrap();
 		assert!((measured.duration_ms.unwrap() - rendered.duration_ms).abs() <= 1);
+	}
+
+	#[test]
+	fn visual_image_validation_accepts_png_jpeg_webp_and_rejects_oversized_or_other_formats() {
+		for (expected_mime, format) in [
+			("image/png", image::ImageFormat::Png),
+			("image/jpeg", image::ImageFormat::Jpeg),
+			("image/webp", image::ImageFormat::WebP),
+		] {
+			let mut buf = Cursor::new(Vec::new());
+			image::DynamicImage::new_rgb8(4, 3)
+				.write_to(&mut buf, format)
+				.unwrap();
+			let (mime, measured) = validate_visual_image(buf.get_ref()).unwrap();
+			assert_eq!(mime, expected_mime);
+			assert_eq!(measured.width, Some(4));
+			assert_eq!(measured.height, Some(3));
+		}
+
+		// GIF is intentionally excluded from visual inspection (only png/jpeg/webp).
+		let mut gif = Cursor::new(Vec::new());
+		image::DynamicImage::new_rgb8(2, 2)
+			.write_to(&mut gif, image::ImageFormat::Gif)
+			.unwrap();
+		assert_eq!(
+			validate_visual_image(gif.get_ref()),
+			Err(Refusal::Undecodable)
+		);
+
+		assert_eq!(validate_visual_image(b""), Err(Refusal::Undecodable));
+		assert_eq!(
+			validate_visual_image(b"not an image"),
+			Err(Refusal::Undecodable)
+		);
+		let oversized = vec![0u8; MAX_VISUAL_IMAGE_BYTES + 1];
+		assert_eq!(validate_visual_image(&oversized), Err(Refusal::TooLarge));
 	}
 }

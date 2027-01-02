@@ -3333,3 +3333,477 @@ async fn delayed_acp_completion_commits_work_and_environment_after_lease_takeove
 	})
 	.await;
 }
+
+/// CK15: An explicit stop (`stop_task` + `Interrupt::Stopped`) while a Run is executing
+/// quiesces the Pod, commits a final `Release` checkpoint under `SettlingReason::Stop`,
+/// releases the Pod immediately (`RunEnded`), retains the checkpoint until Task outcome
+/// delivery (`mark_delivered`), and purges it during post-delivery `reclaim`.
+#[tokio::test]
+async fn explicit_stop_saves_final_checkpoint_releases_pod_and_purges_after_outcome_delivery() {
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		state.leave(leased[0], Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: leased[0].workspace_id,
+			task_id: leased[0].task_id,
+			run_id: leased[0].run_id,
+		};
+		let events = Arc::new(Mutex::new(Vec::<String>::new()));
+		let repo = Arc::new(TracingRepo {
+			inner: MemoryRepository::new(state),
+			events: events.clone(),
+		});
+		let runtime = Arc::new(Environment::default());
+		let storage_inner = Arc::new(Storage::default());
+		let storage = Arc::new(TracingStorage {
+			inner: storage_inner.clone(),
+			events: events.clone(),
+		});
+		let pods = Arc::new(RecordingPods {
+			events: events.clone(),
+			..Default::default()
+		});
+		let (_drain, rx) = watch::channel(false);
+		let worker = Arc::new(
+			Worker::new(
+				repo.clone(),
+				runtime.clone(),
+				storage.clone(),
+				pods,
+				Settings {
+					worker_id: "stopper".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: 4.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap(),
+		);
+		let (stop, stop_rx) = watch::channel(None);
+		let trigger = async {
+			runtime.model.started.notified().await;
+			let snapshot = repo.inner.snapshot();
+			let requester = snapshot.tasks[&space.task_id].task.requester_identity_id;
+			let repo_bg = repo.clone();
+			tokio::spawn(async move {
+				OutsideTx::test_root(async |o| {
+					repo_bg
+						.transact(o, space.workspace_id, move |state, at| {
+							state.stop_task(space.task_id, requester, at)
+						})
+						.await
+						.unwrap();
+				})
+				.await;
+			})
+			.await
+			.unwrap();
+			stop.send_replace(Some(Interrupt::Stopped));
+		};
+		let (phase, ()) = tokio::join!(worker.execute(outside, space, stop_rx), trigger);
+		assert_eq!(phase.unwrap(), Some(RunPhase::Stopped));
+
+		// Pod was quiesced (suspend), final Release checkpoint was captured, and Pod was
+		// discarded immediately with `run_ended`.
+		let log = events.lock().unwrap().clone();
+		let suspend_at = log.iter().position(|e| e == "suspend").expect("suspend");
+		let release_cp = log
+			.iter()
+			.position(|e| e == "checkpoint:release")
+			.expect("final stop release checkpoint");
+		let leave_at = log
+			.iter()
+			.position(|e| e == "leave:release:run_ended")
+			.expect("immediate pod release on stop");
+		assert!(
+			suspend_at < release_cp && release_cp < leave_at,
+			"expected suspend -> checkpoint:release -> leave:release:run_ended, got {log:?}"
+		);
+
+		// Final checkpoint is committed and RETAINED while Task outcome is undelivered.
+		let snapshot = repo.inner.snapshot();
+		let task = &snapshot.tasks[&space.task_id];
+		assert!(task.delivered_at.is_none());
+		assert!(task.scratch_settling(space.run_id).unwrap().is_none());
+		let newest = task
+			.scratch_ledger(space.run_id)
+			.unwrap()
+			.newest()
+			.cloned()
+			.expect("final stop checkpoint committed");
+		assert_eq!(newest.purpose, CheckpointPurpose::Release);
+		assert!(
+			storage_inner.purged.lock().unwrap().is_empty(),
+			"stop checkpoint must NOT be purged before Task outcome delivery"
+		);
+
+		// Reclaiming before outcome delivery still retains the stop checkpoint.
+		recovery::reclaim(
+			outside,
+			repo.as_ref(),
+			storage.as_ref(),
+			space.workspace_id,
+			space.task_id,
+		)
+		.await
+		.unwrap();
+		assert!(storage_inner.purged.lock().unwrap().is_empty());
+
+		// Delivering the Task outcome marks delivered and purges the retained stop checkpoint.
+		#[derive(Default)]
+		struct Sink(Mutex<Vec<Outcome>>);
+		#[async_trait]
+		impl OutcomeSink for Sink {
+			async fn deliver(&self, _: &mut OutsideTx, outcome: Outcome) -> Result<()> {
+				self.0.lock().unwrap().push(outcome);
+				Ok(())
+			}
+		}
+		let sink = Sink::default();
+		assert!(
+			terminal::deliver(
+				outside,
+				repo.as_ref(),
+				storage.as_ref(),
+				&sink,
+				space.workspace_id,
+				space.task_id,
+			)
+			.await
+			.unwrap()
+		);
+		assert_eq!(sink.0.lock().unwrap().len(), 1);
+		assert_eq!(*storage_inner.purged.lock().unwrap(), [space]);
+	})
+	.await;
+}
+
+/// CK15: Access loss (`Interrupt::AccessLost`) skips final checkpointing and purges immediately.
+#[tokio::test]
+async fn access_loss_skips_stop_checkpoint_and_purges_immediately() {
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		state.leave(leased[0], Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: leased[0].workspace_id,
+			task_id: leased[0].task_id,
+			run_id: leased[0].run_id,
+		};
+		let events = Arc::new(Mutex::new(Vec::<String>::new()));
+		let repo = Arc::new(TracingRepo {
+			inner: MemoryRepository::new(state),
+			events: events.clone(),
+		});
+		let runtime = Arc::new(Environment::default());
+		let storage_inner = Arc::new(Storage::default());
+		let storage = Arc::new(TracingStorage {
+			inner: storage_inner.clone(),
+			events: events.clone(),
+		});
+		let pods = Arc::new(RecordingPods {
+			events: events.clone(),
+			..Default::default()
+		});
+		let (_drain, rx) = watch::channel(false);
+		let worker = Arc::new(
+			Worker::new(
+				repo.clone(),
+				runtime.clone(),
+				storage,
+				pods,
+				Settings {
+					worker_id: "revoker".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: 4.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap(),
+		);
+		let (stop, stop_rx) = watch::channel(None);
+		let trigger = async {
+			runtime.model.started.notified().await;
+			stop.send_replace(Some(Interrupt::AccessLost));
+		};
+		let (phase, ()) = tokio::join!(worker.execute(outside, space, stop_rx), trigger);
+		assert_eq!(phase.unwrap(), Some(RunPhase::Stopped));
+
+		let log = events.lock().unwrap().clone();
+		assert!(
+			!log.contains(&"checkpoint:release".to_owned()),
+			"access loss must never save a final checkpoint: {log:?}"
+		);
+		assert!(
+			log.contains(&"leave:release:run_ended".to_owned()),
+			"access loss must release Pod immediately: {log:?}"
+		);
+		assert_eq!(*storage_inner.purged.lock().unwrap(), [space]);
+	})
+	.await;
+}
+
+/// AC8: `file_read(as: "image")` attaches `ContentPart::EncodedImage` to the next `ModelRequest`,
+/// records image inspection details in `RunActivity`, and re-resolves across lease handoffs.
+#[tokio::test]
+async fn file_read_as_image_attaches_encoded_image_and_records_activity() {
+	use aidash_domain::{
+		media::{MediaReference, ModelMedia, ScratchImageSelection},
+		provider::{ContentPart, EncodedImageBuilder, wire},
+	};
+	// Valid 1x1 PNG bytes.
+	const TINY_PNG: &[u8] = &[
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+		0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+		0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8,
+		0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+		0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	];
+
+	fn encoded_png() -> (ContentPart, String) {
+		let mut builder = EncodedImageBuilder::new("image/png").unwrap();
+		builder.push(TINY_PNG).unwrap();
+		let part = builder.finish().unwrap();
+		let sha256 = match &part {
+			ContentPart::EncodedImage { sha256, .. } => sha256.clone(),
+			_ => unreachable!(),
+		};
+		(part, sha256)
+	}
+
+	struct ImageRuntime {
+		model: Arc<Transport>,
+		resolved_calls: AtomicU64,
+	}
+
+	#[async_trait]
+	impl Runtime for ImageRuntime {
+		fn free_slots(&self) -> u64 {
+			1
+		}
+		async fn bind(&self, _: &mut OutsideTx, _: &TaskRun, _: AttemptId) -> Result<Binding> {
+			Ok(Binding {
+				route: aidash_application::coordination::InferenceRoute {
+					model: "vision".into(),
+					connection_id: None,
+				},
+				instructions: "Inspect slides.".into(),
+				input_format: InputFormat::Chat,
+				max_output_tokens: None,
+				context_window: 1_000_000,
+				cache_keys: None,
+				cache_breakpoints: false,
+				tools: vec![
+					ToolSpec {
+						name: "file_read".into(),
+						description: "Read a file or image.".into(),
+						parameters: json!({"type":"object"}),
+					},
+					ToolSpec {
+						name: "retire".into(),
+						description: "Leave.".into(),
+						parameters: json!({"type":"object"}),
+					},
+				],
+				provider: self.model.clone(),
+				progress: Arc::new(NoProgress),
+			})
+		}
+		async fn invoke(&self, _: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {
+			assert_eq!(invocation.call.name, "file_read");
+			assert_eq!(invocation.call.arguments["as"], "image");
+			let path = invocation.call.arguments["path"]
+				.as_str()
+				.unwrap()
+				.to_owned();
+			let (part, sha256) = encoded_png();
+			Ok(ToolOutcome::Image {
+				result: AgentResult::Done {
+					data: json!({
+						"path": path,
+						"as": "image",
+						"media_type": "image/png",
+						"bytes": TINY_PNG.len(),
+						"width": 1,
+						"height": 1,
+						"sha256": sha256,
+					}),
+				},
+				source_bytes: None,
+				media: Box::new(ToolMedia {
+					reference: MediaReference {
+						selection: ModelMedia::ScratchImage(ScratchImageSelection {
+							scratch_path: path.clone(),
+							expected_digest: sha256,
+						}),
+						name: path,
+						audio: false,
+						unavailable: false,
+						format: Some("image/png".into()),
+					},
+					part,
+				}),
+			})
+		}
+		async fn reconcile(
+			&self,
+			outside: &mut OutsideTx,
+			invocation: Invocation,
+		) -> Result<ToolOutcome> {
+			self.invoke(outside, invocation).await
+		}
+		async fn resolve_media(
+			&self,
+			_: &mut OutsideTx,
+			_: RunAuthority,
+			_: &MediaReference,
+		) -> Result<Option<ContentPart>> {
+			self.resolved_calls.fetch_add(1, Ordering::SeqCst);
+			Ok(Some(encoded_png().0))
+		}
+		async fn take_turn(&self, _: &mut OutsideTx, _: acp::Turn) -> Result<()> {
+			unreachable!()
+		}
+	}
+
+	OutsideTx::test_root(async |outside| {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		// Ensure the registered model supports image input.
+		if let Some(model) = Arc::make_mut(&mut state.registry)
+			.models
+			.values_mut()
+			.next()
+		{
+			model.definition.modalities = vec!["text".into(), "image".into()];
+		}
+		state.leave(leased[0], Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: leased[0].workspace_id,
+			task_id: leased[0].task_id,
+			run_id: leased[0].run_id,
+		};
+		let repo = Arc::new(MemoryRepository::new(state));
+		let model = Arc::new(Transport::default());
+		let runtime = Arc::new(ImageRuntime {
+			model: model.clone(),
+			resolved_calls: AtomicU64::new(0),
+		});
+		let storage = Arc::new(Storage::default());
+		let (_drain, rx) = watch::channel(false);
+
+		// Steps per slot = 2 -> turn 1 calls file_read(as:"image") and yields before turn 2,
+		// so a fresh Worker proves cross-lease `resolve_media` attachment as well!
+		let worker1 = Arc::new(
+			Worker::new(
+				repo.clone(),
+				runtime.clone(),
+				storage.clone(),
+				Arc::new(NoopExecutionPods),
+				Settings {
+					worker_id: "w1".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: 2.try_into().unwrap(),
+				},
+				rx.clone(),
+			)
+			.unwrap(),
+		);
+		model.reply(
+			vec![call(
+				"file_read",
+				json!({"path": "slide-1.png", "as": "image"}),
+			)],
+			"",
+		);
+		model.reply(vec![call("retire", json!({}))], "");
+		assert_eq!(
+			worker1
+				.execute(outside, space, watch::channel(None).1)
+				.await
+				.unwrap(),
+			Some(RunPhase::Ready)
+		);
+
+		let worker2 = Arc::new(
+			Worker::new(
+				repo.clone(),
+				runtime.clone(),
+				storage,
+				Arc::new(NoopExecutionPods),
+				Settings {
+					worker_id: "w2".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: 4.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap(),
+		);
+		assert_eq!(
+			worker2
+				.execute(outside, space, watch::channel(None).1)
+				.await
+				.unwrap(),
+			Some(RunPhase::Retired)
+		);
+
+		let prompts = model.prompts.lock().unwrap();
+		assert_eq!(prompts.len(), 2);
+		assert!(prompts[0].content_parts.is_empty());
+		assert_eq!(prompts[1].content_parts.len(), 1);
+		assert_eq!(prompts[1].media_anchors.len(), 1);
+		assert!(
+			runtime.resolved_calls.load(Ordering::SeqCst) >= 1,
+			"fresh Worker must re-resolve anchored image across lease handoff"
+		);
+		match &prompts[1].content_parts[0] {
+			ContentPart::EncodedImage {
+				media_type,
+				size,
+				base64,
+				..
+			} => {
+				assert_eq!(media_type, "image/png");
+				assert_eq!(*size, TINY_PNG.len());
+				assert!(!base64.is_empty());
+			}
+			other => panic!("expected EncodedImage, got {other:?}"),
+		}
+		// Wire serializer must frame the attached EncodedImage as a valid data:image/png URL.
+		let body = wire::build_chat_wire_body(
+			&prompts[1],
+			&wire::ChatWireControls {
+				model: "vision",
+				salt: None,
+				is_openrouter: false,
+				reasoning_effort: None,
+				provider_preferences: None,
+				session_id: None,
+				explicit_cache_only: false,
+				streaming: false,
+			},
+		)
+		.unwrap();
+		assert!(
+			!body.is_text_only(),
+			"wire body must carry a MediaBase64 slot for the attached PNG"
+		);
+
+		// RunActivity records the image inspection call clearly for AC8 verification.
+		let snapshot = repo.snapshot();
+		let read_activity = snapshot.tasks[&space.task_id]
+			.activities
+			.iter()
+			.find(|a| a.label == "file_read")
+			.expect("file_read activity");
+		assert_eq!(read_activity.status.as_deref(), Some("done"));
+		assert_eq!(read_activity.payload["as"], "image");
+		assert_eq!(read_activity.payload["path"], "slide-1.png");
+		assert_eq!(read_activity.payload["media_type"], "image/png");
+		assert_eq!(read_activity.payload["width"], 1);
+		assert_eq!(read_activity.payload["height"], 1);
+	})
+	.await;
+}

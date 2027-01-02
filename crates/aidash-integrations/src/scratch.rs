@@ -146,7 +146,9 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 		self.repository
 			.read_workspace(outside, auth.workspace_id, move |state, now| {
 				Ok(Access {
-					space: state.admit(auth, now)?.scratch_space(&auth, now)?,
+					space: state
+						.admit_settling(auth, now)?
+						.scratch_space_for_settling(&auth)?,
 					ledger: state.task(auth.task_id)?.scratch_ledger(auth.run_id)?,
 					now,
 				})
@@ -1482,9 +1484,9 @@ impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 		let lock = self.lock(outside, space).await?;
 		let ledger = self
 			.repository
-			.read_workspace(outside, space.workspace_id, move |state, _| {
+			.read_workspace(outside, space.workspace_id, move |state, now| {
 				let task = state.task(space.task_id)?;
-				if task.run(space.run_id)?.scratch_to_delete() != Some(space) {
+				if task.scratch_to_delete(space.run_id, now) != Some(space) {
 					return Err(denied());
 				}
 				task.scratch_ledger(space.run_id)

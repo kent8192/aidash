@@ -627,3 +627,162 @@ fn record_pod_packages_is_idempotent_per_observation_id_and_rejects_stale_revisi
 		.unwrap_err();
 	assert!(matches!(err, Error::Conflict(_)));
 }
+
+#[test]
+fn explicit_stop_grants_settling_authority_and_retains_checkpoint_until_outcome_delivered() {
+	use aidash_domain::{RunPhase, SettlingReason, task::Stall};
+
+	let t0 = Utc::now();
+	let (mut ws, leases) = participants(1, t0);
+	let auth = leases[0];
+	let requester = ws.task(auth.task_id).unwrap().task.requester_identity_id;
+
+	// Explicit stop on a Running Run transitions it to Stopped while granting bounded
+	// SettlingReason::Stop authority for the final checkpoint.
+	ws.stop_task(auth.task_id, requester, t0).unwrap();
+	let task = ws.task(auth.task_id).unwrap();
+	assert_eq!(task.run(auth.run_id).unwrap().phase, RunPhase::Stopped);
+	let settling = task.scratch_settling(auth.run_id).unwrap().unwrap();
+	assert_eq!(settling.reason, SettlingReason::Stop);
+	assert_eq!(settling.generation, auth.generation);
+	assert!(settling.until > t0);
+
+	// Normal execution (admit/participant) is refused, while settling admits checkpoint save
+	// and heartbeat reports Stall::Stop.
+	assert!(ws.admit(auth, t0 + Duration::seconds(1)).is_err());
+	assert!(ws.participant(auth, t0 + Duration::seconds(1)).is_err());
+	assert!(ws.admit_settling(auth, t0 + Duration::seconds(1)).is_ok());
+	assert_eq!(
+		ws.heartbeat(auth, Duration::minutes(1), t0 + Duration::seconds(1))
+			.unwrap(),
+		Stall::Stop
+	);
+
+	// While settling is active, scratch_to_delete is None.
+	assert!(
+		ws.task(auth.task_id)
+			.unwrap()
+			.scratch_to_delete(auth.run_id, t0 + Duration::seconds(1))
+			.is_none()
+	);
+
+	// Final Release checkpoint commits cleanly under settling authority, then leave_settled clears settling.
+	let final_copy = record(auth, 3, 'f');
+	ws.stage_checkpoint(
+		auth,
+		final_copy.archive.clone(),
+		&[],
+		t0 + Duration::seconds(2),
+	)
+	.unwrap();
+	ws.commit_checkpoint(auth, final_copy.clone(), t0 + Duration::seconds(3))
+		.unwrap();
+	assert!(ws.leave_settled(auth, t0 + Duration::seconds(4)).unwrap());
+	assert!(ws.admit_settling(auth, t0 + Duration::seconds(5)).is_err());
+
+	// Even after settling clears, the committed stop checkpoint stays retained until Task outcome delivery.
+	let task = ws.task(auth.task_id).unwrap();
+	assert_eq!(
+		task.run(auth.run_id).unwrap().scratch_checkpoint_id,
+		Some(final_copy.id)
+	);
+	assert_eq!(
+		task.scratch_ledger(auth.run_id)
+			.unwrap()
+			.newest()
+			.map(|c| c.id),
+		Some(final_copy.id)
+	);
+	assert!(
+		task.scratch_to_delete(auth.run_id, t0 + Duration::seconds(10))
+			.is_none(),
+		"stop checkpoint must stay retained before mark_delivered"
+	);
+
+	// Once the Task outcome is delivered, scratch_to_delete returns the space for purge.
+	ws.task_mut(auth.task_id)
+		.unwrap()
+		.mark_delivered(t0 + Duration::seconds(15))
+		.unwrap();
+	let purgeable = ws
+		.task(auth.task_id)
+		.unwrap()
+		.scratch_to_delete(auth.run_id, t0 + Duration::seconds(16));
+	assert!(
+		purgeable.is_some(),
+		"stop checkpoint must become purgeable after mark_delivered"
+	);
+}
+
+#[test]
+fn access_revocation_grants_no_stop_settling_and_purges_immediately() {
+	use aidash_domain::notice::Interrupt;
+
+	let t0 = Utc::now();
+	let (mut ws, leases) = participants(1, t0);
+	let auth = leases[0];
+
+	let copy = record(auth, 1, 'a');
+	ws.commit_checkpoint(auth, copy, t0).unwrap();
+
+	ws.interrupt(auth, Interrupt::AccessLost, t0 + Duration::seconds(1))
+		.unwrap();
+	let task = ws.task(auth.task_id).unwrap();
+	assert!(task.scratch_settling(auth.run_id).unwrap().is_none());
+	assert!(!task.stop_checkpoint_retained(auth.run_id));
+	assert!(
+		task.run(auth.run_id)
+			.unwrap()
+			.scratch_checkpoint_id
+			.is_none()
+	);
+	assert!(ws.admit_settling(auth, t0 + Duration::seconds(2)).is_err());
+	assert!(
+		task.scratch_to_delete(auth.run_id, t0 + Duration::seconds(2))
+			.is_some(),
+		"access loss must never retain checkpoints"
+	);
+}
+
+#[test]
+fn malware_quarantine_grants_no_stop_settling_and_purges_immediately_on_explicit_stop() {
+	let t0 = Utc::now();
+	let (mut ws, leases) = participants(1, t0);
+	let auth = leases[0];
+	let requester = ws.task(auth.task_id).unwrap().task.requester_identity_id;
+
+	let copy = record(auth, 1, 'm');
+	ws.commit_checkpoint(auth, copy, t0).unwrap();
+	{
+		let task = ws.task_mut(auth.task_id).unwrap();
+		let mut ledger = task.scratch_ledger(auth.run_id).unwrap();
+		ledger.quarantine("malware detected in base image");
+		task.keep(auth.run_id, "scratch_ledger", &ledger).unwrap();
+	}
+
+	// Explicit stop on a malware-quarantined Run must never grant stop-settling authority
+	// or retain the quarantined checkpoint even before mark_delivered (ADR 0295 IM35 + CK15).
+	ws.stop_task(auth.task_id, requester, t0 + Duration::seconds(1))
+		.unwrap();
+	let task = ws.task(auth.task_id).unwrap();
+	assert!(task.scratch_settling(auth.run_id).unwrap().is_none());
+	assert!(!task.stop_checkpoint_retained(auth.run_id));
+	assert!(
+		task.run(auth.run_id)
+			.unwrap()
+			.scratch_checkpoint_id
+			.is_none()
+	);
+	assert!(ws.admit_settling(auth, t0 + Duration::seconds(2)).is_err());
+	assert!(
+		!ws.begin_stop_settling(auth, t0 + Duration::seconds(2))
+			.unwrap()
+	);
+	assert!(
+		ws.task(auth.task_id)
+			.unwrap()
+			.scratch_to_delete(auth.run_id, t0 + Duration::seconds(2))
+			.is_some(),
+		"malware-quarantined checkpoints must be purgeable immediately without waiting for delivery"
+	);
+}

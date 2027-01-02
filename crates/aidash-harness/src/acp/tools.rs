@@ -174,9 +174,9 @@ pub async fn call_tool(
 	} else {
 		runtime.invoke(outside, *invocation).await
 	};
-	let (result, _, parting) = match outcome {
+	let (result, _, _, parting) = match outcome {
 		Err(Error::ToolRefused(reason)) if !is_repeated => {
-			(AgentResult::rejected(reason.as_ref()), None, None)
+			(AgentResult::rejected(reason.as_ref()), None, None, None)
 		}
 		outcome => outcome?.into_parts(),
 	};
