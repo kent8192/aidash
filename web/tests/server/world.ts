@@ -104,9 +104,7 @@ export type World = {
   shelves: Record<string, Shelf>;
   /** By token. */
   invitations: Record<string, OpenInvitation>;
-  /** Authorized MCP client sessions for the signed-in person. */
   mcpClients: Api.AuthorizedMcpClient[];
-  /** Simulates Cloud deployments where `/api/mcp-clients` returns 404. */
   mcpClientsUnavailable: boolean;
   /** Bytes, by `id@version` of an Artifact or of a Workspace file. */
   contents: Record<string, string | Buffer>;

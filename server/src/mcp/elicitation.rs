@@ -1,5 +1,3 @@
-//! Cross-replica MCP `elicitation/create` state coordination over `McpProtocolSessions.state_json`.
-
 use crate::{
 	Result, Store,
 	database::{
@@ -16,7 +14,6 @@ use uuid::Uuid;
 
 const MAX_RECORDED_PROMPTS: usize = 200;
 
-/// Pending prompt kind eligible for `elicitation/create` and proxy decision tools.
 #[derive(Clone, Debug)]
 pub enum ElicitPrompt {
 	ExactCallConsent {
@@ -48,7 +45,6 @@ impl ElicitPrompt {
 		}
 	}
 
-	/// Build the JSON-RPC `elicitation/create` request payload sent to the client over SSE.
 	pub fn request_json(&self, rpc_id: &str) -> Value {
 		let (message, requested_schema) = match self {
 			Self::ExactCallConsent { notice, .. } => (
@@ -112,7 +108,6 @@ impl ElicitPrompt {
 	}
 }
 
-/// Ensure the `state_json` root is an object with `elicitations` and `elicited_prompts`.
 fn ensure_state_object(state: &mut Value) -> &mut serde_json::Map<String, Value> {
 	if !state.is_object() {
 		*state = json!({});
@@ -127,7 +122,6 @@ fn ensure_state_object(state: &mut Value) -> &mut serde_json::Map<String, Value>
 	map
 }
 
-/// Check if a prompt key has already been elicited in this protocol session.
 pub async fn already_elicited(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -151,7 +145,6 @@ pub async fn already_elicited(
 	}))
 }
 
-/// Register a pending `elicitation/create` entry in `McpProtocolSessions.state_json` before emitting the SSE frame.
 pub async fn register_pending(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -202,7 +195,6 @@ pub async fn register_pending(
 		.await
 }
 
-/// Store a client's JSON-RPC response for a pending `elicitation/create` request (cross-replica safe).
 pub async fn record_client_response(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -253,7 +245,6 @@ pub async fn record_client_response(
 		.await
 }
 
-/// Poll for a recorded response to `rpc_id`. Returns `Ok(Some(response))` once answered.
 pub async fn poll_response(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -283,7 +274,6 @@ pub async fn poll_response(
 	Ok(response)
 }
 
-/// Clean up a finished/timed-out elicitation and mark `prompt_key` as elicited so it is not re-sent repeatedly.
 pub async fn finish_elicitation(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -338,7 +328,6 @@ pub async fn finish_elicitation(
 		.await
 }
 
-/// Convert a JSON-RPC `id` value to its string map key.
 pub fn rpc_id_key(id: &Value) -> Option<String> {
 	match id {
 		Value::String(s) => Some(s.clone()),

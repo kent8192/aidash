@@ -53,7 +53,6 @@ test("only Shared Tenants with mcp_clients_enabled === false are disabled", () =
 test("GitHub-style Tenant toggles enforce at-least-one selected and admin switch", () => {
   const visible = [personal, sharedEnabled, sharedDisabled];
 
-  // Only Personal is selected: cannot uncheck the last selected Tenant.
   assert.deepEqual(clientTenantState([personal.id], visible, personal.id), {
     checked: true,
     disabled: true,
@@ -61,7 +60,6 @@ test("GitHub-style Tenant toggles enforce at-least-one selected and admin switch
   });
   assert.equal(toggleClientTenant([personal.id], visible, personal.id), null);
 
-  // Can add an enabled Shared Tenant.
   assert.deepEqual(
     clientTenantState([personal.id], visible, sharedEnabled.id),
     {
@@ -75,7 +73,6 @@ test("GitHub-style Tenant toggles enforce at-least-one selected and admin switch
     [personal.id, sharedEnabled.id],
   );
 
-  // With two Tenants selected, either enabled Tenant can be unchecked.
   const both = [personal.id, sharedEnabled.id];
   assert.deepEqual(clientTenantState(both, visible, personal.id), {
     checked: true,
@@ -89,7 +86,6 @@ test("GitHub-style Tenant toggles enforce at-least-one selected and admin switch
     personal.id,
   ]);
 
-  // Admin-disabled Shared Tenant is disabled whether unchecked or already selected.
   assert.deepEqual(
     clientTenantState([personal.id], visible, sharedDisabled.id),
     {
@@ -115,7 +111,6 @@ test("GitHub-style Tenant toggles enforce at-least-one selected and admin switch
     null,
   );
 
-  // Unknown Tenant IDs are rejected.
   assert.deepEqual(clientTenantState([personal.id], visible, uuid(500)), {
     checked: false,
     disabled: true,
@@ -132,12 +127,10 @@ test("invisible Tenant IDs are excluded from visible selection and updates", () 
     visibleSelectedTenantIds([hiddenTenantId, personal.id], visible),
     [personal.id],
   );
-  // Personal is the only visible selected Tenant, so unchecking it is blocked.
   assert.deepEqual(
     clientTenantState([hiddenTenantId, personal.id], visible, personal.id),
     { checked: true, disabled: true, reason: "last_selected" },
   );
-  // Checking Shared sends only visible selected Tenants.
   assert.deepEqual(
     toggleClientTenant(
       [hiddenTenantId, personal.id],

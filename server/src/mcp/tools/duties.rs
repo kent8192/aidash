@@ -1,6 +1,3 @@
-//! Duty tools: `list_duties`, `get_duty`, `draft_duty`, `stop_duty`.
-//! Explicitly excludes `enable`, `takeover`, and `advance-consents` (dashboard-only under ADR 0297).
-
 use super::{paginate_items, resolve_arg_workspace};
 use crate::{Store, identity::mcp_token::AuthenticatedMcpClient, mcp::auth::ToolError};
 use aidash_application::{OutsideTx, coordination::WorkspaceState, ports::WorkspaceRepository};

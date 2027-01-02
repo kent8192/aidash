@@ -48,7 +48,6 @@ export const answerSourceTone = (source: McpAnswerSource): StatusTone => {
   }
 };
 
-/** Formats MCP client attribution and answer source for a Task, Message, or Consent. */
 export const describeProvenance = (
   provenance: McpClientProvenance | null | undefined,
   locale: Locale,

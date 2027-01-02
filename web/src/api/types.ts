@@ -23,8 +23,6 @@ export type Session = {
   harnesses: AgentHarness[];
 };
 
-// MCP clients --------------------------------------------------------------
-
 export type McpAnswerSource = "human_dialog" | "model_tool";
 export type McpClientProvenance = {
   client_id: string;
@@ -53,7 +51,6 @@ export type TenantSummary = {
   /** What the signed-in person is in it. */
   role: TenantRole;
   owner_identity_id: string;
-  /** Whether `/mcp` access and OAuth selection are allowed for this Tenant. */
   mcp_clients_enabled?: boolean;
   created_at: string;
   updated_at: string;

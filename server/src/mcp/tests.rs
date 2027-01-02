@@ -1,5 +1,3 @@
-//! Comprehensive unit and PostgreSQL integration tests for `/mcp` (ADR 0297).
-
 use super::{
 	instructions::{INSTRUCTIONS, MAX_INSTRUCTIONS_LEN, approval_notice, question_notice},
 	respond,
@@ -50,7 +48,6 @@ const TEST_CLIENT_NAME: &str = "Test Editor MCP";
 static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
 async fn configure_oidc(store: &mut Store, outside: &mut OutsideTx) {
-	// Configure OIDC settings so `public_origin(&store)` resolves deterministically.
 	let _guard = ENV_LOCK.lock().await;
 	// SAFETY: Serialized across tests via `ENV_LOCK`; only configures test OIDC origin.
 	unsafe {
@@ -63,7 +60,6 @@ async fn configure_oidc(store: &mut Store, outside: &mut OutsideTx) {
 	crate::identity::configure(store, outside).await.unwrap();
 }
 
-/// Insert an active `McpClientSessions` row for `person` and return its raw Bearer access token.
 async fn issue_mcp_token(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -264,10 +260,6 @@ async fn call_tool_json(
 	(is_error, payload)
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
-
 #[test]
 fn instructions_fit_within_2000_chars_and_cover_terms_and_exclusions() {
 	assert!(
@@ -401,12 +393,10 @@ fn tool_catalog_excludes_dashboard_only_operations() {
 
 #[test]
 fn output_capping_enforces_16kib_and_cursor_pagination() {
-	// 1. fit_json_within_limit enforces <= 16 KiB on oversized payload.
 	let huge = json!({ "blob": "x".repeat(40_000) });
 	let fitted = fit_json_within_limit(huge, MAX_OUTPUT_BYTES);
 	assert!(fitted.len() <= MAX_OUTPUT_BYTES);
 
-	// 2. paginate_items pages by <= 50 and <= 16 KiB with next_cursor.
 	let items: Vec<Value> = (0..80)
 		.map(|i| json!({ "idx": i, "text": "a".repeat(400) }))
 		.collect();
@@ -437,7 +427,6 @@ fn output_capping_enforces_16kib_and_cursor_pagination() {
 	}
 	assert_eq!(seen.len(), 80);
 
-	// 3. slice_bytes_response chunks > 16 KiB UTF-8 cleanly via next_cursor.
 	let full = "Hello Aidash MCP chunked stream! ".repeat(1000);
 	let mut reassembled = String::new();
 	let mut offset = 0usize;
@@ -456,16 +445,11 @@ fn output_capping_enforces_16kib_and_cursor_pagination() {
 	assert_eq!(reassembled, full);
 }
 
-// ---------------------------------------------------------------------------
-// PostgreSQL Integration tests
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unauthorized_returns_401_with_www_authenticate_challenge() {
 	let (_db, mut store, _ws, _person) = workspace().await;
 	test_root(async |outside| configure_oidc(&mut store, outside).await).await;
 
-	// Missing Authorization header.
 	let resp = respond(
 		store.clone(),
 		mcp_request(
@@ -499,7 +483,6 @@ async fn unauthorized_returns_401_with_www_authenticate_challenge() {
 		"no-store"
 	);
 
-	// Invalid Bearer token.
 	let resp = respond(
 		store.clone(),
 		mcp_request("GET", Some("aidash_mcp_invalid_token"), None, None, None),
@@ -521,18 +504,23 @@ async fn initialize_negotiates_versions_persists_multi_pod_session_and_delete_en
 	})
 	.await;
 
-	// 1. Negotiate 2026-07-28 and check instructions <= 2000 chars.
 	let (sid_latest, init_latest) = init_session(&store, &token, "2026-07-28", true, true).await;
 	assert_eq!(init_latest["result"]["protocolVersion"], "2026-07-28");
 	let instr = init_latest["result"]["instructions"].as_str().unwrap();
 	assert!(instr.len() <= MAX_INSTRUCTIONS_LEN);
 	assert_eq!(init_latest["result"]["serverInfo"]["name"], "aidash");
 
-	// 2. Negotiate 2025-11-25 fallback.
 	let (sid_prev, init_prev) = init_session(&store, &token, "2025-11-25", false, false).await;
 	assert_eq!(init_prev["result"]["protocolVersion"], "2025-11-25");
+	let (_, _, unnegotiated_tasks) = rpc_call(
+		&store,
+		&token,
+		Some(&sid_prev),
+		json!({"jsonrpc": "2.0", "id": 99, "method": "tasks/list"}),
+	)
+	.await;
+	assert_eq!(unnegotiated_tasks["error"]["code"], -32601);
 
-	// 3. Missing Mcp-Session-Id -> 400 Bad Request; unknown -> 404 Not Found.
 	let (status_missing, _, _) = rpc_call(
 		&store,
 		&token,
@@ -551,7 +539,6 @@ async fn initialize_negotiates_versions_persists_multi_pod_session_and_delete_en
 	.await;
 	assert_eq!(status_unknown, StatusCode::NOT_FOUND);
 
-	// 4. Multi-pod persistence: cloned Store reads persisted McpProtocolSessions row.
 	let replica_store = store.clone();
 	let (status_notif, _, _) = rpc_call(
 		&replica_store,
@@ -572,7 +559,6 @@ async fn initialize_negotiates_versions_persists_multi_pod_session_and_delete_en
 	assert_eq!(status_ping, StatusCode::OK);
 	assert_eq!(body_ping["result"], json!({}));
 
-	// Unknown method returns JSON-RPC -32601.
 	let (status_unknown_method, _, body_unknown_method) = rpc_call(
 		&replica_store,
 		&token,
@@ -583,7 +569,6 @@ async fn initialize_negotiates_versions_persists_multi_pod_session_and_delete_en
 	assert_eq!(status_unknown_method, StatusCode::OK);
 	assert_eq!(body_unknown_method["error"]["code"], -32601);
 
-	// JSON-RPC batch array returns array of responses.
 	let (status_batch, _, body_batch) = rpc_call(
 		&replica_store,
 		&token,
@@ -597,7 +582,6 @@ async fn initialize_negotiates_versions_persists_multi_pod_session_and_delete_en
 	assert_eq!(status_batch, StatusCode::OK);
 	assert_eq!(body_batch.as_array().unwrap().len(), 2);
 
-	// 5. GET /mcp opens SSE stream and emits `: connected`.
 	let get_resp = respond(
 		replica_store.clone(),
 		mcp_request(
@@ -644,7 +628,6 @@ async fn initialize_negotiates_versions_persists_multi_pod_session_and_delete_en
 	);
 	drop(body_stream);
 
-	// 6. DELETE /mcp terminates the protocol session (204) and subsequent requests get 404.
 	let del_resp = respond(
 		replica_store.clone(),
 		mcp_request("DELETE", Some(&token), Some(&sid_prev), None, None),
@@ -662,7 +645,6 @@ async fn initialize_negotiates_versions_persists_multi_pod_session_and_delete_en
 	.await;
 	assert_eq!(status_after_del, StatusCode::NOT_FOUND);
 
-	// Confirm the deleted row is gone from PostgreSQL.
 	let prev_uuid = Uuid::parse_str(&sid_prev).unwrap();
 	let still_there = test_root(async |outside| {
 		store
@@ -696,13 +678,11 @@ async fn workspace_authorization_default_resolution_disambiguation_tenant_switch
 
 	let (sid, _) = init_session(&store, &token, "2026-07-28", false, false).await;
 
-	// 1. Single joined Workspace auto-resolves when `workspace_id` is omitted.
 	let (is_err, agents) = call_tool_json(&store, &token, &sid, "list_agents", json!({})).await;
 	assert!(!is_err, "expected auto-resolution: {agents}");
 	assert_eq!(agents["workspace_id"], json!(ws1));
 	assert_eq!(agents["agents"].as_array().unwrap().len(), 1);
 
-	// 2. Unjoined Restricted Workspace is hidden even for Tenant Owner/Administrator!
 	let restricted_ws = test_root(async |outside| {
 		let made = in_tenant(&store, outside, ws1, |state, now| {
 			state.create_workspace(
@@ -720,7 +700,6 @@ async fn workspace_authorization_default_resolution_disambiguation_tenant_switch
 			)
 		})
 		.await;
-		// Remove person's workspace membership so it is an unjoined Restricted Workspace!
 		store
 			.transact(outside, made.id, |state, _| {
 				state.members.remove(&person);
@@ -744,7 +723,6 @@ async fn workspace_authorization_default_resolution_disambiguation_tenant_switch
 	assert_eq!(ids, vec![ws1.to_string()]);
 	assert!(!ids.contains(&restricted_ws.to_string()));
 
-	// Explicit access to unjoined Restricted Workspace is refused.
 	let (is_err, refused) = call_tool_json(
 		&store,
 		&token,
@@ -756,7 +734,6 @@ async fn workspace_authorization_default_resolution_disambiguation_tenant_switch
 	assert!(is_err);
 	assert_eq!(refused["error"], "workspace_not_accessible");
 
-	// 3. Adding a second joined Workspace causes omitting `workspace_id` to require disambiguation.
 	let ws2 = test_root(async |outside| {
 		in_tenant(&store, outside, ws1, |state, now| {
 			state.create_workspace(
@@ -791,7 +768,6 @@ async fn workspace_authorization_default_resolution_disambiguation_tenant_switch
 		assert!(c["tenant_label"].is_string());
 	}
 
-	// Specifying ws2 works.
 	let (is_err, ok_tasks) = call_tool_json(
 		&store,
 		&token,
@@ -803,7 +779,6 @@ async fn workspace_authorization_default_resolution_disambiguation_tenant_switch
 	assert!(!is_err, "{ok_tasks}");
 	assert_eq!(ok_tasks["workspace_id"], json!(ws2));
 
-	// 4. Shared Tenant `mcp_clients_enabled = false` immediately cuts off access without revoking session.
 	test_root(async |outside| {
 		in_tenant(&store, outside, ws1, |state, now| {
 			state.change_settings(
@@ -839,7 +814,6 @@ async fn workspace_authorization_default_resolution_disambiguation_tenant_switch
 	assert!(is_err);
 	assert_eq!(no_ws["error"], "no_accessible_workspaces");
 
-	// Re-enabling restores access on the same session!
 	test_root(async |outside| {
 		in_tenant(&store, outside, ws1, |state, now| {
 			state.change_settings(
@@ -891,7 +865,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 
 	let (sid, _) = init_session(&store, &token, "2026-07-28", true, true).await;
 
-	// 1. Upload Workspace file: reject > 256 KiB, accept <= 256 KiB, read back.
 	let (is_err, too_big) = call_tool_json(
 		&store,
 		&token,
@@ -931,7 +904,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 	assert!(!is_err, "{read_file}");
 	assert_eq!(read_file["content"], "Quarter 4 report input data.");
 
-	// Tenant Configurator is not reachable via get_agent.
 	let (is_err, no_cfg) = call_tool_json(
 		&store,
 		&token,
@@ -943,7 +915,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 	assert!(is_err);
 	assert_eq!(no_cfg["error"], "not_found");
 
-	// 2. start_task via MCP tasks (`params.task`) + verify mcp_client provenance + tasks/get/list/result.
 	let (status, _, mcp_task_resp) = rpc_call(
 		&store,
 		&token,
@@ -974,7 +945,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 	assert_eq!(mcp_task_resp["result"]["task"]["status"], "working");
 	let task_id: TaskId = mcp_task_id_str.parse().unwrap();
 
-	// Verify `tasks/get` and `tasks/list`.
 	let (_, _, task_get) = rpc_call(
 		&store,
 		&token,
@@ -993,7 +963,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 	.await;
 	assert_eq!(tasks_list["result"]["tasks"].as_array().unwrap().len(), 1);
 
-	// Verify persisted `task.mcp_client` provenance.
 	let (is_err, task_detail) = call_tool_json(
 		&store,
 		&token,
@@ -1017,8 +986,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 			.is_none()
 	);
 
-	// 3. Seed a running Participant, a pending Exact-call consent, a Participant Run question,
-	//    and a >16 KiB Artifact on the Task.
 	let (run_auth, consent_id, consent_call, question_msg_id, artifact_ref, large_artifact_body) =
 		test_root(async |outside| {
 			let auth: RunAuthority = store
@@ -1029,7 +996,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 				.await
 				.unwrap();
 
-			// Reserve an external operation requiring Exact-call consent.
 			let (consent_id, call) = store
 				.transact(outside, ws, |state, now| {
 					let res = state.reserve_external(
@@ -1056,7 +1022,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 				.await
 				.unwrap();
 
-			// Post a Participant Run question and put Run into WaitingForHuman.
 			let question_msg_id = store
 				.transact(outside, ws, |state, now| {
 					let msg = state.post_run(
@@ -1084,9 +1049,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 				.await
 				.unwrap();
 
-			// Re-acquire isn't needed for publishing if we publish before leaving; instead publish
-			// after answering or create a second artifact via a fresh acquisition after answer.
-			// Let's keep `large_body` ready and publish right after answering the question!
 			let large_body = "Deliverable line with structured metrics 0123456789.\n".repeat(500);
 			(
 				auth,
@@ -1100,7 +1062,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 		.await;
 	let _ = artifact_ref;
 
-	// 4. `list_pending` returns both Exact-call consent & Run question with fixed verbatim notices.
 	let (is_err, pending) = call_tool_json(
 		&store,
 		&token,
@@ -1133,8 +1094,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 			.starts_with("> **Question notice.** The Aidash Agent \"analyst\" is asking: Should we include historical Q3 numbers?.")
 	);
 
-	// 5. Exercise `elicitation/create` over streaming `POST /mcp` (`Accept: text/event-stream`)
-	//    and cross-replica client response POST to commit Exact-call consent with `human_dialog`!
 	let sse_resp = respond(
 		store.clone(),
 		mcp_request(
@@ -1191,7 +1150,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 			.starts_with("> **Approval notice.**")
 	);
 
-	// Client sends JSON-RPC response on a separate POST (simulating a second replica!).
 	let (resp_status, _, _) = rpc_call(
 		&store.clone(),
 		&token,
@@ -1208,7 +1166,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 	.await;
 	assert_eq!(resp_status, StatusCode::ACCEPTED);
 
-	// Read final SSE JSON-RPC response from `wait_task`.
 	let second_sse = sse_body
 		.frame()
 		.await
@@ -1231,7 +1188,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 		"human_dialog"
 	);
 
-	// Verify persisted `Consent.mcp_client` has `answer_source: HumanDialog`.
 	let stored_consent_source = test_root(async |outside| {
 		store
 			.read_task(outside, ws, task_id, move |state, _| {
@@ -1256,7 +1212,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 	);
 	let _ = consent_call;
 
-	// 6. Answer Participant Run question via tool call (`answer_question`) -> `model_tool` provenance!
 	let (is_err, answered_q) = call_tool_json(
 		&store,
 		&token,
@@ -1275,7 +1230,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 		"model_tool"
 	);
 
-	// 7. Exercise `decide_consent` tool call (`model_tool` provenance) AND Goal judge `NeedsHuman` question!
 	let (consent2_id, consent2_call, candidate_id, published_ref) = test_root(async |outside| {
 		let auth2 = store
 			.transact(outside, ws, |state, now| {
@@ -1290,7 +1244,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 			.await
 			.unwrap();
 
-		// Publish > 16 KiB Artifact.
 		let artifact = crate::tasks::publish(
 			&store,
 			outside,
@@ -1304,7 +1257,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 		.await
 		.unwrap();
 
-		// Reserve second consent to decide via `decide_consent` tool call (`model_tool`).
 		let (c2_id, c2_call): (aidash_domain::ids::ConsentId, ExactCall) = store
 			.transact(outside, ws, |state, now| {
 				state.reserve_external(
@@ -1330,7 +1282,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 			.await
 			.unwrap();
 
-		// Submit a CompletionCandidate and record a Goal judge `NeedsHuman` verdict!
 		let candidate_id = store
 			.transact(outside, ws, |state, now| {
 				let cid = Uuid::new_v4().into();
@@ -1365,7 +1316,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 	})
 	.await;
 
-	// Decide second consent via `decide_consent` tool -> `model_tool`.
 	let (is_err, decided2) = call_tool_json(
 		&store,
 		&token,
@@ -1385,7 +1335,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 		"model_tool"
 	);
 
-	// Answer Goal judge `NeedsHuman` question via `answer_question` -> `model_tool`.
 	let (is_err, answered_judge) = call_tool_json(
 		&store,
 		&token,
@@ -1405,7 +1354,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 		"model_tool"
 	);
 
-	// 8. List and read > 16 KiB Artifact in chunks via `read_artifact` + `next_cursor`!
 	let (is_err, art_list) = call_tool_json(
 		&store,
 		&token,
@@ -1444,8 +1392,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 	);
 	assert_eq!(reassembled, large_artifact_body);
 
-	// 9. `post_message` works on open Task (stamping mcp_client with answer_source = None),
-	//    and refuses closed Task after `tasks/cancel`!
 	let (is_err, posted) = call_tool_json(
 		&store,
 		&token,
@@ -1532,7 +1478,6 @@ async fn end_to_end_upload_task_wait_prompts_elicitation_and_chunked_artifact() 
 	.await;
 	assert_eq!(cancelled["result"]["status"], "cancelled");
 
-	// Posting to an ended Task MUST be refused (closed Tasks never reopen).
 	let (is_err, closed_post) = call_tool_json(
 		&store,
 		&token,
@@ -1562,7 +1507,6 @@ async fn workspace_memory_collections_and_duties_crud_without_enable() {
 
 	let (sid, _) = init_session(&store, &token, "2026-07-28", false, false).await;
 
-	// 1. Workspace Memory CRUD.
 	let (is_err, created_note) = call_tool_json(
 		&store,
 		&token,
@@ -1636,7 +1580,6 @@ async fn workspace_memory_collections_and_duties_crud_without_enable() {
 	assert!(!is_err, "{deleted_note}");
 	assert_eq!(deleted_note["deleted"], true);
 
-	// 2. Collections CRUD + rules + versioned writes + queries.
 	let (is_err, created_col) = call_tool_json(
 		&store,
 		&token,
@@ -1723,7 +1666,6 @@ async fn workspace_memory_collections_and_duties_crud_without_enable() {
 	assert_eq!(queried["records"].as_array().unwrap().len(), 1);
 	assert_eq!(queried["records"][0]["data"]["status"], "mitigated");
 
-	// 3. Duties: draft_duty + list_duties + get_duty + stop_duty (and NO enable_duty).
 	let (is_err, drafted) = call_tool_json(
 		&store,
 		&token,
@@ -1781,7 +1723,6 @@ async fn workspace_memory_collections_and_duties_crud_without_enable() {
 	assert!(!is_err, "{stopped_duty}");
 	assert_eq!(stopped_duty["duty"]["status"], "stopped");
 
-	// `enable_duty` is NOT exposed.
 	let (is_err, no_enable) = call_tool_json(
 		&store,
 		&token,
@@ -1792,4 +1733,114 @@ async fn workspace_memory_collections_and_duties_crud_without_enable() {
 	.await;
 	assert!(is_err);
 	assert_eq!(no_enable["error"], "unknown_tool");
+}
+
+#[tokio::test]
+async fn wait_task_wakes_immediately_across_replicas_on_core_nats_wake_event() {
+	use aidash_integrations::nats::{DemandChangedSignal, WakeEvent};
+
+	let (_db, mut replica_a, ws, owner) = workspace().await;
+	let (tenant, token) = test_root(async |outside| {
+		configure_oidc(&mut replica_a, outside).await;
+		hire(&replica_a, outside, ws, "reader", "Read.").await;
+		let tenant = crate::testing::tenant_of(&replica_a, outside, ws).await;
+		let (_, token) = issue_mcp_token(&replica_a, outside, owner, vec![tenant]).await;
+		(tenant, token)
+	})
+	.await;
+	let _ = tenant;
+	let replica_b = replica_a.isolated_replica();
+
+	let (sid, _) = init_session(&replica_a, &token, "2026-07-28", false, false).await;
+	let (is_err, started) = call_tool_json(
+		&replica_a,
+		&token,
+		&sid,
+		"start_task",
+		json!({
+			"request": "Wait across Core NATS wakeup",
+			"initial_participants": 1,
+			"max_concurrency": 1
+		}),
+	)
+	.await;
+	assert!(!is_err, "{started}");
+	let task_id: TaskId = serde_json::from_value(started["task"]["id"].clone()).unwrap();
+
+	let (is_err, snap) = call_tool_json(
+		&replica_b,
+		&token,
+		&sid,
+		"wait_task",
+		json!({ "task_id": task_id, "timeout_seconds": 0 }),
+	)
+	.await;
+	assert!(!is_err, "{snap}");
+	let cursor = snap["cursor"].as_str().unwrap().to_owned();
+
+	let waiter_store = replica_b.clone();
+	let waiter_token = token.clone();
+	let waiter_sid = sid.clone();
+	let wait_started = std::time::Instant::now();
+	let waiter = tokio::spawn(async move {
+		call_tool_json(
+			&waiter_store,
+			&waiter_token,
+			&waiter_sid,
+			"wait_task",
+			json!({
+				"task_id": task_id,
+				"cursor": cursor,
+				"timeout_seconds": 30
+			}),
+		)
+		.await
+	});
+
+	tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+	test_root(async |outside| {
+		replica_a
+			.transact_task(outside, ws, task_id, move |state, now| {
+				state.post_person(
+					owner,
+					task_id,
+					NewMessage {
+						id: Uuid::new_v4().into(),
+						recipient_run_ids: vec![],
+						priority: Default::default(),
+						reason: None,
+						task_seq: 0,
+						reply_to: None,
+						board_kind: None,
+						body: "Cross-replica Core NATS wakeup".into(),
+						artifact_refs: vec![],
+					},
+					now,
+				)?;
+				Ok(())
+			})
+			.await
+			.unwrap();
+	})
+	.await;
+	replica_b.notify_wake(&WakeEvent::DemandChanged(DemandChangedSignal {
+		workspace_id: ws.get(),
+	}));
+
+	let (is_err, woken) = waiter.await.unwrap();
+	let elapsed = wait_started.elapsed();
+	assert!(!is_err, "{woken}");
+	assert_eq!(woken["timed_out"], false);
+	assert!(
+		elapsed < std::time::Duration::from_millis(350),
+		"expected Core NATS wake well before 500ms fallback poll, took {elapsed:?}"
+	);
+	assert!(
+		woken["new_messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|m| m["body"] == "Cross-replica Core NATS wakeup"),
+		"{woken}"
+	);
 }

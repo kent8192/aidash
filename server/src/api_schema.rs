@@ -26,6 +26,16 @@ const ROOT: &[(&str, &str)] = &[
 	("/auth/desktop/exchange", "post"),
 	("/auth/desktop/refresh", "post"),
 	("/auth/desktop/revoke", "post"),
+	("/.well-known/oauth-authorization-server", "get"),
+	("/.well-known/oauth-protected-resource", "get"),
+	("/.well-known/oauth-protected-resource/mcp", "get"),
+	("/oauth/authorize", "get"),
+	("/oauth/consent", "get post"),
+	("/oauth/token", "post"),
+	("/oauth/revoke", "post"),
+	("/api/mcp-clients", "get"),
+	("/api/mcp-clients/{id}", "patch delete"),
+	("/mcp", "get post delete"),
 	("/api/inbox", "get"),
 	("/api/invitations/{token}", "get"),
 	("/api/invitations/{token}/accept", "post"),
@@ -132,7 +142,7 @@ fn operation(path: &str, method: &str) -> Value {
 	let name = path
 		.split('/')
 		.filter(|p| !p.is_empty())
-		.map(|p| p.trim_matches(['{', '}']).replace('-', "_"))
+		.map(|p| p.trim_matches(['{', '}', '.']).replace('-', "_"))
 		.collect::<Vec<_>>()
 		.join("_");
 	let mut parameters = Vec::new();
@@ -156,16 +166,28 @@ fn operation(path: &str, method: &str) -> Value {
 	if method == "get" && path.ends_with("/monitoring") {
 		parameters.push(json!({"in":"query","name":"window_minutes","schema":{"type":"integer","minimum":15,"maximum":10080}}));
 	}
-	let consent = path == "/auth/desktop/authorize";
+	let consent = matches!(path, "/auth/desktop/authorize" | "/oauth/consent");
 	let in_query: &[&str] = match path {
-		"/auth/desktop/authorize" => &["request"],
+		"/auth/desktop/authorize" | "/oauth/consent" => &["request"],
 		"/auth/oidc/callback" | "/auth/connections/callback" => &["state", "code"],
+		"/oauth/authorize" => &[
+			"response_type",
+			"client_id",
+			"redirect_uri",
+			"code_challenge",
+			"code_challenge_method",
+		],
 		_ => &[],
 	};
 	if method == "get" {
 		for name in in_query {
 			parameters
 				.push(json!({"in":"query","name":name,"required":true,"schema":{"type":"string"}}));
+		}
+		if path == "/oauth/authorize" {
+			for name in ["state", "resource"] {
+				parameters.push(json!({"in":"query","name":name,"schema":{"type":"string"}}));
+			}
 		}
 	}
 	if path.ends_with("/events") || path.ends_with("/events/stream") {
@@ -193,7 +215,7 @@ fn operation(path: &str, method: &str) -> Value {
 			spec["responses"]["415"] = json!({"description":"Not application/offset+octet-stream"});
 		}
 	}
-	let media = if path.ends_with("/stream") {
+	let media = if path.ends_with("/stream") || (path == "/mcp" && method == "get") {
 		"text/event-stream"
 	} else if consent {
 		"text/html"
@@ -213,16 +235,19 @@ fn operation(path: &str, method: &str) -> Value {
 		|| path.ends_with("/release")
 		|| matches!(
 			path,
-			"/auth/activity" | "/api/executions/{run}/live-preview/stop" | "/auth/desktop/revoke"
+			"/auth/activity"
+				| "/api/executions/{run}/live-preview/stop"
+				| "/auth/desktop/revoke"
+				| "/oauth/revoke"
 		) || path.contains("/auth/logout")
 		|| tus;
-	if path == "/auth/oidc/callback" || consent {
+	if matches!(path, "/auth/oidc/callback" | "/oauth/authorize") || consent {
 		spec["responses"]["303"] = json!({"description":"Go on at the page that Location names","headers":{"Location":{"schema":{"type":"string"}}}});
 	}
-	if path == "/auth/oidc/callback" || consent && method == "post" {
+	if matches!(path, "/auth/oidc/callback" | "/oauth/authorize") || consent && method == "post" {
 		// Such a request ends in the redirect alone.
 	} else if empty {
-		let status = if method == "head" {
+		let status = if method == "head" || path == "/oauth/revoke" {
 			"200"
 		} else if method == "post" && tus {
 			"201"
@@ -233,9 +258,14 @@ fn operation(path: &str, method: &str) -> Value {
 	} else {
 		spec["responses"]["200"] =
 			json!({"description":"Success","content":{(media):{"schema":result}}});
+		if path == "/mcp" && method == "post" {
+			spec["responses"]["202"] =
+				json!({"description":"Notification or client response accepted"});
+		}
 		// These answer with a stream if the client accepts one.
 		if path.contains("/configurator/") && method == "post" && path.ends_with("/messages")
 			|| path.ends_with("/events")
+			|| (path == "/mcp" && method == "post")
 		{
 			spec["responses"]["200"]["content"]["text/event-stream"] =
 				json!({"schema":{"type":"string"}});
@@ -249,12 +279,28 @@ fn operation(path: &str, method: &str) -> Value {
 		let fields: &[&str] = match path {
 			"/auth/desktop/authorize" => &["request", "csrf"],
 			"/auth/backchannel-logout" => &["logout_token"],
+			"/oauth/consent" => &["request", "csrf", "decision"],
+			"/oauth/token" => &["grant_type"],
 			_ => &[],
 		};
-		if !fields.is_empty() {
+		if !fields.is_empty() || path == "/oauth/revoke" {
 			media = "application/x-www-form-urlencoded";
+			let extra: &[&str] = match path {
+				"/oauth/consent" => &["tenant_id"],
+				"/oauth/token" => &[
+					"code",
+					"client_id",
+					"redirect_uri",
+					"code_verifier",
+					"refresh_token",
+					"resource",
+				],
+				"/oauth/revoke" => &["token", "token_type_hint", "client_id"],
+				_ => &[],
+			};
 			let properties: serde_json::Map<_, _> = fields
 				.iter()
+				.chain(extra)
 				.map(|&name| (name.to_owned(), json!({"type":"string"})))
 				.collect();
 			schema = json!({"type":"object","required":fields,"properties":properties});
@@ -275,6 +321,8 @@ fn operation(path: &str, method: &str) -> Value {
 		}
 	}
 	if path.starts_with("/auth/oidc/")
+		|| path.starts_with("/.well-known/oauth-")
+		|| matches!(path, "/oauth/authorize" | "/oauth/token" | "/oauth/revoke")
 		|| path == "/health"
 		|| path.ends_with("/worker-demand")
 		|| path.ends_with("/webhook")
@@ -332,6 +380,62 @@ fn response_schema(path: &str, method: &str) -> Value {
 	let get = method == "get";
 	let name = match path {
 		"/api/session" => "Session",
+		"/.well-known/oauth-authorization-server" => {
+			return json!({
+				"type": "object",
+				"required": [
+					"issuer",
+					"authorization_endpoint",
+					"token_endpoint",
+					"revocation_endpoint",
+					"response_types_supported",
+					"response_modes_supported",
+					"grant_types_supported",
+					"code_challenge_methods_supported",
+					"token_endpoint_auth_methods_supported",
+					"revocation_endpoint_auth_methods_supported",
+					"client_id_metadata_document_supported"
+				],
+				"properties": {
+					"issuer": {"type": "string"},
+					"authorization_endpoint": {"type": "string"},
+					"token_endpoint": {"type": "string"},
+					"revocation_endpoint": {"type": "string"},
+					"response_types_supported": {"type": "array", "items": {"type": "string"}},
+					"response_modes_supported": {"type": "array", "items": {"type": "string"}},
+					"grant_types_supported": {"type": "array", "items": {"type": "string"}},
+					"code_challenge_methods_supported": {"type": "array", "items": {"type": "string"}},
+					"token_endpoint_auth_methods_supported": {"type": "array", "items": {"type": "string"}},
+					"revocation_endpoint_auth_methods_supported": {"type": "array", "items": {"type": "string"}},
+					"client_id_metadata_document_supported": {"type": "boolean"}
+				}
+			});
+		}
+		"/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => {
+			return json!({
+				"type": "object",
+				"required": ["resource", "authorization_servers", "bearer_methods_supported"],
+				"properties": {
+					"resource": {"type": "string"},
+					"authorization_servers": {"type": "array", "items": {"type": "string"}},
+					"bearer_methods_supported": {"type": "array", "items": {"type": "string"}}
+				}
+			});
+		}
+		"/oauth/token" => {
+			return json!({
+				"type": "object",
+				"required": ["access_token", "token_type", "expires_in", "refresh_token"],
+				"properties": {
+					"access_token": {"type": "string"},
+					"token_type": {"type": "string"},
+					"expires_in": {"type": "integer"},
+					"refresh_token": {"type": "string"}
+				}
+			});
+		}
+		"/api/mcp-clients" => "AuthorizedMcpClient[]",
+		"/api/mcp-clients/{id}" => "AuthorizedMcpClient",
 		"/api/previews/availability" => "PreviewAvailability",
 		"/api/executions/{run}/live-preview" => "LivePreviewStatus",
 		"/api/inbox" => "InboxResponse",
@@ -430,6 +534,7 @@ fn input_schema(path: &str) -> Value {
 	let path = below(path);
 	let name = match path {
 		"/api/invitations/{token}/accept" | "/join" => "HistoryDisclosure",
+		"/api/mcp-clients/{id}" => "McpClientPatch",
 		"/api/tenants" => "NewTenant",
 		TENANTS => "TenantPatch",
 		WORKSPACES => "WorkspacePatch",

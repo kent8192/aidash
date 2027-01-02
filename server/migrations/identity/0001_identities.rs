@@ -186,9 +186,6 @@ pub(super) fn migration() -> Migration {
 			interleave_in_parent: None,
 			partition: None,
 		})
-		// Pending OAuth consent requests and active MCP client sign-in sessions across
-		// selected Tenants (ADR 0297). Belongs to an Identity across Tenants, so it
-		// holds no single `tenant_id`.
 		.add_operation(Operation::CreateTable {
 			name: "mcp_client_sessions".into(),
 			columns: vec![
@@ -331,8 +328,6 @@ pub(super) fn migration() -> Migration {
 			mysql_options: None,
 			operator_class: None,
 		})
-		// Streamable HTTP `Mcp-Session-Id` negotiation and pending cross-Pod elicitation
-		// or task state, bound to one MCP client sign-in session (ADR 0297).
 		.add_operation(Operation::CreateTable {
 			name: "mcp_protocol_sessions".into(),
 			columns: vec![

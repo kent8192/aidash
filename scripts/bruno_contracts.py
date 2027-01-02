@@ -50,6 +50,7 @@ PARAMETERS = {
     "connections": "{{connection}}", "models": "{{model}}", "skills": "{{skill}}", "uploads": "{{upload}}",
     "files": "{{file}}", "notes": "{{note}}", "records": "{{record}}", "duties": "{{duty}}",
     "plugins": ABSENT, "scripts": ABSENT, "approvals": ABSENT, "improvements": ABSENT, "proposals": ABSENT,
+    "mcp-clients": ABSENT,
 }
 TENANT, WS = "/api/tenants/{tenant}", "/api/workspaces/{ws}"
 TASK, OPEN = WS + "/tasks/{task_id}", {"task_id": "{{open_task}}", "run_id": "{{open_run}}"}
@@ -162,8 +163,45 @@ STEPS = [
     Step("POST /auth/desktop/refresh", "Desktop renews its tokens", who="nobody",
          body={"refresh_token": "{{refresh}}", "next_token": REFRESH}),
     Step("POST /auth/desktop/revoke", "Desktop signs out", 204, {"refresh_token": REFRESH}, who="nobody"),
+    Step("GET /.well-known/oauth-authorization-server", "An MCP client discovers the authorization server", who="nobody",
+         checks="expect(body.client_id_metadata_document_supported).to.equal(true);"),
+    Step("GET /.well-known/oauth-protected-resource", "An MCP client discovers the protected resource", who="nobody",
+         checks='expect(body.resource.endsWith("/mcp")).to.equal(true);'),
+    Step("GET /.well-known/oauth-protected-resource/mcp", "An MCP client discovers the /mcp resource metadata", who="nobody",
+         checks='expect(body.resource.endsWith("/mcp")).to.equal(true);'),
+    Step("GET /oauth/authorize", "A non-HTTPS Client ID Metadata Document is refused", 422, who="nobody",
+         query=f"response_type=code&code_challenge_method=S256&client_id=http://127.0.0.1/client.json&redirect_uri={REDIRECT}&code_challenge={CHALLENGE}",
+         why="identity/mcp_oauth/tests.rs signs in over a TLS Client ID Metadata Document"),
+    Step("GET /oauth/consent", "An unknown MCP consent request is refused", 401, who="browser", query=f"request={ABSENT}",
+         why="identity/mcp_oauth/tests.rs renders and approves per-session Tenant consent"),
+    Step("POST /oauth/consent", "Submitting an unknown MCP consent request is refused", 401,
+         f"request={ABSENT}&csrf={{{{csrf}}}}&decision=allow", who="browser", media="application/x-www-form-urlencoded",
+         why="identity/mcp_oauth/tests.rs submits allow and deny consent decisions"),
+    Step("POST /oauth/token", "An unknown MCP authorization code is refused", 400,
+         f"grant_type=authorization_code&code=absent&client_id=https://client.example/mcp.json&redirect_uri={REDIRECT}&code_verifier={VERIFIER}",
+         who="nobody", media="application/x-www-form-urlencoded", checks='expect(body.error).to.equal("invalid_grant");',
+         why="identity/mcp_oauth/tests.rs exchanges authorization codes and rotates refresh tokens"),
+    Step("POST /oauth/revoke", "Revoking an unknown MCP token succeeds", 200, "token=aidash_mcpr_" + "n" * 43, who="nobody",
+         media="application/x-www-form-urlencoded"),
+    Step("POST /mcp", "An unauthenticated MCP call gets the discovery challenge", 401,
+         {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, who="nobody",
+         checks='expect(res.getHeader("www-authenticate")).to.include("/.well-known/oauth-protected-resource/mcp");',
+         why="mcp/tests.rs and http/tests.rs run Streamable HTTP /mcp with an OAuth aidash_mcp_ token"),
+    Step("POST /mcp", "A Desktop token cannot enter /mcp", 401, {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, who="owner"),
+    Step("GET /mcp", "An unauthenticated MCP stream gets the discovery challenge", 401, who="nobody",
+         checks='expect(res.getHeader("www-authenticate")).to.include("/.well-known/oauth-protected-resource/mcp");',
+         why="mcp/tests.rs opens the GET /mcp SSE stream with an active Mcp-Session-Id"),
+    Step("DELETE /mcp", "An unauthenticated MCP close gets the discovery challenge", 401, who="nobody",
+         checks='expect(res.getHeader("www-authenticate")).to.include("/.well-known/oauth-protected-resource/mcp");',
+         why="mcp/tests.rs terminates an active Mcp-Session-Id with DELETE /mcp"),
     # A Tenant and who is in it.
     Step("GET /api/session", "The owner reads who they are", save={"personal": "body.default_tenant_id"}),
+    Step("GET /api/mcp-clients", "The owner lists their authorized MCP clients", checks="expect(body).to.eql([]);"),
+    Step("PATCH /api/mcp-clients/{id}", "An unknown MCP client session is absent", 404,
+         {"selected_tenant_ids": ["{{personal}}"]},
+         why="identity/mcp_oauth/tests.rs updates and validates per-session Tenant grants"),
+    Step("DELETE /api/mcp-clients/{id}", "An unknown MCP client session cannot be removed", 404,
+         why="identity/mcp_oauth/tests.rs revokes an active MCP client session and its protocol sessions"),
     Step("GET /api/tenants", "The owner lists their Tenants", checks="expect(body.length).to.equal(2);"),
     Step("GET /api/tenants", "A stranger lists only their own Tenant", who="stranger",
          checks='expect(body.map(tenant => tenant.id)).to.not.include(bru.getVar("tenant") || bru.getEnvVar("tenant"));'),
@@ -173,6 +211,10 @@ STEPS = [
     Step("GET " + TENANT, "The owner reads the Tenant"),
     Step("PATCH " + TENANT, "The owner renames the Tenant", body={"label": "Library"},
          checks='expect(body.label).to.equal("Library");'),
+    Step("PATCH " + TENANT, "The owner turns MCP clients off for the Shared Tenant", body={"mcp_clients_enabled": False},
+         checks="expect(body.mcp_clients_enabled).to.equal(false);"),
+    Step("PATCH " + TENANT, "The owner turns MCP clients back on", body={"mcp_clients_enabled": True},
+         checks="expect(body.mcp_clients_enabled).to.equal(true);"),
     Step("GET " + TENANT + "/workspaces", "The owner lists the Tenant's Workspaces"),
     Step("POST " + TENANT + "/workspaces", "The owner opens a closed room", body={"label": "Aside", "access_mode": "restricted"},
          save={"aside": "body.id"}),
@@ -429,7 +471,8 @@ STREAMS = {"GET " + WS + "/events/stream", "GET " + TASK + "/events/stream"}
 # These decide from the body or a signature, and not from a session.
 SELF_AUTHENTICATING = {"POST /auth/desktop/start", "GET /auth/desktop/authorize", "POST /auth/desktop/authorize",
                        "POST /auth/desktop/exchange", "POST /auth/desktop/refresh", "POST /auth/desktop/revoke",
-                       "POST /auth/backchannel-logout", "GET /auth/config"}
+                       "POST /auth/backchannel-logout", "GET /auth/config",
+                       "GET /oauth/consent", "POST /oauth/consent", "GET /mcp", "POST /mcp", "DELETE /mcp"}
 # A person of another Tenant is told that these do not exist. Everything else refuses them.
 HIDDEN = {"GET " + TENANT, "GET " + TENANT + "/workspaces", "GET " + WS, "DELETE " + WS + "/members/{identity_id}",
           "GET /api/executions/{run}/live-preview", "POST /api/executions/{run}/live-preview/stop"}
@@ -518,7 +561,7 @@ def tests(step, document, operation):
     if step.status >= 400 and not step.operation.startswith("HEAD "):
         yield "A refusal gives its reason and no internals", (
             'expect(typeof body.error).to.equal("string"); expect(body.error.length).to.be.greaterThan(0);\n'
-            r'expect(JSON.stringify(body)).to.not.match(/postgres:\/\/|SELECT .* FROM |aidash_(desktop|refresh)_/);')
+            r'expect(JSON.stringify(body)).to.not.match(/postgres:\/\/|SELECT .* FROM |aidash_(desktop|refresh|mcp|mcpr)_/);')
     elif not media and step.status < 300:
         yield "An empty answer is empty", 'expect(res.getBody() || "").to.equal("");'
     elif media:

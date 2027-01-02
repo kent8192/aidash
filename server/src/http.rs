@@ -73,7 +73,7 @@ fn absent() -> Error {
 fn denied() -> Error {
 	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope)
 }
-fn parts(path: &str) -> Result<Vec<String>> {
+pub(crate) fn parts(path: &str) -> Result<Vec<String>> {
 	path.trim_start_matches('/')
 		.split('/')
 		.map(|part| {
@@ -169,6 +169,20 @@ pub(crate) async fn dispatch(
 			Reply::json(store.worker_demand(outside).await?)
 		}
 		(_, ["auth", "gcip", ..]) => Err(absent()),
+		(
+			"GET",
+			[
+				".well-known",
+				"oauth-authorization-server" | "oauth-protected-resource",
+			]
+			| [".well-known", "oauth-protected-resource", "mcp"]
+			| ["oauth", "authorize" | "consent"],
+		)
+		| ("POST", ["oauth", "consent" | "token" | "revoke"])
+		| ("GET", ["api", "mcp-clients"])
+		| ("PATCH" | "DELETE", ["api", "mcp-clients", _]) => {
+			erased(identity::mcp_oauth::handle(store, outside, req)).await
+		}
 		(_, ["auth", ..] | ["api", "session"]) => erased(identity::auth(store, outside, req)).await,
 		(_, ["api", "previews", ..] | ["api", "executions", _, "live-preview", ..]) => {
 			let by = identity::authenticate(store, outside, req).await?;

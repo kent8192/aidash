@@ -236,9 +236,18 @@ fn a_role_settles_what_somebody_may_do_in_the_tenant(
 	let none = BTreeSet::new();
 	let renamed = TenantSettings {
 		label: Some("Ours".into()),
+		mcp_clients_enabled: None,
+	};
+	let toggle_mcp = TenantSettings {
+		label: None,
+		mcp_clients_enabled: Some(false),
 	};
 	let everyday = [
 		state.clone().change_settings(person, renamed, NOW).is_ok(),
+		state
+			.clone()
+			.change_settings(person, toggle_mcp, NOW)
+			.is_ok(),
 		state
 			.clone()
 			.create_workspace(person, workspace("New", WorkspaceAccessMode::Open), NOW)
@@ -248,7 +257,19 @@ fn a_role_settles_what_somebody_may_do_in_the_tenant(
 			.invite(person, InvitedRole::Member, &none, true, NOW)
 			.is_ok(),
 	];
-	assert_eq!(everyday, [may[0]; 3]);
+	assert_eq!(everyday, [may[0]; 4]);
+	let (mut personal, personal_owner) = founded(TenantKind::Personal);
+	assert!(matches!(
+		personal.change_settings(
+			personal_owner,
+			TenantSettings {
+				label: None,
+				mcp_clients_enabled: Some(false),
+			},
+			NOW,
+		),
+		Err(Error::Domain(_))
+	));
 	let administrates = [
 		state
 			.clone()

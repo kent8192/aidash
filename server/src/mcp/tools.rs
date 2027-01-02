@@ -1,5 +1,3 @@
-//! MCP tool catalog, output-size capping (16 KiB), pagination (50), and dispatch (ADR 0297).
-
 pub(super) mod collections;
 pub(super) mod discovery;
 pub(super) mod duties;
@@ -22,7 +20,6 @@ pub const MAX_PAGE_SIZE: usize = 50;
 pub const MAX_WAIT_SECONDS: u64 = 45;
 pub const MAX_UPLOAD_BYTES: usize = 256 * 1024;
 
-/// Format a successful MCP `CallToolResult`, strictly enforcing the 16 KiB text limit.
 pub fn ok_result(value: Value) -> Value {
 	let text = fit_json_within_limit(value, MAX_OUTPUT_BYTES);
 	json!({
@@ -31,7 +28,6 @@ pub fn ok_result(value: Value) -> Value {
 	})
 }
 
-/// Format an error MCP `CallToolResult`, strictly enforcing the 16 KiB text limit.
 pub fn err_result(error: ToolError) -> Value {
 	let text = fit_json_within_limit(error.to_json(), MAX_OUTPUT_BYTES);
 	json!({
@@ -40,13 +36,11 @@ pub fn err_result(error: ToolError) -> Value {
 	})
 }
 
-/// Ensure any JSON value serializes to at most `max_bytes` UTF-8 bytes.
 pub fn fit_json_within_limit(value: Value, max_bytes: usize) -> String {
 	let serialized = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
 	if serialized.len() <= max_bytes {
 		return serialized;
 	}
-	// If the top-level object has string fields or arrays that overflow, compact them cleanly.
 	let mut shrunk = shrink_value(value, max_bytes.saturating_sub(256));
 	if let Some(obj) = shrunk.as_object_mut() {
 		obj.insert("truncated".into(), Value::Bool(true));
@@ -55,7 +49,6 @@ pub fn fit_json_within_limit(value: Value, max_bytes: usize) -> String {
 	if candidate.len() <= max_bytes {
 		return candidate;
 	}
-	// Last-resort safe envelope within max_bytes.
 	let preview_budget = max_bytes.saturating_sub(128);
 	let preview = truncate_utf8(&serialized, preview_budget);
 	serde_json::to_string(&json!({
@@ -119,7 +112,6 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 	&s[..idx]
 }
 
-/// Parse an optional offset cursor string (default 0).
 pub fn parse_cursor(cursor: Option<&str>) -> std::result::Result<usize, ToolError> {
 	match cursor {
 		None | Some("") => Ok(0),
@@ -129,12 +121,10 @@ pub fn parse_cursor(cursor: Option<&str>) -> std::result::Result<usize, ToolErro
 	}
 }
 
-/// Clamp page size to `1..=50` (default 50).
 pub fn clamp_limit(limit: Option<usize>) -> usize {
 	limit.unwrap_or(MAX_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE)
 }
 
-/// Paginate a list of JSON items by `(cursor, limit <= 50)` while guaranteeing the final envelope fits <= 16 KiB.
 pub fn paginate_items(
 	items_key: &str,
 	all_items: Vec<Value>,
@@ -146,7 +136,6 @@ pub fn paginate_items(
 	let limit = clamp_limit(limit);
 	let total = all_items.len();
 	let mut page = Vec::new();
-	// Reserve overhead for envelope fields, keys, and pagination metadata.
 	let extra_bytes = serde_json::to_string(&extra).map_or(0, |s| s.len());
 	let budget = MAX_OUTPUT_BYTES.saturating_sub(256 + extra_bytes + items_key.len());
 	let mut used = 2usize;
@@ -156,7 +145,6 @@ pub fn paginate_items(
 		let item_len = serde_json::to_string(&item).map_or(0, |s| s.len() + 1);
 		if used + item_len > budget {
 			if page.is_empty() {
-				// Always advance at least one item by shrinking oversized single entries cleanly.
 				let shrunk = shrink_value(item, budget.saturating_sub(64));
 				page.push(shrunk);
 				consumed += 1;
@@ -185,7 +173,6 @@ pub fn paginate_items(
 	Ok(Value::Object(out))
 }
 
-/// Slice raw bytes from `offset` so the returned JSON object (metadata + UTF-8 or base64 content) fits strictly <= 16 KiB.
 pub fn slice_bytes_response(
 	bytes: &[u8],
 	offset: usize,
@@ -202,55 +189,51 @@ pub fn slice_bytes_response(
 	let meta_overhead = serde_json::to_string(&meta).map_or(0, |s| s.len()) + 256;
 	let remaining = &bytes[offset..];
 
-	// Try UTF-8 text when the entire payload is valid UTF-8.
-	if let Ok(full_text) = std::str::from_utf8(bytes) {
-		// Ensure offset lands on a valid UTF-8 char boundary when possible.
-		if full_text.is_char_boundary(offset) {
-			let rest = &full_text[offset..];
-			let max_encoded = MAX_OUTPUT_BYTES.saturating_sub(meta_overhead);
-			// JSON escaping can expand strings (quotes, newlines, unicode); shrink slice until serialized fits.
-			let initial = max_bytes
-				.unwrap_or(12 * 1024)
-				.min(max_encoded)
-				.min(rest.len());
-			let mut end = initial;
+	if let Ok(full_text) = std::str::from_utf8(bytes)
+		&& full_text.is_char_boundary(offset)
+	{
+		let rest = &full_text[offset..];
+		let max_encoded = MAX_OUTPUT_BYTES.saturating_sub(meta_overhead);
+		let initial = max_bytes
+			.unwrap_or(12 * 1024)
+			.min(max_encoded)
+			.min(rest.len());
+		let mut end = initial;
+		while end > 0 && !rest.is_char_boundary(end) {
+			end -= 1;
+		}
+		let mut chunk = &rest[..end];
+		while !chunk.is_empty() {
+			let encoded_len = serde_json::to_string(chunk).map_or(usize::MAX, |s| s.len());
+			if encoded_len <= max_encoded {
+				break;
+			}
+			end = (end * 3 / 4).min(end.saturating_sub(1));
 			while end > 0 && !rest.is_char_boundary(end) {
 				end -= 1;
 			}
-			let mut chunk = &rest[..end];
-			while !chunk.is_empty() {
-				let encoded_len = serde_json::to_string(chunk).map_or(usize::MAX, |s| s.len());
-				if encoded_len <= max_encoded {
-					break;
-				}
-				end = (end * 3 / 4).min(end.saturating_sub(1));
-				while end > 0 && !rest.is_char_boundary(end) {
-					end -= 1;
-				}
-				chunk = &rest[..end];
-			}
-			let bytes_returned = chunk.len();
-			let next_offset = offset + bytes_returned;
-			let has_more = next_offset < total_bytes;
-			meta.insert("encoding".into(), json!("utf-8"));
-			meta.insert("content".into(), json!(chunk));
-			meta.insert("offset".into(), json!(offset));
-			meta.insert("bytes_returned".into(), json!(bytes_returned));
-			meta.insert("total_bytes".into(), json!(total_bytes));
-			meta.insert("has_more".into(), json!(has_more));
-			meta.insert(
-				"next_cursor".into(),
-				if has_more {
-					json!(next_offset.to_string())
-				} else {
-					Value::Null
-				},
-			);
-			return Ok(Value::Object(meta));
+			chunk = &rest[..end];
 		}
+		let bytes_returned = chunk.len();
+		let next_offset = offset + bytes_returned;
+		let has_more = next_offset < total_bytes;
+		meta.insert("encoding".into(), json!("utf-8"));
+		meta.insert("content".into(), json!(chunk));
+		meta.insert("offset".into(), json!(offset));
+		meta.insert("bytes_returned".into(), json!(bytes_returned));
+		meta.insert("total_bytes".into(), json!(total_bytes));
+		meta.insert("has_more".into(), json!(has_more));
+		meta.insert(
+			"next_cursor".into(),
+			if has_more {
+				json!(next_offset.to_string())
+			} else {
+				Value::Null
+			},
+		);
+		return Ok(Value::Object(meta));
 	}
 
-	// Fallback: binary or non-char-boundary offset -> base64.
 	let max_b64 = MAX_OUTPUT_BYTES.saturating_sub(meta_overhead);
 	let max_raw = ((max_b64 / 4) * 3).min(9 * 1024);
 	let take = max_bytes
@@ -278,7 +261,6 @@ pub fn slice_bytes_response(
 	Ok(Value::Object(meta))
 }
 
-/// Parse an optional `workspace_id` argument and resolve it against live permitted joined Workspaces.
 pub async fn resolve_arg_workspace(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -288,7 +270,6 @@ pub async fn resolve_arg_workspace(
 	resolve_workspace(store, outside, client, workspace_id).await
 }
 
-/// Parse either `offset` (integer) or `cursor` (numeric string) into a byte offset.
 pub fn parse_offset(
 	offset: Option<usize>,
 	cursor: Option<&str>,
@@ -299,7 +280,6 @@ pub fn parse_offset(
 	parse_cursor(cursor)
 }
 
-/// Dispatch a non-streaming MCP `tools/call`.
 pub async fn call_tool(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -313,15 +293,12 @@ pub async fn call_tool(
 		arguments
 	};
 	let outcome = match name {
-		// Discovery
 		"list_workspaces" => discovery::list_workspaces(store, outside, client, args).await,
 		"list_agents" => discovery::list_agents(store, outside, client, args).await,
 		"get_agent" => discovery::get_agent(store, outside, client, args).await,
-		// Workspace files
 		"list_workspace_files" => files::list_workspace_files(store, outside, client, args).await,
 		"read_workspace_file" => files::read_workspace_file(store, outside, client, args).await,
 		"upload_workspace_file" => files::upload_workspace_file(store, outside, client, args).await,
-		// Shared Tasks & Run control
 		"list_tasks" => tasks::list_tasks(store, outside, client, args).await,
 		"get_task" => tasks::get_task(store, outside, client, args).await,
 		"start_task" => tasks::start_task(store, outside, client, args).await,
@@ -332,27 +309,22 @@ pub async fn call_tool(
 		"decide_task_proposal" => tasks::decide_task_proposal(store, outside, client, args).await,
 		"stop_run" => tasks::stop_run(store, outside, client, args).await,
 		"redo_run" => tasks::redo_run(store, outside, client, args).await,
-		// Messages & Board
 		"get_messages" => messages::get_messages(store, outside, client, args).await,
 		"post_message" => messages::post_message(store, outside, client, args).await,
-		// Outputs & Inspection
 		"list_artifacts" => outputs::list_artifacts(store, outside, client, args).await,
 		"read_artifact" => outputs::read_artifact(store, outside, client, args).await,
 		"get_timeline" => outputs::get_timeline(store, outside, client, args).await,
 		"get_run_activity" => outputs::get_run_activity(store, outside, client, args).await,
 		"get_usage" => outputs::get_usage(store, outside, client, args).await,
-		// Pending Prompts & Proxy Decisions
 		"list_pending" => prompts::list_pending(store, outside, client, args).await,
 		"decide_consent" => prompts::decide_consent(store, outside, client, args).await,
 		"answer_question" => prompts::answer_question(store, outside, client, args).await,
-		// Workspace Memory
 		"list_memory_notes" => memory::list_memory_notes(store, outside, client, args).await,
 		"search_memory" => memory::search_memory(store, outside, client, args).await,
 		"get_memory_note" => memory::get_memory_note(store, outside, client, args).await,
 		"create_memory_note" => memory::create_memory_note(store, outside, client, args).await,
 		"update_memory_note" => memory::update_memory_note(store, outside, client, args).await,
 		"delete_memory_note" => memory::delete_memory_note(store, outside, client, args).await,
-		// Collections
 		"list_collections" => collections::list_collections(store, outside, client, args).await,
 		"create_collection" => collections::create_collection(store, outside, client, args).await,
 		"set_collection_rules" => {
@@ -360,7 +332,6 @@ pub async fn call_tool(
 		}
 		"query_records" => collections::query_records(store, outside, client, args).await,
 		"write_records" => collections::write_records(store, outside, client, args).await,
-		// Duties (draft & stop only; enable/takeover/advance-consents are intentionally omitted)
 		"list_duties" => duties::list_duties(store, outside, client, args).await,
 		"get_duty" => duties::get_duty(store, outside, client, args).await,
 		"draft_duty" => duties::draft_duty(store, outside, client, args).await,
@@ -376,7 +347,6 @@ pub async fn call_tool(
 	}
 }
 
-/// Complete MCP tool catalog returned by `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
 	let ws_prop = || {
 		json!({
@@ -401,7 +371,6 @@ pub fn tool_definitions() -> Vec<Value> {
 	};
 
 	vec![
-		// Discovery
 		json!({
 			"name": "list_workspaces",
 			"description": "List joined Workspaces accessible within this MCP session's permitted Tenants.",
@@ -434,7 +403,6 @@ pub fn tool_definitions() -> Vec<Value> {
 				"additionalProperties": false
 			}
 		}),
-		// Workspace files
 		json!({
 			"name": "list_workspace_files",
 			"description": "List current Workspace input files.",
@@ -478,7 +446,6 @@ pub fn tool_definitions() -> Vec<Value> {
 				"additionalProperties": false
 			}
 		}),
-		// Shared Tasks & Run control
 		json!({
 			"name": "list_tasks",
 			"description": "List Shared Tasks in a Workspace.",
@@ -650,7 +617,6 @@ pub fn tool_definitions() -> Vec<Value> {
 				"additionalProperties": false
 			}
 		}),
-		// Messages & Board
 		json!({
 			"name": "get_messages",
 			"description": "Read Task conversation thread or structured Board entries.",
@@ -687,7 +653,6 @@ pub fn tool_definitions() -> Vec<Value> {
 				"additionalProperties": false
 			}
 		}),
-		// Outputs & Inspection
 		json!({
 			"name": "list_artifacts",
 			"description": "List published non-withdrawn Artifacts and adopted Deliverables of a Task.",
@@ -764,7 +729,6 @@ pub fn tool_definitions() -> Vec<Value> {
 				"additionalProperties": false
 			}
 		}),
-		// Pending Prompts & Proxy Decisions
 		json!({
 			"name": "list_pending",
 			"description": "List authorized pending Exact-call consents, Participant Run questions, and Goal judge NeedsHuman questions with verbatim notices.",
@@ -821,7 +785,6 @@ pub fn tool_definitions() -> Vec<Value> {
 				"additionalProperties": false
 			}
 		}),
-		// Workspace Memory
 		json!({
 			"name": "list_memory_notes",
 			"description": "List readable Workspace Memory notes.",
@@ -904,7 +867,6 @@ pub fn tool_definitions() -> Vec<Value> {
 				"additionalProperties": false
 			}
 		}),
-		// Collections
 		json!({
 			"name": "list_collections",
 			"description": "List active Collections and their rules in a Workspace.",
@@ -993,7 +955,6 @@ pub fn tool_definitions() -> Vec<Value> {
 				"additionalProperties": false
 			}
 		}),
-		// Duties (draft & stop only)
 		json!({
 			"name": "list_duties",
 			"description": "List Duties in a Workspace.",

@@ -2,7 +2,7 @@
 //! redeeming the authorization code, and only open it for the same issuer.
 use super::*;
 use crate::database::lock_order::{self, LockKey, LockResource, SortedIds, advisory_xact};
-use crate::models::{Identities, McpClientSessions, OidcExchanges};
+use crate::models::{Identities, McpClientSessions, McpProtocolSessions, OidcExchanges};
 use aidash_application::sign_in::{Binding, Pending, Repository, Revocation, Session};
 use aidash_domain::identity::dashboard::{Account, SignIn, session_revoked};
 use reinhardt::query::Expr;
@@ -144,6 +144,10 @@ async fn end_sessions(
 			{
 				row.revoked_at = Some(now);
 				row.put(tx).await?;
+				McpProtocolSessions::objects()
+					.filter(McpProtocolSessions::field_client_session_id().eq(row.id))
+					.delete_with_conn(tx)
+					.await?;
 			}
 		}
 	}

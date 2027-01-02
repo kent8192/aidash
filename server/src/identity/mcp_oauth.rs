@@ -1,4 +1,3 @@
-//! OAuth 2.1 authorization server and session management for external MCP clients (ADR 0297).
 use super::*;
 use crate::database::lock_order::{self, LockResource, SortedIds};
 use crate::models::{Identities, McpClientSessions, McpProtocolSessions};
@@ -16,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const MAX_PENDING_REQUESTS: usize = 10_000;
 const AUTHORIZATION_TTL_MINUTES: i64 = 10;
@@ -40,6 +39,10 @@ struct UpdateMcpClientRequest {
 
 /// Dispatch OAuth discovery, authorization/consent, token/revocation, and `/api/mcp-clients` routes.
 pub async fn handle(store: &Store, outside: &mut OutsideTx, req: &Request) -> Result<Reply> {
+	#[cfg(test)]
+	if let Some(clients) = &store.cimd_clients {
+		return handle_with(store, outside, req, crate::store::offering(), clients).await;
+	}
 	let clients = metadata_clients()?;
 	handle_with(store, outside, req, crate::store::offering(), clients).await
 }
@@ -51,26 +54,33 @@ async fn handle_with(
 	offering: Offering,
 	clients: &keyless::Clients,
 ) -> Result<Reply> {
-	match (req.method.as_str(), req.path.as_str()) {
-		("GET", "/.well-known/oauth-authorization-server") => {
+	let decoded = crate::http::parts(&req.path)?;
+	let path: Vec<&str> = decoded.iter().map(String::as_str).collect();
+	match (req.method.as_str(), path.as_slice()) {
+		("GET", [".well-known", "oauth-authorization-server"]) => {
 			authorization_server_metadata(store, offering)
 		}
 		(
 			"GET",
-			"/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp",
+			[".well-known", "oauth-protected-resource"]
+			| [".well-known", "oauth-protected-resource", "mcp"],
 		) => protected_resource_metadata(store, offering),
-		("GET", "/oauth/authorize") => authorize(store, outside, req, offering, clients).await,
-		("GET", "/oauth/consent") => consent_page(store, outside, req, offering).await,
-		("POST", "/oauth/consent") => consent_submit(store, outside, req, offering).await,
-		("POST", "/oauth/token") => token_endpoint(store, outside, req, offering).await,
-		("POST", "/oauth/revoke") => revoke_endpoint(store, outside, req, offering).await,
-		("GET", "/api/mcp-clients") => list_clients(store, outside, req).await,
-		("PATCH", path) if path.starts_with("/api/mcp-clients/") => {
-			let id = parse_client_session_id(path)?;
+		("GET", ["oauth", "authorize"]) => authorize(store, outside, req, offering, clients).await,
+		("GET", ["oauth", "consent"]) => consent_page(store, outside, req, offering).await,
+		("POST", ["oauth", "consent"]) => consent_submit(store, outside, req, offering).await,
+		("POST", ["oauth", "token"]) => token_endpoint(store, outside, req, offering).await,
+		("POST", ["oauth", "revoke"]) => revoke_endpoint(store, outside, req, offering).await,
+		("GET", ["api", "mcp-clients"]) => list_clients(store, outside, req).await,
+		("PATCH", ["api", "mcp-clients", id]) => {
+			let id = id
+				.parse::<Uuid>()
+				.map_err(|_| Error::NotFound("MCP client".into()))?;
 			update_client(store, outside, req, id).await
 		}
-		("DELETE", path) if path.starts_with("/api/mcp-clients/") => {
-			let id = parse_client_session_id(path)?;
+		("DELETE", ["api", "mcp-clients", id]) => {
+			let id = id
+				.parse::<Uuid>()
+				.map_err(|_| Error::NotFound("MCP client".into()))?;
 			delete_client(store, outside, req, id).await
 		}
 		_ => Err(Error::NotFound("MCP OAuth route".into())),
@@ -279,15 +289,6 @@ fn is_active_session(row: &McpClientSessions, now: DateTime<Utc>) -> bool {
 		&& row.revoked_at.is_none()
 		&& row.expires_at > now
 		&& now - last_seen < idle
-}
-
-fn parse_client_session_id(path: &str) -> Result<Uuid> {
-	let tail = path
-		.strip_prefix("/api/mcp-clients/")
-		.filter(|rest| !rest.is_empty() && !rest.contains('/'))
-		.ok_or_else(|| Error::NotFound("MCP client".into()))?;
-	tail.parse::<Uuid>()
-		.map_err(|_| Error::NotFound("MCP client".into()))
 }
 
 fn to_authorized_client(row: McpClientSessions) -> AuthorizedMcpClient {
@@ -1247,19 +1248,19 @@ async fn revoke_endpoint(
 }
 
 async fn list_clients(store: &Store, outside: &mut OutsideTx, req: &Request) -> Result<Reply> {
-	let session = browser_session(store, outside, req, None).await?;
+	let by = authenticate(store, outside, req).await?;
 	let clients = store
 		.pool
 		.atomic_with(outside, &Global, async |tx| {
 			let person = Identities::objects()
-				.filter(Identities::field_id().eq(session.identity_id.get()))
+				.filter(Identities::field_id().eq(by.person.get()))
 				.all_with_executor(tx)
 				.await?
 				.pop()
 				.ok_or(Error::Unauthorized)?;
 			let now = Utc::now();
 			let mut active: Vec<McpClientSessions> = McpClientSessions::objects()
-				.filter(McpClientSessions::field_identity_id().eq(Some(session.identity_id.get())))
+				.filter(McpClientSessions::field_identity_id().eq(Some(by.person.get())))
 				.all_with_executor(tx)
 				.await?
 				.into_iter()
@@ -1287,13 +1288,13 @@ async fn update_client(
 	req: &Request,
 	id: Uuid,
 ) -> Result<Reply> {
-	let session = browser_session(store, outside, req, None).await?;
+	let by = authenticate(store, outside, req).await?;
 	let body: UpdateMcpClientRequest = serde_json::from_slice(&req.body)?;
 	let selected_set: BTreeSet<TenantId> = body.selected_tenant_ids.into_iter().collect();
 	if selected_set.is_empty() {
 		return Err(Error::Unprocessable("Select at least one Tenant".into()));
 	}
-	let visible = store.identity_tenants(outside, session.identity_id).await?;
+	let visible = store.identity_tenants(outside, by.person).await?;
 	let selected_list = validate_selected_tenants(&visible, &selected_set)?;
 
 	let updated = store
@@ -1301,11 +1302,11 @@ async fn update_client(
 		.atomic_with(outside, &Global, async |tx| {
 			lock_order::lock_rows::<lock_order::Identities, lock_order::Share>(
 				tx,
-				SortedIds::new([session.identity_id.get()]),
+				SortedIds::new([by.person.get()]),
 			)
 			.await?;
 			let person = Identities::objects()
-				.filter(Identities::field_id().eq(session.identity_id.get()))
+				.filter(Identities::field_id().eq(by.person.get()))
 				.all_with_executor(tx)
 				.await?
 				.pop()
@@ -1322,7 +1323,7 @@ async fn update_client(
 				.pop()
 				.ok_or_else(|| Error::NotFound("MCP client".into()))?;
 			let now = Utc::now();
-			if row.identity_id != Some(session.identity_id.get())
+			if row.identity_id != Some(by.person.get())
 				|| !is_active_session(&row, now)
 				|| row
 					.auth_time
@@ -1344,7 +1345,7 @@ async fn delete_client(
 	req: &Request,
 	id: Uuid,
 ) -> Result<Reply> {
-	let session = browser_session(store, outside, req, None).await?;
+	let by = authenticate(store, outside, req).await?;
 	store
 		.pool
 		.atomic_with(outside, &Global, async |tx| {
@@ -1359,7 +1360,7 @@ async fn delete_client(
 				.await?
 				.pop()
 				.ok_or_else(|| Error::NotFound("MCP client".into()))?;
-			if row.identity_id != Some(session.identity_id.get()) {
+			if row.identity_id != Some(by.person.get()) {
 				return Err(Error::NotFound("MCP client".into()));
 			}
 			revoke_session_locked(tx, &mut row, Utc::now()).await

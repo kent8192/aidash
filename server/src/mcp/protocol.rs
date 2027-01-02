@@ -1,6 +1,3 @@
-//! Streamable HTTP MCP protocol (`2026-07-28` and `2025-11-25`), multi-Pod `Mcp-Session-Id`
-//! persistence in PostgreSQL, MCP tasks (`tasks/*`), and SSE `elicitation/create` delivery (ADR 0297).
-
 use super::{
 	auth::{ToolError, resolve_workspace},
 	elicitation::{self, ElicitPrompt},
@@ -50,7 +47,6 @@ struct ProtocolSession {
 	id: Uuid,
 	protocol_version: String,
 	elicitation_enabled: bool,
-	#[allow(dead_code)]
 	tasks_enabled: bool,
 	state_json: Value,
 }
@@ -378,7 +374,6 @@ struct McpTaskRecord {
 	created_at: DateTime<Utc>,
 }
 
-/// Record an MCP task mapping in `McpProtocolSessions.state_json["mcp_tasks"]`.
 async fn record_mcp_task(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -480,7 +475,6 @@ fn lookup_mcp_task_entry(
 	Some((workspace_id, task_id, ttl))
 }
 
-/// Handle `GET /mcp` SSE keepalive stream.
 pub async fn handle_get(
 	store: Store,
 	client: AuthenticatedMcpClient,
@@ -526,7 +520,6 @@ pub async fn handle_get(
 	))
 }
 
-/// Handle `DELETE /mcp` session termination.
 pub async fn handle_delete(
 	store: Store,
 	client: AuthenticatedMcpClient,
@@ -549,7 +542,6 @@ pub async fn handle_delete(
 	Ok(empty_response(StatusCode::NO_CONTENT, HeaderMap::new()))
 }
 
-/// Handle `POST /mcp` JSON-RPC 2.0 requests, notifications, client elicitation responses, and SSE streams.
 pub async fn handle_post(
 	store: Store,
 	client: AuthenticatedMcpClient,
@@ -568,7 +560,6 @@ pub async fn handle_post(
 
 	let wants_stream = accepts_sse(&req.headers);
 
-	// Fast path for single `initialize` request (does not require `Mcp-Session-Id`).
 	if let Some(obj) = parsed.as_object()
 		&& obj.get("method").and_then(Value::as_str) == Some("initialize")
 	{
@@ -608,13 +599,11 @@ pub async fn handle_post(
 		return Ok(json_response(StatusCode::OK, headers, rpc_ok(id, result)));
 	}
 
-	// All non-`initialize` requests require a valid `Mcp-Session-Id`.
 	let session_id = match extract_session_id(&req.headers) {
 		Ok(id) => id,
 		Err(err) => return Ok(session_error_response(err)),
 	};
 
-	// Check for single streaming `wait_task` with `elicitation/create` over SSE.
 	if wants_stream
 		&& let Some(obj) = parsed.as_object()
 		&& obj.get("method").and_then(Value::as_str) == Some("tools/call")
@@ -649,7 +638,6 @@ pub async fn handle_post(
 		}
 	}
 
-	// Standard single or batch JSON-RPC 2.0 processing.
 	let (is_batch, items) = match parsed {
 		Value::Array(arr) => {
 			if arr.is_empty() {
@@ -754,7 +742,6 @@ async fn dispatch_rpc_item(
 	let method = obj.get("method").and_then(Value::as_str);
 	let id = obj.get("id").cloned();
 
-	// Client response to a server-initiated request (e.g., `elicitation/create`).
 	if method.is_none() {
 		if let Some(id_val) = id
 			&& (obj.contains_key("result") || obj.contains_key("error"))
@@ -776,7 +763,6 @@ async fn dispatch_rpc_item(
 	let method = method.expect("checked above");
 	let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
-	// JSON-RPC Notification (no `id`).
 	let Some(id) = id else {
 		if method == "notifications/initialized" {
 			mark_session_initialized(store, outside, session.id, client.session_id).await?;
@@ -789,10 +775,23 @@ async fn dispatch_rpc_item(
 		"ping" => rpc_ok(id, json!({})),
 		"tools/list" => rpc_ok(id, json!({ "tools": tools::tool_definitions() })),
 		"tools/call" => handle_tools_call(store, outside, client, session, id, params).await?,
-		"tasks/get" => handle_tasks_get(store, outside, client, session, id, params).await?,
-		"tasks/result" => handle_tasks_result(store, outside, client, session, id, params).await?,
-		"tasks/list" => handle_tasks_list(store, outside, client, session, id, params).await?,
-		"tasks/cancel" => handle_tasks_cancel(store, outside, client, session, id, params).await?,
+		"tasks/get" if session.tasks_enabled => {
+			handle_tasks_get(store, outside, client, session, id, params).await?
+		}
+		"tasks/result" if session.tasks_enabled => {
+			handle_tasks_result(store, outside, client, session, id, params).await?
+		}
+		"tasks/list" if session.tasks_enabled => {
+			handle_tasks_list(store, outside, client, session, id, params).await?
+		}
+		"tasks/cancel" if session.tasks_enabled => {
+			handle_tasks_cancel(store, outside, client, session, id, params).await?
+		}
+		"tasks/get" | "tasks/result" | "tasks/list" | "tasks/cancel" => rpc_err(
+			id,
+			-32601,
+			"MCP tasks capability was not negotiated during initialize.",
+		),
 		_ => rpc_err(id, -32601, format!("Method not found: {method}")),
 	};
 	Ok(Some(reply))
@@ -814,8 +813,14 @@ async fn handle_tools_call(
 		.cloned()
 		.unwrap_or_else(|| json!({}));
 
-	// MCP tasks execution extension (`params.task` on `start_task`).
 	if let Some(task_meta) = params.get("task").filter(|v| v.is_object()) {
+		if !session.tasks_enabled {
+			return Ok(rpc_err(
+				id,
+				-32602,
+				"MCP tasks capability was not negotiated during initialize.",
+			));
+		}
 		if name != "start_task" {
 			return Ok(rpc_err(
 				id,
@@ -1049,8 +1054,6 @@ fn sse_message_frame(payload: &Value) -> Bytes {
 	Bytes::from(format!("event: message\ndata: {data}\n\n"))
 }
 
-/// Stream `wait_task` over `POST /mcp` SSE, issuing `elicitation/create` when an un-elicited
-/// pending prompt appears and committing accepted answers with `McpAnswerSource::HumanDialog`.
 fn stream_wait_task_with_elicitation(
 	store: Store,
 	client: AuthenticatedMcpClient,
@@ -1082,6 +1085,7 @@ fn stream_wait_task_with_elicitation(
 			};
 			let timeout_secs = input.timeout_seconds.unwrap_or(MAX_WAIT_SECONDS).min(MAX_WAIT_SECONDS);
 			let deadline = Instant::now() + StdDuration::from_secs(timeout_secs);
+			let mut wake_rx = store.task_wakes.subscribe();
 
 			let s = store.clone();
 			let c = client.clone();
@@ -1110,10 +1114,8 @@ fn stream_wait_task_with_elicitation(
 			let baseline_msgs = initial.message_count;
 			let baseline_arts = initial.artifact_count;
 			let mut latest = initial;
-			let mut delay = StdDuration::from_millis(50);
 
 			loop {
-				// Look for an un-elicited pending prompt to present via `elicitation/create`.
 				let mut chosen_prompt: Option<ElicitPrompt> = None;
 				for prompt in &latest.pending_elicit {
 					let key = prompt.key();
@@ -1147,11 +1149,9 @@ fn stream_wait_task_with_elicitation(
 					.unwrap_or(false);
 
 					if registered {
-						// Emit server-to-client `elicitation/create` JSON-RPC request on the SSE stream.
 						let elicit_req = prompt.request_json(&elicit_rpc_id);
 						yield Ok(Frame::data(sse_message_frame(&elicit_req)));
 
-						// Wait for the client's POST response in PostgreSQL (cross-replica safe).
 						let mut client_response: Option<Value> = None;
 						loop {
 							let s = store.clone();
@@ -1193,7 +1193,6 @@ fn stream_wait_task_with_elicitation(
 						)
 						.await;
 
-						// Refresh Task snapshot after applying (or declining) elicitation.
 						let s = store.clone();
 						let c = client.clone();
 						let refreshed = run_with_outside(move |outside| {
@@ -1225,8 +1224,13 @@ fn stream_wait_task_with_elicitation(
 					yield Ok(Frame::data(sse_message_frame(&rpc_ok(rpc_id, tool_res))));
 					return;
 				}
-				tokio::time::sleep(delay.min(deadline - now)).await;
-				delay = (delay * 2).min(StdDuration::from_millis(200));
+				tools::tasks::wait_for_workspace_wake(
+					&mut wake_rx,
+					ws_id,
+					tools::tasks::NATS_FALLBACK_POLL,
+					deadline,
+				)
+				.await;
 
 				let s = store.clone();
 				let c = client.clone();
@@ -1291,7 +1295,6 @@ async fn apply_elicitation_response(
 	}
 	let content = result.get("content").cloned().unwrap_or_else(|| json!({}));
 
-	// Re-verify live Tenant & Workspace access and commit with `McpAnswerSource::HumanDialog`.
 	let s = store.clone();
 	let c = client.clone();
 	let prompt_clone = prompt.clone();

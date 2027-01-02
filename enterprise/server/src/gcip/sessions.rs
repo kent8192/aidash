@@ -13,7 +13,7 @@ use aidash_server::{
 	bootstrap::build::VerifiedBrowserSession,
 	database::scope::DatabaseScope::Global,
 	http::{Actor, Reply, Request},
-	models::{Identities, McpClientSessions, OidcExchanges},
+	models::{Identities, McpClientSessions, McpProtocolSessions, OidcExchanges},
 };
 use chrono::Utc;
 use reinhardt::db::orm::Model;
@@ -195,6 +195,13 @@ impl Login<'_> {
 								if mcp.revoked_at.is_none() {
 									mcp.revoked_at = Some(now);
 									mcp.put(tx).await?;
+									McpProtocolSessions::objects()
+										.filter(
+											McpProtocolSessions::field_client_session_id()
+												.eq(mcp.id),
+										)
+										.delete_with_conn(tx)
+										.await?;
 								}
 							}
 						}

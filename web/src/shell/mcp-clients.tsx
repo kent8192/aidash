@@ -36,7 +36,6 @@ const text = localized(
   },
 );
 
-/** Authorized MCP client sessions for the signed-in person, with per-session Tenant toggles. */
 export const McpClientsGroup = () => {
   const copy = useCopy(text);
   const { tenants } = useTenant();

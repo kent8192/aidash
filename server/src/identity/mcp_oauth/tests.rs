@@ -16,7 +16,7 @@ use tokio_rustls::rustls;
 
 const ORIGIN: &str = "https://aidash.example.test";
 
-struct CimdServer {
+pub(crate) struct CimdServer {
 	origin: String,
 	clients: keyless::Clients,
 	task: tokio::task::JoinHandle<()>,
@@ -29,7 +29,7 @@ impl Drop for CimdServer {
 }
 
 impl CimdServer {
-	async fn start(client_name: &str, redirect_uris: Vec<&str>) -> (Self, String) {
+	pub(crate) async fn start(client_name: &str, redirect_uris: Vec<&str>) -> (Self, String) {
 		use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 		let mut ca_params = CertificateParams::default();
 		ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -131,10 +131,11 @@ impl CimdServer {
 		)
 	}
 
-	fn permit(&self, store: &mut Store) {
+	pub(crate) fn permit(&self, store: &mut Store) {
 		store.keyless = Some(KeylessAccess::permitting(
 			PermittedOrigins::parse([&self.origin]).unwrap(),
 		));
+		store.cimd_clients = Some(self.clients.clone());
 	}
 }
 
@@ -329,7 +330,6 @@ async fn metadata_endpoints_reflect_self_hosted_and_cloud_offerings() {
 	let (_db, mut store, _, _) = crate::testing::workspace().await;
 	let people = People::start().await;
 	test_root(async |outside| {
-		// Before sign-in is configured, Self-hosted discovery returns 404.
 		let as_req = get_req(
 			"/.well-known/oauth-authorization-server",
 			vec![],
@@ -396,7 +396,6 @@ async fn metadata_endpoints_reflect_self_hosted_and_cloud_offerings() {
 			);
 		}
 
-		// Cloud: authorization server endpoints return 404, protected resource points to shared auth issuer.
 		assert!(matches!(
 			authorization_server_metadata(&store, Offering::Cloud),
 			Err(Error::NotFound(_))
@@ -423,7 +422,6 @@ async fn metadata_endpoints_reflect_self_hosted_and_cloud_offerings() {
 			})
 		);
 
-		// Cloud /oauth/* routes all answer 404.
 		let clients = metadata_clients().unwrap();
 		for (method, path) in [
 			("GET", "/oauth/authorize"),
@@ -445,7 +443,6 @@ async fn metadata_endpoints_reflect_self_hosted_and_cloud_offerings() {
 			));
 		}
 
-		// Custom lifetimes validation.
 		let custom = lifetimes_from(Some("600"), Some("3600"), Some("7200")).unwrap();
 		assert_eq!(
 			custom,
@@ -490,7 +487,6 @@ async fn authorize_enforces_cimd_keyless_rule_and_rfc8252_loopback_matching() {
 			get_req("/oauth/authorize", query, http::HeaderMap::new())
 		};
 
-		// Without permitted private origins, loopback CIMD fetch is refused.
 		assert!(matches!(
 			handle_with(
 				&store,
@@ -505,7 +501,6 @@ async fn authorize_enforces_cimd_keyless_rule_and_rfc8252_loopback_matching() {
 
 		cimd.permit(&mut store);
 
-		// Wrong resource indicator is refused.
 		assert!(matches!(
 			handle_with(
 				&store,
@@ -521,7 +516,6 @@ async fn authorize_enforces_cimd_keyless_rule_and_rfc8252_loopback_matching() {
 			Err(Error::Invalid(_))
 		));
 
-		// Unregistered redirect URI is refused.
 		assert!(matches!(
 			handle_with(
 				&store,
@@ -534,7 +528,6 @@ async fn authorize_enforces_cimd_keyless_rule_and_rfc8252_loopback_matching() {
 			Err(Error::Invalid(_))
 		));
 
-		// RFC 8252 loopback port matching succeeds.
 		let ok = handle_with(
 			&store,
 			outside,
@@ -551,7 +544,6 @@ async fn authorize_enforces_cimd_keyless_rule_and_rfc8252_loopback_matching() {
 		let loc = ok.headers[LOCATION].to_str().unwrap();
 		assert!(loc.starts_with("/oauth/consent?request="));
 
-		// Unauthenticated GET /oauth/consent redirects to browser login.
 		let request_id = loc.strip_prefix("/oauth/consent?request=").unwrap();
 		let unauth_consent = get_req(
 			"/oauth/consent",
@@ -681,7 +673,6 @@ async fn consent_enforces_tenant_visibility_disabled_switch_empty_selection_and_
 			.unwrap()
 			.to_owned();
 
-		// Alice views consent page: binds browser_exchange_id, escapes HTML, shows only Alice's Tenants.
 		let page = handle_with(
 			&store,
 			outside,
@@ -713,7 +704,6 @@ async fn consent_enforces_tenant_visibility_disabled_switch_empty_selection_and_
 		)));
 		let csrf = extract_hidden(html, "csrf");
 
-		// Bob (different browser_exchange_id) and unauthenticated requests are refused once bound.
 		assert!(matches!(
 			handle_with(
 				&store,
@@ -745,7 +735,6 @@ async fn consent_enforces_tenant_visibility_disabled_switch_empty_selection_and_
 			Err(Error::Unauthorized)
 		));
 
-		// 0 Tenants selected -> 422 Unprocessable.
 		assert!(matches!(
 			handle_with(
 				&store,
@@ -766,7 +755,6 @@ async fn consent_enforces_tenant_visibility_disabled_switch_empty_selection_and_
 			Err(Error::Unprocessable(_))
 		));
 
-		// Disabled Shared Tenant selected -> 422 Unprocessable.
 		let disabled_id = disabled_shared.id.to_string();
 		assert!(matches!(
 			handle_with(
@@ -789,7 +777,6 @@ async fn consent_enforces_tenant_visibility_disabled_switch_empty_selection_and_
 			Err(Error::Unprocessable(_))
 		));
 
-		// Another person's Tenant selected -> 422 Unprocessable.
 		let bob_id = bob_shared.id.to_string();
 		assert!(matches!(
 			handle_with(
@@ -812,7 +799,6 @@ async fn consent_enforces_tenant_visibility_disabled_switch_empty_selection_and_
 			Err(Error::Unprocessable(_))
 		));
 
-		// Deny revokes and redirects with error=access_denied, iss, and state.
 		let denied = handle_with(
 			&store,
 			outside,
@@ -837,7 +823,6 @@ async fn consent_enforces_tenant_visibility_disabled_switch_empty_selection_and_
 		assert_eq!(denied_query["iss"], ORIGIN);
 		assert_eq!(denied_query["state"], "st-1");
 
-		// Multi-Tenant allow flow succeeds and authenticates via mcp_token.
 		let signed = complete_oauth_flow(
 			&store,
 			outside,
@@ -866,7 +851,6 @@ async fn consent_enforces_tenant_visibility_disabled_switch_empty_selection_and_
 			BTreeSet::from([alice_personal, enabled_shared.id])
 		);
 
-		// Non-/mcp route rejects aidash_mcp_ bearer token.
 		let api_req = get_req("/api/workspaces", vec![], bearer_headers);
 		assert!(matches!(
 			authenticate(&store, outside, &api_req).await,
@@ -895,7 +879,6 @@ async fn token_exchange_refresh_recovery_post_use_revocation_and_logout_all() {
 			.0
 			.id;
 
-		// Test wrong verifier returns RFC 6749 400 JSON error without issuing tokens.
 		let verifier = "x".repeat(64);
 		let challenge =
 			app::provider_authorization::challenge(&SecretString::from(verifier.clone()));
@@ -989,7 +972,6 @@ async fn token_exchange_refresh_recovery_post_use_revocation_and_logout_all() {
 		assert_eq!(bad_verifier_reply.headers[ACCESS_CONTROL_ALLOW_ORIGIN], "*");
 		assert_eq!(reply_json(&bad_verifier_reply)["error"], "invalid_grant");
 
-		// Valid exchange succeeds; second use of same code fails with 400 invalid_grant.
 		let ok_exchange = handle_with(
 			&store,
 			outside,
@@ -1032,7 +1014,6 @@ async fn token_exchange_refresh_recovery_post_use_revocation_and_logout_all() {
 		assert_eq!(replay_code.status, StatusCode::BAD_REQUEST);
 		assert_eq!(reply_json(&replay_code)["error"], "invalid_grant");
 
-		// Insert an attached McpProtocolSessions row to prove revocation deletes it cleanly.
 		let session_id: Uuid = req_id.parse().unwrap();
 		let now = Utc::now();
 		store
@@ -1059,7 +1040,6 @@ async fn token_exchange_refresh_recovery_post_use_revocation_and_logout_all() {
 		let first_tokens = reply_json(&ok_exchange);
 		let refresh_1 = first_tokens["refresh_token"].as_str().unwrap().to_owned();
 
-		// 1. Rotate refresh_1 -> (access_2, refresh_2).
 		let rot_1 = handle_with(
 			&store,
 			outside,
@@ -1081,7 +1061,6 @@ async fn token_exchange_refresh_recovery_post_use_revocation_and_logout_all() {
 		let tokens_2 = reply_json(&rot_1);
 		assert_ne!(tokens_2["refresh_token"], refresh_1);
 
-		// 2. Replay refresh_1 within 60s while successor is UNUSED -> Recover issues (access_3, refresh_3).
 		let recovered = handle_with(
 			&store,
 			outside,
@@ -1104,7 +1083,6 @@ async fn token_exchange_refresh_recovery_post_use_revocation_and_logout_all() {
 		let refresh_3 = tokens_3["refresh_token"].as_str().unwrap().to_owned();
 		assert_ne!(refresh_3, tokens_2["refresh_token"].as_str().unwrap());
 
-		// 3. Use access_3 on /mcp -> marks successor_used_at.
 		let mut bearer_3 = http::HeaderMap::new();
 		bearer_3.insert(
 			http::header::AUTHORIZATION,
@@ -1117,7 +1095,6 @@ async fn token_exchange_refresh_recovery_post_use_revocation_and_logout_all() {
 				.is_some()
 		);
 
-		// 4. Replaying refresh_1 AFTER successor was used -> Revoke entire family + delete protocol sessions!
 		let replay_after_use = handle_with(
 			&store,
 			outside,
@@ -1137,7 +1114,6 @@ async fn token_exchange_refresh_recovery_post_use_revocation_and_logout_all() {
 		assert_eq!(replay_after_use.status, StatusCode::BAD_REQUEST);
 		assert_eq!(reply_json(&replay_after_use)["error"], "invalid_grant");
 
-		// Both access_3 and refresh_3 are now rejected, and McpProtocolSessions row is gone.
 		assert!(
 			mcp_token::authenticate_access_token(&store, outside, &bearer_3)
 				.await
@@ -1175,7 +1151,6 @@ async fn token_exchange_refresh_recovery_post_use_revocation_and_logout_all() {
 			.await
 			.unwrap();
 
-		// 5. Stale (> 60s) unused successor replay also revokes the family.
 		let stale_client = complete_oauth_flow(
 			&store,
 			outside,
@@ -1256,7 +1231,6 @@ async fn token_exchange_refresh_recovery_post_use_revocation_and_logout_all() {
 		.unwrap();
 		assert_eq!(revoked_successor.status, StatusCode::BAD_REQUEST);
 
-		// 6. POST /oauth/revoke revokes by access/refresh token and always returns 200 OK.
 		let revocable = complete_oauth_flow(
 			&store,
 			outside,
@@ -1307,7 +1281,6 @@ async fn token_exchange_refresh_recovery_post_use_revocation_and_logout_all() {
 				.is_none()
 		);
 
-		// 7. POST /auth/logout-all revokes all active MCP sessions for that Identity.
 		let live = complete_oauth_flow(
 			&store,
 			outside,
@@ -1416,7 +1389,6 @@ async fn api_mcp_clients_lists_updates_and_revokes_sessions_independently() {
 			.unwrap();
 
 		let redirect_uri = "http://127.0.0.1:42000/callback";
-		// Two independent sessions for the SAME client_id with different Tenant subsets.
 		let session_1 = complete_oauth_flow(
 			&store,
 			outside,
@@ -1438,7 +1410,6 @@ async fn api_mcp_clients_lists_updates_and_revokes_sessions_independently() {
 		)
 		.await;
 
-		// Attach a protocol session to session_1 to verify DELETE removes it.
 		let now = Utc::now();
 		store
 			.pool
@@ -1461,7 +1432,6 @@ async fn api_mcp_clients_lists_updates_and_revokes_sessions_independently() {
 			.await
 			.unwrap();
 
-		// GET /api/mcp-clients lists both active sessions for Alice and none for Bob.
 		let list_reply = handle(
 			&store,
 			outside,
@@ -1489,7 +1459,6 @@ async fn api_mcp_clients_lists_updates_and_revokes_sessions_independently() {
 		.unwrap();
 		assert!(bob_list.is_empty());
 
-		// PATCH validation: CSRF, unknown fields, empty list, disabled Shared Tenant, foreign session.
 		let patch_path = format!("/api/mcp-clients/{}", session_1.session_id);
 		let mut no_csrf = alice_headers.clone();
 		no_csrf.remove("x-aidash-csrf");
@@ -1573,7 +1542,6 @@ async fn api_mcp_clients_lists_updates_and_revokes_sessions_independently() {
 			Err(Error::NotFound(_))
 		));
 
-		// Valid PATCH deduplicates and updates selected_tenant_ids.
 		let patched = handle(
 			&store,
 			outside,
@@ -1611,7 +1579,6 @@ async fn api_mcp_clients_lists_updates_and_revokes_sessions_independently() {
 			BTreeSet::from([personal, shared_a.id])
 		);
 
-		// Bob cannot DELETE Alice's session.
 		assert!(matches!(
 			handle(
 				&store,
@@ -1628,7 +1595,6 @@ async fn api_mcp_clients_lists_updates_and_revokes_sessions_independently() {
 			Err(Error::NotFound(_))
 		));
 
-		// Alice DELETEs session_1: 204 No Content, protocol sessions deleted, session_2 stays active.
 		let deleted = handle(
 			&store,
 			outside,

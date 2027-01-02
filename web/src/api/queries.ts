@@ -87,7 +87,6 @@ export const queries = {
       },
       staleTime: ({ state }) => (state.data ? SLOW_MS : 0),
     }),
-  /** Active MCP client sessions signed in by this person. */
   mcpClients: () =>
     queryOptions({
       queryKey: ["mcp-clients"],

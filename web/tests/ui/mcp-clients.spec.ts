@@ -1,4 +1,3 @@
-/** MCP clients: Account Menu session management, Shared Tenant switch, and provenance badges. */
 import { busyTask } from "../busy-task.ts";
 import {
   administrator,
@@ -42,7 +41,6 @@ test.describe("Account Menu MCP clients", () => {
     page,
     world,
   }) => {
-    // Another Tenant that Aki does NOT belong to must never appear.
     const outsiders = tenant({
       id: uuid(88),
       slug: "outsiders",
@@ -84,7 +82,6 @@ test.describe("Account Menu MCP clients", () => {
     await expect(labBox).not.toBeChecked();
     await expect(labBox).toBeEnabled();
 
-    // Check Kestrel Lab -> PATCH with both Tenants; now Aki can be unchecked.
     await labBox.check();
     await expect(labBox).toBeChecked();
     await expect(akiBox).toBeEnabled();
@@ -92,7 +89,6 @@ test.describe("Account Menu MCP clients", () => {
       { selected_tenant_ids: [personalTenant, sharedTenant] },
     ]);
 
-    // Uncheck Aki -> PATCH with only Kestrel Lab; now Kestrel Lab is last selected.
     await akiBox.uncheck();
     await expect(akiBox).not.toBeChecked();
     await expect(labBox).toBeDisabled();
@@ -100,21 +96,18 @@ test.describe("Account Menu MCP clients", () => {
       selected_tenant_ids: [sharedTenant],
     });
 
-    // Mutation errors render cleanly inside the client card and revert the checkbox.
     world.failing.add("PATCH /api/mcp-clients/:client");
     await akiBox.click();
     await expect(claudeCard.getByRole("alert")).toBeVisible();
     await expect(akiBox).not.toBeChecked();
     world.failing.delete("PATCH /api/mcp-clients/:client");
 
-    // Codex card shows Authorized timestamp when never used, and Revoke removes it.
     const codexCard = group.getByRole("article", { name: "Codex CLI" });
     await expect(codexCard).toContainText("Authorized");
     await codexCard.getByRole("button", { name: "Revoke" }).click();
     await expect(codexCard).toHaveCount(0);
     expect(sentTo(world, "DELETE /api/mcp-clients/:client")).toHaveLength(1);
 
-    // Revoking the last client hides the entire group.
     await claudeCard.getByRole("button", { name: "Revoke" }).click();
     await expect(group).toHaveCount(0);
   });
@@ -133,13 +126,11 @@ test.describe("Shared Tenant MCP clients switch", () => {
       }),
     );
 
-    // Not shown on Personal Tenant settings.
     await page.goto(personalSettings);
     await expect(
       page.getByRole("heading", { name: "MCP clients" }),
     ).toHaveCount(0);
 
-    // Shown on Shared Tenant settings for Owner.
     await page.goto(sharedSettings);
     const toggle = page.getByLabel(
       "Allow external MCP clients for this Shared Tenant",
@@ -151,7 +142,6 @@ test.describe("Shared Tenant MCP clients switch", () => {
       { mcp_clients_enabled: false },
     ]);
 
-    // Persists across reload and marks the Tenant disabled by administrator in Account Menu.
     await page.reload();
     await expect(toggle).not.toBeChecked();
     await page.getByRole("button", { name: "Account" }).click();
@@ -164,7 +154,6 @@ test.describe("Shared Tenant MCP clients switch", () => {
     await expect(disabledLab).toBeDisabled();
     await page.keyboard.press("Escape");
 
-    // Administrator can re-enable it.
     signInAs(world, administrator);
     await page.goto(sharedSettings);
     await expect(toggle).not.toBeChecked();
@@ -174,7 +163,6 @@ test.describe("Shared Tenant MCP clients switch", () => {
       mcp_clients_enabled: true,
     });
 
-    // Member cannot see the switch.
     signInAs(world, member);
     await page.goto(sharedSettings);
     await expect(
@@ -287,7 +275,6 @@ test.describe("MCP client provenance display", () => {
         locale,
       );
 
-      // Tasks list row shows Task provenance.
       await page.goto(home);
       await expect(
         page
@@ -295,7 +282,6 @@ test.describe("MCP client provenance display", () => {
           .getByRole("link", { name: /Compare three papers/ }),
       ).toContainText(expected.viaClaude);
 
-      // Task header, Inspector Goal, and Conversation messages show provenance.
       await page.goto(taskAddress);
       await expect(page.locator("#main header").first()).toContainText(
         expected.viaClaude,
@@ -315,7 +301,6 @@ test.describe("MCP client provenance display", () => {
       await expect(modelMsg).toContainText(expected.viaCodex);
       await expect(modelMsg).toContainText(expected.modelTool);
 
-      // Board view also renders provenance for both entries.
       await page
         .getByRole("group", { name: expected.filterView })
         .getByRole("button", { name: expected.board })
@@ -331,7 +316,6 @@ test.describe("MCP client provenance display", () => {
           .filter({ hasText: "Confirmed table 2 totals match." }),
       ).toContainText(expected.modelTool);
 
-      // Consent history shows via <client_name>, answer_source, decided_by, decided_at.
       await page.goto(`${taskAddress}?view=activity`);
       await page
         .getByRole("group", { name: expected.show })
@@ -346,7 +330,6 @@ test.describe("MCP client provenance display", () => {
       await expect(history).toContainText(expected.viaCodex);
       await expect(history).toContainText(expected.modelTool);
 
-      // Expand the first consent row and check CallFacts displays decider + provenance.
       await history.locator("details summary").first().click();
       await expect(history.locator("dl").first()).toContainText(
         expected.decider,

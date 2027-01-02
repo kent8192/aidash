@@ -1,6 +1,3 @@
-//! Shared Task & Run control tools: `list_tasks`, `get_task`, `start_task`, `wait_task`,
-//! `stop_task`, `revise_goal`, `continue_task`, `decide_task_proposal`, `stop_run`, `redo_run`.
-
 use super::{
 	MAX_WAIT_SECONDS, paginate_items, prompts::collect_pending_in_workspace, resolve_arg_workspace,
 };
@@ -239,7 +236,6 @@ pub async fn start_task(
 	}))
 }
 
-/// Latest committed `stream_seq` for one Task across Tasks, Messages, RunActivities, and TaskStateEvents.
 pub async fn current_task_stream_seq(
 	tx: &mut reinhardt::db::orm::AtomicTransaction,
 	ws_id: WorkspaceId,
@@ -357,7 +353,6 @@ impl WaitSnapshot {
 	}
 }
 
-/// Capture one live snapshot of a Task for `wait_task` (rechecking Tenant/Workspace authorization).
 pub async fn wait_snapshot(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -442,6 +437,33 @@ pub async fn wait_snapshot(
 	Ok(snapshot)
 }
 
+pub(crate) const NATS_FALLBACK_POLL: Duration = Duration::from_millis(500);
+
+pub(crate) async fn wait_for_workspace_wake(
+	wake_rx: &mut tokio::sync::broadcast::Receiver<Option<WorkspaceId>>,
+	ws_id: WorkspaceId,
+	fallback: Duration,
+	deadline: Instant,
+) {
+	let now = Instant::now();
+	if now >= deadline {
+		return;
+	}
+	let until = tokio::time::Instant::from_std(deadline.min(now + fallback));
+	while let Ok(recv) = tokio::time::timeout_at(until, wake_rx.recv()).await {
+		match recv {
+			Ok(None) => return,
+			Ok(Some(woken)) if woken == ws_id => return,
+			Ok(Some(_)) => continue,
+			Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
+			Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+				tokio::time::sleep_until(until).await;
+				return;
+			}
+		}
+	}
+}
+
 pub async fn wait_task(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -455,6 +477,7 @@ pub async fn wait_task(
 		.min(MAX_WAIT_SECONDS);
 	let after_seq = parse_stream_cursor(input.cursor.as_deref())?;
 	let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+	let mut wake_rx = store.task_wakes.subscribe();
 
 	let initial = wait_snapshot(
 		store,
@@ -476,15 +499,19 @@ pub async fn wait_task(
 
 	let baseline_msgs = initial.message_count;
 	let baseline_arts = initial.artifact_count;
-	let mut delay = Duration::from_millis(50);
 	let mut latest = initial;
 	loop {
 		let now = Instant::now();
 		if now >= deadline {
 			return Ok(latest.to_wait_result(true, None));
 		}
-		tokio::time::sleep(delay.min(deadline - now)).await;
-		delay = (delay * 2).min(Duration::from_millis(200));
+		wait_for_workspace_wake(
+			&mut wake_rx,
+			latest.workspace_id,
+			NATS_FALLBACK_POLL,
+			deadline,
+		)
+		.await;
 		latest = wait_snapshot(
 			store,
 			outside,

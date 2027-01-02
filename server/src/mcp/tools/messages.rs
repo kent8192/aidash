@@ -1,5 +1,3 @@
-//! Message & Board tools: `get_messages`, `post_message`.
-
 use super::{paginate_items, resolve_arg_workspace};
 use crate::{
 	Store,
@@ -97,10 +95,7 @@ struct PostMessageArgs {
 	artifact_refs: Vec<ArtifactVersionRef>,
 }
 
-/// Detect whether `reply_to_id` targets a Run currently waiting on `HumanQuestion`.
-/// Returns `Ok(Some(run_id))` when authorized, `Err(Forbidden)` if targeting a waiting question
-/// without requester/administrator authority, or `Ok(None)` for ordinary messages.
-fn waiting_question_run(
+fn authorize_waiting_question_reply(
 	state: &WorkspaceState,
 	person: IdentityId,
 	task_id: TaskId,
@@ -148,7 +143,9 @@ pub async fn post_message(
 				));
 			}
 			let waiting_run = match input.reply_to_id {
-				Some(question_id) => waiting_question_run(state, person, task_id, question_id)?,
+				Some(question_id) => {
+					authorize_waiting_question_reply(state, person, task_id, question_id)?
+				}
 				None => None,
 			};
 			let new_msg = NewMessage {

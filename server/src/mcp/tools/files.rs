@@ -1,5 +1,3 @@
-//! Workspace file tools: `list_workspace_files`, `read_workspace_file`, `upload_workspace_file`.
-
 use super::{
 	MAX_UPLOAD_BYTES, paginate_items, parse_offset, resolve_arg_workspace, slice_bytes_response,
 };
@@ -65,6 +63,24 @@ struct ReadFileArgs {
 	max_bytes: Option<usize>,
 }
 
+async fn reverify_file_access(
+	store: &Store,
+	outside: &mut OutsideTx,
+	ws_id: WorkspaceId,
+	person: aidash_domain::ids::IdentityId,
+	file_id: FileId,
+	version: i32,
+) -> Result<(), ToolError> {
+	store
+		.read_workspace(outside, ws_id, move |state, _| {
+			state.access(person)?;
+			state.file_version(person, file_id, version)?;
+			Ok(())
+		})
+		.await?;
+	Ok(())
+}
+
 pub async fn read_workspace_file(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -117,8 +133,15 @@ pub async fn read_workspace_file(
 			"File content does not match its published version.",
 		));
 	}
-	// Recheck live membership & file existence after blob I/O.
-	store.read_workspace(outside, ws.workspace.id, find).await?;
+	reverify_file_access(
+		store,
+		outside,
+		ws.workspace.id,
+		person,
+		file.id,
+		file.version,
+	)
+	.await?;
 
 	let mut meta = serde_json::Map::new();
 	meta.insert("workspace_id".into(), json!(ws.workspace.id));
@@ -195,7 +218,6 @@ pub async fn upload_workspace_file(
 	let path = input.path;
 	let expected_version = input.expected_version;
 
-	// Step 1: Create upload + reserve patch writer under Workspace lock.
 	let (upload_id, patch, writer) = store
 		.transact(outside, ws.workspace.id, move |state, now| {
 			state.access(person)?;
@@ -214,7 +236,6 @@ pub async fn upload_workspace_file(
 		})
 		.await?;
 
-	// Step 2: Store blob bytes outside the transaction.
 	let stored = match patch
 		.store(
 			outside,
@@ -230,7 +251,6 @@ pub async fn upload_workspace_file(
 		}
 	};
 
-	// Step 3: Finish patch & publish WorkspaceFile in one Workspace transaction.
 	let published = store
 		.transact(outside, ws.workspace.id, |state, now| {
 			state.finish_patch(&stored, now)?;

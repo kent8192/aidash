@@ -1,5 +1,3 @@
-//! Output & Inspection tools: `list_artifacts`, `read_artifact`, `get_timeline`, `get_run_activity`, `get_usage`.
-
 use super::{paginate_items, parse_offset, resolve_arg_workspace, slice_bytes_response};
 use crate::{
 	Store,

@@ -1,6 +1,3 @@
-//! Pending prompts & proxy decision tools: `list_pending`, `decide_consent`, `answer_question`.
-//! Also provides shared prompt-collection and commit helpers used by `wait_task` + `elicitation/create`.
-
 use super::{paginate_items, resolve_arg_workspace};
 use crate::{
 	Store,
@@ -48,12 +45,6 @@ fn action_summary(call: &ExactCall) -> String {
 	format!("{} {} ({})", call.operation, call.target, call.destination)
 }
 
-/// Collect ONLY the 3 MCP-authorized prompt kinds in `state`:
-/// 1. `Exact-call consent` (`Approval::Consent` only; excludes `PickPayload` and `Reconcile`)
-/// 2. `Participant` Run questions (`WaitReason::HumanQuestion`)
-/// 3. `Goal judge` `NeedsHuman` questions (`CandidateStatus::NeedsHumanDecision`)
-///
-/// Excludes `Improvement`, `RegistryProposal`, `DutyAttention`, `ConnectionReconnect`, and `LimitReached`.
 pub fn collect_pending_in_workspace(
 	state: &WorkspaceState,
 	person: IdentityId,
@@ -63,7 +54,6 @@ pub fn collect_pending_in_workspace(
 	let access = state.access(person)?;
 	let mut collected: Vec<(chrono::DateTime<chrono::Utc>, Value, ElicitPrompt)> = Vec::new();
 
-	// 1. Pending Exact-call consents (strictly excludes PickPayload & Reconcile).
 	for approval in state.approvals(person)? {
 		let Approval::Consent { consent, arguments } = approval else {
 			continue;
@@ -109,7 +99,6 @@ pub fn collect_pending_in_workspace(
 		collected.push((consent.created_at, item, elicit));
 	}
 
-	// 2. Participant Run questions & 3. Goal judge NeedsHuman questions.
 	for task in state.tasks.values() {
 		if task_filter.is_some_and(|tid| tid != task.task.id) {
 			continue;
@@ -122,7 +111,6 @@ pub fn collect_pending_in_workspace(
 			continue;
 		}
 
-		// Participant Run questions.
 		for run in task.runs.values() {
 			if run.phase != RunPhase::WaitingForHuman
 				|| run.wait_reason != Some(WaitReason::HumanQuestion)
@@ -167,7 +155,6 @@ pub fn collect_pending_in_workspace(
 			collected.push((asked.created_at, item, elicit));
 		}
 
-		// Goal judge NeedsHuman questions.
 		for candidate in &task.candidates {
 			if candidate.status != CandidateStatus::NeedsHumanDecision
 				|| candidate.goal_revision != task.task.current_goal_revision
@@ -294,7 +281,6 @@ pub struct JudgeQuestionAnswer {
 	pub answer_source: McpAnswerSource,
 }
 
-/// Commit an `Exact-call consent` decision with the specified `McpAnswerSource`.
 pub async fn commit_consent_decision(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -371,7 +357,6 @@ pub async fn commit_consent_decision(
 	Ok(decided)
 }
 
-/// Commit a `Participant` Run question answer with the specified `McpAnswerSource`.
 pub async fn commit_run_question_answer(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -456,7 +441,6 @@ pub async fn commit_run_question_answer(
 	Ok(result)
 }
 
-/// Commit a `Goal judge` `NeedsHuman` question answer (`information` or `preference`) with the specified `McpAnswerSource`.
 pub async fn commit_judge_question_answer(
 	store: &Store,
 	outside: &mut OutsideTx,

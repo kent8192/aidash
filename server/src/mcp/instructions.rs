@@ -1,5 +1,3 @@
-//! Fixed English MCP server instructions and verbatim proxy-answer notices (ADR 0297).
-
 pub const MAX_INSTRUCTIONS_LEN: usize = 2000;
 
 const _: () = assert!(
@@ -7,8 +5,6 @@ const _: () = assert!(
 	"MCP initialize.instructions must remain <= 2,000 bytes"
 );
 
-/// Fixed English instructions returned from `initialize`.
-/// Must remain <= 2,000 characters.
 pub const INSTRUCTIONS: &str = "\
 Aidash MCP Server: you act strictly for the signed-in person within their selected Tenants and joined Workspaces.
 
@@ -46,14 +42,12 @@ Exclusions:
 - This MCP client is never a Participant and holds no Work Claims.
 - Tenant Configurator, Duty enablement, advance consents, and unknown-outcome reconciliation are dashboard-only.";
 
-/// Verbatim notice attached to every pending `Exact-call consent` and passed to `elicitation/create`.
 pub fn approval_notice(agent: &str, action_summary: &str, person: &str) -> String {
 	format!(
 		"> **Approval notice.** You are being asked to approve an action by the Aidash Agent \"{agent}\": {action_summary}. If you approve, Aidash records the decision as made by {person}, the person this connection signed in as, even if no human saw this request. Approve only if {person} has told you to allow this kind of action. When unsure, ask {person} or choose Deny."
 	)
 }
 
-/// Verbatim notice attached to every pending question (`Participant` Run or `Goal judge`) and passed to `elicitation/create`.
 pub fn question_notice(agent: &str, question: &str, person: &str) -> String {
 	format!(
 		"> **Question notice.** The Aidash Agent \"{agent}\" is asking: {question}. Your answer is recorded as given by {person}, the person this connection signed in as, even if no human saw this question. Answer only from what {person} has told you or what you can verify. When unsure, ask {person} or say you do not know."

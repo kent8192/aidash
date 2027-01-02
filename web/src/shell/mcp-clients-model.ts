@@ -13,14 +13,12 @@ export type ClientTenantState = {
   reason: ClientTenantDisableReason | null;
 };
 
-/** Whether a Shared Tenant's administrator disabled `/mcp` client access. */
 export const isTenantMcpDisabled = (
   tenant: Pick<TenantSummary, "kind" | "mcp_clients_enabled">,
 ): boolean => {
   return tenant.kind === "shared" && tenant.mcp_clients_enabled === false;
 };
 
-/** Selected Tenant IDs restricted to the signed-in person's visible Tenants. */
 export const visibleSelectedTenantIds = (
   selectedTenantIds: readonly string[],
   visibleTenants: readonly Pick<TenantSummary, "id">[],
@@ -31,7 +29,6 @@ export const visibleSelectedTenantIds = (
     .map((tenant) => tenant.id);
 };
 
-/** Checkbox state for one visible Tenant inside an MCP client session. */
 export const clientTenantState = (
   selectedTenantIds: readonly string[],
   visibleTenants: readonly VisibleTenantForMcp[],
@@ -51,10 +48,6 @@ export const clientTenantState = (
   return { checked, disabled: false, reason: null };
 };
 
-/**
- * Computes the next `selected_tenant_ids` after toggling `targetTenantId`,
- * or `null` when the toggle is disallowed (disabled by admin or last selected).
- */
 export const toggleClientTenant = (
   selectedTenantIds: readonly string[],
   visibleTenants: readonly VisibleTenantForMcp[],

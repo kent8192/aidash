@@ -86,7 +86,10 @@ pub async fn serve(
 					_ = sleep_until(due) => {},
 					_ = service.request.notified() => {},
 					event = crate::bootstrap::next_wake(&mut events) => {
-						if event.is_none() { *events = None; }
+						match event {
+							Some(wake) => store.notify_wake(&wake),
+							None => *events = None,
+						}
 					}
 				}
 				if let Some(rx) = events.as_mut() {

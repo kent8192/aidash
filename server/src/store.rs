@@ -57,6 +57,8 @@ pub struct Store {
 	/// Where a Model without a key may be, in place of what the environment permits.
 	#[cfg(test)]
 	pub(crate) keyless: Option<aidash_application::provider_access::KeylessAccess>,
+	#[cfg(test)]
+	pub(crate) cimd_clients: Option<aidash_integrations::keyless::Clients>,
 	/// Deployment images available when issuing a Run lease.
 	pub(crate) runner: Option<crate::registry::Runner>,
 	/// How often the volume of a Run was checked, each time against its authority.
@@ -67,6 +69,7 @@ pub struct Store {
 	pools: Option<Arc<ProcessPools>>,
 	pub(crate) admission: Arc<StepAdmission>,
 	pub signals: Option<Arc<dyn app::ports::SignalPublisher>>,
+	pub(crate) task_wakes: tokio::sync::broadcast::Sender<Option<WorkspaceId>>,
 	pub connection_broker: Option<Arc<dyn crate::identity::ConnectionBroker>>,
 	/// What the Tenant Configurator calls models with where a Credential Broker keeps the keys that
 	/// a provider issued. The Worker has its own.
@@ -125,6 +128,25 @@ impl Store {
 		store
 	}
 
+	#[cfg(test)]
+	pub(crate) fn isolated_replica(&self) -> Self {
+		let mut store = self.clone();
+		store.task_wakes = tokio::sync::broadcast::channel(256).0;
+		store
+	}
+
+	pub(crate) fn notify_wake(&self, event: &aidash_integrations::nats::WakeEvent) {
+		use aidash_integrations::nats::WakeEvent::*;
+		let workspace = match event {
+			RecheckPostgres => None,
+			RunNews(s) => Some(s.workspace_id.into()),
+			WorkReady(s) => Some(s.workspace_id.into()),
+			DemandChanged(s) => Some(s.workspace_id.into()),
+			Enforcement(s) => Some(s.workspace_id.into()),
+		};
+		let _ = self.task_wakes.send(workspace);
+	}
+
 	fn with_admission(pool: Pool, blobs: Arc<dyn BlobStore>, admission: StepAdmission) -> Self {
 		Self {
 			pools: None,
@@ -133,11 +155,14 @@ impl Store {
 			test_root: None,
 			#[cfg(test)]
 			keyless: None,
+			#[cfg(test)]
+			cimd_clients: None,
 			runner: None,
 			#[cfg(test)]
 			volume_checks: Default::default(),
 			webhook_secrets: None,
 			signals: None,
+			task_wakes: tokio::sync::broadcast::channel(256).0,
 			limits: None,
 			cache_salt: None,
 			connection_broker: None,
@@ -617,6 +642,7 @@ impl Store {
 				}
 			}
 		}
+		let _ = self.task_wakes.send(Some(workspace));
 		Ok(Some(output))
 	}
 

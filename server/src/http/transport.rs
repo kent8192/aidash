@@ -68,6 +68,9 @@ async fn route(
 	if configurator::streams(&req) {
 		return configurator::respond(store, req).await;
 	}
+	if req.path == "/mcp" {
+		return crate::mcp::respond(store, req).await;
+	}
 	let reply = database::run_owner(database::run_root(async |outside| {
 		Box::pin(dispatch(&store, outside, &req)).await
 	}))

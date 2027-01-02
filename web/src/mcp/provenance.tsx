@@ -4,7 +4,6 @@ import { Badge } from "../components/ui/badge";
 import { useI18n } from "../ui";
 import { describeProvenance } from "./provenance-model";
 
-/** Displays MCP client provenance (`via <client_name>`) and optional answer source badge. */
 export const McpProvenance = ({
   provenance,
 }: {

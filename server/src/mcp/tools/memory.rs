@@ -1,5 +1,3 @@
-//! Workspace Memory tools: list, search, get, create, update, delete.
-
 use super::{paginate_items, resolve_arg_workspace};
 use crate::{Store, identity::mcp_token::AuthenticatedMcpClient, mcp::auth::ToolError};
 use aidash_application::{OutsideTx, ports::WorkspaceRepository};

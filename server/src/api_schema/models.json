@@ -22,6 +22,49 @@
       "harnesses"
     ]
   },
+  "McpAnswerSource": {
+    "anyOf": [{ "const": "human_dialog" }, { "const": "model_tool" }]
+  },
+  "McpClientProvenance": {
+    "type": "object",
+    "properties": {
+      "client_id": { "type": "string" },
+      "client_name": { "type": "string" },
+      "answer_source": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/McpAnswerSource" },
+          { "const": null }
+        ]
+      }
+    },
+    "required": ["client_id", "client_name"]
+  },
+  "AuthorizedMcpClient": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "client_id": { "type": "string" },
+      "client_name": { "type": "string" },
+      "selected_tenant_ids": { "type": "array", "items": { "type": "string" } },
+      "created_at": { "type": "string" },
+      "last_used_at": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": [
+      "id",
+      "client_id",
+      "client_name",
+      "selected_tenant_ids",
+      "created_at",
+      "last_used_at"
+    ]
+  },
+  "McpClientPatch": {
+    "type": "object",
+    "properties": {
+      "selected_tenant_ids": { "type": "array", "items": { "type": "string" } }
+    },
+    "required": ["selected_tenant_ids"]
+  },
   "TenantKind": { "anyOf": [{ "const": "personal" }, { "const": "shared" }] },
   "TenantRole": {
     "anyOf": [{ "const": "owner" }, { "const": "admin" }, { "const": "member" }]
@@ -35,6 +78,7 @@
       "kind": { "$ref": "#/components/schemas/TenantKind" },
       "role": { "$ref": "#/components/schemas/TenantRole" },
       "owner_identity_id": { "type": "string" },
+      "mcp_clients_enabled": { "type": "boolean" },
       "created_at": { "type": "string" },
       "updated_at": { "type": "string" }
     },
@@ -106,7 +150,10 @@
   },
   "TenantPatch": {
     "type": "object",
-    "properties": { "label": { "type": "string" } }
+    "properties": {
+      "label": { "type": "string" },
+      "mcp_clients_enabled": { "type": "boolean" }
+    }
   },
   "TenantMember": {
     "type": "object",
@@ -258,9 +305,9 @@
       { "const": "consent" },
       { "const": "judge_question" },
       { "const": "limit_reached" },
-      { "const": "task_proposal" },
-      { "const": "improvement" },
       { "const": "registry_proposal" },
+      { "const": "improvement" },
+      { "const": "task_proposal" },
       { "const": "duty_attention" },
       { "const": "connection_reconnect" },
       { "const": "run_alert" }
@@ -299,6 +346,33 @@
       "summary",
       "created_at"
     ]
+  },
+  "Revision": {
+    "type": "object",
+    "properties": {
+      "change": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "anyOf": [
+              { "const": "skill" },
+              { "const": "agent" },
+              { "const": "new_agent" },
+              { "const": "duty" }
+            ]
+          },
+          "target": { "type": "string" },
+          "replacement": { "type": "string" },
+          "rationale": { "type": "string" },
+          "benefit": { "type": "string" }
+        },
+        "required": ["kind", "target", "replacement", "rationale", "benefit"]
+      },
+      "before": { "type": "string" },
+      "version": { "type": "string" },
+      "created_at": { "type": "string" }
+    },
+    "required": ["change", "before", "version", "created_at"]
   },
   "InboxResponse": {
     "type": "object",
@@ -1076,6 +1150,12 @@
         "anyOf": [{ "type": "string" }, { "const": null }]
       },
       "duty_event_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "mcp_client": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/McpClientProvenance" },
+          { "const": null }
+        ]
+      },
       "created_at": { "type": "string" },
       "updated_at": { "type": "string" }
     },
@@ -1343,9 +1423,9 @@
       "initial_participants": { "type": "number" },
       "max_concurrency": { "type": "number" },
       "max_judgment_attempts": { "type": "number" },
+      "input_file_ids": { "type": "array", "items": { "type": "string" } },
       "case_keys": { "type": "array", "items": { "type": "string" } },
-      "max_all_retired_review_rounds": { "type": "number" },
-      "input_file_ids": { "type": "array", "items": { "type": "string" } }
+      "max_all_retired_review_rounds": { "type": "number" }
     },
     "required": ["request", "initial_participants", "max_concurrency"]
   },
@@ -1456,6 +1536,12 @@
             "items": { "$ref": "#/components/schemas/ArtifactRef" }
           },
           "claim_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "mcp_client": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/McpClientProvenance" },
+              { "const": null }
+            ]
+          },
           "created_at": { "type": "string" }
         },
         "required": [
@@ -2267,7 +2353,15 @@
               { "const": "invalidated" }
             ]
           },
-          "reason": { "type": "string" }
+          "reason": { "type": "string" },
+          "decided_by": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "decided_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "mcp_client": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/McpClientProvenance" },
+              { "const": null }
+            ]
+          }
         },
         "required": ["kind", "status", "reason"]
       }
@@ -2831,6 +2925,7 @@
       "filter_script_tool_id": {
         "anyOf": [{ "type": "string" }, { "const": null }]
       },
+      "coalesce_by_key": { "type": "boolean" },
       "roster": {
         "type": "array",
         "items": {
@@ -2843,7 +2938,6 @@
           "required": ["agent", "count"]
         }
       },
-      "coalesce_by_key": { "type": "boolean" },
       "initial_participants": { "type": "number" },
       "max_concurrency": { "type": "number" }
     },
@@ -2855,8 +2949,8 @@
       "connection_id",
       "poll_script_tool_id",
       "filter_script_tool_id",
-      "roster",
       "coalesce_by_key",
+      "roster",
       "initial_participants",
       "max_concurrency"
     ]

@@ -1,5 +1,3 @@
-//! Collection tools: `list_collections`, `create_collection`, `set_collection_rules`, `query_records`, `write_records`.
-
 use super::{clamp_limit, paginate_items, parse_offset, resolve_arg_workspace};
 use crate::{
 	Store,
@@ -231,7 +229,6 @@ pub async fn query_records(
 		collection: input.collection.clone(),
 		filter: input.filter,
 		sort: input.sort,
-		// Request one extra row to know whether more rows follow.
 		limit: Some(page_limit + 1),
 		offset: Some(offset),
 		include_deleted: input.include_deleted,
@@ -254,7 +251,6 @@ pub async fn query_records(
 	if has_extra {
 		rows.truncate(page_limit);
 	}
-	// Pack within 16 KiB budget while tracking exact offset advancement.
 	let budget = super::MAX_OUTPUT_BYTES.saturating_sub(320);
 	let mut page = Vec::new();
 	let mut used = 2usize;

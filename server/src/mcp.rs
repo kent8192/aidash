@@ -1,9 +1,3 @@
-//! Streamable HTTP MCP Server (`/mcp`) under ADR 0297.
-//!
-//! An MCP client acts strictly for the signed-in person within their selected Tenants and joined
-//! Workspaces. Protocol session state lives in PostgreSQL (`mcp_protocol_sessions`) so stateless
-//! `aidash-server` replicas serve requests interchangeably.
-
 mod auth;
 mod elicitation;
 mod instructions;
@@ -26,7 +20,6 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use serde_json::json;
 use std::{future::Future, pin::Pin};
 
-/// Execute a short database unit on an isolated `OutsideTx` root (ADR 0234).
 pub(super) async fn run_with_outside<T, F>(work: F) -> Result<T>
 where
 	T: Send + 'static,

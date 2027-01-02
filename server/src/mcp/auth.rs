@@ -1,5 +1,3 @@
-//! Live Tenant & joined-Workspace authorization and default Workspace resolution for `/mcp` (ADR 0297).
-
 use crate::{
 	Result, Store, database::scope::DatabaseScope::Global,
 	identity::mcp_token::AuthenticatedMcpClient, models::Identities,
@@ -12,7 +10,6 @@ use aidash_domain::{
 use reinhardt::db::orm::Model;
 use serde_json::{Value, json};
 
-/// A joined Workspace currently accessible to an MCP client session.
 #[derive(Clone, Debug)]
 pub struct AccessibleWorkspace {
 	pub workspace: Workspace,
@@ -49,7 +46,6 @@ impl AccessibleWorkspace {
 	}
 }
 
-/// Structured tool-level error returned inside MCP `CallToolResult { isError: true }`.
 #[derive(Clone, Debug)]
 pub struct ToolError {
 	pub code: &'static str,
@@ -136,10 +132,6 @@ impl From<serde_json::Error> for ToolError {
 	}
 }
 
-/// Live permitted joined Workspaces for `client`:
-/// - Tenant must be in `client.selected_tenants`
-/// - Tenant must be Personal or have `mcp_clients_enabled == true`
-/// - Workspace must have `is_member == true` (unjoined Restricted Workspaces are strictly excluded)
 pub async fn accessible_workspaces(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -180,7 +172,6 @@ pub async fn accessible_workspaces(
 	Ok(accessible)
 }
 
-/// Resolve a Workspace-scoped tool's target Workspace with live Tenant + membership checks.
 pub async fn resolve_workspace(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -219,7 +210,6 @@ pub async fn resolve_workspace(
 	}
 }
 
-/// Build `McpClientProvenance` for audited Tasks, Messages, and Consents.
 pub fn provenance(
 	client: &AuthenticatedMcpClient,
 	answer_source: Option<McpAnswerSource>,
@@ -231,7 +221,6 @@ pub fn provenance(
 	}
 }
 
-/// Human-readable name for the signed-in person, used in fixed verbatim notices.
 pub async fn person_display_name(
 	store: &Store,
 	outside: &mut OutsideTx,

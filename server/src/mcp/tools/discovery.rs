@@ -1,5 +1,3 @@
-//! Discovery tools: `list_workspaces`, `list_agents`, `get_agent`.
-
 use super::{paginate_items, resolve_arg_workspace};
 use crate::{
 	Store,

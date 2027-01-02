@@ -1027,3 +1027,297 @@ async fn task_stream_reports_interruptions_presentations_and_peer_waits_without_
 	.await;
 	assert!(!refresh(&mut stream).await.contains("event: notice"));
 }
+
+#[tokio::test]
+async fn an_mcp_client_signs_in_through_oauth_and_works_over_http_within_selected_tenants() {
+	use crate::identity::mcp_oauth::tests::CimdServer;
+	use secrecy::SecretString;
+	use tokio::{net::TcpListener, sync::watch};
+
+	let (_fixture, mut store, _, _) = workspace().await;
+	let people = People::start().await;
+	let (cimd, client_id) =
+		CimdServer::start("Integrated Editor", vec!["http://127.0.0.1/callback"]).await;
+	cimd.permit(&mut store);
+
+	let (owner, personal_tenant, shared_tenant, shared_ws) = test_root(async |outside| {
+		let [owner] = Browser::some(&mut store, &people, outside, ["owner"]).await;
+		let session = owner.get(outside, "/api/session").await;
+		let personal_tenant = session["default_tenant_id"].as_str().unwrap().to_owned();
+		let personal_ws = session["default_workspace_id"].as_str().unwrap().to_owned();
+		hire(
+			&store,
+			outside,
+			personal_ws.parse().unwrap(),
+			"personal-reader",
+			"Read.",
+		)
+		.await;
+		let (shared_path, shared_ws_path) = owner.tenant(outside).await;
+		let shared_tenant = shared_path.rsplit('/').next().unwrap().to_owned();
+		let shared_ws = shared_ws_path.rsplit('/').next().unwrap().to_owned();
+		hire(
+			&store,
+			outside,
+			shared_ws.parse().unwrap(),
+			"shared-reader",
+			"Read.",
+		)
+		.await;
+		(owner, personal_tenant, shared_tenant, shared_ws)
+	})
+	.await;
+
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let base = format!("http://{}", listener.local_addr().unwrap());
+	let (stop_tx, stop_rx) = watch::channel(false);
+	let server_store = store.clone();
+	let server_task = tokio::spawn(async move {
+		serve(server_store, listener, stop_rx, false).await.unwrap();
+	});
+
+	let http = reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.no_proxy()
+		.build()
+		.unwrap();
+
+	let unauth = http
+		.post(format!("{base}/mcp"))
+		.json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+	let challenge = unauth.headers()["www-authenticate"].to_str().unwrap();
+	assert!(challenge.contains("/.well-known/oauth-protected-resource/mcp"));
+
+	let prm: Value = http
+		.get(format!("{base}/.well-known/oauth-protected-resource/mcp"))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	answers("GET", "/.well-known/oauth-protected-resource/mcp", &prm);
+	let asm: Value = http
+		.get(format!("{base}/.well-known/oauth-authorization-server"))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	answers("GET", "/.well-known/oauth-authorization-server", &asm);
+	let origin = asm["issuer"].as_str().unwrap().to_owned();
+
+	let verifier = "integrated-mcp-pkce-verifier-0123456789abcdef0123456789";
+	let challenge_s256 =
+		aidash_application::provider_authorization::challenge(&SecretString::from(verifier));
+	let redirect_uri = "http://127.0.0.1:49152/callback";
+	let authorize_res = http
+		.get(format!("{base}/oauth/authorize"))
+		.query(&[
+			("response_type", "code"),
+			("client_id", client_id.as_str()),
+			("redirect_uri", redirect_uri),
+			("code_challenge", challenge_s256.as_str()),
+			("code_challenge_method", "S256"),
+			("state", "e2e-state"),
+			("resource", &format!("{origin}/mcp")),
+		])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(authorize_res.status(), StatusCode::SEE_OTHER);
+	let consent_loc = authorize_res.headers()["location"]
+		.to_str()
+		.unwrap()
+		.to_owned();
+	let request_id = reqwest::Url::parse(&format!("{base}{consent_loc}"))
+		.unwrap()
+		.query_pairs()
+		.find(|(k, _)| k == "request")
+		.unwrap()
+		.1
+		.into_owned();
+
+	let consent_get = http
+		.get(format!("{base}{consent_loc}"))
+		.headers(owner.headers.clone())
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(consent_get.status(), StatusCode::OK);
+	let consent_html = consent_get.text().await.unwrap();
+	assert!(consent_html.contains("Integrated Editor"));
+
+	let csrf = owner.headers["x-aidash-csrf"].to_str().unwrap();
+	let consent_body = format!(
+		"request={request_id}&csrf={csrf}&decision=allow&tenant_id={personal_tenant}&tenant_id={shared_tenant}"
+	);
+	let consent_post = http
+		.post(format!("{base}/oauth/consent"))
+		.headers(owner.headers.clone())
+		.header("content-type", "application/x-www-form-urlencoded")
+		.body(consent_body)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(consent_post.status(), StatusCode::SEE_OTHER);
+	let callback_url =
+		reqwest::Url::parse(consent_post.headers()["location"].to_str().unwrap()).unwrap();
+	let code = callback_url
+		.query_pairs()
+		.find(|(k, _)| k == "code")
+		.unwrap()
+		.1
+		.into_owned();
+
+	let token_res = http
+		.post(format!("{base}/oauth/token"))
+		.header("content-type", "application/x-www-form-urlencoded")
+		.body(format!(
+			"grant_type=authorization_code&code={code}&client_id={}&redirect_uri={}&code_verifier={verifier}",
+			percent_encoding::utf8_percent_encode(&client_id, percent_encoding::NON_ALPHANUMERIC),
+			percent_encoding::utf8_percent_encode(redirect_uri, percent_encoding::NON_ALPHANUMERIC),
+		))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(token_res.status(), StatusCode::OK);
+	let tokens: Value = token_res.json().await.unwrap();
+	answers("POST", "/oauth/token", &tokens);
+	let access_token = tokens["access_token"].as_str().unwrap().to_owned();
+
+	let api_rejected = http
+		.get(format!("{base}/api/workspaces"))
+		.bearer_auth(&access_token)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(api_rejected.status(), StatusCode::UNAUTHORIZED);
+
+	let init_res = http
+		.post(format!("{base}/mcp"))
+		.bearer_auth(&access_token)
+		.json(&json!({
+			"jsonrpc": "2.0",
+			"id": 1,
+			"method": "initialize",
+			"params": {
+				"protocolVersion": "2026-07-28",
+				"capabilities": {},
+				"clientInfo": {"name": "e2e", "version": "1.0"}
+			}
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(init_res.status(), StatusCode::OK);
+	let mcp_session = init_res.headers()["mcp-session-id"]
+		.to_str()
+		.unwrap()
+		.to_owned();
+
+	let start_res: Value = http
+		.post(format!("{base}/mcp"))
+		.bearer_auth(&access_token)
+		.header("mcp-session-id", &mcp_session)
+		.json(&json!({
+			"jsonrpc": "2.0",
+			"id": 2,
+			"method": "tools/call",
+			"params": {
+				"name": "start_task",
+				"arguments": {
+					"workspace_id": shared_ws,
+					"request": "Summarize via HTTP MCP",
+					"initial_participants": 1,
+					"max_concurrency": 1
+				}
+			}
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_ne!(start_res["result"]["isError"], json!(true), "{start_res}");
+
+	test_root(async |outside| {
+		let tasks = owner
+			.get(outside, &format!("/api/workspaces/{shared_ws}/tasks"))
+			.await;
+		assert_eq!(
+			tasks[0]["mcp_client"],
+			json!({"client_id": client_id, "client_name": "Integrated Editor"})
+		);
+
+		let clients = owner.get(outside, "/api/mcp-clients").await;
+		assert_eq!(clients.as_array().unwrap().len(), 1);
+		let mcp_client_id = clients[0]["id"].as_str().unwrap().to_owned();
+
+		let disabled = owner
+			.json(
+				outside,
+				"PATCH",
+				&format!("/api/tenants/{shared_tenant}"),
+				json!({"mcp_clients_enabled": false}),
+			)
+			.await;
+		assert_eq!(disabled["mcp_clients_enabled"], false);
+
+		let blocked: Value = http
+			.post(format!("{base}/mcp"))
+			.bearer_auth(&access_token)
+			.header("mcp-session-id", &mcp_session)
+			.json(&json!({
+				"jsonrpc": "2.0",
+				"id": 3,
+				"method": "tools/call",
+				"params": {
+					"name": "list_tasks",
+					"arguments": {"workspace_id": shared_ws}
+				}
+			}))
+			.send()
+			.await
+			.unwrap()
+			.json()
+			.await
+			.unwrap();
+		assert_eq!(blocked["result"]["isError"], json!(true), "{blocked}");
+
+		let patched = owner
+			.json(
+				outside,
+				"PATCH",
+				&format!("/api/mcp-clients/{mcp_client_id}"),
+				json!({"selected_tenant_ids": [personal_tenant]}),
+			)
+			.await;
+		assert_eq!(patched["selected_tenant_ids"], json!([personal_tenant]));
+
+		owner
+			.delete(outside, &format!("/api/mcp-clients/{mcp_client_id}"))
+			.await;
+		assert_eq!(owner.get(outside, "/api/mcp-clients").await, json!([]));
+	})
+	.await;
+
+	let after_revoke = http
+		.post(format!("{base}/mcp"))
+		.bearer_auth(&access_token)
+		.header("mcp-session-id", &mcp_session)
+		.json(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
+
+	let _ = stop_tx.send(true);
+	server_task.await.unwrap();
+}
