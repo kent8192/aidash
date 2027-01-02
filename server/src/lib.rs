@@ -13,6 +13,7 @@ pub mod egress;
 pub mod error;
 pub mod http;
 pub mod identity;
+pub mod mcp;
 pub mod models;
 mod preview;
 pub mod registry;
